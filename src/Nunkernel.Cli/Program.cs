@@ -122,6 +122,7 @@ await using var machine = LinuxMachine.Create(new LinuxMachineOptions
         }
     },
     EnableVsock = !opts.NoVsock,
+    EnableJit = !opts.NoJit,
     Network = network,
     ConsoleCaptureLimit = 0,
     Log = msg => Console.Error.WriteLine(msg),
@@ -208,6 +209,7 @@ if (opts.Exec is not null)
     await Task.WhenAll(mounts);
     int status = await ExecCommand.RunAsync(machine, opts.Exec, opts.TimeoutSeconds, stdout, stderr);
     await machine.StopAsync();
+    if (opts.Verbose) PrintStatistics(machine, sw);
     return status;
 }
 bool interactive = opts.Input is null && !Console.IsInputRedirected;
@@ -253,14 +255,20 @@ else
     code = result.Kind == ExitKind.Stopped ? 0 : result.Code;
 }
 
-if (opts.Verbose)
-{
-    var st = machine.Statistics;
-    Console.Error.WriteLine($"[host] {sw.Elapsed.TotalSeconds:F2} s, {st.TaskSwitches} task switches, {st.TaskThreads} task threads, {st.Idles} idles");
-}
+if (opts.Verbose) PrintStatistics(machine, sw);
 foreach (var f in forwards) f.Dispose();
 foreach (var d in disks) d.Dispose();
 return code;
+
+static void PrintStatistics(LinuxMachine machine, Stopwatch sw)
+{
+    var st = machine.Statistics;
+    Console.Error.WriteLine($"[host] {sw.Elapsed.TotalSeconds:F2} s, {st.TaskSwitches} task switches, {st.TaskThreads} task threads, {st.Idles} idles");
+    var j = machine.JitStatistics;
+    if (j.Requested)
+        Console.Error.WriteLine($"[host] jit: {j.Compiled} compiled ({j.Bytes / 1024} KiB of Wasm, {j.ILBytes / 1024} KiB of IL, {j.CompileMilliseconds:F0} ms in the background, max {j.MaxCompileMilliseconds:F1} ms), " +
+            $"{j.Live} live (max {j.MaxLive}), {j.Freed} freed, {j.Discarded} discarded, {j.Unloaded} unloaded, {j.Failed} failed");
+}
 
 static Action<DistroFetchProgress> DownloadProgress()
 {
@@ -292,6 +300,7 @@ internal sealed record CliOptions
     public string? Exec { get; init; }
     public bool NoVsock { get; init; }
     public bool NoNet { get; init; }
+    public bool NoJit { get; init; }
     public int? NetMtu { get; init; }
     public IReadOnlyList<string> Forwards { get; init; } = [];
     public IReadOnlyList<string> Mounts { get; init; } = [];
@@ -311,6 +320,7 @@ internal sealed record CliOptions
           --exec "COMMAND"   run COMMAND with sh -c in the guest (over vsock), relay stdin, stdout and stderr,
                              and exit with its status; the console is shown on stderr with -v
           --no-vsock         do not offer the vsock device
+          --no-jit           interpret guest code only (by default kwemu's JIT tier compiles hot code)
           --no-net           no network (by default a user-mode NAT of TCP and UDP over host sockets:
                              the guest is 10.0.2.15, the gateway 10.0.2.2 is the host's 127.0.0.1, DNS 10.0.2.3)
           --net-mtu N        the MTU handed out by DHCP
@@ -351,6 +361,7 @@ internal sealed record CliOptions
                     "--exec" => o with { Exec = Next() },
                     "--no-vsock" => o with { NoVsock = true },
                     "--no-net" => o with { NoNet = true },
+                    "--no-jit" => o with { NoJit = true },
                     "--net-mtu" => o with { NetMtu = int.Parse(Next()) },
                     "--forward" => o with { Forwards = [.. o.Forwards, Next()] },
                     "--mount" => o with { Mounts = [.. o.Mounts, Next()] },

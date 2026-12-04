@@ -1,0 +1,38 @@
+namespace Nunkernel.Test;
+
+/// <summary>kwemu's JIT tier: hot guest code compiled to Wasm by kwemu, then to CIL by the host.</summary>
+public class JitTests
+{
+    private static CancellationToken Token => TestContext.Current.CancellationToken;
+
+    // Floating point, integer arithmetic and string processing, long enough for kwemu to compile its hot blocks
+    private const string Workload = """
+        seq 1 20000 | awk '{ s += sqrt($1) * 1.5 / ($1 + 0.25); p = p * 1.0000001 + log($1) } END { printf "%.12f %.6e\n", s, p }'
+        i=0; t=0; while [ $i -lt 3000 ]; do i=$((i+1)); t=$(( (t * 31 + i) % 1000003 )); done; echo $t
+        seq 1 5000 | sed 's/\(.\)\(.\)/\2\1/' | sort | uniq -c | sort -rn | head -3 | md5sum
+        """;
+
+    private static async Task<(string Output, Host.JitStatistics Jit)> RunAsync(bool jit)
+    {
+        await using var m = BootedMachine.CreateOrSkip(o => o with { EnableJit = jit });
+        await m.StartAsync(Token);
+        var r = await m.ExecuteAsync("sh", ["-c", Workload], new GuestProcessOptions { Timeout = TimeSpan.FromMinutes(3) }, Token);
+        Assert.Equal(0, r.ExitCode);
+        return (r.StandardOutput, m.JitStatistics);
+    }
+
+    [Fact]
+    public async Task CompiledCodeComputesWhatTheInterpreterComputes()
+    {
+        var interpreted = await RunAsync(jit: false);
+        Assert.False(interpreted.Jit.Enabled);
+        Assert.Equal(0, interpreted.Jit.Compiled);
+
+        var compiled = await RunAsync(jit: true);
+        Assert.True(compiled.Jit.Requested);
+        Assert.True(compiled.Jit.Compiled > 0, "no block was compiled");
+        Assert.Equal(0, compiled.Jit.Failed);
+        Assert.Equal(interpreted.Output, compiled.Output);
+        Assert.StartsWith("421.208834342082 1.782438e+05\n", compiled.Output);
+    }
+}

@@ -38,6 +38,15 @@ public sealed unsafe class WasmInstance
     }
 
     public WasmModule Module => _compiled.Module;
+
+    /// <summary>The compiled module (modules linked to this instance are compiled against it).</summary>
+    public CompiledModule Compiled => _compiled;
+
+    /// <summary>The function table's entry points (call_indirect calls them with calli); entries may be replaced.</summary>
+    public nint[] TableFunctions => (nint[])_compiled.StateField("TableFuncs").GetValue(null)!;
+
+    /// <summary>The canonical type ID of each table entry (-1 for an empty one).</summary>
+    public int[] TableTypeIds => (int[])_compiled.StateField("TableTypes").GetValue(null)!;
     public LinearMemory Memory { get; }
     public int TableSize { get; }
 

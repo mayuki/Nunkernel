@@ -1,0 +1,122 @@
+using System.Runtime.CompilerServices;
+using Nunkernel.Runtime.Compilation;
+using Nunkernel.Runtime.Execution;
+using Nunkernel.Runtime.Wasm;
+using static Nunkernel.Runtime.Test.TestModule;
+
+namespace Nunkernel.Runtime.Test;
+
+/// <summary>Modules compiled against another module's memory and table (the guest JIT's modules).</summary>
+public class LinkedModuleTests
+{
+    private static readonly ValType[] I64x4 = [ValType.I64, ValType.I64, ValType.I64, ValType.I64];
+
+    /// <summary>
+    /// A host like the kernel: a memory, a table whose slot 1 holds a stub and slot 2 a helper (x + 1000), and
+    /// run(slot, a) that enters a slot through call_indirect.
+    /// </summary>
+    private static WasmInstance Host()
+    {
+        var b = new WasmModuleBuilder().Memory(1).Table(4);
+        int type = b.Type(I64x4, I64);
+        int stub = b.Function(I64x4, I64, c => c.I64(-1));
+        int helper = b.Function(I64x4, I64, c => c.Get(0).I64(1000).Op(Op.I64Add));
+        b.Elements(1, stub, helper);
+        b.Export("run", b.Function(I64I64, I64, c => c
+            .Get(1).I64(0).I64(0).I64(0)
+            .Get(0).Op(Op.I32WrapI64).CallIndirect(type)));
+        b.Export("load64", b.Function(I32, I64, c => c.Get(0).Load(Op.I64Load)));
+        return Instantiate(b);
+    }
+
+    /// <summary>
+    /// A JIT-like module: f(x, ...) stores x at address 64, counts its calls in a global, calls the host's slot 2
+    /// through the shared table and returns that result plus the call count.
+    /// </summary>
+    private static WasmModule JitModule()
+    {
+        var b = new WasmModuleBuilder().ImportMemory("env", "memory", 0).ImportTable("env", "table", 0);
+        int type = b.Type(I64x4, I64);
+        int count = b.Global(ValType.I64, mutable: true, c => c.I64(0));
+        int f = b.Function(I64x4, I64, c => c
+            .I32(64).Get(0).Store(Op.I64Store)
+            .GlobalGet(count).I64(1).Op(Op.I64Add).GlobalSet(count)
+            .Get(0).I64(0).I64(0).I64(0).I32(2).CallIndirect(type)
+            .GlobalGet(count).Op(Op.I64Add));
+        b.Export("f", f);
+        return WasmModule.Parse(b.Build());
+    }
+
+    [Fact]
+    public void ALinkedModuleSharesTheHostsMemoryAndTable()
+    {
+        var host = Host();
+        var run = host.GetFunction<Func<long, long, long>>("run");
+        Assert.Equal(-1, run(1, 5)); // the stub
+
+        var linked = WasmCompiler.CompileLinked(JitModule(), host.Compiled, "f");
+        linked.Prepare();
+        var table = host.TableFunctions;
+        Assert.Equal(host.TableTypeIds[1], linked.CanonicalTypeId); // same type, same ID: call_indirect accepts it
+        nint stub = table[1];
+        table[1] = linked.EntryPoint;
+
+        Assert.Equal(5 + 1000 + 1, run(1, 5));
+        Assert.Equal(7 + 1000 + 2, run(1, 7));
+        Assert.Equal(7, host.GetFunction<Func<int, long>>("load64")(64)); // its store reached the host's memory
+
+        table[1] = stub;
+        Assert.Equal(-1, run(1, 5));
+    }
+
+    [Fact]
+    public void LinkedModulesAreIndependent()
+    {
+        var host = Host();
+        var a = WasmCompiler.CompileLinked(JitModule(), host.Compiled, "f");
+        var b = WasmCompiler.CompileLinked(JitModule(), host.Compiled, "f");
+        var run = host.GetFunction<Func<long, long, long>>("run");
+        host.TableFunctions[1] = a.EntryPoint;
+        run(1, 0);
+        run(1, 0);
+        host.TableFunctions[1] = b.EntryPoint;
+        Assert.Equal(1000 + 1, run(1, 0)); // b's own global
+        GC.KeepAlive(a);
+    }
+
+    [Fact]
+    public void BadModulesAreRefused()
+    {
+        var host = Host();
+        var withImport = new WasmModuleBuilder();
+        withImport.ImportFunction("env", "g", None, None);
+        withImport.Export("f", withImport.Function(None, None, c => { }));
+        Assert.Throws<NotSupportedException>(() => WasmCompiler.CompileLinked(WasmModule.Parse(withImport.Build()), host.Compiled, "f"));
+        Assert.Throws<NotSupportedException>(() => WasmCompiler.CompileLinked(JitModule(), host.Compiled, "missing"));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference InstallAndRelease(WasmInstance host)
+    {
+        var linked = WasmCompiler.CompileLinked(JitModule(), host.Compiled, "f");
+        nint stub = host.TableFunctions[1];
+        host.TableFunctions[1] = linked.EntryPoint;
+        Assert.Equal(1000 + 1, host.GetFunction<Func<long, long, long>>("run")(1, 0));
+        host.TableFunctions[1] = stub;
+        return new WeakReference(linked.KeepAlive[1]);
+    }
+
+    [Fact]
+    public void ReleasedModulesAreUnloaded()
+    {
+        var host = Host();
+        var weak = InstallAndRelease(host);
+        for (int i = 0; i < 20 && weak.IsAlive; i++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+        Assert.False(weak.IsAlive);
+        Assert.Equal(-1, host.GetFunction<Func<long, long, long>>("run")(1, 0));
+    }
+}

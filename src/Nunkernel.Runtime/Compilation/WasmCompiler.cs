@@ -44,17 +44,8 @@ public static class WasmCompiler
         var mb = ab.DefineDynamicModule(options.AssemblyName);
 
         // Canonical type IDs (structurally equal function types share an ID)
-        var canon = new Dictionary<FuncType, int>();
-        var typeIds = new int[module.Types.Count];
-        for (int i = 0; i < module.Types.Count; i++)
-        {
-            if (!canon.TryGetValue(module.Types[i], out int id))
-            {
-                id = canon.Count;
-                canon[module.Types[i]] = id;
-            }
-            typeIds[i] = id;
-        }
+        var registry = new WasmTypeRegistry();
+        var typeIds = module.Types.Select(registry.GetId).ToArray();
 
         const TypeAttributes classAttrs = TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed
             | TypeAttributes.Class | TypeAttributes.BeforeFieldInit;
@@ -122,7 +113,6 @@ public static class WasmCompiler
         var ctx = new CompilationContext
         {
             Module = module,
-            StateType = state,
             MemField = memField,
             MemSizeField = memSizeField,
             MemLimitFields = limits,
@@ -149,10 +139,107 @@ public static class WasmCompiler
         var stateType = state.CreateType();
         var classTypes = classes.Select(c => c.Type.CreateType()).ToArray();
 
-        return new CompiledModule(module, stateType, classTypes, typeIds, importDelegateTypes, names)
+        return new CompiledModule(module, stateType, classTypes, typeIds, importDelegateTypes, names, registry)
         {
             EmitTime = emitTime,
             CreateTypeTime = sw.Elapsed - emitTime,
+        };
+    }
+
+    /// <summary>
+    /// Compiles a small module that runs on another module's memory and table (kwemu's JIT modules: they import
+    /// env.memory and env.table from the kernel). The generated code reads <paramref name="host"/>'s memory and table
+    /// fields directly, uses its type IDs (call_indirect checks agree in both directions) and keeps only its globals of
+    /// its own. It goes into a collectible assembly with every function marked for full optimization: once nothing
+    /// references the result's <see cref="LinkedModule.KeepAlive"/> and no thread runs its code, it is unloaded.
+    /// </summary>
+    /// <exception cref="NotSupportedException">The module imports anything but a memory and a table, or has its own memory, table, segments or start function.</exception>
+    public static LinkedModule CompileLinked(WasmModule module, CompiledModule host, string export, string? assemblyName = null, bool optimize = true)
+    {
+        foreach (var imp in module.Imports)
+        {
+            switch (imp.Kind)
+            {
+                case ExternalKind.Memory when !imp.Memory!.Limits.Is64:
+                case ExternalKind.Table:
+                    break;
+                default:
+                    throw new NotSupportedException($"a linked module cannot import {imp.Module}.{imp.Name} ({imp.Kind})");
+            }
+        }
+        if (module.Memories.Count > 0 || module.Tables.Count > 0 || module.Elements.Count > 0 || module.Data.Count > 0 || module.StartFunction is not null)
+            throw new NotSupportedException("a linked module has no memory, table, segments or start function of its own");
+        var exp = module.Exports.FirstOrDefault(e => e.Name == export && e.Kind == ExternalKind.Function)
+            ?? throw new NotSupportedException($"the module exports no function {export}");
+
+        string name = assemblyName ?? $"Nunkernel.Linked.{Guid.NewGuid():N}";
+        var ab = AssemblyBuilder.DefineDynamicAssembly(new AssemblyName(name), AssemblyBuilderAccess.RunAndCollect);
+        var mb = ab.DefineDynamicModule(name);
+        const TypeAttributes classAttrs = TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed
+            | TypeAttributes.Class | TypeAttributes.BeforeFieldInit;
+        const FieldAttributes staticField = FieldAttributes.Public | FieldAttributes.Static;
+        const MethodAttributes staticMethod = MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig;
+
+        var state = mb.DefineType(StateTypeName, classAttrs);
+        var globals = new FieldBuilder[module.TotalGlobalCount];
+        for (int g = 0; g < globals.Length; g++)
+            globals[g] = state.DefineField($"G{g}", CompilationContext.ClrType(module.GetGlobalType(g).Type), staticField);
+        var passiveData = state.DefineField("PassiveData", typeof(byte[][]), staticField);
+
+        var names = new FunctionNames(module);
+        var functions = new MethodBuilder[module.TotalFunctionCount];
+        var code = mb.DefineType("Wasm.F0", classAttrs);
+        for (int i = 0; i < module.FunctionTypeIndices.Count; i++)
+        {
+            var ft = module.Types[module.FunctionTypeIndices[i]];
+            var m = code.DefineMethod(names[i], staticMethod, CompilationContext.ReturnType(ft), CompilationContext.ParamTypes(ft));
+            if (optimize) m.SetImplementationFlags(MethodImplAttributes.AggressiveOptimization);
+            functions[i] = m;
+        }
+
+        var typeIds = module.Types.Select(host.TypeRegistry.GetId).ToArray();
+        var ctx = new CompilationContext
+        {
+            Module = module,
+            MemField = host.StateField("Mem"),
+            MemSizeField = host.StateField("MemSize"),
+            MemLimitFields = [host.StateField("MemLimit1"), host.StateField("MemLimit2"), host.StateField("MemLimit4"), host.StateField("MemLimit8")],
+            TableFuncsField = host.StateField("TableFuncs"),
+            TableTypesField = host.StateField("TableTypes"),
+            PassiveDataField = passiveData,
+            GlobalFields = globals,
+            Functions = functions,
+            CanonicalTypeIds = typeIds,
+        };
+        int ilSize = 0;
+        for (int i = 0; i < module.FunctionTypeIndices.Count; i++)
+        {
+            var ft = module.Types[module.FunctionTypeIndices[i]];
+            new FunctionCompiler(ctx, functions[i], ft, module.Bodies[i], names[i]).Compile();
+            ilSize += functions[i].GetILGenerator().ILOffset;
+        }
+
+        var stateType = state.CreateType();
+        var codeType = code.CreateType();
+        for (int g = 0; g < globals.Length; g++)
+        {
+            var def = module.Globals[g];
+            object value = def.Init.Kind switch
+            {
+                // (object) per arm: the switch's common type would otherwise be double
+                ConstExprKind.I32Const => (object)(int)def.Init.Value,
+                ConstExprKind.I64Const => (object)def.Init.Value,
+                ConstExprKind.F32Const => (object)BitConverter.Int32BitsToSingle((int)def.Init.Value),
+                ConstExprKind.F64Const => (object)BitConverter.Int64BitsToDouble(def.Init.Value),
+                _ => throw new NotSupportedException($"global initializer {def.Init}"),
+            };
+            stateType.GetField($"G{g}")!.SetValue(null, value);
+        }
+        var method = codeType.GetMethod(names[(int)exp.Index], BindingFlags.Public | BindingFlags.Static)!;
+        return new LinkedModule(method, typeIds[module.GetFunctionTypeIndex((int)exp.Index)], module.GetFunctionType((int)exp.Index), [stateType, codeType])
+        {
+            ILSize = ilSize,
+            FunctionCount = module.FunctionTypeIndices.Count,
         };
     }
 
@@ -170,6 +257,33 @@ public static class WasmCompiler
         }
         il.Emit(OpCodes.Ret);
     }
+}
+
+/// <summary>
+/// A module compiled by <see cref="WasmCompiler.CompileLinked"/>: the exported function, its canonical type ID in the
+/// host's registry, and what keeps the collectible assembly loaded.
+/// </summary>
+public sealed class LinkedModule(MethodInfo function, int canonicalTypeId, FuncType type, object[] keepAlive)
+{
+    public MethodInfo Function { get; } = function;
+
+    /// <summary>The function's entry point, for the host's function table (call_indirect uses calli).</summary>
+    public nint EntryPoint { get; } = function.MethodHandle.GetFunctionPointer();
+
+    public int CanonicalTypeId { get; } = canonicalTypeId;
+
+    public FuncType Type { get; } = type;
+
+    /// <summary>Hold this while the entry point is installed; drop it to let the code be unloaded.</summary>
+    public object[] KeepAlive { get; } = keepAlive;
+
+    /// <summary>The size of the generated IL, all functions together (bytes).</summary>
+    public int ILSize { get; init; }
+
+    public int FunctionCount { get; init; }
+
+    /// <summary>Compiles the function now (it is compiled at its first call otherwise).</summary>
+    public void Prepare() => System.Runtime.CompilerServices.RuntimeHelpers.PrepareMethod(Function.MethodHandle);
 }
 
 /// <summary>Assigns unique method names to function indices (based on the name section, avoiding duplicates).</summary>

@@ -1,0 +1,268 @@
+using System.Diagnostics;
+using System.Threading.Channels;
+using Nunkernel.Runtime.Compilation;
+using Nunkernel.Runtime.Execution;
+using Nunkernel.Runtime.Wasm;
+
+namespace Nunkernel.Host;
+
+/// <summary>Counters of the guest JIT.</summary>
+/// <param name="Enabled">The host offers the JIT.</param>
+/// <param name="Requested">The kernel's kwemu asked for it.</param>
+/// <param name="Compiled">Modules compiled and installed.</param>
+/// <param name="Live">Modules installed now.</param>
+/// <param name="MaxLive">Most modules installed at once.</param>
+/// <param name="Freed">Slots kwemu released.</param>
+/// <param name="Failed">Compiles that failed, plus rejected calls.</param>
+/// <param name="Discarded">Compiles whose slot was freed or reused before they finished.</param>
+/// <param name="CompileMilliseconds">Time spent compiling (on the background compiler thread).</param>
+/// <param name="MaxCompileMilliseconds">Longest single compile.</param>
+/// <param name="Bytes">Total size of the Wasm modules compiled.</param>
+/// <param name="ILBytes">Total size of the IL generated for them.</param>
+/// <param name="Unloaded">Released modules whose code the runtime has unloaded.</param>
+public sealed record JitStatistics(
+    bool Enabled, bool Requested, long Compiled, int Live, int MaxLive, long Freed, long Failed, long Discarded,
+    double CompileMilliseconds, double MaxCompileMilliseconds, long Bytes, long ILBytes, long Unloaded);
+
+/// <summary>
+/// The host side of kwemu's JIT tier (upstream js/core/jit.ts; contract in src/emu/jitcore.zig). kwemu translates hot
+/// blocks of guest code into small Wasm modules (importing env.memory and env.table, exporting f(x, cpu, irqp, jl))
+/// and asks the host to install them in a slot of the kernel's function table; it then enters a block through
+/// call_indirect instead of interpreting it.
+/// </summary>
+/// <remarks>
+/// Each module is compiled to CIL against the kernel's compiled module (<see cref="WasmCompiler.CompileLinked"/>): the
+/// code uses the kernel's memory and table directly, and its entry point replaces the slot's stub in the table.
+/// <para>
+/// CoreCLR's JIT compiles about twenty times slower than a browser's baseline Wasm compiler, so compiling inside
+/// kw_host_jit_compile would stall the guest. Instead the import copies the module, answers "installed" at once and
+/// leaves the slot's stub in place; a background thread compiles the module and then swaps its entry point in. The
+/// contract allows this: a stub answers "handed back at op 0", so until the code arrives the interpreter keeps running
+/// the block. A free (or a compile into the same slot) before the background compile finishes discards its result.
+/// </para>
+/// <para>
+/// The module's collectible assembly stays referenced while it is installed; a free puts the stub back and drops the
+/// reference, so the code is unloaded once no thread (a parked kernel task included) runs it.
+/// </para>
+/// </remarks>
+internal sealed class JitHost
+{
+    private const int CapAvailable = 1, CapMem32 = 2, CapTable = 16;
+    private const int MaxModule = 1 << 20;
+    private const int MaxLogged = 5;
+
+    private sealed record Request(int Slot, long Generation, byte[] Module);
+
+    private readonly bool _enabled;
+    private readonly Action<string> _log;
+    private readonly Lock _lock = new();
+    // Per slot (kwemu's view): the stub it held before its first compile, and a generation that every compile and
+    // free advances, so that a background result for an older request is discarded
+    private readonly Dictionary<int, nint> _saved = [];
+    private readonly Dictionary<int, long> _generation = [];
+    private readonly Dictionary<int, LinkedModule> _installed = [];
+    private readonly List<WeakReference> _released = [];
+    private readonly Channel<Request> _queue = Channel.CreateUnbounded<Request>();
+    private Thread[]? _compilers;
+    private CompiledModule? _kernel;
+    private nint[]? _table;
+    private int[]? _types;
+    private bool _requested, _stopped;
+    private long _nextGeneration, _compiled, _freed, _failed, _discarded, _bytes, _ilBytes, _unloaded, _ticks, _maxTicks;
+    private int _maxLive, _logged;
+
+    public JitHost(bool enabled, Action<string> log)
+    {
+        _enabled = enabled;
+        _log = log;
+    }
+
+    /// <summary>Binds to the kernel instance; call after instantiation, before _start.</summary>
+    public void Attach(WasmInstance kernel)
+    {
+        _kernel = kernel.Compiled;
+        _table = kernel.TableFunctions;
+        _types = kernel.TableTypeIds;
+    }
+
+    /// <summary>The kernel exited: stop compiling.</summary>
+    public void Stop()
+    {
+        lock (_lock) _stopped = true;
+        _queue.Writer.TryComplete();
+    }
+
+    public JitStatistics Statistics
+    {
+        get
+        {
+            lock (_lock)
+            {
+                SweepReleased();
+                return new(_enabled, _requested, _compiled, _installed.Count, _maxLive, _freed, _failed, _discarded,
+                    _ticks * 1000.0 / Stopwatch.Frequency, _maxTicks * 1000.0 / Stopwatch.Frequency, _bytes, _ilBytes, _unloaded);
+            }
+        }
+    }
+
+    /// <summary>kw_host_jit_caps(): available, 32-bit memory, the kernel's table as env.table (no SIMD, no tail calls).</summary>
+    public int Caps()
+    {
+        _requested = true;
+        if (!_enabled || _table is null) return 0;
+        return CapAvailable | CapMem32 | CapTable;
+    }
+
+    /// <summary>
+    /// kw_host_jit_compile(ptr, len, slot, flags): queues the module and answers 0 ("installed", no cost opinion), or
+    /// -1 when it cannot be taken. The slot keeps its stub until the background compile has finished.
+    /// </summary>
+    public int Compile(long ptr, long length, int slot, int flags, LinearMemory memory)
+    {
+        try
+        {
+            if (!_enabled || _table is null) throw new InvalidOperationException("the JIT is not enabled");
+            if (length <= 0 || length > MaxModule) throw new ArgumentException($"bad module size {length}");
+            var bytes = memory.GetSpan((ulong)ptr, (int)length).ToArray(); // kwemu reuses its emit buffer
+            Request request;
+            lock (_lock)
+            {
+                if (_stopped) throw new InvalidOperationException("the kernel exited");
+                if (!ValidSlot(slot)) throw new ArgumentException($"bad slot {slot}");
+                // A compile into an installed slot (after a second kw_cpu_init) replaces it and keeps the original stub
+                if (_installed.Remove(slot, out var old))
+                {
+                    _table[slot] = _saved[slot];
+                    Released(old);
+                }
+                else _saved.TryAdd(slot, _table[slot]);
+                request = new Request(slot, ++_nextGeneration, bytes);
+                _generation[slot] = request.Generation;
+            }
+            StartCompiler();
+            _queue.Writer.TryWrite(request);
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Interlocked.Increment(ref _failed);
+            Warn($"compile into slot {slot} refused: {ex.Message}");
+            return -1;
+        }
+    }
+
+    /// <summary>kw_host_jit_free(slot): puts the slot's original function back (and discards a compile in progress).</summary>
+    public void Free(int slot)
+    {
+        lock (_lock)
+        {
+            if (_table is null || !_saved.Remove(slot, out nint stub))
+            {
+                _failed++;
+                Warn($"free of slot {slot}, which holds no compiled block");
+                return;
+            }
+            _generation.Remove(slot);
+            _table[slot] = stub;
+            _freed++;
+            if (_installed.Remove(slot, out var linked)) Released(linked);
+        }
+    }
+
+    private void StartCompiler()
+    {
+        if (_compilers is not null) return;
+        lock (_lock)
+        {
+            if (_compilers is not null) return;
+            // CoreCLR's JIT runs on these threads, beside the kernel's (which runs one task at a time)
+            int n = Math.Clamp(Environment.ProcessorCount - 1, 1, 4);
+            _compilers = [.. Enumerable.Range(0, n).Select(i => new Thread(CompileLoop) { IsBackground = true, Name = $"kwemu JIT compiler {i}" })];
+            foreach (var t in _compilers) t.Start();
+        }
+    }
+
+    private void CompileLoop()
+    {
+        var reader = _queue.Reader;
+        while (reader.WaitToReadAsync().AsTask().GetAwaiter().GetResult())
+        {
+            while (reader.TryRead(out var request)) CompileInBackground(request);
+        }
+    }
+
+    private void CompileInBackground(Request request)
+    {
+        lock (_lock)
+        {
+            if (_stopped) return;
+            if (!_generation.TryGetValue(request.Slot, out long current) || current != request.Generation)
+            {
+                _discarded++;
+                return; // freed or recompiled before its turn
+            }
+        }
+        long start = Stopwatch.GetTimestamp();
+        LinkedModule linked;
+        try
+        {
+            linked = WasmCompiler.CompileLinked(WasmModule.Parse(request.Module), _kernel!, "f");
+            // The slot's stub and f must have the same type: kwemu enters it with call_indirect
+            if (linked.CanonicalTypeId != _types![request.Slot]) throw new InvalidOperationException($"f has type {linked.Type}, not the slot's");
+            linked.Prepare(); // compile the code here, not at the first call on a kernel thread
+        }
+        catch (Exception ex)
+        {
+            // The stub stays: kwemu keeps interpreting the block (it hands back at op 0) until it frees the slot
+            Interlocked.Increment(ref _failed);
+            Warn($"compile into slot {request.Slot} failed: {ex.Message}");
+            return;
+        }
+        long ticks = Stopwatch.GetTimestamp() - start;
+        lock (_lock)
+        {
+            _ticks += ticks;
+            _maxTicks = Math.Max(_maxTicks, ticks);
+            _bytes += request.Module.Length;
+            _ilBytes += linked.ILSize;
+            if (_stopped || !_generation.TryGetValue(request.Slot, out long current) || current != request.Generation)
+            {
+                _discarded++;
+                return; // freed or recompiled while it compiled
+            }
+            // A pointer-sized store: a kernel thread entering the slot sees the stub or the code, both valid
+            Volatile.Write(ref _table![request.Slot], linked.EntryPoint);
+            _installed[request.Slot] = linked;
+            _compiled++;
+            _maxLive = Math.Max(_maxLive, _installed.Count);
+        }
+    }
+
+    private void Released(LinkedModule linked)
+    {
+        _released.Add(new WeakReference(linked.KeepAlive[^1]));
+        if (_released.Count >= 1024) SweepReleased();
+    }
+
+    /// <summary>Counts the released modules the runtime has unloaded.</summary>
+    private void SweepReleased()
+    {
+        int alive = 0;
+        for (int i = 0; i < _released.Count; i++)
+        {
+            if (_released[i].IsAlive) _released[alive++] = _released[i];
+            else _unloaded++;
+        }
+        _released.RemoveRange(alive, _released.Count - alive);
+    }
+
+    /// <summary>An existing, non-null table entry that is not slot 0 (under the lock).</summary>
+    private bool ValidSlot(int slot)
+        => slot > 0 && slot < _table!.Length && (_saved.ContainsKey(slot) || _table[slot] != 0);
+
+    private void Warn(string message)
+    {
+        if (Interlocked.Increment(ref _logged) > MaxLogged) return;
+        _log($"[jit] {message}{(_logged == MaxLogged ? " (further JIT messages suppressed)" : "")}");
+    }
+}

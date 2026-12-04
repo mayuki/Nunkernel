@@ -9,16 +9,17 @@ namespace Nunkernel.Runtime.Compilation;
 internal sealed class CompilationContext
 {
     public required WasmModule Module { get; init; }
-    public required TypeBuilder StateType { get; init; }
-    public required FieldBuilder MemField { get; init; }
-    public required FieldBuilder MemSizeField { get; init; }
-    public required FieldBuilder[] MemLimitFields { get; init; } // index: log2(size)
-    public required FieldBuilder TableFuncsField { get; init; }
-    public required FieldBuilder TableTypesField { get; init; }
-    public required FieldBuilder PassiveDataField { get; init; }
-    public required FieldBuilder[] GlobalFields { get; init; }
+    // The fields are a module's own (FieldBuilders), or, for a module linked to another one (a JIT module),
+    // that module's created fields: then both share the memory and the table.
+    public required FieldInfo MemField { get; init; }
+    public required FieldInfo MemSizeField { get; init; }
+    public required FieldInfo[] MemLimitFields { get; init; } // index: log2(size)
+    public required FieldInfo TableFuncsField { get; init; }
+    public required FieldInfo TableTypesField { get; init; }
+    public required FieldInfo PassiveDataField { get; init; }
+    public required FieldInfo[] GlobalFields { get; init; }
     /// <summary>Methods for the function index space (including imports).</summary>
-    public required MethodBuilder[] Functions { get; init; }
+    public required MethodInfo[] Functions { get; init; }
     /// <summary>Maps type indices to canonical type IDs.</summary>
     public required int[] CanonicalTypeIds { get; init; }
 

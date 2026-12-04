@@ -70,6 +70,8 @@ public sealed record LinuxMachineOptions
     /// ownership and disposes it.
     /// </summary>
     public INetworkDevice? Network { get; init; }
+    /// <summary>Offer kwemu's JIT tier (hot guest code translated to Wasm, then compiled to CIL); false interprets only.</summary>
+    public bool EnableJit { get; init; } = true;
 }
 
 /// <summary>Statistics of the running kernel.</summary>
@@ -144,6 +146,7 @@ public sealed class LinuxMachine : IAsyncDisposable
             Disks = disks,
             EnableVsock = options.EnableVsock,
             Network = options.Network,
+            EnableJit = options.EnableJit,
         });
     }
 
@@ -196,6 +199,9 @@ public sealed class LinuxMachine : IAsyncDisposable
     public BootTimings? Timings => _host.Timings;
 
     public LinuxMachineStatistics Statistics => new(_host.TaskSwitches, _host.TaskThreads, _host.Idles);
+
+    /// <summary>Counters of the guest JIT.</summary>
+    public JitStatistics JitStatistics => _host.JitStatistics;
 
     /// <summary>
     /// Compiles the kernel to CIL and starts it. Completes once the kernel is running (it does not wait for a shell).

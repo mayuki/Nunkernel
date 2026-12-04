@@ -35,6 +35,8 @@ public sealed record KernelOptions
     public bool EnableVsock { get; init; } = true;
     /// <summary>The guest's Ethernet device (kwnet), e.g. a <see cref="NetStack"/>; null for no network.</summary>
     public INetworkDevice? Network { get; init; }
+    /// <summary>Offer kwemu's JIT tier: hot guest code is translated to Wasm and compiled to CIL. False: interpret only.</summary>
+    public bool EnableJit { get; init; } = true;
 }
 
 /// <summary>The time spent in each start-up phase.</summary>
@@ -74,6 +76,7 @@ public sealed class KernelHost : IDisposable
     private readonly BlockHost _block;
     private readonly VsockDevice _vsockDevice;
     private readonly NetDevice _net;
+    private readonly JitHost _jit;
 
     public KernelHost(WasmModule module, KernelOptions options)
     {
@@ -83,6 +86,7 @@ public sealed class KernelHost : IDisposable
         _block = new BlockHost(options.Disks, () => Memory, RaiseIrq, Log);
         _vsockDevice = new VsockDevice(options.EnableVsock, () => Memory, RaiseIrq);
         _net = new NetDevice(options.Network, () => Memory, RaiseIrq);
+        _jit = new JitHost(options.EnableJit, Log);
         if (options.EnableVsock)
         {
             Vsock = new VsockHost(_vsockDevice.Deliver, Log);
@@ -90,6 +94,9 @@ public sealed class KernelHost : IDisposable
             _vsockDevice.Ready = Vsock.DeviceReady;
         }
     }
+
+    /// <summary>Counters of the guest JIT.</summary>
+    public JitStatistics JitStatistics => _jit.Statistics;
 
     /// <summary>The host's end of vsock, or null when the device is disabled.</summary>
     public VsockHost? Vsock { get; }
@@ -162,6 +169,7 @@ public sealed class KernelHost : IDisposable
         StubMissingImports(imports);
 
         _instance = WasmInstance.Instantiate(compiled, imports);
+        _jit.Attach(_instance);
         _irqAddr = (ulong)Convert.ToInt64(_instance.GetGlobal("wasm_host_irqs"));
         if (_instance.HasExport("linux_banner"))
             Banner = _memory.ReadCString((ulong)Convert.ToInt64(_instance.GetGlobal("linux_banner")), 512).Trim();
@@ -209,6 +217,7 @@ public sealed class KernelHost : IDisposable
     {
         if (Interlocked.CompareExchange(ref _result, result, null) != null) return;
         _tasks?.Stop();
+        _jit.Stop();
         _vsockDevice.Close();
         Vsock?.Shutdown();
         _net.Close();
@@ -355,10 +364,10 @@ public sealed class KernelHost : IDisposable
         }));
         imports.AddFunction(M, "wasm_driver_console_size", new Func<int>(() => Volatile.Read(ref _consoleSize)));
 
-        // kwemu's JIT (kw_host_jit_*) is disabled for now: with caps = 0 kwemu only interprets.
-        imports.AddFunction(M, "kw_host_jit_caps", new Func<int>(() => 0));
-        imports.AddFunction(M, "kw_host_jit_compile", new Func<long, long, int, int, int>((ptr, len, slot, flags) => -1));
-        imports.AddFunction(M, "kw_host_jit_free", new Action<int>(slot => { }));
+        // kwemu's JIT tier (kw_host_jit_*)
+        imports.AddFunction(M, "kw_host_jit_caps", new Func<int>(_jit.Caps));
+        imports.AddFunction(M, "kw_host_jit_compile", new Func<long, long, int, int, int>((ptr, len, slot, flags) => _jit.Compile(ptr, len, slot, flags, Memory)));
+        imports.AddFunction(M, "kw_host_jit_free", new Action<int>(_jit.Free));
 
         // kwblk
         imports.AddFunction(M, "wasm_driver_block_info", new Func<int, long, int>(_block.Info));

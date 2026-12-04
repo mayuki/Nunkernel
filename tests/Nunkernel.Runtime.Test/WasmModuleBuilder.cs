@@ -44,6 +44,12 @@ internal sealed class WasmModuleBuilder
         return this;
     }
 
+    public WasmModuleBuilder ImportTable(string module, string name, uint min, uint? max = null)
+    {
+        _imports.Add(new Bytes().Name(module).Name(name).Byte(0x01).Byte(0x70).Limits(min, max).ToArray());
+        return this;
+    }
+
     public WasmModuleBuilder Memory(uint min, uint? max = null)
     {
         _memory = (min, max);

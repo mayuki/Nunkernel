@@ -11,8 +11,9 @@ public sealed class CompiledModule
     private int _instantiated;
 
     internal CompiledModule(WasmModule module, Type stateType, Type[] functionClasses, int[] canonicalTypeIds,
-        Type[] importDelegateTypes, FunctionNames names)
+        Type[] importDelegateTypes, FunctionNames names, WasmTypeRegistry typeRegistry)
     {
+        TypeRegistry = typeRegistry;
         Module = module;
         StateType = stateType;
         FunctionClasses = functionClasses;
@@ -32,6 +33,8 @@ public sealed class CompiledModule
     public int[] CanonicalTypeIds { get; }
     public Type[] ImportDelegateTypes { get; }
     public FunctionNames Names { get; }
+    /// <summary>The canonical type IDs, shared with the modules linked to this one.</summary>
+    public WasmTypeRegistry TypeRegistry { get; }
     public TimeSpan EmitTime { get; init; }
     public TimeSpan CreateTypeTime { get; init; }
 
