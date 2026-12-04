@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text;
 using Nunkernel;
+using Nunkernel.Devices;
 using Nunkernel.Host;
 
 // Nunkernel CLI: compiles the unkernel Linux kernel (Wasm) to CIL, boots it and attaches the console.
@@ -16,12 +17,64 @@ if (kernelPath is null || !File.Exists(kernelPath))
 
 var stdout = Console.OpenStandardOutput();
 var stdoutLock = new Lock();
+
+// --distro NAME|FILE|none: by default alpine, unless the boot is a custom one (--initrd, --append or --disk)
+bool customBoot = opts.Initrd is not null || opts.Append is not null || opts.Disks.Count > 0;
+string? distroArg = opts.Distro ?? (customBoot ? null : "alpine");
+string? distroPath = null;
+if (distroArg is not null and not "none")
+{
+    if (File.Exists(distroArg)) distroPath = distroArg;
+    else if (distroArg.All(c => char.IsAsciiLetterLower(c) || char.IsAsciiDigit(c)))
+    {
+        try
+        {
+            distroPath = await DistroImages.FetchAsync(distroArg, new DistroFetchOptions { Progress = DownloadProgress() });
+        }
+        catch (Exception ex) when (opts.Distro is null)
+        {
+            Console.Error.WriteLine($"[host] cannot get the default distro image (alpine): {ex.Message}; booting the base shell (--distro none)");
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[host] --distro {distroArg}: {ex.Message}");
+            return 2;
+        }
+    }
+    else
+    {
+        Console.Error.WriteLine($"[host] --distro: no file {distroArg}");
+        return 2;
+    }
+}
+
+// --disk without a distro or initramfs boots root=/dev/wda without an initramfs
+bool diskBoot = opts.Disks.Count > 0 && distroPath is null && opts.Initrd is null;
 byte[]? initrd = opts.Initrd switch
 {
-    null => null,
+    null => diskBoot ? [] : null,
     "none" => [],
     var path => File.ReadAllBytes(path),
 };
+string? cmdline = opts.Append ?? (diskBoot ? "console=hvc0 root=/dev/wda rw" : null);
+
+var disks = new List<IBlockDevice>();
+foreach (var spec in opts.Disks)
+{
+    bool ro = spec.EndsWith(":ro", StringComparison.Ordinal);
+    string path = ro ? spec[..^3] : spec;
+    try
+    {
+        IBlockDevice disk = new FileBlockDevice(path, readOnly: ro || opts.Snapshot);
+        if (opts.Snapshot && !ro) disk = new MemoryBlockDevice(disk, ownsBase: true);
+        disks.Add(disk);
+    }
+    catch (IOException ex)
+    {
+        Console.Error.WriteLine($"[host] --disk {spec}: {ex.Message}");
+        return 2;
+    }
+}
 
 (int, int)? consoleSize = null;
 try
@@ -35,8 +88,11 @@ await using var machine = LinuxMachine.Create(new LinuxMachineOptions
 {
     KernelPath = kernelPath,
     MemoryMiB = opts.MemoryMiB,
-    CommandLine = opts.Append,
+    CommandLine = cmdline,
     Initrd = initrd,
+    DistroImage = distroPath,
+    Disks = disks,
+    DataDiskPath = opts.DataDisk,
     ConsoleSize = consoleSize,
     ConsoleOutput = data =>
     {
@@ -117,7 +173,22 @@ if (opts.Verbose)
     var st = machine.Statistics;
     Console.Error.WriteLine($"[host] {sw.Elapsed.TotalSeconds:F2} s, {st.TaskSwitches} task switches, {st.TaskThreads} task threads, {st.Idles} idles");
 }
+foreach (var d in disks) d.Dispose();
 return code;
+
+static Action<DistroFetchProgress> DownloadProgress()
+{
+    long lastPercent = -1;
+    return p =>
+    {
+        if (p.Stage != "download" || p.Total is not > 0) return;
+        long percent = p.Loaded * 100 / p.Total.Value;
+        if (percent == lastPercent) return;
+        lastPercent = percent;
+        Console.Error.Write($"\r[host] downloading {p.Name}: {percent}% of {p.Total.Value / 1048576.0:F1} MiB");
+        if (p.Loaded == p.Total) Console.Error.WriteLine();
+    };
+}
 
 internal sealed record CliOptions
 {
@@ -128,6 +199,10 @@ internal sealed record CliOptions
     public string? Input { get; init; }
     public double TimeoutSeconds { get; init; }
     public bool Verbose { get; init; }
+    public string? Distro { get; init; }
+    public IReadOnlyList<string> Disks { get; init; } = [];
+    public string? DataDisk { get; init; }
+    public bool Snapshot { get; init; }
 
     public const string Usage = """
         usage: Nunkernel.Cli [options]
@@ -135,6 +210,12 @@ internal sealed record CliOptions
           --mem MiB          guest memory (default 256)
           --append "ARGS"    kernel command line (default: the bundled one)
           --initrd FILE|none initramfs (default: the bundled one)
+          --distro NAME|FILE|none
+                             distro image: alpine (the default), debian, an image file, or none for the base shell;
+                             a NAME is downloaded once from the upstream release and cached
+          --disk FILE[:ro]   attach a disk image (/dev/wda, wdb, ... after the distro; repeatable)
+          --snapshot         keep writes to --disk images in memory
+          --data FILE        attach the persistent data disk (/data), created from the kernel's template if missing
           --input "TEXT"     type TEXT into the console (\n = Enter, ^C = Ctrl-C, {N} = wait N seconds)
           --timeout SECONDS  stop after SECONDS (exit code 124)
           -v, --verbose      timings and statistics
@@ -159,6 +240,10 @@ internal sealed record CliOptions
                     "--input" => o with { Input = Next() },
                     "--timeout" => o with { TimeoutSeconds = double.Parse(Next(), System.Globalization.CultureInfo.InvariantCulture) },
                     "-v" or "--verbose" => o with { Verbose = true },
+                    "--distro" => o with { Distro = Next() },
+                    "--disk" => o with { Disks = [.. o.Disks, Next()] },
+                    "--data" => o with { DataDisk = Next() },
+                    "--snapshot" => o with { Snapshot = true },
                     "-h" or "--help" => throw new OperationCanceledException(),
                     var a => throw new ArgumentException($"unknown option {a}"),
                 };

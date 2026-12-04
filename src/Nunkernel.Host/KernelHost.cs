@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text;
+using Nunkernel.Devices;
 using Nunkernel.Runtime.Compilation;
 using Nunkernel.Runtime.Execution;
 using Nunkernel.Runtime.Wasm;
@@ -27,6 +28,8 @@ public sealed record KernelOptions
     public int TaskStackSize { get; init; } = 16 * 1024 * 1024;
     /// <summary>CIL compiler options.</summary>
     public WasmCompilerOptions? CompilerOptions { get; init; }
+    /// <summary>kwblk disks: /dev/wda, /dev/wdb, ... in this order (at most 16).</summary>
+    public IReadOnlyList<IBlockDevice> Disks { get; init; } = [];
 }
 
 /// <summary>The time spent in each start-up phase.</summary>
@@ -63,12 +66,14 @@ public sealed class KernelHost : IDisposable
     private ExitResult? _result;
     private int _consoleSize;
     private long _idles;
+    private readonly BlockHost _block;
 
     public KernelHost(WasmModule module, KernelOptions options)
     {
         _module = module;
         _options = options;
         if (options.ConsoleSize is { } cs) _consoleSize = (cs.Rows << 16) | (cs.Columns & 0xFFFF);
+        _block = new BlockHost(options.Disks, () => Memory, RaiseIrq, Log);
     }
 
     /// <summary>Loads a kernel Wasm (unkernel.wasm or vmlinux32.wasm).</summary>
@@ -95,6 +100,13 @@ public sealed class KernelHost : IDisposable
         var cmdline = module.GetCustomSectionString("unkernel.cmdline");
         return (initrd, cmdline);
     }
+
+    /// <summary>The bundled data disk template (a gzipped kwsparse image), if the kernel has one.</summary>
+    public static byte[]? GetBundledDataDiskTemplate(WasmModule module)
+        => module.GetCustomSection("unkernel.datadisk")?.Data.ToArray();
+
+    /// <summary>The kernel module.</summary>
+    public WasmModule Module => _module;
 
     /// <summary>Compiles and instantiates the kernel and starts it. The task completes when the kernel exits.</summary>
     public Task<ExitResult> StartAsync()
@@ -327,9 +339,12 @@ public sealed class KernelHost : IDisposable
         imports.AddFunction(M, "kw_host_jit_compile", new Func<long, long, int, int, int>((ptr, len, slot, flags) => -1));
         imports.AddFunction(M, "kw_host_jit_free", new Action<int>(slot => { }));
 
-        // Devices: nothing is attached yet (the same answers as upstream with the devices disabled)
-        imports.AddFunction(M, "wasm_driver_block_info", new Func<int, long, int>((dev, info) => -ENODEV));
-        imports.AddFunction(M, "wasm_driver_block_reap", new Func<long>(() => 0));
+        // kwblk
+        imports.AddFunction(M, "wasm_driver_block_info", new Func<int, long, int>(_block.Info));
+        imports.AddFunction(M, "wasm_driver_block_submit", new Func<long, int>(_block.Submit));
+        imports.AddFunction(M, "wasm_driver_block_reap", new Func<long>(_block.Reap));
+
+        // Devices not implemented yet: the same answers as upstream with the devices disabled
         imports.AddFunction(M, "wasm_driver_net_init", new Func<long, long>(mac => -1));
         imports.AddFunction(M, "wasm_driver_net_rx_len", new Func<long>(() => 0));
         imports.AddFunction(M, "wasm_driver_virtio_init", new Func<int, int>(index => 0));

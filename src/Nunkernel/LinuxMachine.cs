@@ -1,5 +1,7 @@
 using System.Text;
+using Nunkernel.Devices;
 using Nunkernel.Host;
+using Nunkernel.Runtime.Wasm;
 
 namespace Nunkernel;
 
@@ -46,6 +48,19 @@ public sealed record LinuxMachineOptions
     public Action<string>? Log { get; init; }
     /// <summary>Verbose host diagnostics.</summary>
     public Action<string>? Trace { get; init; }
+    /// <summary>
+    /// A distro image file (an erofs or ext4 file system labelled kwroot, see <see cref="DistroImages"/>), attached
+    /// read-only as the first disk. The bundled base initramfs mounts it under an overlay root and runs its init;
+    /// changes to the root go to the data disk when there is one, else to memory.
+    /// </summary>
+    public string? DistroImage { get; init; }
+    /// <summary>Disks attached after the distro image. The caller keeps ownership and disposes them.</summary>
+    public IReadOnlyList<IBlockDevice> Disks { get; init; } = [];
+    /// <summary>
+    /// The persistent data disk (an ext4 file system labelled kwdata, mounted at /data), attached last. A missing file
+    /// is created from the kernel's bundled template.
+    /// </summary>
+    public string? DataDiskPath { get; init; }
 }
 
 /// <summary>Statistics of the running kernel.</summary>
@@ -72,11 +87,43 @@ public sealed class LinuxMachine : IAsyncDisposable
     private long _readPosition;
     private TaskCompletionSource _consoleChanged = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+    private readonly List<IBlockDevice> _ownedDisks = [];
+
     private LinuxMachine(string kernelPath, LinuxMachineOptions options)
     {
         _options = options;
         KernelPath = kernelPath;
-        _host = KernelHost.Load(kernelPath, new KernelOptions
+        var module = WasmModule.Parse(File.ReadAllBytes(kernelPath));
+        var disks = new List<IBlockDevice>();
+        try
+        {
+            if (options.DistroImage is { } distro)
+            {
+                var image = new FileBlockDevice(distro, readOnly: true);
+                _ownedDisks.Add(image);
+                disks.Add(image);
+            }
+            disks.AddRange(options.Disks);
+            if (options.DataDiskPath is { } data)
+            {
+                if (!File.Exists(data))
+                {
+                    var template = KernelHost.GetBundledDataDiskTemplate(module)
+                        ?? throw new InvalidOperationException($"the data disk {data} does not exist and the kernel has no data disk template to create it from");
+                    KwsparseImage.Parse(template).WriteImageFile(data);
+                }
+                var disk = new FileBlockDevice(data);
+                _ownedDisks.Add(disk);
+                disks.Add(disk);
+            }
+        }
+        catch
+        {
+            foreach (var d in _ownedDisks) d.Dispose();
+            throw;
+        }
+
+        _host = new KernelHost(module, new KernelOptions
         {
             MemoryMiB = options.MemoryMiB,
             CommandLine = options.CommandLine,
@@ -85,6 +132,7 @@ public sealed class LinuxMachine : IAsyncDisposable
             ConsoleOutput = OnConsoleOutput,
             Log = options.Log ?? (_ => { }),
             Trace = options.Trace,
+            Disks = disks,
         });
     }
 
@@ -221,6 +269,8 @@ public sealed class LinuxMachine : IAsyncDisposable
     {
         if (!_completion.Task.IsCompleted) await StopAsync().ConfigureAwait(false);
         _host.Dispose();
+        // A request still running fails with EIO; the kernel is gone anyway
+        foreach (var d in _ownedDisks) d.Dispose();
     }
 
     // ---- Console ----
