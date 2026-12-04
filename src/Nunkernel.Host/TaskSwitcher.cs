@@ -1,11 +1,11 @@
 namespace Nunkernel.Host;
 
 /// <summary>
-/// Linux カーネルタスクの切り替え。上流は JSPI でタスクごとの Wasm スタックを中断・再開するが、
-/// ここではタスクごとに専用の CLR スレッドを割り当て、CIL の呼び出しスタックを保持したまま待機させる。
+/// Switches Linux kernel tasks. Upstream suspends and resumes a Wasm stack per task with JSPI;
+/// here every task gets its own CLR thread, which waits with its CIL call stack intact.
 ///
-/// 常に 1 つのスレッドだけがカーネルのコードを実行する (UP カーネルのモデル)。実行権は
-/// <see cref="SwitchTo"/> の中で、次のタスクを起こしてから自分が待機する形で受け渡す。
+/// Exactly one thread runs kernel code at any time (the UP kernel model). The right to run is handed over
+/// in <see cref="SwitchTo"/>, which wakes the next task and then waits.
 /// </summary>
 internal sealed class TaskSwitcher
 {
@@ -43,8 +43,8 @@ internal sealed class TaskSwitcher
     }
 
     /// <summary>
-    /// unkernel.wasm_switch_to(prev, next, isNew, prevDead): prev を待機させて next を実行する。
-    /// prev が後で再開されたとき、prev に切り替えてきたタスクを返す。
+    /// unkernel.wasm_switch_to(prev, next, isNew, prevDead): parks prev and runs next.
+    /// When prev is resumed later, returns the task that switched back to it.
     /// </summary>
     public long SwitchTo(long prev, long next, int isNew, int prevDead)
     {
@@ -54,7 +54,7 @@ internal sealed class TaskSwitcher
             if (_stopped) throw new StackDroppedException();
             Interlocked.Increment(ref _switches);
 
-            // 次のタスクを起こす前に自分を登録する (次のタスクがすぐに戻ってきても取りこぼさない)
+            // Register ourselves before waking the next task, so that an immediate switch back is not lost
             if (prevDead == 0)
             {
                 self = new Parked();
@@ -63,7 +63,7 @@ internal sealed class TaskSwitcher
 
             if (isNew != 0)
             {
-                // 待機中のタスクが新しいスタックで再開する場合もある: 古いスタックは捨てる
+                // A parked task may restart on a fresh stack: drop the old one
                 if (_parked.Remove(next, out var old)) DropLocked(old);
                 StartTaskThread(prev, next);
             }
@@ -80,7 +80,7 @@ internal sealed class TaskSwitcher
             }
         }
 
-        if (self is null) throw new StackDroppedException(); // prev は終了したタスク: このスタックは二度と実行しない
+        if (self is null) throw new StackDroppedException(); // prev is dead: this stack never runs again
 
         self.Signal.Wait();
         if (self.Drop) throw new StackDroppedException();
@@ -113,7 +113,7 @@ internal sealed class TaskSwitcher
         }
         catch (StackDroppedException)
         {
-            // 終了したタスク、または停止したカーネル
+            // A dead task or a stopped kernel
         }
         catch (Exception ex)
         {
@@ -121,7 +121,7 @@ internal sealed class TaskSwitcher
         }
     }
 
-    /// <summary>すべての待機中タスクを巻き戻し、以後の切り替えを拒否する。</summary>
+    /// <summary>Unwinds every parked task and refuses further switches.</summary>
     public void Stop()
     {
         lock (_lock)

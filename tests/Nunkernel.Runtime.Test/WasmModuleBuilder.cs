@@ -4,8 +4,8 @@ using Nunkernel.Runtime.Wasm;
 namespace Nunkernel.Runtime.Test;
 
 /// <summary>
-/// テスト用に Wasm バイナリを組み立てる。関数本体は <see cref="Build"/> の時点で生成するので、
-/// 後で定義する関数のインデックスを本体から参照できる。
+/// Builds Wasm binaries for tests. Function bodies are generated in <see cref="Build"/>, so a body
+/// can refer to functions defined after it.
 /// </summary>
 internal sealed class WasmModuleBuilder
 {
@@ -80,7 +80,7 @@ internal sealed class WasmModuleBuilder
         return this;
     }
 
-    /// <summary>テーブル 0 の offset から関数を並べる能動的な要素セグメント。</summary>
+    /// <summary>An active element segment placing functions in table 0 from <paramref name="offset"/>.</summary>
     public WasmModuleBuilder Elements(int offset, params int[] functions)
     {
         var e = new Bytes().U32(0).Raw(new Code().I32(offset).End().ToArray()).U32((uint)functions.Length);
@@ -111,7 +111,7 @@ internal sealed class WasmModuleBuilder
     {
         var m = new Bytes().Raw([0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
 
-        // 本体を先に生成する (Type() で型が追加されることがある)
+        // Generate the bodies first (Type() may add types)
         var bodies = _functions.Select(f =>
         {
             var code = new Code();
@@ -156,7 +156,7 @@ internal sealed class WasmModuleBuilder
         => module.Byte(id).U32((uint)content.Length).Raw(content);
 }
 
-/// <summary>LEB128 などのエンコーダー。</summary>
+/// <summary>Encoders for LEB128 and friends.</summary>
 internal class Bytes
 {
     private readonly List<byte> _bytes = [];
@@ -208,7 +208,7 @@ internal class Bytes
     public byte[] ToArray() => [.. _bytes];
 }
 
-/// <summary>関数本体の命令列。</summary>
+/// <summary>The instructions of a function body.</summary>
 internal sealed class Code : Bytes
 {
     public Code Op(params byte[] opcodes)
@@ -233,7 +233,7 @@ internal sealed class Code : Bytes
     public Code Block(params ValType[] results) => Structured(0x02, results);
     public Code Loop(params ValType[] results) => Structured(0x03, results);
     public Code If(params ValType[] results) => Structured(0x04, results);
-    /// <summary>型インデックスのブロック型 (引数を持つブロック)。</summary>
+    /// <summary>A block type given by a type index (blocks with parameters).</summary>
     public Code BlockOfType(byte opcode, int type) { Byte(opcode); S64(type); return this; }
     public Code Else() => Op(0x05);
     public Code End() => Op(0x0B);
@@ -257,7 +257,7 @@ internal sealed class Code : Bytes
     public Code Load(byte opcode, int offset = 0, int alignLog2 = 0) { Byte(opcode); U32((uint)alignLog2); U32((uint)offset); return this; }
     public Code Store(byte opcode, int offset = 0, int alignLog2 = 0) => Load(opcode, offset, alignLog2);
 
-    /// <summary>0xFC プレフィックスの命令。</summary>
+    /// <summary>An instruction with the 0xFC prefix.</summary>
     public Code Fc(int sub, params int[] immediates)
     {
         Byte(0xFC);
@@ -281,7 +281,7 @@ internal sealed class Code : Bytes
     }
 }
 
-/// <summary>よく使うオペコード。</summary>
+/// <summary>Frequently used opcodes.</summary>
 internal static class Op
 {
     public const byte I32Eqz = 0x45, I32Eq = 0x46, I32LtS = 0x48, I32LtU = 0x49, I32GtS = 0x4A, I32LeS = 0x4C;

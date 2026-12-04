@@ -3,7 +3,7 @@ using System.Text;
 using Nunkernel;
 using Nunkernel.Host;
 
-// Nunkernel CLI: unkernel の Linux カーネル (Wasm) を CIL に変換して起動し、コンソールをつなぐ。
+// Nunkernel CLI: compiles the unkernel Linux kernel (Wasm) to CIL, boots it and attaches the console.
 var opts = CliOptions.Parse(args);
 if (opts is null) return 2;
 
@@ -179,7 +179,7 @@ internal sealed record CliOptions
     }
 }
 
-/// <summary>--input のスクリプト: \n は Enter、^C は Ctrl-C、{N} は N 秒待機。</summary>
+/// <summary>The --input script: \n is Enter, ^C is Ctrl-C, {N} waits N seconds.</summary>
 internal static class ScriptInput
 {
     public static async Task RunAsync(LinuxMachine machine, string script, CancellationToken ct)
@@ -220,7 +220,7 @@ internal static class ScriptInput
     }
 }
 
-/// <summary>パイプされた標準入力をそのままコンソール入力にする。</summary>
+/// <summary>Forwards piped standard input to the console as is.</summary>
 internal static class PipeInput
 {
     public static async Task RunAsync(LinuxMachine machine, CancellationToken ct)
@@ -236,7 +236,7 @@ internal static class PipeInput
     }
 }
 
-/// <summary>端末からのキー入力をバイト列に変換して送る (ゲスト側の tty がエコーと行編集を行う)。</summary>
+/// <summary>Translates terminal key presses to bytes and sends them (the guest tty echoes and edits lines).</summary>
 internal static class InteractiveInput
 {
     public static void Run(LinuxMachine machine, CancellationToken ct)
@@ -283,7 +283,7 @@ internal static class InteractiveInput
         if (seq is not null) return Encoding.UTF8.GetBytes(seq);
         if (key.KeyChar != '\0') return Encoding.UTF8.GetBytes(key.KeyChar.ToString());
         if (!key.Modifiers.HasFlag(ConsoleModifiers.Control)) return [];
-        // Unix の端末では 0x00 と 0x1c-0x1f が Ctrl+2/4-7 として、Windows では Ctrl+記号キーとして報告される。
+        // Unix terminals report 0x00 and 0x1c-0x1f as Ctrl+2/4-7; Windows reports them as Ctrl+symbol keys.
         return key.Key switch
         {
             >= ConsoleKey.A and <= ConsoleKey.Z => [(byte)(key.Key - ConsoleKey.A + 1)],
@@ -298,7 +298,7 @@ internal static class InteractiveInput
     }
 }
 
-/// <summary>対話モードの間、Ctrl-C をゲストに渡す。</summary>
+/// <summary>Passes Ctrl-C to the guest while in interactive mode.</summary>
 internal sealed class ConsoleMode : IDisposable
 {
     private readonly bool _treatControlC;

@@ -1,8 +1,8 @@
 namespace Nunkernel.Test;
 
 /// <summary>
-/// 起動してシェルのプロンプトまで進んだマシン。カーネルの変換と起動には数秒かかるので、テストクラスで共有する。
-/// unkernel.wasm が無い環境 (eng/fetch-unkernel を実行していない) ではテストをスキップする。
+/// A machine booted to the shell prompt. Compiling and booting takes seconds, so a test class shares one.
+/// Tests are skipped when unkernel.wasm is missing (eng/fetch-unkernel was not run).
 /// </summary>
 public sealed class BootedMachine : IAsyncLifetime
 {
@@ -26,14 +26,14 @@ public sealed class BootedMachine : IAsyncLifetime
 
     public async ValueTask InitializeAsync()
     {
-        if (LinuxMachine.FindKernel() is null) return; // 各テストでスキップする
+        if (LinuxMachine.FindKernel() is null) return; // each test skips itself
         _machine = CreateOrSkip();
         await _machine.StartAsync(TestContext.Current.CancellationToken);
         await WaitForShellAsync(_machine);
     }
 
     /// <summary>
-    /// コマンドを実行して出力を返す。終わりの目印は入力のエコーと区別できるように引用符で分割して書く。
+    /// Runs a command and returns its output. The end marker is split by quotes so that the echoed input does not match it.
     /// </summary>
     public async Task<string> RunAsync(string command)
     {

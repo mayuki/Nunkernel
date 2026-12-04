@@ -1,14 +1,14 @@
 namespace Nunkernel.Runtime.Execution;
 
-/// <summary>Wasm のトラップ。</summary>
+/// <summary>A Wasm trap.</summary>
 public sealed class WasmTrapException : Exception
 {
     public WasmTrapException(string message) : base(message) { }
     public WasmTrapException(string message, Exception inner) : base(message, inner) { }
 
     /// <summary>
-    /// 生成コード内で発生した CLR 例外をトラップとして扱うべきかを判定し、トラップに変換する。
-    /// CIL の div は 0 除算・オーバーフローで例外を投げ、ldelem は範囲外で例外を投げる。
+    /// Decides whether a CLR exception raised in generated code is a trap, and converts it to one.
+    /// CIL div throws on division by zero and overflow, and ldelem throws on an out-of-range index.
     /// </summary>
     public static bool TryTranslate(Exception ex, out WasmTrapException trap)
     {

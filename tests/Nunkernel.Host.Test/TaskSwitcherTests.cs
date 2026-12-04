@@ -1,8 +1,8 @@
 namespace Nunkernel.Host.Test;
 
 /// <summary>
-/// JSPI の代わりにタスクごとのスレッドで Linux のタスク切り替え (wasm_switch_to) を実現する <see cref="TaskSwitcher"/> のテスト。
-/// タスク 1 はテストのスレッド (カーネルの起動スレッドに相当)、それ以外は ret_from_fork で始まるスレッド。
+/// Tests for <see cref="TaskSwitcher"/>, which implements Linux task switches (wasm_switch_to) with a thread per task instead of JSPI.
+/// Task 1 is the test thread (like the kernel's boot thread); the others are threads that start in ret_from_fork.
 /// </summary>
 public class TaskSwitcherTests
 {
@@ -15,7 +15,7 @@ public class TaskSwitcherTests
         public readonly List<Exception> TaskFaults = [];
     }
 
-    /// <summary>ホストと同じく、致命的エラーやタスクの例外ではすべてのタスクを止める。</summary>
+    /// <summary>Like the host, stops every task on a fatal error or a task exception.</summary>
     private static TaskSwitcher Create(Action<TaskSwitcher, long, long> retFromFork, Faults faults)
     {
         TaskSwitcher? switcher = null;
@@ -56,7 +56,7 @@ public class TaskSwitcherTests
             lock (log) log.Add($"fork {prev}->{next}");
             long from = s.SwitchTo(next, prev, 0, 0);
             lock (log) log.Add($"task {next} resumed by {from}");
-            s.SwitchTo(next, prev, 0, prevDead: 1); // 終了したタスクの切り替えからは戻らない
+            s.SwitchTo(next, prev, 0, prevDead: 1); // a dead task's switch never returns
             lock (log) log.Add("unreachable");
         }, faults);
 
@@ -84,14 +84,14 @@ public class TaskSwitcherTests
         var started = new bool[Tasks + 1];
         started[1] = true;
 
-        // ラウンドロビン: タスク i は i+1 に切り替える (最後のタスクは 1 へ)
+        // Round robin: task i switches to i+1 (the last task to 1)
         void Body(TaskSwitcher s, long self)
         {
             for (int r = 0; r < Rounds; r++)
             {
                 int now = Interlocked.Increment(ref running);
                 InterlockedMax(ref maxRunning, now);
-                work++; // わざと非アトミック: 同時に動くタスクがあれば数が合わなくなる
+                work++; // deliberately non-atomic: the count is off if tasks ever run at the same time
                 Thread.SpinWait(20);
                 Interlocked.Decrement(ref running);
 
@@ -105,7 +105,7 @@ public class TaskSwitcherTests
         var switcher = Create((s, prev, next) => Body(s, next), faults);
         await RunOnThread(() => Body(switcher, 1));
 
-        // タスク 1 が最後に再開された時点で、他のタスクは全ラウンドを終えて待機している
+        // When task 1 resumes for the last time, the other tasks have finished all rounds and are parked
         Assert.Equal(1, maxRunning);
         Assert.Equal((long)Tasks * Rounds, work);
         Assert.Equal((long)Tasks * Rounds, switcher.Switches);
@@ -152,7 +152,7 @@ public class TaskSwitcherTests
         Assert.IsType<StackDroppedException>(seen);
         Assert.True(switcher.IsStopped);
         Assert.Throws<StackDroppedException>(() => switcher.SwitchTo(1, 2, 0, 0));
-        Assert.Empty(faults.TaskFaults); // スタックの破棄はタスクの失敗として扱わない
+        Assert.Empty(faults.TaskFaults); // dropping a stack is not a task failure
     }
 
     [Fact]
@@ -176,8 +176,8 @@ public class TaskSwitcherTests
 
         await RunOnThread(() =>
         {
-            switcher.SwitchTo(1, 2, 1, 0); // 1 世代目: 待機したまま 1 に戻る
-            switcher.SwitchTo(1, 2, 1, 0); // 同じタスクを新しいスタックで開始: 古いスタックは破棄
+            switcher.SwitchTo(1, 2, 1, 0); // generation 1: switches back to 1 and stays parked
+            switcher.SwitchTo(1, 2, 1, 0); // the same task on a fresh stack: the old stack is dropped
         });
 
         Assert.Equal(2, switcher.ThreadsStarted);

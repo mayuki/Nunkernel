@@ -1,185 +1,185 @@
-# Nunkernel の構成と設計判断
+# Nunkernel architecture and design decisions
 
-初期試作 (設計書「unkernel.NET — ピュア .NET 版 unkernel 設計・実装計画」の M0〜M4) の実装をまとめる。
-設計書からの変更点と、その理由を中心に記録する。
+This document describes the implementation of the initial prototype (milestones M0–M4 of the design document
+"unkernel.NET — a pure .NET unkernel: design and implementation plan"), focusing on where and why it departs from the plan.
 
-## 全体の流れ
+## Overview
 
 ```text
-unkernel.wasm (npm パッケージの dist/unkernel.wasm)
-  │  WasmModule.Parse              … セクション・名前・カスタムセクションの読み込み
+unkernel.wasm (dist/unkernel.wasm of the npm package)
+  │  WasmModule.Parse              … sections, names, custom sections
   ▼
-WasmCompiler.Compile               … 全関数を Reflection.Emit で CIL に変換 (約 2.6 秒)
+WasmCompiler.Compile               … every function to CIL with Reflection.Emit (about 2.6 s)
   │
   ▼
-WasmInstance.Instantiate           … ホストが確保したメモリー、インポート、テーブル、データを設定
+WasmInstance.Instantiate           … host-allocated memory, imports, table, data
   │
   ▼
-KernelHost                         … _start を専用スレッドで実行。WASI と unkernel のインポートを C# で提供
-  │                                   wasm_switch_to ごとにタスク用スレッドを起こして待機
+KernelHost                         … runs _start on a dedicated thread; WASI and unkernel imports in C#
+  │                                   every wasm_switch_to wakes a task thread and parks the caller
   ▼
-LinuxMachine / Nunkernel.Cli       … ライフサイクル、コンソール入出力
+LinuxMachine / Nunkernel.Cli       … lifecycle, console input and output
 ```
 
-## 上流成果物
+## Upstream artifacts
 
-`upstream/manifest.json` に npm パッケージ `unkernel@0.3.0-261202-b033dc7` (上流コミット `b033dc7`) と SHA-256 を固定した。
-使用するのは `dist/unkernel.wasm` で、UP 版の `vmlinux32.wasm` (32 ビットのメモリーとテーブル、コード中のポインターは i64) に
-以下のカスタムセクションを加えたもの。
+`upstream/manifest.json` pins the npm package `unkernel@0.3.0-261202-b033dc7` (upstream commit `b033dc7`) and its SHA-256.
+Nunkernel uses `dist/unkernel.wasm`: the UP `vmlinux32.wasm` (32-bit memory and table, i64 pointers in the code) with these custom sections:
 
-| カスタムセクション | 内容 |
+| Custom section | Contents |
 |---|---|
-| `unkernel.initrd` | base initramfs (BusyBox) |
-| `unkernel.cmdline` | カーネルのコマンドライン |
-| `unkernel.datadisk` | データディスクのテンプレート (未使用) |
-| `unkernel.kernel.smp.kwpatch` | SMP 版の差分 (未使用) |
+| `unkernel.initrd` | The base initramfs (BusyBox) |
+| `unkernel.cmdline` | The kernel command line |
+| `unkernel.datadisk` | The data disk template |
+| `unkernel.kernel.smp.kwpatch` | The patch to the SMP kernel (unused) |
 
-`Nunkernel.Tools.Inspect` の結果: 定義関数 15,328、インポート 83 関数 + メモリー、型 368、テーブル 8,615 要素、コード 7.0 MB。
-使われている命令は MVP、sign-ext、非トラップ型の浮動小数点→整数変換、bulk memory (`memory.copy` / `memory.fill`) で、
-SIMD・atomics・関数の複数戻り値・型インデックスのブロック型は使われていない (`target_features` には multivalue や reference-types が
-宣言されているが、実際の命令列には現れない)。最大の関数は kwemu の `.La64.jit.emit.emitOp` (116 KB)、`.La64.decode.exec` (61 KB)、`kw_run` (35 KB)。
+`Nunkernel.Tools.Inspect` reports 15,328 defined functions, 83 imported functions plus the memory, 368 types, a table of 8,615 elements and 7.0 MB of code.
+The code uses the MVP instructions, sign extension, non-trapping float-to-int conversions and bulk memory (`memory.copy` / `memory.fill`).
+It uses no SIMD, no atomics, no multi-value functions and no block types given by type index (`target_features` declares multivalue and
+reference-types, but the code does not use them). The largest functions belong to kwemu: `.La64.jit.emit.emitOp` (116 KB),
+`.La64.decode.exec` (61 KB) and `kw_run` (35 KB).
 
-## Wasm→CIL コンパイラー (設計書からの変更点)
+## Wasm-to-CIL compiler (a departure from the plan)
 
-設計書は WACS を第一候補としていたが (採用は未確定と明記)、初期試作では Reflection.Emit による専用の変換器を実装した。
+The design document named WACS as the first candidate (explicitly undecided). The prototype instead uses a dedicated compiler built on Reflection.Emit.
 
-理由:
+Why:
 
-- タスクごとのスレッドでタスク切り替えを実現するには、**同じインスタンスに複数のスレッドから交互に呼び出しが入り、
-  中断中の呼び出しフレームが保持される**ことが前提になる。Wasm の関数を静的メソッドに、Wasm の呼び出しを CLR の呼び出しに
-  そのまま対応させれば、Wasm のフレームは CLR のスタックフレームそのものになり、この前提が構成上成り立つ。
-  エンジン内部の実行スタックやコンテキストの扱いを検証・改修する必要がない。
-- カーネルが使う命令は上記のとおり限られており、変換器は小さく保てる。
-- 外部依存がなく、性能上重要な部分 (メモリーアクセスの境界検査、間接呼び出し) の生成コードを直接調整できる。
+- Switching tasks with a thread per task requires that **several threads call into the same instance in turn while suspended call frames stay intact**.
+  When every Wasm function is a static method and every Wasm call is a CLR call, Wasm frames simply are CLR stack frames, so this holds by construction.
+  There is no engine-internal execution stack or context to verify or patch.
+- The kernel uses a small set of instructions (above), so the compiler stays small.
+- No external dependency, and the performance-critical parts of the generated code (memory bounds checks, indirect calls) are under direct control.
 
-WACS など既存の変換器との比較評価は行っていない。性能やメンテナンス性で問題が出た場合の比較候補として残す。
+WACS and the other existing compilers were not evaluated. They remain candidates for comparison if performance or maintenance becomes a problem.
 
-### 生成するコード
+### Generated code
 
-- `Wasm.State` クラス: 静的フィールドにリニアメモリーのポインター (`byte*`)、サイズ、境界 (`MemLimit1/2/4/8` = サイズ − アクセス幅)、
-  グローバル (`G{n}`)、関数テーブル (`nint[]` の関数ポインターと `int[]` の正規化型 ID)、パッシブデータ、インポートのデリゲート (`I{n}`)。
-  静的フィールドを使うため、1 つの生成アセンブリーが 1 つのインスタンスに対応する (マシンごとに変換し直す)。
-- `Wasm.F{n}` クラス: Wasm 関数を 2,048 個ずつ静的メソッドとして格納。名前セクションの名前をメソッド名にするので、スタックトレースにカーネルの関数名が出る。
-- Wasm のオペランドスタックは CIL の評価スタックにそのまま対応させる。分岐で余分な値を捨てる場合だけ、残す値を一時ローカルに退避する。
-- メモリーアクセス: `ea = (ulong)(uint)addr + offset` を `MemLimitN` と比較し、範囲外ならトラップ。ラップアラウンドは起きない。
-- `call_indirect`: テーブルの型 ID を比較してから関数ポインターを `calli` で呼ぶ。構造的に同じ関数型は同じ ID にする。
-- 整数の除算・剰余は CIL の `div`/`rem` を使い、ゼロ除算・オーバーフローの CLR 例外をトラップとして扱う (`rem_s` の INT_MIN % −1 は 0 を返すよう特別扱い)。
-  浮動小数点の min/max/nearest/trunc、u64→f32 変換 (二重丸めを避ける) などは `WasmOps` のヘルパーで Wasm の意味に合わせる。
-- `br` 以降などの到達不能コードは生成しない (スタック型が多相になる部分を検証せずに飛ばす)。
-- `memory.grow` は 0 ページの場合だけ成功する。上流のホストもメモリーを固定サイズで与える。
+- `Wasm.State`: static fields for the linear memory pointer (`byte*`), its size, the bounds (`MemLimit1/2/4/8` = size − access width),
+  the globals (`G{n}`), the function table (an `nint[]` of function pointers and an `int[]` of canonical type IDs), passive data and import delegates (`I{n}`).
+  Because the state is static, one generated assembly backs exactly one instance (each machine compiles the kernel again).
+- `Wasm.F{n}`: the Wasm functions as static methods, 2,048 per class. Method names come from the name section, so stack traces show kernel function names.
+- The Wasm operand stack maps onto the CIL evaluation stack. Values are spilled to temporary locals only when a branch must drop extra operands.
+- Memory accesses compute `ea = (ulong)(uint)addr + offset`, compare it with `MemLimitN` and trap when out of bounds; nothing wraps around.
+- `call_indirect` compares the table entry's type ID and then calls the function pointer with `calli`. Structurally equal function types share an ID.
+- Integer division and remainder use CIL `div`/`rem`; the CLR exceptions for division by zero and overflow are treated as traps
+  (`rem_s` of INT_MIN by −1 is special-cased to return 0). Float min/max/nearest/trunc, u64-to-f32 conversion (without double rounding) and others
+  are implemented in `WasmOps` to match Wasm semantics.
+- Unreachable code (after `br` and similar) is not emitted; the polymorphic stack there is skipped rather than validated.
+- `memory.grow` succeeds only for 0 pages. The upstream host also gives the kernel a fixed-size memory.
 
-### 既知の問題: 巨大な関数の JIT
+### Known problem: JIT of huge functions
 
-CoreCLR の JIT は、IL が大きすぎる・基本ブロックやローカルが多すぎるメソッドを、製品版ランタイムでは最適化せず MinOpts でコンパイルする
-(リテール版では設定で変更できない)。kwemu の命令実行ループ `kw_run` (IL 107 KB) と命令デコード `.La64.decode.exec` (IL 172 KB) が
-これに該当し、ゲストのユーザー空間の実行速度の主なボトルネックになっている。
+CoreCLR compiles methods with too much IL, too many basic blocks or too many locals with MinOpts instead of optimizing them, and the release runtime
+offers no setting to change that. kwemu's instruction loop `kw_run` (107 KB of IL) and its decoder `.La64.decode.exec` (172 KB of IL) fall in this category
+and are the main bottleneck for guest user space.
 
-## タスク切り替え
+## Task switching
 
-上流は JSPI で Linux のタスクごとに Wasm のスタックを中断・再開する。Nunkernel は設計書 7.2 の方式どおり、タスクごとに CLR スレッドを割り当てる (`TaskSwitcher`)。
+Upstream suspends and resumes a Wasm stack per Linux task with JSPI. Nunkernel follows section 7.2 of the design document and gives every task its own CLR thread (`TaskSwitcher`).
 
-- `wasm_switch_to(prev, next, isNew, prevDead)`: `prev` を待機状態に登録してから `next` を起こし、自分は待機する。
-  `isNew` なら新しいスレッドで `ret_from_fork(prev, next)` を実行する。再開されたときは、切り替えてきたタスクを返す。
-- 実行権は常に 1 本のスレッドだけが持つ (UP カーネルのモデル)。実行権を渡すときに待機・起床するので、メモリーの可視性も保たれる。
-- 終了したタスク (`prevDead`) や、停止したマシンの待機中タスクは `StackDroppedException` で CLR のスタックだけを巻き戻す
-  (上流の STACK_DROPPED に相当)。生成コードには try/finally が無いので、カーネルのコードは実行されない。
-- 同じタスク ID が新しいスタックで再開される場合 (`isNew` で既に待機中) は、古いスタックを破棄する。
-- タスク用スレッドのスタックは 16 MiB を予約する (`_start` 用は 64 MiB)。
+- `wasm_switch_to(prev, next, isNew, prevDead)` registers `prev` as parked, wakes `next` and waits. With `isNew` it starts a new thread running
+  `ret_from_fork(prev, next)`. When the caller is resumed, it returns the task that switched back to it.
+- Exactly one thread holds the right to run (the UP kernel model). Handing it over waits and wakes threads, which also orders memory accesses.
+- Dead tasks (`prevDead`) and the parked tasks of a stopped machine unwind only their CLR stacks with `StackDroppedException`
+  (upstream's STACK_DROPPED). Generated code has no try/finally, so no kernel code runs during the unwind.
+- When a task ID restarts on a fresh stack (`isNew` while parked), the old stack is dropped.
+- Task threads reserve 16 MiB of stack (64 MiB for `_start`).
 
-起動して電源を切るまでに、約 70 本のタスクスレッドと 500〜700 回程度の切り替えが発生する。
+Booting and powering off takes about 70 task threads and 500 to 700 switches.
 
-## ホスト (Nunkernel.Host)
+## Host (Nunkernel.Host)
 
 ### WASI
 
-上流の `wasi.ts` を移植した最小限の実装 (`WasiHost`)。
+`WasiHost` is a minimal port of upstream `wasi.ts`.
 
-- 引数 `["vmlinux", cmdline]`、ファイル `initrd` を読み取り専用のプリオープンディレクトリーで渡す。
-- `fd_write` の 1 はコンソール出力。2 は直近の 4 KiB を保持し、パニック時の終了理由に使う。
-- `clock_time_get` (realtime は `DateTime.UtcNow`、monotonic は `Stopwatch`)、`random_get` (`RandomNumberGenerator`)、
-  `poll_oneoff` (クロックの待機。保留中の IRQ があれば待たずに戻る)、`sched_yield`、`proc_exit`。
-- `proc_exit(253)` はカーネルパニック。
+- Arguments `["vmlinux", cmdline]`; the file `initrd` in a read-only preopened directory.
+- `fd_write` to 1 is console output. Writes to 2 keep the last 4 KiB, used as the exit reason of a panic.
+- `clock_time_get` (realtime from `DateTime.UtcNow`, monotonic from `Stopwatch`), `random_get` (`RandomNumberGenerator`),
+  `poll_oneoff` (clock waits; returns early when an IRQ is pending), `sched_yield`, `proc_exit`.
+- `proc_exit(253)` is a kernel panic.
 
-### unkernel のインポート
+### unkernel imports
 
-| インポート | 実装 |
+| Import | Implementation |
 |---|---|
 | `wasm_switch_to` | `TaskSwitcher.SwitchTo` |
-| `wasm_driver_console_size` | 端末の大きさ (行 << 16 \| 列) |
-| `wasm_dump_stacktrace` | CLR のスタックトレース (生成メソッド名 = カーネルの関数名) |
-| `wasm_snapshot_point` | スナップショット未対応のため 0 を返す |
-| `kw_host_jit_caps` / `kw_host_jit_compile` / `kw_host_jit_free` | ゲスト JIT 無効 (0 / −1 / 何もしない)。kwemu はインタープリターで動く |
-| `wasm_driver_*_init` | デバイス無し (`-ENODEV`) |
-| `block_info`、`net_init` など | デバイス無しの応答 |
-| その他 | 呼ばれたらトラップするスタブ (起動時には呼ばれない) |
+| `wasm_driver_console_size` | The terminal size (rows << 16 \| columns) |
+| `wasm_dump_stacktrace` | The CLR stack trace (generated method names = kernel function names) |
+| `wasm_snapshot_point` | Returns 0 (no snapshot support) |
+| `kw_host_jit_caps` / `kw_host_jit_compile` / `kw_host_jit_free` | Guest JIT disabled (0 / −1 / no-op); kwemu interprets |
+| `wasm_driver_*_init` | No device (`-ENODEV`) |
+| `block_info`, `net_init`, ... | No-device answers |
+| Everything else | Stubs that trap when called (none is called during boot) |
 
-### IRQ とコンソール入力
+### IRQs and console input
 
-カーネルは `wasm_host_irqs` のアドレスにある 32 ビットのワードで保留中の IRQ を受け取る (console=1、net=2、block=3、sync=4)。
-UP カーネルはこのワードを非アトミックに読み書きするので、ホストのスレッドから直接書き込むと更新が失われうる。
-そこでホスト側の保留ビットを別に持ち、カーネルのスレッドがホストに入ったとき (`clock_time_get`、`sched_yield`、`poll_oneoff`) に
-ワードへ反映する。入力が来たときは待機中の `poll_oneoff` を `AutoResetEvent` で起こす。
+The kernel takes pending IRQs from a 32-bit word at `wasm_host_irqs` (console = 1, net = 2, block = 3, sync = 4).
+The UP kernel reads and writes the word non-atomically, so writing it from a host thread could lose updates.
+The host keeps its own pending bits instead and copies them into the word when a kernel thread enters the host (`clock_time_get`, `sched_yield`, `poll_oneoff`).
+New input wakes a waiting `poll_oneoff` through an `AutoResetEvent`.
 
-コンソール入力はバイト列のキューで、ゲストの tty がエコーと行編集を行う。CLI の対話モードはキーを端末のエスケープシーケンスに変換して送る
-(Enter は `\r`、Backspace は `0x7f`、矢印キーは `ESC [ A` など)。
+Console input is a byte queue; the guest tty echoes and edits lines. The interactive CLI translates keys to terminal sequences
+(Enter is `\r`, Backspace is `0x7f`, arrow keys are `ESC [ A` and so on).
 
-### 終了
+### Exit
 
-| 終了の種類 | 終了コード | 契機 |
+| Kind | Exit code | Cause |
 |---|---|---|
-| 電源オフ / 停止 / 再起動 | 0 / 1 / 2 | カーネルの `proc_exit` |
-| パニック | 253 | `proc_exit(253)` |
-| トラップ | 254 | 生成コード内のトラップ・例外 |
-| ホストのエラー | 255 | 未知のタスクへの切り替え、`_start` や `ret_from_fork` からの復帰など |
-| 停止要求 | (CLI は 0) | `LinuxMachine.StopAsync` / Ctrl-] |
+| Power off / halt / restart | 0 / 1 / 2 | The kernel's `proc_exit` |
+| Panic | 253 | `proc_exit(253)` |
+| Trap | 254 | A trap or exception in generated code |
+| Host error | 255 | A switch to an unknown task, returning from `_start` or `ret_from_fork`, ... |
+| Stop request | (0 in the CLI) | `LinuxMachine.StopAsync` / Ctrl-] |
 
-停止後もタスクのスレッドがすぐに止まるとは限らない (次にホストを呼んだ時点で巻き戻る) ため、リニアメモリーはプロセス終了まで解放しない。
+Task threads do not necessarily stop at once after a stop (they unwind the next time they call the host), so the linear memory is not freed before the process exits.
 
-## 公開 API
+## Public API
 
-設計書 9.1 のライフサイクル (`Created → Starting → Running → Stopping → Stopped`、異常時 `Faulted`) で `LinuxMachine` を実装した。
+`LinuxMachine` follows the lifecycle of section 9.1 of the design document (`Created → Starting → Running → Stopping → Stopped`, `Faulted` on failure).
 
-- `LinuxMachine.Create(options)` → `StartAsync()` (変換と起動。カーネルが動き始めた時点で完了) → `Completion` (終了結果)。
-- コンソール: `SendConsoleInput`、`ConsoleText`、`WaitForConsoleOutputAsync(text, timeout)`、`SkipConsoleOutput`、`ResizeConsole`。
-- 停止済みのマシンの再起動はできない。新しいインスタンスを作る。
+- `LinuxMachine.Create(options)` → `StartAsync()` (compiles and starts; completes once the kernel runs) → `Completion` (the exit result).
+- Console: `SendConsoleInput`, `ConsoleText`, `WaitForConsoleOutputAsync(text, timeout)`, `SkipConsoleOutput`, `ResizeConsole`.
+- A stopped machine cannot be restarted; create a new instance.
 
-設計書との違い: `StartAsync` の完了はゲストの準備完了 (シェルの起動) ではなくカーネルの起動開始とした。ゲスト側の準備完了を知る仕組み
-(上流のゲストエージェント) が無いため、利用者がプロンプトなどの出力を待つ。`ExecuteAsync` も同じ理由で未実装。
+Departure from the plan: `StartAsync` completes when the kernel starts, not when the guest is ready (a shell is up). There is no way to learn
+that the guest is ready yet (upstream's guest agent), so callers wait for a prompt or other output.
 
-## 検証
+## Verification
 
-- `tests/Nunkernel.Runtime.Test`: C# で Wasm を組み立てる `WasmModuleBuilder` を使い、整数・浮動小数点の意味とトラップ、余分なオペランドを捨てる分岐、
-  `br_table`、ブロック引数、到達不能コード、メモリーの境界検査、bulk memory、データセグメント、`call_indirect` の型検査、インポート、グローバル、
-  start 関数、インスタンスの独立性を検証する。
-- `tests/Nunkernel.Host.Test`: 複数タスクのラウンドロビンで同時に 1 タスクしか動かないこと、停止・再 fork でスタックが巻き戻ること、致命的エラーの扱い。
-- `tests/Nunkernel.Test`: カーネルを起動し、`uname -a`、`cat /proc/meminfo`、`echo`、パイプと awk、Ctrl-C (`$?` = 130)、`poweroff` を確認する。
-  `artifacts/unkernel.wasm` が無ければスキップする。
+- `tests/Nunkernel.Runtime.Test` builds Wasm modules in C# (`WasmModuleBuilder`) and checks integer and float semantics and traps, branches that drop extra operands,
+  `br_table`, block parameters, unreachable code, memory bounds checks, bulk memory, data segments, `call_indirect` type checks, imports, globals,
+  the start function and instance isolation.
+- `tests/Nunkernel.Host.Test` checks that a round robin of tasks never runs two tasks at once, that stopped and re-forked tasks unwind their stacks, and fatal errors.
+- `tests/Nunkernel.Test` boots the kernel and runs `uname -a`, `cat /proc/meminfo`, `echo`, a pipe into awk, Ctrl-C (`$?` = 130) and `poweroff`.
+  It is skipped when `artifacts/unkernel.wasm` is missing.
 
-## 性能 (初期試作の時点)
+## Performance (prototype)
 
-4 コアの Linux x64 コンテナー、.NET 11 ランタイム、Release ビルドでの参考値。
+Indicative numbers on a 4-core Linux x64 container, .NET 11 runtime, Release build.
 
-| 項目 | Nunkernel | 上流 (Node.js 24) |
+| | Nunkernel | Upstream (Node.js 24) |
 |---|---|---|
-| カーネルの CIL 変換 | 約 2.6 秒 | — |
-| カーネル起動から `/init` まで (カーネル内時刻) | 約 0.65〜0.8 秒 | 約 0.05 秒 |
-| シェルの 20,000 回ループ (`while [ $i -lt 20000 ]; do i=$((i+1)); done`) | 約 6.8〜7.7 秒 | 2.4 秒 (`--no-jit`)、1.2 秒 (ゲスト JIT 有効) |
+| Compiling the kernel to CIL | about 2.6 s | — |
+| Kernel start to `/init` (kernel time) | about 0.65–0.8 s | about 0.05 s |
+| A 20,000-iteration shell loop (`while [ $i -lt 20000 ]; do i=$((i+1)); done`) | about 6.8–7.7 s | 2.4 s (`--no-jit`), 1.2 s (guest JIT on) |
 
-ゲストのユーザー空間は kwemu のインタープリターで動き、その中心のメソッドが上記の理由で最適化されないため、上流のゲスト JIT 無効時と比べても約 3 倍遅い。
+Guest user space runs in kwemu's interpreter, whose core methods are not optimized (see above); it is about three times slower than upstream without its guest JIT.
 
-## 今後の課題
+## Next steps
 
-性能:
+Performance:
 
-- kwemu の巨大な関数を分割する (switch のケース単位でメソッドに切り出すなど) か、IL を小さくして JIT の最適化の対象に入れる。
-- `PersistedAssemblyBuilder` で変換結果をアセンブリーとして保存し、crossgen2 (ReadyToRun) で事前コンパイルする。
-  事前コンパイルでは JIT のサイズ制限による MinOpts が適用されない。起動時の変換 (2.6 秒) も省ける。
-- ゲスト JIT (M6): kwemu が生成する Wasm モジュールを実行時に CIL へ変換し、カーネルのメモリーとテーブルを共有して実行する。
+- Split kwemu's huge functions (for example one method per switch case) or shrink their IL so that the JIT optimizes them.
+- Save the compiled kernel as an assembly with `PersistedAssemblyBuilder` and precompile it with crossgen2 (ReadyToRun).
+  Ahead-of-time compilation is not subject to the JIT size limits, and it removes the 2.6 s compile at start-up.
+- Guest JIT (M6): compile the Wasm modules kwemu generates to CIL at run time and run them on the kernel's memory and table.
 
-機能:
+Features:
 
-- ブロックデバイス (`unkernel.datadisk`、ディストリビューションのディスク)、vsock とコマンド実行 (M5)。
-- 構造化されたコマンド実行 API (`ExecuteAsync`)、ゲストの準備完了の検出。
-- SMP 版カーネル (共有メモリーと atomics)、memory64 版カーネル。
-- スナップショット (`wasm_snapshot_point`)。
-- Windows x64 / Arm64 での動作確認と CI。
+- Block devices (the data disk, distro disks), vsock and command execution (M5).
+- A structured command execution API (`ExecuteAsync`) and detecting that the guest is ready.
+- The SMP kernel (shared memory and atomics) and the memory64 kernel.
+- Snapshots (`wasm_snapshot_point`).
+- Windows x64 / Arm64 testing and CI.

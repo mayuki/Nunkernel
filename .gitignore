@@ -486,5 +486,5 @@ $RECYCLE.BIN/
 # Vim temporary swap files
 *.swp
 
-# 上流の成果物 (eng/fetch-unkernel.* で取得する)
+# Upstream artifacts (fetched by eng/fetch-unkernel.*)
 artifacts/

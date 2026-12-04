@@ -6,13 +6,13 @@ using System.Runtime.InteropServices;
 namespace Nunkernel.Runtime.Execution;
 
 /// <summary>
-/// 生成された CIL から呼び出される演算ヘルパー。CIL の命令だけでは Wasm の意味と一致しない演算をここで実装する。
-/// 生成コードから参照されるため public だが、利用者が直接呼び出すことは想定しない。
+/// Helpers called from generated CIL for operations whose Wasm semantics differ from the plain CIL instructions.
+/// Public because generated code references it; not meant to be called directly.
 /// </summary>
 [EditorBrowsable(EditorBrowsableState.Never)]
 public static unsafe class WasmOps
 {
-    // ---- トラップ (例外オブジェクトを返し、生成コード側で throw する) ----
+    // ---- Traps (return the exception; generated code throws it) ----
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     public static Exception OutOfBounds(ulong address) => new WasmTrapException($"out of bounds memory access (address 0x{address:x})");
@@ -30,7 +30,7 @@ public static unsafe class WasmOps
     private static Exception InvalidConversion(double value)
         => double.IsNaN(value) ? new WasmTrapException("invalid conversion to integer") : new WasmTrapException("integer overflow");
 
-    // ---- 整数 ----
+    // ---- Integers ----
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int I32RemS(int a, int b) => b == -1 ? 0 : a % b;
@@ -82,7 +82,7 @@ public static unsafe class WasmOps
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static double SelectF64(double a, double b, int c) => c != 0 ? a : b;
 
-    // ---- 浮動小数点 ----
+    // ---- Floating point ----
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static float F32Nearest(float x) => MathF.Round(x, MidpointRounding.ToEven);
@@ -102,7 +102,7 @@ public static unsafe class WasmOps
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static double F64Max(double a, double b) => double.IsNaN(a) || double.IsNaN(b) ? double.NaN : Math.Max(a, b);
 
-    // ---- 変換 (トラップあり) ----
+    // ---- Conversions (trapping) ----
 
     public static int I32TruncF32S(float x)
     {
@@ -152,7 +152,7 @@ public static unsafe class WasmOps
         return (long)(ulong)x;
     }
 
-    // ---- 変換 (飽和) ----
+    // ---- Conversions (saturating) ----
 
     public static int I32TruncSatF32S(float x)
         => float.IsNaN(x) ? 0 : x <= -2147483648f ? int.MinValue : x >= 2147483648f ? int.MaxValue : (int)x;
@@ -178,7 +178,7 @@ public static unsafe class WasmOps
     public static long I64TruncSatF64U(double x)
         => double.IsNaN(x) || x <= -1.0 ? 0 : x >= 18446744073709551616.0 ? -1 : (long)(ulong)x;
 
-    // ---- 変換 (符号なし 64 ビット整数から浮動小数点。二重丸めを避ける) ----
+    // ---- Conversions from unsigned 64-bit integers to floating point (without double rounding) ----
 
     public static float F32ConvertI64U(long x)
     {
@@ -202,7 +202,7 @@ public static unsafe class WasmOps
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static double F64ConvertI32U(int x) => (uint)x;
 
-    // ---- 再解釈 ----
+    // ---- Reinterpretation ----
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int I32ReinterpretF32(float x) => BitConverter.SingleToInt32Bits(x);
@@ -216,11 +216,11 @@ public static unsafe class WasmOps
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static double F64ReinterpretI64(long x) => BitConverter.Int64BitsToDouble(x);
 
-    // ---- メモリー ----
+    // ---- Memory ----
 
     public static int MemoryGrow(int delta, ulong size)
     {
-        // 上流のホストはメモリーを固定サイズで与える。0 ページの grow だけ成功させる。
+        // The upstream host gives the kernel a fixed-size memory. Only a grow by 0 pages succeeds.
         return delta == 0 ? (int)(size >> 16) : -1;
     }
 

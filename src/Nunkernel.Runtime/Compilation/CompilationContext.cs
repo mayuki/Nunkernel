@@ -5,7 +5,7 @@ using Nunkernel.Runtime.Wasm;
 
 namespace Nunkernel.Runtime.Compilation;
 
-/// <summary>モジュール全体のコンパイルで共有する情報 (型ビルダー、フィールド、メソッド)。</summary>
+/// <summary>State shared while compiling a whole module (type builders, fields, methods).</summary>
 internal sealed class CompilationContext
 {
     public required WasmModule Module { get; init; }
@@ -17,9 +17,9 @@ internal sealed class CompilationContext
     public required FieldBuilder TableTypesField { get; init; }
     public required FieldBuilder PassiveDataField { get; init; }
     public required FieldBuilder[] GlobalFields { get; init; }
-    /// <summary>関数インデックス空間 (インポートを含む) のメソッド。</summary>
+    /// <summary>Methods for the function index space (including imports).</summary>
     public required MethodBuilder[] Functions { get; init; }
-    /// <summary>型インデックスから正規化された型 ID への対応。</summary>
+    /// <summary>Maps type indices to canonical type IDs.</summary>
     public required int[] CanonicalTypeIds { get; init; }
 
     public static Type ClrType(ValType t) => WasmClrTypes.ClrType(t);
@@ -27,7 +27,7 @@ internal sealed class CompilationContext
     public static Type[] ParamTypes(FuncType type) => WasmClrTypes.ParamTypes(type);
     public static Type DelegateType(FuncType type) => WasmClrTypes.DelegateType(type);
 
-    // 生成コードが呼び出すヘルパーのキャッシュ
+    // Cache of the helpers that generated code calls
     private static readonly Dictionary<string, MethodInfo> s_ops = typeof(WasmOps)
         .GetMethods(BindingFlags.Public | BindingFlags.Static)
         .ToDictionary(m => m.Name);

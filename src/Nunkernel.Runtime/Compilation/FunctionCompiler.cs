@@ -5,9 +5,9 @@ using Nunkernel.Runtime.Wasm;
 namespace Nunkernel.Runtime.Compilation;
 
 /// <summary>
-/// 1 つの Wasm 関数を CIL に変換する。
-/// Wasm のオペランドスタックは CIL の評価スタックにそのまま対応させ、分岐で余分な値を捨てる必要がある場合だけ
-/// 一時ローカルに退避する。到達不能なコードは出力しない (CIL の後方分岐制約を満たすため)。
+/// Compiles one Wasm function to CIL.
+/// The Wasm operand stack maps directly onto the CIL evaluation stack; values are spilled to temporary locals only
+/// when a branch has to drop extra operands. Unreachable code is not emitted (to satisfy CIL's stack rules at branch targets).
 /// </summary>
 internal sealed class FunctionCompiler
 {
@@ -16,12 +16,12 @@ internal sealed class FunctionCompiler
     private sealed class Ctrl
     {
         public CtrlKind Kind;
-        public Label Label;      // block/if: 終端、loop: 先頭
-        public Label ElseLabel;  // if のみ
-        public int Height;       // ブロック開始時の (引数を除いた) スタック高
+        public Label Label;      // block/if: the end, loop: the start
+        public Label ElseLabel;  // if only
+        public int Height;       // stack height at block entry, excluding the block parameters
         public ValType[] Params = [];
         public ValType[] Results = [];
-        public bool Branched;    // 終端ラベルへの分岐があったか
+        public bool Branched;    // whether any branch targets the end label
         public bool HasElse;
     }
 
@@ -80,7 +80,7 @@ internal sealed class FunctionCompiler
         if (_ctrl.Count != 0) throw new WasmCompileException($"{_name}: function body did not end properly");
     }
 
-    // ---- スタック管理 ----
+    // ---- Stack tracking ----
 
     private void Push(ValType t) => _stack.Add(t);
 
@@ -110,7 +110,7 @@ internal sealed class FunctionCompiler
 
     private LocalBuilder EaTemp => _ea ??= _il.DeclareLocal(typeof(ulong));
 
-    // ---- 到達不能コードのスキップ ----
+    // ---- Skipping unreachable code ----
 
     private void SkipUnreachable(in Instruction ins)
     {
@@ -129,7 +129,7 @@ internal sealed class FunctionCompiler
         }
     }
 
-    // ---- 制御構造 ----
+    // ---- Control flow ----
 
     private (ValType[] Params, ValType[] Results) BlockSignature(long blockType)
     {
@@ -171,7 +171,7 @@ internal sealed class FunctionCompiler
         c.HasElse = true;
         _stack.RemoveRange(c.Height, _stack.Count - c.Height);
         _stack.AddRange(c.Params);
-        // 実際の Ctrl は到達可能なコード中でのみ作られるので、else 側は常に到達可能
+        // A real Ctrl is only created in reachable code, so the else arm is always reachable
         _unreachable = false;
     }
 
@@ -191,7 +191,7 @@ internal sealed class FunctionCompiler
             case CtrlKind.If:
                 if (!c.HasElse)
                 {
-                    // else が無い if: 条件不成立の経路がここに合流する (params == results)
+                    // An if without else: the not-taken path joins here (params == results)
                     _il.MarkLabel(c.ElseLabel);
                     reachable = true;
                 }
@@ -218,7 +218,7 @@ internal sealed class FunctionCompiler
         _unreachable = !reachable;
     }
 
-    /// <summary>分岐先の期待する値だけを残し、その下の余分な値を捨てる IL を出す (型スタックは変更しない)。</summary>
+    /// <summary>Emits IL that keeps only the values the branch target expects and drops the extra values below them (the type stack is unchanged).</summary>
     private void EmitStackAdjust(int height, ValType[] keep)
     {
         int extras = _stack.Count - height - keep.Length;
@@ -237,7 +237,7 @@ internal sealed class FunctionCompiler
         _il.Emit(OpCodes.Ret);
     }
 
-    /// <summary>無条件分岐 (br, br_table の各行先)。</summary>
+    /// <summary>An unconditional branch (br, and each br_table target).</summary>
     private void EmitBranch(int depth)
     {
         var c = _ctrl[^(depth + 1)];
@@ -309,7 +309,7 @@ internal sealed class FunctionCompiler
         }
         else
         {
-            // 行先ごとにスタック調整用の踏み台を作る
+            // One trampoline per target to adjust the stack
             var trampolines = new Dictionary<uint, Label>();
             var labels = new Label[n];
             for (int i = 0; i < n; i++)
@@ -333,7 +333,7 @@ internal sealed class FunctionCompiler
         _unreachable = true;
     }
 
-    // ---- ローカル変数 ----
+    // ---- Locals ----
 
     private void EmitLoadLocal(int index)
     {
@@ -368,11 +368,11 @@ internal sealed class FunctionCompiler
         }
     }
 
-    // ---- メモリー ----
+    // ---- Memory ----
 
     private static int SizeLog2(int size) => size switch { 1 => 0, 2 => 1, 4 => 2, 8 => 3, _ => throw new ArgumentOutOfRangeException(nameof(size)) };
 
-    /// <summary>スタック上の i32 アドレスから実効アドレスを計算して境界を検査し、ネイティブポインターを積む。</summary>
+    /// <summary>Computes the effective address from the i32 address on the stack, checks it against the bounds and pushes the native pointer.</summary>
     private void EmitAddress(long offset, int size)
     {
         var ea = EaTemp;
@@ -418,7 +418,7 @@ internal sealed class FunctionCompiler
         _il.Emit(store);
     }
 
-    // ---- 演算 ----
+    // ---- Operators ----
 
     private void Binary(ValType t, OpCode op)
     {
@@ -490,7 +490,7 @@ internal sealed class FunctionCompiler
         _il.Emit(OpCodes.Throw);
     }
 
-    // ---- 命令 ----
+    // ---- Instructions ----
 
     private void Emit(in Instruction ins)
     {
@@ -667,7 +667,7 @@ internal sealed class FunctionCompiler
             case 0x59: Compare(I64, OpCodes.Clt, true); break;
             case 0x5A: Compare(I64, OpCodes.Clt_Un, true); break;
 
-            // f32 / f64 comparisons (le/ge は順序なしを偽にするため .un の否定)
+            // f32 / f64 comparisons (le/ge negate the .un forms so that unordered compares false)
             case 0x5B: Compare(F32, OpCodes.Ceq, false); break;
             case 0x5C: Compare(F32, OpCodes.Ceq, true); break;
             case 0x5D: Compare(F32, OpCodes.Clt, false); break;
@@ -848,7 +848,7 @@ internal sealed class FunctionCompiler
         _il.Emit(OpCodes.Stloc, idx);
         for (int i = ft.Params.Length - 1; i >= 0; i--) Pop(ft.Params[i]);
 
-        // 型検査 (未初期化エントリーは型 ID -1)
+        // Type check (uninitialized entries have type ID -1)
         var ok = _il.DefineLabel();
         _il.Emit(OpCodes.Ldsfld, _ctx.TableTypesField);
         _il.Emit(OpCodes.Ldloc, idx);

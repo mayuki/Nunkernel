@@ -18,7 +18,7 @@ internal static class TestModule
     public static readonly ValType[] F32F32 = [ValType.F32, ValType.F32];
     public static readonly ValType[] F64F64 = [ValType.F64, ValType.F64];
 
-    /// <summary>モジュールをコンパイルしてインスタンス化する (生成アセンブリーは毎回新しく作る)。</summary>
+    /// <summary>Compiles and instantiates a module (a new generated assembly every time).</summary>
     public static WasmInstance Instantiate(WasmModuleBuilder builder, WasmImports? imports = null)
     {
         var module = WasmModule.Parse(builder.Build());
@@ -30,7 +30,7 @@ internal static class TestModule
         return WasmInstance.Instantiate(compiled, imports ?? new WasmImports());
     }
 
-    /// <summary>関数 1 つだけのモジュールを作り、その関数をデリゲートとして返す。</summary>
+    /// <summary>Builds a module with a single function and returns it as a delegate.</summary>
     public static TDelegate Function<TDelegate>(ValType[] parameters, ValType[] results, Action<Code> body, params ValType[] locals)
         where TDelegate : Delegate
     {
@@ -39,7 +39,7 @@ internal static class TestModule
         return Instantiate(b).GetFunction<TDelegate>("f");
     }
 
-    /// <summary>トラップ (または生成コードでトラップとして扱われる CLR 例外) が発生することを確認する。</summary>
+    /// <summary>Asserts that a trap (or a CLR exception that generated code treats as a trap) occurs.</summary>
     public static WasmTrapException AssertTrap(Action action, string? messageContains = null)
     {
         var ex = Record.Exception(action);

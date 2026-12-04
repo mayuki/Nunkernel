@@ -1,6 +1,6 @@
 namespace Nunkernel.Runtime.Wasm;
 
-/// <summary>WebAssembly の値型。</summary>
+/// <summary>A WebAssembly value type.</summary>
 public enum ValType : byte
 {
     I32 = 0x7F,
@@ -20,7 +20,7 @@ public enum ExternalKind : byte
     Global = 3,
 }
 
-/// <summary>関数型 (params) -> (results)。</summary>
+/// <summary>A function type (params) -> (results).</summary>
 public sealed record FuncType(ValType[] Params, ValType[] Results)
 {
     public override string ToString()
@@ -49,7 +49,7 @@ public sealed record GlobalType(ValType Type, bool Mutable);
 
 public sealed record Import(string Module, string Name, ExternalKind Kind)
 {
-    /// <summary>関数インポートの型インデックス。</summary>
+    /// <summary>The type index of a function import.</summary>
     public int TypeIndex { get; init; } = -1;
     public TableType? Table { get; init; }
     public MemoryType? Memory { get; init; }
@@ -58,7 +58,7 @@ public sealed record Import(string Module, string Name, ExternalKind Kind)
 
 public sealed record Export(string Name, ExternalKind Kind, int Index);
 
-/// <summary>定数式。kernel が使用する形 (単一命令 + end) のみを扱う。</summary>
+/// <summary>A constant expression. Only the shape the kernel uses (one instruction + end) is supported.</summary>
 public readonly record struct ConstExpr(ConstExprKind Kind, long Value, int Index)
 {
     public static ConstExpr I32(int v) => new(ConstExprKind.I32Const, v, -1);
@@ -101,13 +101,13 @@ public sealed record DataSegment(SegmentMode Mode, int MemoryIndex, ConstExpr Of
 
 public sealed record CustomSection(string Name, ReadOnlyMemory<byte> Data);
 
-/// <summary>関数本体。ローカル宣言と命令列の範囲を保持する。</summary>
+/// <summary>A function body: its local declarations and the range of its code.</summary>
 public sealed class FunctionBody
 {
     public required ValType[] Locals { get; init; }
-    /// <summary>命令列 (最後の end を含む)。</summary>
+    /// <summary>The code, including the final end.</summary>
     public required ReadOnlyMemory<byte> Code { get; init; }
-    /// <summary>モジュール先頭からの命令列の位置 (診断用)。</summary>
+    /// <summary>The offset of the code from the start of the module (for diagnostics).</summary>
     public required int CodeOffset { get; init; }
 }
 

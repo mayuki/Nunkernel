@@ -3,7 +3,7 @@ using Nunkernel.Runtime.Wasm;
 
 namespace Nunkernel.Runtime.Compilation;
 
-/// <summary>CIL に変換済みのモジュール。生成された型を名前で参照する。</summary>
+/// <summary>A module compiled to CIL. Generated types are looked up by name.</summary>
 public sealed class CompiledModule
 {
     private const BindingFlags StaticPublic = BindingFlags.Public | BindingFlags.Static | BindingFlags.DeclaredOnly;
@@ -43,7 +43,7 @@ public sealed class CompiledModule
             ? m
             : throw new MissingMethodException(StateType.FullName, Names[funcIndex]);
 
-    /// <summary>静的状態を使うため、生成アセンブリー 1 つにつきインスタンスは 1 つだけ。</summary>
+    /// <summary>Generated code keeps its state in static fields, so each generated assembly backs exactly one instance.</summary>
     internal void MarkInstantiated()
     {
         if (Interlocked.Exchange(ref _instantiated, 1) != 0)

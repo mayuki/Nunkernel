@@ -6,8 +6,8 @@ using System.Text;
 namespace Nunkernel.Runtime.Execution;
 
 /// <summary>
-/// Wasm のリニアメモリー (固定サイズ)。ネイティブメモリーに確保し、ホストからのアクセスは常に境界を検査する。
-/// Wasm のアドレスは CLR のポインターではないので、ホスト関数は必ずこのクラスを通して読み書きする。
+/// A fixed-size Wasm linear memory. It lives in native memory, and every host access is bounds-checked.
+/// Wasm addresses are not CLR pointers, so host functions always read and write through this class.
 /// </summary>
 public sealed unsafe class LinearMemory : IDisposable
 {
@@ -20,12 +20,12 @@ public sealed unsafe class LinearMemory : IDisposable
         Size = size;
     }
 
-    /// <summary>ゼロ初期化されたメモリーを確保する。</summary>
+    /// <summary>Allocates zero-initialized memory.</summary>
     public static LinearMemory Allocate(ulong pages)
     {
         if (!BitConverter.IsLittleEndian) throw new PlatformNotSupportedException("big-endian hosts are not supported");
         ulong size = pages * PageSize;
-        // calloc 相当: 大きな領域は OS が要求時にゼロページを割り当てるため、全体を触らない
+        // Like calloc: the OS maps zero pages on demand for large regions, so do not touch the whole range
         var p = (byte*)NativeMemory.AllocZeroed((nuint)Math.Max(size, 16));
         return new LinearMemory(p, size);
     }
@@ -67,7 +67,7 @@ public sealed unsafe class LinearMemory : IDisposable
     public void Write(ulong address, ReadOnlySpan<byte> data) => data.CopyTo(GetSpan(address, data.Length));
     public void Read(ulong address, Span<byte> destination) => GetSpan(address, destination.Length).CopyTo(destination);
 
-    /// <summary>NUL 終端の文字列を読む (最大 max バイト)。</summary>
+    /// <summary>Reads a NUL-terminated string of at most <paramref name="max"/> bytes.</summary>
     public string ReadCString(ulong address, int max)
     {
         int len = 0;
@@ -75,7 +75,7 @@ public sealed unsafe class LinearMemory : IDisposable
         return Encoding.UTF8.GetString(GetSpan(address, len));
     }
 
-    /// <summary>32 ビットのアドレスで並んだワードを原子的に OR する (ホストからの IRQ ビット設定用)。</summary>
+    /// <summary>Atomically ORs bits into a 32-bit aligned word (used to raise IRQ bits from the host).</summary>
     public void AtomicOr32(ulong address, uint bits)
     {
         if ((address & 3) != 0) throw new ArgumentException("address must be 4-byte aligned", nameof(address));

@@ -1,24 +1,24 @@
 namespace Nunkernel.Runtime.Wasm;
 
 /// <summary>
-/// 1 命令分のデコード結果。0xFC 接頭辞の命令は Opcode = 0xFC00 | sub で表す。
+/// One decoded instruction. Instructions with the 0xFC prefix use Opcode = 0xFC00 | sub.
 /// </summary>
 public struct Instruction
 {
     public ushort Opcode;
-    /// <summary>主な即値 (定数、インデックス、ラベル深さ、オフセットなど)。</summary>
+    /// <summary>The main immediate (constant, index, label depth, offset, ...).</summary>
     public long Imm;
-    /// <summary>2 番目の即値 (call_indirect のテーブル、memarg の align など)。</summary>
+    /// <summary>The second immediate (the call_indirect table, the memarg alignment, ...).</summary>
     public long Imm2;
-    /// <summary>ブロック型: -64 (0x40) は空、負の値は値型、0 以上は型インデックス。</summary>
+    /// <summary>Block type: -64 (0x40) is empty, other negative values are value types, non-negative values are type indices.</summary>
     public long BlockType;
-    /// <summary>命令の開始位置 (関数本体内のオフセット)。</summary>
+    /// <summary>The offset of the instruction within the function body.</summary>
     public int Offset;
-    /// <summary>br_table のラベル (最後が既定ラベル)。InstructionReader が再利用するバッファー。</summary>
+    /// <summary>br_table labels (the last one is the default). The buffer is reused by InstructionReader.</summary>
     public ArraySegment<uint> Targets;
 }
 
-/// <summary>関数本体の命令列を順にデコードする。</summary>
+/// <summary>Decodes the instructions of a function body in order.</summary>
 public ref struct InstructionReader
 {
     private WasmReader _r;
@@ -128,7 +128,7 @@ public ref struct InstructionReader
 
 public static class OpcodeInfo
 {
-    /// <summary>即値を持たない既知の 1 バイト命令か。</summary>
+    /// <summary>Whether the opcode is a known single-byte instruction without immediates.</summary>
     public static bool IsKnownSimple(byte op) => op switch
     {
         0x00 or 0x01 or 0x05 or 0x0B or 0x0F or 0x1A or 0x1B => true,

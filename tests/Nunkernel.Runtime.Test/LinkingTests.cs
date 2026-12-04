@@ -4,7 +4,7 @@ using static Nunkernel.Runtime.Test.TestModule;
 
 namespace Nunkernel.Runtime.Test;
 
-/// <summary>call_indirect、インポート、グローバル、start 関数。</summary>
+/// <summary>call_indirect, imports, globals and the start function.</summary>
 public class LinkingTests
 {
     [Fact]
@@ -24,9 +24,9 @@ public class LinkingTests
         Assert.Equal(4, instance.TableSize);
         Assert.Equal(12, dispatch(0, 7, 5));
         Assert.Equal(2, dispatch(1, 7, 5));
-        AssertTrap(() => dispatch(2, 7, 5), "type mismatch");  // 型が違う
-        AssertTrap(() => dispatch(3, 7, 5), "uninitialized"); // 未初期化の要素
-        AssertTrap(() => dispatch(4, 7, 5));                  // テーブル範囲外
+        AssertTrap(() => dispatch(2, 7, 5), "type mismatch");  // wrong type
+        AssertTrap(() => dispatch(3, 7, 5), "uninitialized"); // uninitialized element
+        AssertTrap(() => dispatch(4, 7, 5));                  // outside the table
         AssertTrap(() => dispatch(-1, 7, 5));
     }
 
@@ -57,7 +57,7 @@ public class LinkingTests
         var b = new WasmModuleBuilder();
         int neg = b.ImportFunction("host", "neg", I32, I32);
         b.Export("f", b.Function(I32, I32, c => c.Get(0).Call(neg)));
-        // Func<int,int> 以外のデリゲート型でも、シグネチャが同じなら変換して使う
+        // A delegate type other than Func<int,int> is converted when the signature matches
         var m = Instantiate(b, new WasmImports().AddFunction("host", "neg", new Converter<int, int>(x => -x)));
         Assert.Equal(-5, m.GetFunction<Func<int, int>>("f")(5));
     }
@@ -93,7 +93,7 @@ public class LinkingTests
         b.Export("increment", increment).ExportGlobal("counter", counter).ExportGlobal("constant", constant);
         var m = Instantiate(b);
 
-        Assert.Equal(41L, m.GetGlobal("counter")); // start 関数で 1 回加算済み
+        Assert.Equal(41L, m.GetGlobal("counter")); // the start function already incremented it once
         Assert.Equal(42L, m.GetFunction<Func<long>>("increment")());
         Assert.Equal(1.5, m.GetGlobal("constant"));
         m.SetGlobal(counter, 100L);

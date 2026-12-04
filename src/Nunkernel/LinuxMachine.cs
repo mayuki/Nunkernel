@@ -3,57 +3,57 @@ using Nunkernel.Host;
 
 namespace Nunkernel;
 
-/// <summary>コンソール出力を受け取るコールバック。カーネルのスレッドから呼ばれる。</summary>
+/// <summary>Receives console output. Called on a kernel thread.</summary>
 public delegate void ConsoleOutputHandler(ReadOnlySpan<byte> data);
 
-/// <summary><see cref="LinuxMachine"/> の状態。</summary>
+/// <summary>The state of a <see cref="LinuxMachine"/>.</summary>
 public enum LinuxMachineState
 {
-    /// <summary>作成済み (未起動)。</summary>
+    /// <summary>Created but not started.</summary>
     Created,
-    /// <summary>カーネルを CIL に変換して起動している。</summary>
+    /// <summary>Compiling the kernel to CIL and starting it.</summary>
     Starting,
-    /// <summary>カーネルが動いている。</summary>
+    /// <summary>The kernel is running.</summary>
     Running,
-    /// <summary>停止を要求した。</summary>
+    /// <summary>A stop was requested.</summary>
     Stopping,
-    /// <summary>電源オフ・停止・再起動、またはホストからの停止で終了した。</summary>
+    /// <summary>Ended by power off, halt or restart, or stopped by the host.</summary>
     Stopped,
-    /// <summary>パニック、トラップ、ホストのエラー、または起動の失敗で終了した。</summary>
+    /// <summary>Ended by a panic, a trap, a host error or a failed start.</summary>
     Faulted,
 }
 
 public sealed record LinuxMachineOptions
 {
-    /// <summary>カーネル (unkernel.wasm または vmlinux32.wasm)。null なら <see cref="LinuxMachine.FindKernel"/> で探す。</summary>
+    /// <summary>The kernel (unkernel.wasm or vmlinux32.wasm). When null, <see cref="LinuxMachine.FindKernel"/> looks for one.</summary>
     public string? KernelPath { get; init; }
-    /// <summary>ゲストのメモリー (MiB)。</summary>
+    /// <summary>Guest memory in MiB.</summary>
     public int MemoryMiB { get; init; } = 256;
-    /// <summary>カーネルのコマンドライン。null ならバンドルのものを使う。</summary>
+    /// <summary>The kernel command line. When null, the bundled one is used.</summary>
     public string? CommandLine { get; init; }
-    /// <summary>initramfs。null ならバンドルのもの、空配列なら無し。</summary>
+    /// <summary>The initramfs. Null uses the bundled one; an empty array means none.</summary>
     public byte[]? Initrd { get; init; }
-    /// <summary>コンソールの大きさ。</summary>
+    /// <summary>The console size.</summary>
     public (int Columns, int Rows)? ConsoleSize { get; init; } = (80, 24);
-    /// <summary>コンソール出力 (生のバイト列)。</summary>
+    /// <summary>Console output (raw bytes).</summary>
     public ConsoleOutputHandler? ConsoleOutput { get; init; }
     /// <summary>
-    /// <see cref="LinuxMachine.ConsoleText"/> と <see cref="LinuxMachine.WaitForConsoleOutputAsync"/> のために保持する
-    /// コンソール出力の文字数の上限。0 なら保持しない。
+    /// The maximum number of characters of console output kept for <see cref="LinuxMachine.ConsoleText"/> and
+    /// <see cref="LinuxMachine.WaitForConsoleOutputAsync"/>. 0 disables the capture.
     /// </summary>
     public int ConsoleCaptureLimit { get; init; } = 1024 * 1024;
-    /// <summary>ホストのエラー (パニック、トラップ、致命的エラー)。終了の理由は <see cref="LinuxMachine.ExitResult"/> にも入る。</summary>
+    /// <summary>Host errors (panics, traps, fatal errors). The exit reason is also in <see cref="LinuxMachine.ExitResult"/>.</summary>
     public Action<string>? Log { get; init; }
-    /// <summary>ホストの詳細な診断メッセージ。</summary>
+    /// <summary>Verbose host diagnostics.</summary>
     public Action<string>? Trace { get; init; }
 }
 
-/// <summary>実行中のカーネルの統計。</summary>
+/// <summary>Statistics of the running kernel.</summary>
 public sealed record LinuxMachineStatistics(long TaskSwitches, int TaskThreads, long Idles);
 
 /// <summary>
-/// unkernel の Linux カーネル (Wasm) を CIL に変換して動かす仮想マシン。
-/// 1 つのインスタンスで 1 回だけ起動できる。
+/// A virtual machine that runs the unkernel Linux kernel (Wasm) compiled to CIL.
+/// An instance can be started only once.
 /// </summary>
 public sealed class LinuxMachine : IAsyncDisposable
 {
@@ -65,7 +65,7 @@ public sealed class LinuxMachine : IAsyncDisposable
     private Task? _starting;
     private bool _completed;
 
-    // 取り込んだコンソール出力 (位置は先頭からの通算文字数)
+    // Captured console output (positions count characters from the start of the output)
     private readonly StringBuilder _console = new();
     private readonly Decoder _decoder = Encoding.UTF8.GetDecoder();
     private long _consoleBase;
@@ -88,7 +88,7 @@ public sealed class LinuxMachine : IAsyncDisposable
         });
     }
 
-    /// <summary>カーネルを読み込む (変換と起動は <see cref="StartAsync"/> で行う)。</summary>
+    /// <summary>Loads the kernel (<see cref="StartAsync"/> compiles and starts it).</summary>
     public static LinuxMachine Create(LinuxMachineOptions? options = null)
     {
         options ??= new LinuxMachineOptions();
@@ -98,8 +98,8 @@ public sealed class LinuxMachine : IAsyncDisposable
     }
 
     /// <summary>
-    /// 既定のカーネルを探す: 環境変数 NUNKERNEL_KERNEL、カレントディレクトリーまたはアプリケーションのディレクトリーから
-    /// 上にたどった artifacts/unkernel.wasm の順。
+    /// Finds the default kernel: the NUNKERNEL_KERNEL environment variable, then artifacts/unkernel.wasm in the current
+    /// directory or the application directory or any of their parents.
     /// </summary>
     public static string? FindKernel()
     {
@@ -122,25 +122,25 @@ public sealed class LinuxMachine : IAsyncDisposable
         get { lock (_lock) return _state; }
     }
 
-    /// <summary>状態が変わったときに呼ばれる (任意のスレッドから)。</summary>
+    /// <summary>Raised when the state changes (on any thread).</summary>
     public event EventHandler<LinuxMachineState>? StateChanged;
 
-    /// <summary>カーネルが終了したときに完了する。</summary>
+    /// <summary>Completes when the kernel exits.</summary>
     public Task<ExitResult> Completion => _completion.Task;
 
     public ExitResult? ExitResult => _completion.Task.IsCompleted ? _completion.Task.Result : null;
 
-    /// <summary>カーネルのバナー (linux_banner)。起動後に得られる。</summary>
+    /// <summary>The kernel banner (linux_banner). Available once started.</summary>
     public string? Banner => _host.Banner;
 
-    /// <summary>起動にかかった時間の内訳。起動後に得られる。</summary>
+    /// <summary>Where the start-up time went. Available once started.</summary>
     public BootTimings? Timings => _host.Timings;
 
     public LinuxMachineStatistics Statistics => new(_host.TaskSwitches, _host.TaskThreads, _host.Idles);
 
     /// <summary>
-    /// カーネルを CIL に変換して起動する。カーネルが動き始めた時点で完了する (シェルの起動は待たない)。
-    /// 変換の途中でキャンセルはできない。
+    /// Compiles the kernel to CIL and starts it. Completes once the kernel is running (it does not wait for a shell).
+    /// The compilation itself cannot be cancelled.
     /// </summary>
     public Task StartAsync(CancellationToken cancellationToken = default)
     {
@@ -158,7 +158,7 @@ public sealed class LinuxMachine : IAsyncDisposable
         Task<ExitResult> exited;
         try
         {
-            // Task.Run は内側のタスク (カーネルの終了) まで待ってしまうので StartNew で変換と起動だけを待つ
+            // Task.Run would unwrap and wait for the inner task (the kernel's exit); StartNew waits only for compile and start
             exited = await Task.Factory.StartNew(_host.StartAsync, cancellationToken,
                 TaskCreationOptions.DenyChildAttach, TaskScheduler.Default).ConfigureAwait(false);
         }
@@ -178,7 +178,7 @@ public sealed class LinuxMachine : IAsyncDisposable
             TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
-    /// <summary>カーネルを止めて終了を待つ (ゲストのシャットダウン処理は行わない)。</summary>
+    /// <summary>Stops the kernel and waits for it to end (the guest does not shut down cleanly).</summary>
     public async Task<ExitResult> StopAsync()
     {
         Task? starting;
@@ -211,7 +211,7 @@ public sealed class LinuxMachine : IAsyncDisposable
         }
         catch
         {
-            // 起動の失敗は Completion に反映済み
+            // A failed start is already reflected in Completion
         }
         _host.Stop("stopped by the host");
         return await _completion.Task.ConfigureAwait(false);
@@ -223,29 +223,29 @@ public sealed class LinuxMachine : IAsyncDisposable
         _host.Dispose();
     }
 
-    // ---- コンソール ----
+    // ---- Console ----
 
-    /// <summary>コンソールに入力する。Enter は "\r"。</summary>
+    /// <summary>Types into the console. Enter is "\r".</summary>
     public void SendConsoleInput(string text) => _host.SendInput(text);
 
-    /// <summary>コンソールに入力する (生のバイト列)。</summary>
+    /// <summary>Types raw bytes into the console.</summary>
     public void SendConsoleInput(ReadOnlySpan<byte> data) => _host.SendInput(data);
 
-    /// <summary>コンソールの大きさが変わったことをゲストに知らせる。</summary>
+    /// <summary>Tells the guest that the console was resized.</summary>
     public void ResizeConsole(int columns, int rows) => _host.SetConsoleSize(columns, rows);
 
-    /// <summary>取り込んだコンソール出力 (最大 <see cref="LinuxMachineOptions.ConsoleCaptureLimit"/> 文字)。</summary>
+    /// <summary>The captured console output (at most <see cref="LinuxMachineOptions.ConsoleCaptureLimit"/> characters).</summary>
     public string ConsoleText
     {
         get { lock (_lock) return _console.ToString(); }
     }
 
     /// <summary>
-    /// 読み取り位置以降のコンソール出力に <paramref name="text"/> が現れるまで待つ。
-    /// 読み取り位置からマッチの終わりまでの出力を返し、読み取り位置をマッチの後ろに進める。
+    /// Waits until <paramref name="text"/> appears in the console output after the read position.
+    /// Returns the output from the read position to the end of the match and moves the read position past the match.
     /// </summary>
-    /// <exception cref="TimeoutException">時間内に現れなかった。</exception>
-    /// <exception cref="InvalidOperationException">現れる前にマシンが終了した。</exception>
+    /// <exception cref="TimeoutException">The text did not appear in time.</exception>
+    /// <exception cref="InvalidOperationException">The machine exited before the text appeared.</exception>
     public async Task<string> WaitForConsoleOutputAsync(string text, TimeSpan timeout, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(text);
@@ -287,7 +287,7 @@ public sealed class LinuxMachine : IAsyncDisposable
         }
     }
 
-    /// <summary>読み取り位置を現在の出力の終わりに進める。</summary>
+    /// <summary>Moves the read position to the end of the output so far.</summary>
     public void SkipConsoleOutput()
     {
         lock (_lock) _readPosition = _consoleBase + _console.Length;
@@ -318,7 +318,7 @@ public sealed class LinuxMachine : IAsyncDisposable
         changed.TrySetResult();
     }
 
-    // ---- 状態 ----
+    // ---- State ----
 
     private void Complete(ExitResult result)
     {
@@ -333,7 +333,7 @@ public sealed class LinuxMachine : IAsyncDisposable
             _consoleChanged = new(TaskCreationOptions.RunContinuationsAsynchronously);
         }
         _completion.TrySetResult(result);
-        changed.TrySetResult(); // コンソールを待っている呼び出しに終了を知らせる
+        changed.TrySetResult(); // wake console waiters so that they see the exit
         StateChanged?.Invoke(this, state);
     }
 

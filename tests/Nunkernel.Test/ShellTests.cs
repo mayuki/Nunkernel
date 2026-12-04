@@ -1,6 +1,6 @@
 namespace Nunkernel.Test;
 
-/// <summary>BusyBox のシェルでコマンドが動くこと (設計書の M4 の完了条件)。</summary>
+/// <summary>Commands work in the BusyBox shell (the M4 exit criteria of the design document).</summary>
 public class ShellTests(BootedMachine booted) : IClassFixture<BootedMachine>
 {
     [Fact]

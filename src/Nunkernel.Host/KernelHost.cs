@@ -6,39 +6,39 @@ using Nunkernel.Runtime.Wasm;
 
 namespace Nunkernel.Host;
 
-/// <summary>カーネルの起動設定。</summary>
+/// <summary>Kernel start-up options.</summary>
 public sealed record KernelOptions
 {
-    /// <summary>ゲストのメモリー (MiB)。Wasm のメモリー全体のサイズで、カーネルは起動時にここから RAM を決める。</summary>
+    /// <summary>Guest memory in MiB: the size of the whole Wasm memory, from which the kernel sizes its RAM.</summary>
     public int MemoryMiB { get; init; } = 256;
-    /// <summary>カーネルコマンドライン。null ならバンドルされたもの。</summary>
+    /// <summary>The kernel command line. When null, the bundled one is used.</summary>
     public string? CommandLine { get; init; }
-    /// <summary>initramfs (cpio)。null ならバンドルされたもの、空配列なら無し。</summary>
+    /// <summary>The initramfs (cpio). Null uses the bundled one; an empty array means none.</summary>
     public byte[]? Initrd { get; init; }
-    /// <summary>コンソールの大きさ (列, 行)。不明なら null。</summary>
+    /// <summary>The console size (columns, rows), or null when unknown.</summary>
     public (int Columns, int Rows)? ConsoleSize { get; init; }
-    /// <summary>コンソール出力。カーネルのスレッドから同期的に呼ばれる。</summary>
+    /// <summary>Console output. Called synchronously on a kernel thread.</summary>
     public Action<ReadOnlySpan<byte>>? ConsoleOutput { get; init; }
-    /// <summary>ホストのエラー (パニック、トラップ、致命的エラー)。null なら標準エラー出力。</summary>
+    /// <summary>Host errors (panics, traps, fatal errors). When null, they go to standard error.</summary>
     public Action<string>? Log { get; init; }
-    /// <summary>ホストの詳細な診断メッセージ。</summary>
+    /// <summary>Verbose host diagnostics.</summary>
     public Action<string>? Trace { get; init; }
-    /// <summary>カーネルタスク用 CLR スレッドのスタックサイズ (予約量)。</summary>
+    /// <summary>The stack size (reservation) of the CLR threads that run kernel tasks.</summary>
     public int TaskStackSize { get; init; } = 16 * 1024 * 1024;
-    /// <summary>CIL 変換の設定。</summary>
+    /// <summary>CIL compiler options.</summary>
     public WasmCompilerOptions? CompilerOptions { get; init; }
 }
 
-/// <summary>起動の各段階の所要時間。</summary>
+/// <summary>The time spent in each start-up phase.</summary>
 public sealed record BootTimings(TimeSpan Parse, TimeSpan Compile, TimeSpan Instantiate);
 
 /// <summary>
-/// 1 つの Linux カーネルインスタンス (上流 js/core/kernel.ts の Kernel に相当)。
-/// カーネル Wasm を CIL に変換し、WASI と unkernel のインポートを提供して起動する。
+/// One Linux kernel instance (the counterpart of Kernel in upstream js/core/kernel.ts).
+/// Compiles the kernel Wasm to CIL and runs it with the WASI and unkernel imports.
 /// </summary>
 public sealed class KernelHost : IDisposable
 {
-    // wasm_host_irqs のビット (asm/irq.h)
+    // Bits of wasm_host_irqs (asm/irq.h)
     public const int IrqConsole = 1;
     public const int IrqNet = 2;
     public const int IrqBlock = 3;
@@ -71,7 +71,7 @@ public sealed class KernelHost : IDisposable
         if (options.ConsoleSize is { } cs) _consoleSize = (cs.Rows << 16) | (cs.Columns & 0xFFFF);
     }
 
-    /// <summary>カーネル Wasm (unkernel.wasm または vmlinux32.wasm) を読み込む。</summary>
+    /// <summary>Loads a kernel Wasm (unkernel.wasm or vmlinux32.wasm).</summary>
     public static KernelHost Load(string path, KernelOptions options)
         => new(WasmModule.Parse(File.ReadAllBytes(path)), options);
 
@@ -88,7 +88,7 @@ public sealed class KernelHost : IDisposable
 
     internal void Trace(string message) => _options.Trace?.Invoke(message);
 
-    /// <summary>バンドルされた initramfs とコマンドライン (bundle.mjs のカスタムセクション)。</summary>
+    /// <summary>The bundled initramfs and command line (custom sections written by bundle.mjs).</summary>
     public static (byte[]? Initrd, string? CommandLine) GetBundledBoot(WasmModule module)
     {
         var initrd = module.GetCustomSection("unkernel.initrd")?.Data.ToArray();
@@ -96,7 +96,7 @@ public sealed class KernelHost : IDisposable
         return (initrd, cmdline);
     }
 
-    /// <summary>CIL 変換、インスタンス生成を行い、カーネルを起動する。終了すると完了する。</summary>
+    /// <summary>Compiles and instantiates the kernel and starts it. The task completes when the kernel exits.</summary>
     public Task<ExitResult> StartAsync()
     {
         var sw = Stopwatch.StartNew();
@@ -138,7 +138,7 @@ public sealed class KernelHost : IDisposable
 
         if (initrd is not null)
         {
-            // カーネルは initrd を上端から確保したメモリーにコピーする。32 MiB 残せなければ起動しない。
+            // The kernel copies the initrd to the top of memory; it will not boot unless 32 MiB remain below it.
             ulong start = (_memory.Size - (ulong)initrd.Length) / 4096 * 4096;
             ulong kernelEnd = (ulong)Convert.ToInt64(_instance.GetGlobal("_end"));
             if (start < kernelEnd + 32 * 1024 * 1024)
@@ -173,7 +173,7 @@ public sealed class KernelHost : IDisposable
         return _exited.Task;
     }
 
-    // ---- 終了 ----
+    // ---- Exit ----
 
     public void Exit(ExitResult result)
     {
@@ -183,7 +183,7 @@ public sealed class KernelHost : IDisposable
         _exited.TrySetResult(result);
     }
 
-    /// <summary>カーネルを停止する (クリーンなシャットダウンではない)。</summary>
+    /// <summary>Stops the kernel (not a clean shutdown).</summary>
     public void Stop(string reason = "stopped") => Exit(new ExitResult(ExitResult.CodePowerOff, reason, ExitKind.Stopped));
 
     internal void Fatal(string message)
@@ -195,7 +195,7 @@ public sealed class KernelHost : IDisposable
     private void OnTrap(Exception ex)
     {
         if (ex is StackDroppedException) return;
-        if (Result is not null) return; // 停止後に起きた例外は無視する
+        if (Result is not null) return; // ignore exceptions after the kernel stopped
         WasmTrapException.TryTranslate(ex, out var trap);
         Log($"[host] wasm trap: {(trap ?? ex).Message}");
         Log(ex.ToString());
@@ -207,11 +207,11 @@ public sealed class KernelHost : IDisposable
         if (Volatile.Read(ref _result) is not null) throw new StackDroppedException();
     }
 
-    // ---- コンソール ----
+    // ---- Console ----
 
     internal void ConsoleWrite(ReadOnlySpan<byte> data) => _options.ConsoleOutput?.Invoke(data);
 
-    /// <summary>コンソール入力を送る。任意のスレッドから呼べる。</summary>
+    /// <summary>Sends console input. Callable from any thread.</summary>
     public void SendInput(ReadOnlySpan<byte> data)
     {
         if (data.IsEmpty) return;
@@ -225,7 +225,7 @@ public sealed class KernelHost : IDisposable
 
     public void SendInput(string text) => SendInput(Encoding.UTF8.GetBytes(text));
 
-    /// <summary>コンソールの大きさが変わったことを通知する。</summary>
+    /// <summary>Notifies the guest that the console was resized.</summary>
     public void SetConsoleSize(int columns, int rows)
     {
         Volatile.Write(ref _consoleSize, (rows << 16) | (columns & 0xFFFF));
@@ -260,12 +260,12 @@ public sealed class KernelHost : IDisposable
         }
     }
 
-    // ---- IRQ とアイドル ----
+    // ---- IRQs and idling ----
 
     /// <summary>
-    /// ホストの IRQ ビットを立ててカーネルを起こす。任意のスレッドから呼べる。
-    /// UP カーネルは wasm_host_irqs を非原子的に読み書きするので、実際のメモリーへの書き込みは
-    /// カーネルのスレッドがインポートを呼んだとき (<see cref="DeliverPendingIrqs"/>) に行う。
+    /// Raises a host IRQ bit and wakes the kernel. Callable from any thread.
+    /// The UP kernel reads and writes wasm_host_irqs non-atomically, so the bits are written to guest memory
+    /// only when a kernel thread calls into the host (<see cref="DeliverPendingIrqs"/>).
     /// </summary>
     public void RaiseIrq(int bit)
     {
@@ -273,7 +273,7 @@ public sealed class KernelHost : IDisposable
         _wake.Set();
     }
 
-    /// <summary>保留中の IRQ ビットを wasm_host_irqs に反映する。カーネルのスレッドからのみ呼ぶ。</summary>
+    /// <summary>Writes pending IRQ bits to wasm_host_irqs. Call only on a kernel thread.</summary>
     internal bool DeliverPendingIrqs()
     {
         int bits = Interlocked.Exchange(ref _pendingIrqs, 0);
@@ -282,14 +282,14 @@ public sealed class KernelHost : IDisposable
         return true;
     }
 
-    /// <summary>カーネルが定期的に通過する地点 (時計の読み取り、yield)。</summary>
+    /// <summary>A point the kernel passes regularly (reading the clock, yielding).</summary>
     internal void OnKernelCheckpoint()
     {
         ThrowIfExited();
         if (Volatile.Read(ref _pendingIrqs) != 0) DeliverPendingIrqs();
     }
 
-    /// <summary>poll_oneoff の待機。ホストのイベント、停止、タイムアウトのいずれかで戻る。</summary>
+    /// <summary>The poll_oneoff wait. Returns on a host event, a stop or the timeout.</summary>
     internal void Idle(long timeoutNs)
     {
         Interlocked.Increment(ref _idles);
@@ -298,7 +298,7 @@ public sealed class KernelHost : IDisposable
         _wake.WaitOne(ms);
     }
 
-    // ---- unkernel インポート ----
+    // ---- unkernel imports ----
 
     private void RegisterUnkernelImports(WasmImports imports)
     {
@@ -322,12 +322,12 @@ public sealed class KernelHost : IDisposable
         }));
         imports.AddFunction(M, "wasm_driver_console_size", new Func<int>(() => Volatile.Read(ref _consoleSize)));
 
-        // kwemu の JIT (kw_host_jit_*): 初期実装では無効。caps = 0 ならインタープリターのみを使う。
+        // kwemu's JIT (kw_host_jit_*) is disabled for now: with caps = 0 kwemu only interprets.
         imports.AddFunction(M, "kw_host_jit_caps", new Func<int>(() => 0));
         imports.AddFunction(M, "kw_host_jit_compile", new Func<long, long, int, int, int>((ptr, len, slot, flags) => -1));
         imports.AddFunction(M, "kw_host_jit_free", new Action<int>(slot => { }));
 
-        // デバイス: 初期実装では何も接続しない (上流でデバイスを無効にしたときと同じ応答)
+        // Devices: nothing is attached yet (the same answers as upstream with the devices disabled)
         imports.AddFunction(M, "wasm_driver_block_info", new Func<int, long, int>((dev, info) => -ENODEV));
         imports.AddFunction(M, "wasm_driver_block_reap", new Func<long>(() => 0));
         imports.AddFunction(M, "wasm_driver_net_init", new Func<long, long>(mac => -1));
@@ -336,8 +336,8 @@ public sealed class KernelHost : IDisposable
     }
 
     /// <summary>
-    /// ホストが実装していないインポートを補う。デバイスの probe (wasm_driver_*_init) は -ENODEV を返し、
-    /// カーネルはそのデバイスを登録しない。その他は呼ばれた時点でトラップにする (0 を返すだけのスタブは作らない)。
+    /// Fills in imports the host does not implement. Device probes (wasm_driver_*_init) return -ENODEV so that
+    /// the kernel does not register the device. Anything else traps when called (no stubs that silently return 0).
     /// </summary>
     private void StubMissingImports(WasmImports imports)
     {
@@ -359,6 +359,6 @@ public sealed class KernelHost : IDisposable
     public void Dispose()
     {
         if (Result is null) Stop("disposed");
-        // 実行中のスレッドが残っている可能性があるため、メモリーと待機ハンドルはプロセス終了まで解放しない
+        // Kernel threads may still be running, so the memory and the wait handle live until the process exits
     }
 }

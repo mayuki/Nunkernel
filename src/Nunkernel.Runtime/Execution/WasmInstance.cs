@@ -4,12 +4,12 @@ using Nunkernel.Runtime.Wasm;
 
 namespace Nunkernel.Runtime.Execution;
 
-/// <summary>インスタンス生成時にホストが与えるインポート。</summary>
+/// <summary>Imports the host provides when instantiating a module.</summary>
 public sealed class WasmImports
 {
     private readonly Dictionary<(string Module, string Name), Delegate> _functions = [];
 
-    /// <summary>モジュールがメモリーをインポートする場合に与えるメモリー。</summary>
+    /// <summary>The memory to provide when the module imports one.</summary>
     public LinearMemory? Memory { get; set; }
 
     public WasmImports AddFunction(string module, string name, Delegate function)
@@ -22,7 +22,7 @@ public sealed class WasmImports
         => _functions.TryGetValue((module, name), out function!);
 }
 
-/// <summary>CIL に変換済みのモジュールのインスタンス。</summary>
+/// <summary>An instance of a module that has been compiled to CIL.</summary>
 public sealed unsafe class WasmInstance
 {
     private readonly CompiledModule _compiled;
@@ -46,7 +46,7 @@ public sealed unsafe class WasmInstance
         var module = compiled.Module;
         compiled.MarkInstantiated();
 
-        // メモリー
+        // Memory
         LinearMemory memory;
         var memImport = module.Imports.FirstOrDefault(i => i.Kind == ExternalKind.Memory);
         if (memImport is not null)
@@ -73,7 +73,7 @@ public sealed unsafe class WasmInstance
         compiled.StateField("MemLimit4").SetValue(null, Limit(4));
         compiled.StateField("MemLimit8").SetValue(null, Limit(8));
 
-        // インポート関数
+        // Imported functions
         int fi = 0;
         var missing = new List<string>();
         foreach (var imp in module.FunctionImports)
@@ -105,14 +105,14 @@ public sealed unsafe class WasmInstance
 
         var instance = new WasmInstance(compiled, memory, module.Tables.Count > 0 ? (int)module.Tables[0].Limits.Min : 0);
 
-        // グローバル
+        // Globals
         for (int g = module.ImportedGlobalCount; g < module.TotalGlobalCount; g++)
         {
             var def = module.Globals[g - module.ImportedGlobalCount];
             instance._globals[g].SetValue(null, instance.EvaluateConst(def.Init, def.Type.Type));
         }
 
-        // 関数テーブル
+        // Function table
         var ptrs = new nint[module.TotalFunctionCount];
         compiled.StateType.GetMethod(WasmCompiler.FillMethodName)!.Invoke(null, [ptrs]);
         foreach (var c in compiled.FunctionClasses) c.GetMethod(WasmCompiler.FillMethodName)!.Invoke(null, [ptrs]);
@@ -138,7 +138,7 @@ public sealed unsafe class WasmInstance
         compiled.StateField("TableFuncs").SetValue(null, tableFuncs);
         compiled.StateField("TableTypes").SetValue(null, tableTypes);
 
-        // データセグメント
+        // Data segments
         var passive = new byte[]?[module.Data.Count];
         for (int i = 0; i < module.Data.Count; i++)
         {
@@ -153,7 +153,7 @@ public sealed unsafe class WasmInstance
         }
         compiled.StateField("PassiveData").SetValue(null, passive);
 
-        // 開始関数
+        // Start function
         if (module.StartFunction is { } start)
             compiled.GetFunctionMethod(start).CreateDelegate<Action>()();
 
@@ -176,7 +176,7 @@ public sealed unsafe class WasmInstance
 
     public bool HasExport(string name) => Module.Exports.Any(e => e.Name == name);
 
-    /// <summary>エクスポート関数をデリゲートとして得る。</summary>
+    /// <summary>Gets an exported function as a delegate.</summary>
     public TDelegate GetFunction<TDelegate>(string name) where TDelegate : Delegate
         => _compiled.GetFunctionMethod(FindExport(name, ExternalKind.Function).Index).CreateDelegate<TDelegate>();
 

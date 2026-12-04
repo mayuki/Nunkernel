@@ -1,7 +1,7 @@
 # Nunkernel
 
-[unkernel](https://github.com/pithings/unkernel) の Linux カーネル (WebAssembly) を CIL に変換し、.NET (CoreCLR) の上で動かすプロジェクトです。
-上流の JavaScript ホストを C# で書き直し、Node.js・Wasmtime・ネイティブ DLL を使わずに管理コードだけで Linux を起動します。
+Nunkernel runs the Linux kernel of [unkernel](https://github.com/pithings/unkernel) (WebAssembly) on .NET (CoreCLR) by compiling it to CIL.
+The upstream JavaScript host is rewritten in C#, so Linux boots from managed code only: no Node.js, no Wasmtime, no native DLLs.
 
 ```text
 $ dotnet run --project src/Nunkernel.Cli -c Release
@@ -14,24 +14,24 @@ base ~ # uname -a
 Linux unkernel 7.3.4+ #c7a405545d92 Tue Dec  1 05:18:16 UTC 2026 aarch64 Linux
 ```
 
-ゲストのユーザー空間は aarch64 の BusyBox で、カーネルに組み込まれた kwemu (aarch64 ユーザーモードエミュレーター) が実行します。
+The guest user space is aarch64 BusyBox, executed by kwemu, the aarch64 user-mode emulator linked into the kernel.
 
-## 状態
+## Status
 
-初期試作 (設計書の M0〜M4) の範囲が動いています。
+The initial prototype (milestones M0–M4 of the design document) works:
 
-- カーネル全体 (15,328 関数、コード 7 MB) を起動時に CIL へ変換して実行 (約 2.6 秒)
-- BusyBox のシェルまで起動し、`uname`、`cat /proc/meminfo`、`echo`、パイプ、Ctrl-C、`poweroff` が動作
-- 対話モード (端末のキー入力をゲストの tty へ) とスクリプト入力・パイプ入力
-- 公開 API `LinuxMachine` (起動・停止・コンソール入出力・出力待ち)
+- The whole kernel (15,328 functions, 7 MB of code) is compiled to CIL at start-up (about 2.6 s) and runs on CoreCLR.
+- It boots to the BusyBox shell; `uname`, `cat /proc/meminfo`, `echo`, pipes, Ctrl-C and `poweroff` work.
+- Interactive console (terminal keys go to the guest tty), scripted input and piped input.
+- A public API, `LinuxMachine`: start, stop, console input and output, waiting for output.
 
-未対応: ブロックデバイス・ネットワーク・vsock (M5)、kwemu のゲスト JIT (M6)、SMP、memory64 版カーネル。
-詳しくは [docs/architecture.md](docs/architecture.md) を参照してください。
+Not supported yet: block devices, networking and vsock (M5), kwemu's guest JIT (M6), SMP, the memory64 kernel.
+See [docs/architecture.md](docs/architecture.md) for the details.
 
-## 必要なもの
+## Requirements
 
-- .NET 10 SDK 以降
-- unkernel のカーネル (`unkernel.wasm`)。ライセンス (GPL-2.0) の都合でリポジトリーには含めず、取得スクリプトで npm パッケージから取り出します。
+- .NET 10 SDK or later
+- The unkernel kernel (`unkernel.wasm`). It is GPL-2.0, so it is not checked in; a script extracts it from the npm package.
 
 ```bash
 eng/fetch-unkernel.sh
@@ -41,33 +41,33 @@ eng/fetch-unkernel.sh
 eng/fetch-unkernel.ps1
 ```
 
-`upstream/manifest.json` に固定したバージョンを取得し、SHA-256 を検証して `artifacts/unkernel.wasm` に置きます。
+The scripts download the version pinned in `upstream/manifest.json`, verify its SHA-256 and place it at `artifacts/unkernel.wasm`.
 
-## 使い方
+## Usage
 
 ```bash
 dotnet run --project src/Nunkernel.Cli -c Release
 ```
 
-端末から起動すると対話モードになります。`Ctrl-]` で終了します (`Ctrl-C` はゲストに送られます)。
+Started from a terminal, the CLI is interactive. `Ctrl-]` quits (`Ctrl-C` goes to the guest).
 
-| オプション | 説明 |
+| Option | Description |
 |---|---|
-| `--kernel PATH` | カーネル (`unkernel.wasm` または `vmlinux32.wasm`)。既定は `artifacts/unkernel.wasm` |
-| `--mem MiB` | ゲストのメモリー (既定 256) |
-| `--append "ARGS"` | カーネルのコマンドライン (既定はバンドルのもの) |
-| `--initrd FILE\|none` | initramfs (既定はバンドルのもの) |
-| `--input "TEXT"` | コンソールに入力する文字列。`\n` は Enter、`^C` は Ctrl-C、`{N}` は N 秒待機 |
-| `--timeout SECONDS` | 指定時間で停止 (終了コード 124) |
-| `-v`, `--verbose` | 時間の内訳と統計 |
+| `--kernel PATH` | The kernel (`unkernel.wasm` or `vmlinux32.wasm`). Default: `artifacts/unkernel.wasm` |
+| `--mem MiB` | Guest memory (default 256) |
+| `--append "ARGS"` | Kernel command line (default: the bundled one) |
+| `--initrd FILE\|none` | The initramfs (default: the bundled one) |
+| `--input "TEXT"` | Text to type into the console. `\n` is Enter, `^C` is Ctrl-C, `{N}` waits N seconds |
+| `--timeout SECONDS` | Stop after SECONDS (exit code 124) |
+| `-v`, `--verbose` | Timings, statistics and host diagnostics |
 
 ```bash
 dotnet run --project src/Nunkernel.Cli -c Release -- --input '{2}uname -a\ncat /proc/meminfo | head -3\npoweroff\n' --timeout 60
 ```
 
-終了コードは上流の CLI と同じです: 0 電源オフ、1 停止、2 再起動、124 タイムアウト、253 パニック、254 トラップ、255 ホストのエラー。
+The exit codes match the upstream CLI: 0 power off, 1 halt, 2 restart, 124 timeout, 253 panic, 254 trap, 255 host error.
 
-### ライブラリーとして使う
+### As a library
 
 ```csharp
 using Nunkernel;
@@ -88,34 +88,33 @@ Console.WriteLine(output);
 await machine.StopAsync();
 ```
 
-`WaitForConsoleOutputAsync` は読み取り位置以降の出力に文字列が現れるまで待ち、そこまでの出力を返します (expect 風の自動操作用)。
-終了コード付きの構造化されたコマンド実行 (設計書の `ExecuteAsync`) は、上流のゲスト側コマンド実行サービスの移植が必要なため未実装です。
+`WaitForConsoleOutputAsync` waits until the text appears in the output after the read position and returns the output up to it (expect-style automation).
 
-## プロジェクト構成
+## Layout
 
-| プロジェクト | 内容 |
+| Project | Contents |
 |---|---|
-| `src/Nunkernel.Runtime` | Wasm のパーサー、Wasm→CIL コンパイラー (Reflection.Emit)、リニアメモリー、インスタンス化 |
-| `src/Nunkernel.Host` | カーネルのホスト: WASI、unkernel インポート、タスク切り替え、IRQ、コンソール |
-| `src/Nunkernel` | 公開 API (`LinuxMachine`) |
-| `src/Nunkernel.Cli` | コンソールで起動する CLI |
-| `src/Nunkernel.Tools.Inspect` | Wasm のインポート・エクスポート・命令の統計を JSON で出力する調査ツール |
-| `tests/Nunkernel.Runtime.Test` | コンパイラーの単体テスト (Wasm を C# で組み立てて検証) |
-| `tests/Nunkernel.Host.Test` | タスク切り替えの単体テスト |
-| `tests/Nunkernel.Test` | カーネルを起動してシェルでコマンドを実行する統合テスト (カーネルが無ければスキップ) |
-| `upstream/manifest.json` | 使用する上流成果物のバージョンとハッシュ |
-| `eng/` | 上流成果物の取得スクリプト |
+| `src/Nunkernel.Runtime` | Wasm parser, Wasm-to-CIL compiler (Reflection.Emit), linear memory, instantiation |
+| `src/Nunkernel.Host` | The kernel host: WASI, unkernel imports, task switching, IRQs, console |
+| `src/Nunkernel` | The public API (`LinuxMachine`) |
+| `src/Nunkernel.Cli` | The console CLI |
+| `src/Nunkernel.Tools.Inspect` | Prints the imports, exports and instruction statistics of a Wasm module as JSON |
+| `tests/Nunkernel.Runtime.Test` | Compiler unit tests (Wasm modules built in C#) |
+| `tests/Nunkernel.Host.Test` | Task switcher unit tests |
+| `tests/Nunkernel.Test` | Integration tests that boot the kernel and run shell commands (skipped without the kernel) |
+| `upstream/manifest.json` | Version and hashes of the upstream artifacts |
+| `eng/` | Scripts that fetch the upstream artifacts |
 
-## テスト
+## Tests
 
 ```bash
 dotnet test
 ```
 
-テストは Microsoft.Testing.Platform (xUnit v3) で動きます (`global.json` で指定)。
+The tests run on Microsoft.Testing.Platform (xUnit v3), selected in `global.json`.
 
-## ライセンス
+## License
 
-上流の unkernel (Linux カーネルを含む) は GPL-2.0 です。Wasm から CIL へ機械的に変換したものも元のライセンスから独立するとは考えません。
-このリポジトリーはカーネルのバイナリーや変換結果を含まず、実行時に利用者が取得したカーネルを変換します。
-変換済みカーネルを配布する場合のライセンスの扱いは配布前に別途検討が必要です。
+Upstream unkernel, including the Linux kernel, is GPL-2.0. Translating Wasm to CIL mechanically does not make the result independent of that license.
+This repository contains neither the kernel binary nor compiled output; the kernel the user fetched is compiled at run time.
+Distributing a compiled kernel needs a separate review of the license obligations first.

@@ -7,26 +7,26 @@ namespace Nunkernel.Runtime.Compilation;
 
 public sealed record WasmCompilerOptions
 {
-    /// <summary>生成するアセンブリーの名前。</summary>
+    /// <summary>The name of the generated assembly.</summary>
     public string AssemblyName { get; init; } = "Nunkernel.Generated";
-    /// <summary>1 クラスあたりの関数 (メソッド) 数。</summary>
+    /// <summary>The number of functions (methods) per generated class.</summary>
     public int FunctionsPerClass { get; init; } = 2048;
-    /// <summary>収集可能な動的アセンブリーにする (アンロードできるが静的フィールドアクセスが遅くなる)。</summary>
+    /// <summary>Generates a collectible assembly (it can be unloaded, but static field access gets slower).</summary>
     public bool Collectible { get; init; }
-    /// <summary>進捗の通知 (コンパイル済み関数数, 総数)。</summary>
+    /// <summary>Progress callback (functions compiled, total).</summary>
     public Action<int, int>? Progress { get; init; }
 }
 
 /// <summary>
-/// Wasm モジュールを CIL (動的アセンブリー) に変換する。
+/// Compiles a Wasm module to CIL (a dynamic assembly).
 ///
-/// 生成物の構成:
-/// - <c>Wasm.State</c>: リニアメモリー、グローバル、関数テーブル、インポートのデリゲートを保持する静的フィールドと
-///   インポート呼び出し用のラッパーメソッド。
-/// - <c>Wasm.F{n}</c>: Wasm 関数を静的メソッドとして格納するクラス (FunctionsPerClass 個ずつ)。
-///   各クラスの <c>__fill(nint[])</c> は関数ポインター (ldftn) を関数インデックスの位置に書き込む。
+/// The generated code:
+/// - <c>Wasm.State</c>: static fields for the linear memory, globals, the function table and import delegates,
+///   plus wrapper methods that call the imports.
+/// - <c>Wasm.F{n}</c>: classes holding the Wasm functions as static methods (FunctionsPerClass each).
+///   Each class's <c>__fill(nint[])</c> stores the function pointers (ldftn) at their function indices.
 ///
-/// 静的フィールドを使用するため、1 つの生成アセンブリーは 1 つのインスタンスに対応する。
+/// Because the state is static, one generated assembly backs exactly one instance.
 /// </summary>
 public static class WasmCompiler
 {
@@ -43,7 +43,7 @@ public static class WasmCompiler
             options.Collectible ? AssemblyBuilderAccess.RunAndCollect : AssemblyBuilderAccess.Run);
         var mb = ab.DefineDynamicModule(options.AssemblyName);
 
-        // 型 ID の正規化 (構造的に同じ関数型は同じ ID)
+        // Canonical type IDs (structurally equal function types share an ID)
         var canon = new Dictionary<FuncType, int>();
         var typeIds = new int[module.Types.Count];
         for (int i = 0; i < module.Types.Count; i++)
@@ -79,7 +79,7 @@ public static class WasmCompiler
         for (int g = 0; g < globals.Length; g++)
             globals[g] = state.DefineField($"G{g}", CompilationContext.ClrType(module.GetGlobalType(g).Type), staticField);
 
-        // インポート: デリゲートを保持するフィールドと、それを呼ぶラッパーメソッド
+        // Imports: a field holding the delegate and a wrapper method that invokes it
         var functions = new MethodBuilder[module.TotalFunctionCount];
         var names = new FunctionNames(module);
         var importDelegateTypes = new Type[module.ImportedFunctionCount];
@@ -101,7 +101,7 @@ public static class WasmCompiler
         }
         EmitFill(state, functions, 0, module.ImportedFunctionCount);
 
-        // 関数クラス
+        // Function classes
         int defined = module.FunctionTypeIndices.Count;
         int perClass = Math.Max(1, options.FunctionsPerClass);
         var classes = new List<(TypeBuilder Type, int Start, int End)>();
@@ -172,7 +172,7 @@ public static class WasmCompiler
     }
 }
 
-/// <summary>関数インデックスから一意なメソッド名を決める (name セクションの名前を基に重複を避ける)。</summary>
+/// <summary>Assigns unique method names to function indices (based on the name section, avoiding duplicates).</summary>
 public sealed class FunctionNames
 {
     private readonly string[] _names;

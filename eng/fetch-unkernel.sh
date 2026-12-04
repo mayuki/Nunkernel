@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 上流 unkernel の事前ビルド済みカーネル (npm パッケージの dist/unkernel.wasm) を artifacts/ に取得する。
+# Fetches the prebuilt upstream unkernel kernel (dist/unkernel.wasm of the npm package) into artifacts/.
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 manifest="$root/upstream/manifest.json"

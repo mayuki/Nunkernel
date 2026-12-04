@@ -2,8 +2,8 @@
 using System.Text.Json.Nodes;
 using Nunkernel.Runtime.Wasm;
 
-// Wasm モジュールの import/export/メモリー/テーブル/命令を調べて JSON で出力する。
-// 使い方: Nunkernel.Tools.Inspect <module.wasm> [--functions N]
+// Inspects the imports, exports, memories, tables and instructions of a Wasm module and prints them as JSON.
+// Usage: Nunkernel.Tools.Inspect <module.wasm> [--top N]
 if (args.Length < 1)
 {
     Console.Error.WriteLine("usage: Nunkernel.Tools.Inspect <module.wasm> [--top N]");
@@ -94,7 +94,7 @@ root["data"] = new JsonObject
 };
 root["customSections"] = new JsonArray([.. module.CustomSections.Select(c => (JsonNode)new JsonObject { ["name"] = c.Name, ["size"] = c.Data.Length })]);
 
-// 命令の統計
+// Instruction statistics
 var histogram = new Dictionary<ushort, long>();
 var sizes = new List<(int Index, int Size, int Locals, int MaxDepth)>();
 int multiResultTypes = module.Types.Count(t => t.Results.Length > 1);

@@ -4,7 +4,7 @@ using System.Text;
 
 namespace Nunkernel.Runtime.Wasm;
 
-/// <summary>Wasm バイナリーの読み取り (LEB128 など)。</summary>
+/// <summary>Reads the Wasm binary format (LEB128 and friends).</summary>
 public ref struct WasmReader
 {
     private readonly ReadOnlySpan<byte> _data;
@@ -101,7 +101,7 @@ public ref struct WasmReader
         return result;
     }
 
-    /// <summary>ブロック型 (s33)。負なら値型または空。</summary>
+    /// <summary>A block type (s33). Negative values are value types or empty.</summary>
     public long ReadS33()
     {
         long result = 0;

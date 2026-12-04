@@ -2,13 +2,13 @@ using System.Text;
 
 namespace Nunkernel.Runtime.Wasm;
 
-/// <summary>解析済みの Wasm モジュール。</summary>
+/// <summary>A parsed Wasm module.</summary>
 public sealed class WasmModule
 {
     public required ReadOnlyMemory<byte> Bytes { get; init; }
     public List<FuncType> Types { get; } = [];
     public List<Import> Imports { get; } = [];
-    /// <summary>モジュール内で定義された関数の型インデックス。</summary>
+    /// <summary>Type indices of the functions defined in the module.</summary>
     public List<int> FunctionTypeIndices { get; } = [];
     public List<TableType> Tables { get; } = [];
     public List<MemoryType> Memories { get; } = [];
@@ -22,7 +22,7 @@ public sealed class WasmModule
     public List<CustomSection> CustomSections { get; } = [];
 
     public string? ModuleName { get; set; }
-    /// <summary>name セクションの関数名 (インポートを含む関数インデックス空間)。</summary>
+    /// <summary>Function names from the name section (in the function index space, including imports).</summary>
     public Dictionary<int, string> FunctionNames { get; } = [];
     public Dictionary<int, string> GlobalNames { get; } = [];
 
@@ -39,14 +39,14 @@ public sealed class WasmModule
     private int[]? _funcTypeIndices;
     private GlobalType[]? _globalTypes;
 
-    /// <summary>関数インデックス空間 (インポートを含む) で型インデックスを得る。</summary>
+    /// <summary>Gets the type index of a function in the function index space (including imports).</summary>
     public int GetFunctionTypeIndex(int funcIndex)
     {
         _funcTypeIndices ??= [.. FunctionImports.Select(i => i.TypeIndex), .. FunctionTypeIndices];
         return _funcTypeIndices[funcIndex];
     }
 
-    /// <summary>関数インデックス空間で関数型を得る。</summary>
+    /// <summary>Gets the function type of a function in the function index space.</summary>
     public FuncType GetFunctionType(int funcIndex) => Types[GetFunctionTypeIndex(funcIndex)];
 
     public GlobalType GetGlobalType(int globalIndex)
@@ -116,7 +116,7 @@ public sealed class WasmModule
         if (name == "name")
         {
             try { ParseNames(data); }
-            catch (WasmFormatException) { /* name セクションは診断用なので壊れていても無視する */ }
+            catch (WasmFormatException) { /* the name section is only for diagnostics, so ignore a malformed one */ }
         }
     }
 
@@ -367,7 +367,7 @@ public sealed class WasmModule
         }
     }
 
-    /// <summary>target_features カスタムセクションの内容 ("+name" 形式)。</summary>
+    /// <summary>The contents of the target_features custom section (as "+name").</summary>
     public IReadOnlyList<string> GetTargetFeatures()
     {
         var sec = GetCustomSection("target_features");

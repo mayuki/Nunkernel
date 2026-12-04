@@ -4,10 +4,10 @@ using Nunkernel.Runtime.Wasm;
 
 namespace Nunkernel.Host;
 
-/// <summary>任意の関数型のインポートのスタブを作る。</summary>
+/// <summary>Creates stubs for imports of any function type.</summary>
 internal static class ImportStubs
 {
-    /// <summary>定数を返すスタブ (デバイスが無いことを示す probe の応答など)。</summary>
+    /// <summary>A stub returning a constant (e.g. a probe answering that there is no device).</summary>
     public static Delegate Constant(FuncType type, long value)
     {
         var ps = type.Params.Select(p => Expression.Parameter(ClrType(p))).ToArray();
@@ -20,7 +20,7 @@ internal static class ImportStubs
         return Expression.Lambda(DelegateType(type), body, ps).Compile();
     }
 
-    /// <summary>呼ばれるとトラップするスタブ。</summary>
+    /// <summary>A stub that traps when called.</summary>
     public static Delegate Throwing(FuncType type, string name)
     {
         var ps = type.Params.Select(p => Expression.Parameter(ClrType(p))).ToArray();

@@ -2,7 +2,7 @@ using Nunkernel.Runtime.Wasm;
 
 namespace Nunkernel.Runtime.Compilation;
 
-/// <summary>Wasm の型と CLR の型の対応 (i32 = int, i64 = long, f32 = float, f64 = double)。</summary>
+/// <summary>Maps Wasm types to CLR types (i32 = int, i64 = long, f32 = float, f64 = double).</summary>
 public static class WasmClrTypes
 {
     public static Type ClrType(ValType t) => t switch

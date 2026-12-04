@@ -56,7 +56,7 @@ public class MemoryTests
         AssertTrap(() => load32(65533), "out of bounds");
         Assert.Equal(0, load32Off4(65528));
         AssertTrap(() => load32Off4(65529));
-        // オフセット加算はラップアラウンドしない
+        // Adding the offset does not wrap around
         AssertTrap(() => load32Off4(-4));
         AssertTrap(() => load32(-1));
         AssertTrap(() => load64(65529));
@@ -69,7 +69,7 @@ public class MemoryTests
         var m = Accessors();
         Assert.Equal(1, m.GetFunction<Func<int>>("size")());
         Assert.Equal(1, m.GetFunction<Func<int, int>>("grow")(0));
-        Assert.Equal(-1, m.GetFunction<Func<int, int>>("grow")(1)); // ホストはメモリーを固定サイズで与える
+        Assert.Equal(-1, m.GetFunction<Func<int, int>>("grow")(1)); // the host provides a fixed-size memory
     }
 
     [Fact]
@@ -79,7 +79,7 @@ public class MemoryTests
         m.GetFunction<Action<int, int, int>>("fill")(100, 0xAB, 4);
         Assert.Equal(unchecked((int)0xABABABAB), m.GetFunction<Func<int, int>>("load32")(100));
         for (int i = 0; i < 8; i++) m.Memory.WriteU8((ulong)(200 + i), (byte)(i + 1));
-        m.GetFunction<Action<int, int, int>>("copy")(202, 200, 6); // 前方に重なるコピー
+        m.GetFunction<Action<int, int, int>>("copy")(202, 200, 6); // an overlapping forward copy
         Assert.Equal(new byte[] { 1, 2, 1, 2, 3, 4, 5, 6 }, m.Memory.GetSpan(200, 8).ToArray());
         AssertTrap(() => m.GetFunction<Action<int, int, int>>("fill")(65535, 0, 2));
         AssertTrap(() => m.GetFunction<Action<int, int, int>>("copy")(0, 65535, 2));
@@ -101,7 +101,7 @@ public class MemoryTests
         Assert.Equal(new byte[] { 2, 3, 4 }, m.Memory.GetSpan(100, 3).ToArray());
         AssertTrap(() => m.GetFunction<Action<int, int, int>>("init")(0, 3, 3));
         m.GetFunction<Action>("drop")();
-        m.GetFunction<Action<int, int, int>>("init")(0, 0, 0); // 長さ 0 は破棄後でも成功する
+        m.GetFunction<Action<int, int, int>>("init")(0, 0, 0); // a zero length succeeds even after the drop
         AssertTrap(() => m.GetFunction<Action<int, int, int>>("init")(0, 0, 1));
     }
 

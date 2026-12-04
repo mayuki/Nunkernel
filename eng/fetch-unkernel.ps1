@@ -1,4 +1,4 @@
-# 上流 unkernel の事前ビルド済みカーネル (npm パッケージの dist/unkernel.wasm) を artifacts/ に取得する。
+# Fetches the prebuilt upstream unkernel kernel (dist/unkernel.wasm of the npm package) into artifacts/.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $manifest = Get-Content (Join-Path $root 'upstream/manifest.json') -Raw | ConvertFrom-Json

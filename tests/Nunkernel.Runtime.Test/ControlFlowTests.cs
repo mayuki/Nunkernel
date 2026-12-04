@@ -8,7 +8,7 @@ public class ControlFlowTests
     [Fact]
     public void BranchDiscardsExtraOperands()
     {
-        // block (result i32): 10 20 30 br 0 → 30 (10 と 20 は捨てる)
+        // block (result i32): 10 20 30 br 0 -> 30 (10 and 20 are dropped)
         var f = Function<Func<int>>(None, I32, c => c
             .Block(ValType.I32).I32(10).I32(20).I32(30).Br(0).End());
         Assert.Equal(30, f());
@@ -31,13 +31,13 @@ public class ControlFlowTests
     [Fact]
     public void BranchIfWithExtraOperandsOnTheStack()
     {
-        // 外側のブロックへ値付きで分岐する。分岐しない場合はスタックをそのまま使い続ける。
+        // Branch to the outer block with a value; when not taken, the stack is used as is.
         var f = Function<Func<int, int>>(I32, I32, c => c
             .Block(ValType.I32)
-                .I32(1)                       // 余分な値 (分岐時は捨てる)
+                .I32(1)                       // an extra value (dropped when branching)
                 .Block(ValType.I32)
-                    .I32(40).Get(0).BrIf(1)   // 外側へ 40 を持って抜ける
-                .End()                        // 40 が内側のブロックの結果になる
+                    .I32(40).Get(0).BrIf(1)   // leave to the outer block with 40
+                .End()                        // 40 becomes the inner block's result
                 .Op(Op.I32Add)                // 1 + 40
             .End());
         Assert.Equal(40, f(1));
@@ -71,11 +71,11 @@ public class ControlFlowTests
         var f = Function<Func<int, int>>(I32, I32, c => c
             .Block(ValType.I32)
                 .Block(ValType.I32)
-                    .I32(123)             // 余分な値
+                    .I32(123)             // an extra value
                     .I32(5)
                     .Get(0).BrTable([1], 0)
                 .End()
-                .I32(1).Op(Op.I32Add)     // 内側から抜けた場合は +1
+                .I32(1).Op(Op.I32Add)     // +1 when leaving the inner block
             .End());
         Assert.Equal(expected, f(index));
     }
@@ -83,7 +83,7 @@ public class ControlFlowTests
     [Fact]
     public void LoopSumsNumbers()
     {
-        // (i, sum) で 1..n を合計する
+        // Sum 1..n with (i, sum)
         var f = Function<Func<int, int>>(I32, I32, c => c
             .Block()
                 .Loop()
@@ -102,13 +102,13 @@ public class ControlFlowTests
     {
         var b = new WasmModuleBuilder();
         int loopType = b.Type(I32, I32);
-        // 引数付きループ: 値を 2 倍しながら 1000 を超えるまで回る
+        // A loop with a parameter: double the value until it exceeds 1000
         int f = b.Function(I32, I32, c => c
             .Get(0)
             .BlockOfType(0x03, loopType)
                 .I32(2).Op(Op.I32Mul)
                 .Tee(1).Get(1).I32(1000).Op(Op.I32LeS).BrIf(0)
-                .Get(1).Op(Op.I32Add) // ループを抜けた値 + 最後の値
+                .Get(1).Op(Op.I32Add) // the value leaving the loop + the last value
             .End(), ValType.I32);
         b.Export("f", f);
         Assert.Equal(2048, Instantiate(b).GetFunction<Func<int, int>>("f")(1));
@@ -144,7 +144,7 @@ public class ControlFlowTests
     [Fact]
     public void DeadCodeAfterBranchIsPolymorphic()
     {
-        // br の後ろはスタック型が多相: i32.add がオペランド不足でもコンパイルできなければならない
+        // After br the stack is polymorphic: i32.add must compile even without operands
         var f = Function<Func<int>>(None, I32, c => c
             .Block(ValType.I32)
                 .I32(5).Br(0)

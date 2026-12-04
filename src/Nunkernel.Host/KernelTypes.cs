@@ -1,21 +1,21 @@
 namespace Nunkernel.Host;
 
-/// <summary>カーネルの終了の種類。</summary>
+/// <summary>How the kernel ended.</summary>
 public enum ExitKind
 {
-    /// <summary>電源オフ (0)、停止 (1)、再起動 (2)。</summary>
+    /// <summary>Power off (0), halt (1) or restart (2).</summary>
     Halt,
-    /// <summary>カーネルパニック (253)。</summary>
+    /// <summary>A kernel panic (253).</summary>
     Panic,
-    /// <summary>Wasm のトラップまたはカーネル内の例外 (254)。</summary>
+    /// <summary>A Wasm trap or an exception inside the kernel (254).</summary>
     Trap,
-    /// <summary>ホストの不変条件の違反 (255)。</summary>
+    /// <summary>A violated host invariant (255).</summary>
     Fatal,
-    /// <summary>ホストからの停止要求。</summary>
+    /// <summary>Stopped at the host's request.</summary>
     Stopped,
 }
 
-/// <summary>カーネルの実行結果。終了コードは上流 unkernel の CLI と同じ。</summary>
+/// <summary>The outcome of a kernel run. The exit codes match the upstream unkernel CLI.</summary>
 public sealed record ExitResult(int Code, string Reason, ExitKind Kind, Exception? Error = null)
 {
     public const int CodePowerOff = 0;
@@ -27,8 +27,8 @@ public sealed record ExitResult(int Code, string Reason, ExitKind Kind, Exceptio
 }
 
 /// <summary>
-/// 中断中のカーネルタスクのスタックを巻き戻すための例外 (上流の STACK_DROPPED に相当)。
-/// 生成コードには try/finally が無いので、カーネルのコードを実行せずに CLR スタックだけが巻き戻る。
+/// Unwinds the stack of a suspended kernel task (the counterpart of upstream's STACK_DROPPED).
+/// Generated code has no try/finally, so only the CLR stack unwinds and no kernel code runs.
 /// </summary>
 public sealed class StackDroppedException : Exception
 {

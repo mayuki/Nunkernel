@@ -5,18 +5,18 @@ using Nunkernel.Runtime.Execution;
 namespace Nunkernel.Host;
 
 /// <summary>
-/// カーネルが使う WASI preview 1 のサブセット (上流 js/core/wasi.ts、カーネル側 arch/wasm/kernel/wasi.c)。
+/// The WASI preview 1 subset the kernel uses (upstream js/core/wasi.ts; kernel side arch/wasm/kernel/wasi.c).
 ///
-///   clock_time_get, random_get     時計、起動時のエントロピー
-///   fd_write(1|2), fd_read(0)      コンソール出力、パニック文字列、コンソール入力
-///   poll_oneoff                    アイドル (stdin + 時計)、タイムアウト 0 のポーリング
-///   sched_yield                    ユーザーコード実行中の定期的な譲渡
-///   proc_exit                      停止 (0 電源オフ, 1 停止, 2 再起動, 253 パニック)
-///   args_sizes_get, args_get       コマンドライン ["vmlinux", cmdline]
-///   fd_prestat_*, path_open,       読み取り専用の "/" (initramfs を "initrd" として持つ)
+///   clock_time_get, random_get     clocks, boot-time entropy
+///   fd_write(1|2), fd_read(0)      console output, panic text, console input
+///   poll_oneoff                    idling (stdin + clock), polling with a zero timeout
+///   sched_yield                    periodic yields while user code runs
+///   proc_exit                      exit (0 power off, 1 halt, 2 restart, 253 panic)
+///   args_sizes_get, args_get       the command line ["vmlinux", cmdline]
+///   fd_prestat_*, path_open,       a read-only "/" holding the initramfs as "initrd"
 ///   fd_filestat_get, fd_read, fd_close
 ///
-/// ABI は wasm32: ポインターとサイズは u32、タイムスタンプと権限は u64。
+/// The ABI is wasm32: pointers and sizes are u32, timestamps and rights are u64.
 /// </summary>
 internal sealed class WasiHost
 {
@@ -72,7 +72,7 @@ internal sealed class WasiHost
 
     private LinearMemory Mem => _k.Memory;
 
-    /// <summary>stderr に書かれた最後の 4 KiB (パニックの文字列)。</summary>
+    /// <summary>The last 4 KiB written to stderr (the panic text).</summary>
     public string StderrText
     {
         get { lock (_stderr) return _stderr.ToString(); }
@@ -131,8 +131,8 @@ internal sealed class WasiHost
         return ErrnoSuccess;
     }
 
-    // ホット: カーネルのクロックソース (vDSO が無いので、ゲストの clock_gettime はすべてここに来る)。
-    // スライスの終わりには必ず呼ばれるので、ホストからの IRQ をここで届ける。
+    // Hot: the kernel's clocksource (there is no vDSO, so every guest clock_gettime ends up here).
+    // It is always called at the end of a slice, so host IRQs are delivered here.
     private int ClockTimeGet(int id, long precision, int time)
     {
         if (id == ClockRealtime)
@@ -357,7 +357,7 @@ internal sealed class WasiHost
         Mem.WriteU32(nevents, (uint)events.Count);
     }
 
-    // 何も準備できていなければ (ホストのイベントかタイムアウトまで) カーネルのスレッドを待機させる。
+    // Nothing is ready: park the kernel thread until a host event or the timeout.
     private int PollOneoff(int inp, int outp, int nsubs, int nevents)
     {
         _k.ThrowIfExited();
@@ -369,7 +369,7 @@ internal sealed class WasiHost
             WriteEvents((uint)outp, (uint)nevents, now);
             return ErrnoSuccess;
         }
-        // ホストのイベントが届いていれば待たない (イベントが無い応答でもよい)
+        // Do not wait if a host event arrived (returning no events is fine)
         if (_k.DeliverPendingIrqs())
         {
             WriteEvents((uint)outp, (uint)nevents, Ready(subs));
