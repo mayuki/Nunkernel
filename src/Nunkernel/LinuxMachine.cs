@@ -1,6 +1,7 @@
 using System.Text;
 using Nunkernel.Devices;
 using Nunkernel.Host;
+using Nunkernel.Networking;
 using Nunkernel.Runtime.Wasm;
 
 namespace Nunkernel;
@@ -63,6 +64,12 @@ public sealed record LinuxMachineOptions
     public string? DataDiskPath { get; init; }
     /// <summary>Offer the vsock device, which <see cref="LinuxMachine.ExecuteAsync"/> and <see cref="LinuxMachine.SpawnAsync"/> need.</summary>
     public bool EnableVsock { get; init; } = true;
+    /// <summary>
+    /// The guest's Ethernet device, e.g. <c>new NetStack(new NetStackOptions { HostLoopback = true })</c> (a user-mode
+    /// NAT: the guest is 10.0.2.15 and reaches what this process can reach). Null for no network. The caller keeps
+    /// ownership and disposes it.
+    /// </summary>
+    public INetworkDevice? Network { get; init; }
 }
 
 /// <summary>Statistics of the running kernel.</summary>
@@ -136,6 +143,7 @@ public sealed class LinuxMachine : IAsyncDisposable
             Trace = options.Trace,
             Disks = disks,
             EnableVsock = options.EnableVsock,
+            Network = options.Network,
         });
     }
 

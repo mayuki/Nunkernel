@@ -3,6 +3,7 @@ using System.Text;
 using Nunkernel;
 using Nunkernel.Devices;
 using Nunkernel.Host;
+using Nunkernel.Networking;
 
 // Nunkernel CLI: compiles the unkernel Linux kernel (Wasm) to CIL, boots it and attaches the console.
 var opts = CliOptions.Parse(args);
@@ -64,6 +65,15 @@ byte[]? initrd = opts.Initrd switch
 };
 string? cmdline = opts.Append ?? (diskBoot ? "console=hvc0 root=/dev/wda rw" : null);
 
+// Networking (a user-mode NAT over host sockets) is on by default, as upstream's CLI:
+// the guest is 10.0.2.15, the gateway 10.0.2.2 is the host's 127.0.0.1, DNS is 10.0.2.3
+using var network = opts.NoNet ? null : new NetStack(new NetStackOptions
+{
+    HostLoopback = true,
+    Mtu = opts.NetMtu,
+    Log = opts.Verbose ? msg => Console.Error.WriteLine(msg) : null,
+});
+
 var disks = new List<IBlockDevice>();
 foreach (var spec in opts.Disks)
 {
@@ -112,6 +122,7 @@ await using var machine = LinuxMachine.Create(new LinuxMachineOptions
         }
     },
     EnableVsock = !opts.NoVsock,
+    Network = network,
     ConsoleCaptureLimit = 0,
     Log = msg => Console.Error.WriteLine(msg),
     Trace = opts.Verbose ? msg => Console.Error.WriteLine(msg) : null,
@@ -222,6 +233,8 @@ internal sealed record CliOptions
     public bool Snapshot { get; init; }
     public string? Exec { get; init; }
     public bool NoVsock { get; init; }
+    public bool NoNet { get; init; }
+    public int? NetMtu { get; init; }
 
     public const string Usage = """
         usage: Nunkernel.Cli [options]
@@ -238,6 +251,9 @@ internal sealed record CliOptions
           --exec "COMMAND"   run COMMAND with sh -c in the guest (over vsock), relay stdin, stdout and stderr,
                              and exit with its status; the console is shown on stderr with -v
           --no-vsock         do not offer the vsock device
+          --no-net           no network (by default a user-mode NAT of TCP and UDP over host sockets:
+                             the guest is 10.0.2.15, the gateway 10.0.2.2 is the host's 127.0.0.1, DNS 10.0.2.3)
+          --net-mtu N        the MTU handed out by DHCP
           --input "TEXT"     type TEXT into the console (\n = Enter, ^C = Ctrl-C, {N} = wait N seconds)
           --timeout SECONDS  stop after SECONDS (exit code 124)
           -v, --verbose      timings and statistics
@@ -268,6 +284,8 @@ internal sealed record CliOptions
                     "--snapshot" => o with { Snapshot = true },
                     "--exec" => o with { Exec = Next() },
                     "--no-vsock" => o with { NoVsock = true },
+                    "--no-net" => o with { NoNet = true },
+                    "--net-mtu" => o with { NetMtu = int.Parse(Next()) },
                     "-h" or "--help" => throw new OperationCanceledException(),
                     var a => throw new ArgumentException($"unknown option {a}"),
                 };

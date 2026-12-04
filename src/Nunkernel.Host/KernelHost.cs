@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text;
 using Nunkernel.Devices;
+using Nunkernel.Networking;
 using Nunkernel.Runtime.Compilation;
 using Nunkernel.Runtime.Execution;
 using Nunkernel.Runtime.Wasm;
@@ -32,6 +33,8 @@ public sealed record KernelOptions
     public IReadOnlyList<IBlockDevice> Disks { get; init; } = [];
     /// <summary>Offer the kwvsock device (host CID 2, guest CID 3): needed to run guest programs from the host.</summary>
     public bool EnableVsock { get; init; } = true;
+    /// <summary>The guest's Ethernet device (kwnet), e.g. a <see cref="NetStack"/>; null for no network.</summary>
+    public INetworkDevice? Network { get; init; }
 }
 
 /// <summary>The time spent in each start-up phase.</summary>
@@ -70,6 +73,7 @@ public sealed class KernelHost : IDisposable
     private long _idles;
     private readonly BlockHost _block;
     private readonly VsockDevice _vsockDevice;
+    private readonly NetDevice _net;
 
     public KernelHost(WasmModule module, KernelOptions options)
     {
@@ -78,6 +82,7 @@ public sealed class KernelHost : IDisposable
         if (options.ConsoleSize is { } cs) _consoleSize = (cs.Rows << 16) | (cs.Columns & 0xFFFF);
         _block = new BlockHost(options.Disks, () => Memory, RaiseIrq, Log);
         _vsockDevice = new VsockDevice(options.EnableVsock, () => Memory, RaiseIrq);
+        _net = new NetDevice(options.Network, () => Memory, RaiseIrq);
         if (options.EnableVsock)
         {
             Vsock = new VsockHost(_vsockDevice.Deliver, Log);
@@ -206,6 +211,7 @@ public sealed class KernelHost : IDisposable
         _tasks?.Stop();
         _vsockDevice.Close();
         Vsock?.Shutdown();
+        _net.Close();
         _wake.Set();
         _exited.TrySetResult(result);
     }
@@ -366,9 +372,13 @@ public sealed class KernelHost : IDisposable
         imports.AddFunction(M, "wasm_driver_vsock_recv", new Func<long, int, int>(_vsockDevice.Receive));
         imports.AddFunction(M, "wasm_driver_vsock_keep", new Func<int, int, int>(_vsockDevice.Keep));
 
+        // kwnet
+        imports.AddFunction(M, "wasm_driver_net_init", new Func<long, long>(_net.Init));
+        imports.AddFunction(M, "wasm_driver_net_send", new Func<long, long, long>(_net.Send));
+        imports.AddFunction(M, "wasm_driver_net_rx_len", new Func<long>(_net.RxLength));
+        imports.AddFunction(M, "wasm_driver_net_recv", new Func<long, long, long>(_net.Receive));
+
         // Devices not implemented yet: the same answers as upstream with the devices disabled
-        imports.AddFunction(M, "wasm_driver_net_init", new Func<long, long>(mac => -1));
-        imports.AddFunction(M, "wasm_driver_net_rx_len", new Func<long>(() => 0));
         imports.AddFunction(M, "wasm_driver_virtio_init", new Func<int, int>(index => 0));
     }
 
