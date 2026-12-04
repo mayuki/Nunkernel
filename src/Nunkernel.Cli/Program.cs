@@ -16,7 +16,13 @@ if (kernelPath is null || !File.Exists(kernelPath))
 }
 
 var stdout = Console.OpenStandardOutput();
+var stderr = Console.OpenStandardError();
 var stdoutLock = new Lock();
+if (opts.Exec is not null && opts.NoVsock)
+{
+    Console.Error.WriteLine("[host] --exec needs vsock (drop --no-vsock)");
+    return 2;
+}
 
 // --distro NAME|FILE|none: by default alpine, unless the boot is a custom one (--initrd, --append or --disk)
 bool customBoot = opts.Initrd is not null || opts.Append is not null || opts.Disks.Count > 0;
@@ -96,12 +102,16 @@ await using var machine = LinuxMachine.Create(new LinuxMachineOptions
     ConsoleSize = consoleSize,
     ConsoleOutput = data =>
     {
+        // With --exec stdout is the command's: the console goes to stderr with -v, else nowhere
+        if (opts.Exec is not null && !opts.Verbose) return;
+        var target = opts.Exec is not null ? stderr : stdout;
         lock (stdoutLock)
         {
-            stdout.Write(data);
-            stdout.Flush();
+            target.Write(data);
+            target.Flush();
         }
     },
+    EnableVsock = !opts.NoVsock,
     ConsoleCaptureLimit = 0,
     Log = msg => Console.Error.WriteLine(msg),
     Trace = opts.Verbose ? msg => Console.Error.WriteLine(msg) : null,
@@ -125,6 +135,13 @@ if (opts.Verbose && machine.Timings is { } t)
 }
 
 using var cts = new CancellationTokenSource();
+if (opts.Exec is not null)
+{
+    // --exec: run the command in the guest through kwtty, relay stdio, exit with its status
+    int status = await ExecCommand.RunAsync(machine, opts.Exec, opts.TimeoutSeconds, stdout, stderr);
+    await machine.StopAsync();
+    return status;
+}
 bool interactive = opts.Input is null && !Console.IsInputRedirected;
 ConsoleMode? rawMode = null;
 if (opts.Input is not null)
@@ -203,6 +220,8 @@ internal sealed record CliOptions
     public IReadOnlyList<string> Disks { get; init; } = [];
     public string? DataDisk { get; init; }
     public bool Snapshot { get; init; }
+    public string? Exec { get; init; }
+    public bool NoVsock { get; init; }
 
     public const string Usage = """
         usage: Nunkernel.Cli [options]
@@ -216,6 +235,9 @@ internal sealed record CliOptions
           --disk FILE[:ro]   attach a disk image (/dev/wda, wdb, ... after the distro; repeatable)
           --snapshot         keep writes to --disk images in memory
           --data FILE        attach the persistent data disk (/data), created from the kernel's template if missing
+          --exec "COMMAND"   run COMMAND with sh -c in the guest (over vsock), relay stdin, stdout and stderr,
+                             and exit with its status; the console is shown on stderr with -v
+          --no-vsock         do not offer the vsock device
           --input "TEXT"     type TEXT into the console (\n = Enter, ^C = Ctrl-C, {N} = wait N seconds)
           --timeout SECONDS  stop after SECONDS (exit code 124)
           -v, --verbose      timings and statistics
@@ -244,6 +266,8 @@ internal sealed record CliOptions
                     "--disk" => o with { Disks = [.. o.Disks, Next()] },
                     "--data" => o with { DataDisk = Next() },
                     "--snapshot" => o with { Snapshot = true },
+                    "--exec" => o with { Exec = Next() },
+                    "--no-vsock" => o with { NoVsock = true },
                     "-h" or "--help" => throw new OperationCanceledException(),
                     var a => throw new ArgumentException($"unknown option {a}"),
                 };
@@ -301,6 +325,56 @@ internal static class ScriptInput
             if (text.Length == 0) return;
             machine.SendConsoleInput(text.ToString());
             text.Clear();
+        }
+    }
+}
+
+/// <summary>--exec: runs a command in the guest and relays its stdio.</summary>
+internal static class ExecCommand
+{
+    public static async Task<int> RunAsync(LinuxMachine machine, string command, double timeoutSeconds, Stream stdout, Stream stderr)
+    {
+        using var cts = timeoutSeconds > 0 ? new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds)) : new CancellationTokenSource();
+        try
+        {
+            await using var process = await machine.SpawnAsync("sh", ["-c", command], cancellationToken: cts.Token);
+            var output = Task.WhenAll(
+                CopyAsync(process.StandardOutput, stdout, cts.Token),
+                CopyAsync(process.StandardError, stderr, cts.Token));
+            // Host stdin: only when it is redirected (a terminal would wait for input the command may not want)
+            if (Console.IsInputRedirected)
+            {
+                _ = Task.Run(async () =>
+                {
+                    await using var input = process.StandardInput;
+                    try { await Console.OpenStandardInput().CopyToAsync(input, cts.Token); } catch (Exception) { }
+                });
+            }
+            else await process.StandardInput.DisposeAsync();
+            var status = await process.Exited.WaitAsync(cts.Token);
+            await output;
+            return status.ShellExitCode;
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested)
+        {
+            Console.Error.WriteLine($"[host] --exec: timeout after {timeoutSeconds} s");
+            return 124;
+        }
+        catch (GuestProcessException ex)
+        {
+            Console.Error.WriteLine($"[host] --exec: {ex.Message}");
+            return ex.Code == "EREMOTE" ? 127 : 255;
+        }
+    }
+
+    private static async Task CopyAsync(Stream from, Stream to, CancellationToken cancellationToken)
+    {
+        var buffer = new byte[16384];
+        int n;
+        while ((n = await from.ReadAsync(buffer, cancellationToken)) > 0)
+        {
+            await to.WriteAsync(buffer.AsMemory(0, n), cancellationToken);
+            await to.FlushAsync(cancellationToken);
         }
     }
 }

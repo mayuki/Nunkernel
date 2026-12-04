@@ -30,6 +30,8 @@ public sealed record KernelOptions
     public WasmCompilerOptions? CompilerOptions { get; init; }
     /// <summary>kwblk disks: /dev/wda, /dev/wdb, ... in this order (at most 16).</summary>
     public IReadOnlyList<IBlockDevice> Disks { get; init; } = [];
+    /// <summary>Offer the kwvsock device (host CID 2, guest CID 3): needed to run guest programs from the host.</summary>
+    public bool EnableVsock { get; init; } = true;
 }
 
 /// <summary>The time spent in each start-up phase.</summary>
@@ -67,6 +69,7 @@ public sealed class KernelHost : IDisposable
     private int _consoleSize;
     private long _idles;
     private readonly BlockHost _block;
+    private readonly VsockDevice _vsockDevice;
 
     public KernelHost(WasmModule module, KernelOptions options)
     {
@@ -74,7 +77,17 @@ public sealed class KernelHost : IDisposable
         _options = options;
         if (options.ConsoleSize is { } cs) _consoleSize = (cs.Rows << 16) | (cs.Columns & 0xFFFF);
         _block = new BlockHost(options.Disks, () => Memory, RaiseIrq, Log);
+        _vsockDevice = new VsockDevice(options.EnableVsock, () => Memory, RaiseIrq);
+        if (options.EnableVsock)
+        {
+            Vsock = new VsockHost(_vsockDevice.Deliver, Log);
+            _vsockDevice.PacketFromGuest = Vsock.Receive;
+            _vsockDevice.Ready = Vsock.DeviceReady;
+        }
     }
+
+    /// <summary>The host's end of vsock, or null when the device is disabled.</summary>
+    public VsockHost? Vsock { get; }
 
     /// <summary>Loads a kernel Wasm (unkernel.wasm or vmlinux32.wasm).</summary>
     public static KernelHost Load(string path, KernelOptions options)
@@ -191,6 +204,8 @@ public sealed class KernelHost : IDisposable
     {
         if (Interlocked.CompareExchange(ref _result, result, null) != null) return;
         _tasks?.Stop();
+        _vsockDevice.Close();
+        Vsock?.Shutdown();
         _wake.Set();
         _exited.TrySetResult(result);
     }
@@ -343,6 +358,13 @@ public sealed class KernelHost : IDisposable
         imports.AddFunction(M, "wasm_driver_block_info", new Func<int, long, int>(_block.Info));
         imports.AddFunction(M, "wasm_driver_block_submit", new Func<long, int>(_block.Submit));
         imports.AddFunction(M, "wasm_driver_block_reap", new Func<long>(_block.Reap));
+
+        // kwvsock
+        imports.AddFunction(M, "wasm_driver_vsock_init", new Func<int, int, int>(_vsockDevice.Init));
+        imports.AddFunction(M, "wasm_driver_vsock_send", new Func<long, long, int, int>(_vsockDevice.Send));
+        imports.AddFunction(M, "wasm_driver_vsock_rx_len", new Func<int>(_vsockDevice.RxLength));
+        imports.AddFunction(M, "wasm_driver_vsock_recv", new Func<long, int, int>(_vsockDevice.Receive));
+        imports.AddFunction(M, "wasm_driver_vsock_keep", new Func<int, int, int>(_vsockDevice.Keep));
 
         // Devices not implemented yet: the same answers as upstream with the devices disabled
         imports.AddFunction(M, "wasm_driver_net_init", new Func<long, long>(mac => -1));

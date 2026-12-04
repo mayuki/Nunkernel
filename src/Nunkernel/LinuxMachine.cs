@@ -61,6 +61,8 @@ public sealed record LinuxMachineOptions
     /// is created from the kernel's bundled template.
     /// </summary>
     public string? DataDiskPath { get; init; }
+    /// <summary>Offer the vsock device, which <see cref="LinuxMachine.ExecuteAsync"/> and <see cref="LinuxMachine.SpawnAsync"/> need.</summary>
+    public bool EnableVsock { get; init; } = true;
 }
 
 /// <summary>Statistics of the running kernel.</summary>
@@ -133,6 +135,7 @@ public sealed class LinuxMachine : IAsyncDisposable
             Log = options.Log ?? (_ => { }),
             Trace = options.Trace,
             Disks = disks,
+            EnableVsock = options.EnableVsock,
         });
     }
 
@@ -271,6 +274,53 @@ public sealed class LinuxMachine : IAsyncDisposable
         _host.Dispose();
         // A request still running fails with EIO; the kernel is gone anyway
         foreach (var d in _ownedDisks) d.Dispose();
+    }
+
+    // ---- Guest programs ----
+
+    /// <summary>The host's end of vsock (host CID 2, guest CID 3), or null when it is disabled.</summary>
+    public VsockHost? Vsock => _host.Vsock;
+
+    private VsockHost RequireVsock()
+        => _host.Vsock ?? throw new InvalidOperationException("guest programs need the vsock device (LinuxMachineOptions.EnableVsock)");
+
+    /// <summary>
+    /// Starts <paramref name="file"/> (looked up in PATH unless it contains '/') in the guest on pipes, through the
+    /// guest's kwtty server. Waits for the server while the guest boots (<see cref="GuestProcessOptions.ConnectTimeout"/>).
+    /// </summary>
+    /// <exception cref="GuestProcessException">The program could not be started (EREMOTE carries the guest's message).</exception>
+    public Task<GuestProcess> SpawnAsync(string file, IEnumerable<string>? args = null, GuestProcessOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        if (State is not (LinuxMachineState.Starting or LinuxMachineState.Running)) throw new InvalidOperationException($"the machine is {State}");
+        return GuestProcess.StartAsync(RequireVsock(), file, [.. args ?? []], options ?? new GuestProcessOptions(), cancellationToken);
+    }
+
+    /// <summary>Runs a guest program to completion and collects its output and exit status.</summary>
+    /// <exception cref="TimeoutException">It ran longer than <see cref="GuestProcessOptions.Timeout"/> (it was killed).</exception>
+    public async Task<GuestExecResult> ExecuteAsync(string file, IEnumerable<string>? args = null, GuestProcessOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        options ??= new GuestProcessOptions();
+        await using var process = await SpawnAsync(file, args, options, cancellationToken).ConfigureAwait(false);
+        var stdout = new MemoryStream();
+        var stderr = new MemoryStream();
+        var copyOut = process.StandardOutput.CopyToAsync(stdout, cancellationToken);
+        var copyErr = process.StandardError.CopyToAsync(stderr, cancellationToken);
+        await using (process.StandardInput.ConfigureAwait(false))
+        {
+            if (!options.StandardInput.IsEmpty) await process.StandardInput.WriteAsync(options.StandardInput, cancellationToken).ConfigureAwait(false);
+        }
+        GuestExitStatus status;
+        try
+        {
+            status = await process.Exited.WaitAsync(options.Timeout ?? Timeout.InfiniteTimeSpan, cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            try { await process.KillAsync("KILL", CancellationToken.None).ConfigureAwait(false); } catch (Exception) { }
+            throw new TimeoutException($"{file} did not finish within {options.Timeout!.Value.TotalSeconds:F0} s (killed)");
+        }
+        await Task.WhenAll(copyOut, copyErr).ConfigureAwait(false);
+        return new GuestExecResult(status, stdout.ToArray(), stderr.ToArray());
     }
 
     // ---- Console ----

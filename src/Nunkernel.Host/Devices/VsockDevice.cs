@@ -1,0 +1,98 @@
+using Nunkernel.Runtime.Execution;
+
+namespace Nunkernel.Devices;
+
+/// <summary>
+/// The kernel's end of kwvsock (net/vmw_vsock/kwvsock.c; upstream js/core/vsock.ts VsockDevice): a packet pipe.
+/// The guest's packets are copied out in <c>wasm_driver_vsock_send</c> and handed to <see cref="PacketFromGuest"/>;
+/// <see cref="Deliver"/> queues a packet for the guest and raises the vsock IRQ. No import blocks.
+/// </summary>
+internal sealed class VsockDevice
+{
+    public const int Irq = 6;
+    private const int ENODEV = 19;
+
+    private readonly bool _enabled;
+    private readonly Func<LinearMemory> _memory;
+    private readonly Action<int> _raiseIrq;
+    private readonly Lock _lock = new();
+    private readonly Queue<byte[]> _toGuest = new();
+    private bool _closed;
+
+    public VsockDevice(bool enabled, Func<LinearMemory> memory, Action<int> raiseIrq)
+    {
+        _enabled = enabled;
+        _memory = memory;
+        _raiseIrq = raiseIrq;
+    }
+
+    /// <summary>A packet from the guest (header and payload, a copy). Called on a kernel thread.</summary>
+    public Action<byte[]>? PacketFromGuest { get; set; }
+
+    /// <summary>The kernel's driver started: the guest's CID and the largest packet it takes.</summary>
+    public Action<uint, uint>? Ready { get; set; }
+
+    public long PacketsFromGuest, PacketsToGuest;
+
+    /// <summary>Queues a packet for the guest and raises the IRQ. Callable from any thread.</summary>
+    public void Deliver(byte[] packet)
+    {
+        lock (_lock)
+        {
+            if (!_enabled || _closed) return;
+            _toGuest.Enqueue(packet);
+        }
+        _raiseIrq(Irq);
+    }
+
+    /// <summary>The kernel exited: drop what is queued.</summary>
+    public void Close()
+    {
+        lock (_lock)
+        {
+            _closed = true;
+            _toGuest.Clear();
+        }
+    }
+
+    public int Init(int guestCid, int rxMax)
+    {
+        if (!_enabled) return -ENODEV;
+        Ready?.Invoke((uint)guestCid, (uint)rxMax);
+        return 0;
+    }
+
+    public int Send(long header, long data, int length)
+    {
+        var mem = _memory();
+        var packet = new byte[VsockHeader.Size + (uint)length];
+        mem.Read((ulong)header, packet.AsSpan(0, VsockHeader.Size));
+        if (length > 0) mem.Read((ulong)data, packet.AsSpan(VsockHeader.Size));
+        Interlocked.Increment(ref PacketsFromGuest);
+        PacketFromGuest?.Invoke(packet);
+        return 0;
+    }
+
+    /// <summary>Only a restored snapshot keeps connections; without snapshots every connection is reset.</summary>
+    public int Keep(int guestPort, int hostPort) => 0;
+
+    public int RxLength()
+    {
+        lock (_lock) return _toGuest.TryPeek(out var p) ? p.Length : 0;
+    }
+
+    public int Receive(long buffer, int max)
+    {
+        byte[]? packet;
+        lock (_lock)
+        {
+            if (!_toGuest.TryDequeue(out packet)) return 0;
+        }
+        if (buffer != 0)
+        {
+            _memory().Write((ulong)buffer, packet.AsSpan(0, Math.Min(packet.Length, (int)(uint)max)));
+            Interlocked.Increment(ref PacketsToGuest);
+        }
+        return packet.Length;
+    }
+}
