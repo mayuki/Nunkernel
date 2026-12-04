@@ -14,11 +14,12 @@ public sealed class BootedMachine : IAsyncLifetime
 
     public LinuxMachine Machine => _machine ?? throw new InvalidOperationException("the machine was not started");
 
-    public static LinuxMachine CreateOrSkip()
+    public static LinuxMachine CreateOrSkip(Func<LinuxMachineOptions, LinuxMachineOptions>? configure = null)
     {
         string? kernel = LinuxMachine.FindKernel();
         Assert.SkipWhen(kernel is null, "artifacts/unkernel.wasm was not found (run eng/fetch-unkernel.sh or eng/fetch-unkernel.ps1)");
-        return LinuxMachine.Create(new LinuxMachineOptions { KernelPath = kernel, MemoryMiB = 128 });
+        var options = new LinuxMachineOptions { KernelPath = kernel, MemoryMiB = 128 };
+        return LinuxMachine.Create(configure?.Invoke(options) ?? options);
     }
 
     public static async Task WaitForShellAsync(LinuxMachine machine)
