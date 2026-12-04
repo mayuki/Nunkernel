@@ -256,13 +256,13 @@ internal static class InteractiveInput
                 continue;
             }
             var key = Console.ReadKey(intercept: true);
-            if (key.KeyChar == '\x1d' || (key.Key == ConsoleKey.Oem6 && key.Modifiers.HasFlag(ConsoleModifiers.Control)))
+            var bytes = Translate(key);
+            if (bytes is [0x1d])
             {
                 Console.Error.WriteLine("\n[host] Ctrl-] pressed, exiting");
                 kernel.Stop("Ctrl-]");
                 return;
             }
-            var bytes = Translate(key);
             if (bytes.Length > 0) kernel.SendInput(bytes);
         }
     }
@@ -289,9 +289,19 @@ internal static class InteractiveInput
         };
         if (seq is not null) return Encoding.UTF8.GetBytes(seq);
         if (key.KeyChar != '\0') return Encoding.UTF8.GetBytes(key.KeyChar.ToString());
-        if (key.Modifiers.HasFlag(ConsoleModifiers.Control) && key.Key is >= ConsoleKey.A and <= ConsoleKey.Z)
-            return [(byte)(key.Key - ConsoleKey.A + 1)];
-        return [];
+        if (!key.Modifiers.HasFlag(ConsoleModifiers.Control)) return [];
+        // Unix の端末では 0x00 と 0x1c-0x1f が Ctrl+2/4-7 として、Windows では Ctrl+記号キーとして報告される。
+        return key.Key switch
+        {
+            >= ConsoleKey.A and <= ConsoleKey.Z => [(byte)(key.Key - ConsoleKey.A + 1)],
+            ConsoleKey.D2 or ConsoleKey.Spacebar => [0x00],
+            ConsoleKey.D4 or ConsoleKey.Oem5 => [0x1c],
+            ConsoleKey.D5 or ConsoleKey.Oem6 => [0x1d],
+            ConsoleKey.D6 => [0x1e],
+            ConsoleKey.D7 or ConsoleKey.OemMinus => [0x1f],
+            ConsoleKey.Oem4 => [0x1b],
+            _ => [],
+        };
     }
 }
 
