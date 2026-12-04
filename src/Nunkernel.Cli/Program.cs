@@ -76,7 +76,11 @@ if (opts.Input is not null)
 else if (interactive)
 {
     rawMode = ConsoleMode.Enter();
-    inputTask = Task.Factory.StartNew(() => InteractiveInput.Run(kernel, cts.Token), TaskCreationOptions.LongRunning);
+    inputTask = Task.Factory.StartNew(() =>
+    {
+        try { InteractiveInput.Run(kernel, cts.Token); }
+        catch (Exception ex) { Console.Error.WriteLine($"[host] console input failed: {ex}"); }
+    }, TaskCreationOptions.LongRunning);
 }
 else
 {
@@ -85,7 +89,7 @@ else
 
 Task finished = opts.TimeoutSeconds > 0
     ? await Task.WhenAny(exited, Task.Delay(TimeSpan.FromSeconds(opts.TimeoutSeconds)))
-    : exited;
+    : await Task.WhenAny(exited);
 
 cts.Cancel();
 rawMode?.Dispose();
