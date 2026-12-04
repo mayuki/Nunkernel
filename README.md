@@ -30,9 +30,10 @@ Milestones M0–M5 of the design document work:
   stderr and exit status (the guest's kwtty server), and TCP ports on the guest's loopback are reachable from the host
   (port forwarding).
 - **Network** (kwnet): a user-mode NAT of TCP and UDP over host sockets, with DHCP, DNS and ping to the gateway.
+- **Host directories** in the guest: a 9P2000.L server over vsock, read-write or read-only.
 - A public API, `LinuxMachine`.
 
-Not supported yet: host directory sharing (9p), host commands run by the guest, the GPU, sound and the other devices,
+Not supported yet: host commands run by the guest, pty sessions over vsock, the GPU, sound and the other devices,
 kwemu's guest JIT (M6), SMP, the memory64 kernel, snapshots. See [docs/architecture.md](docs/architecture.md).
 
 ## Requirements
@@ -73,9 +74,10 @@ As upstream's CLI, it boots Alpine with networking by default. Started from a te
 | `--data FILE` | Attach the persistent data disk (mounted at `/data`), created from the kernel's template if missing |
 | `--exec "COMMAND"` | Run `sh -c COMMAND` in the guest, relay stdin, stdout and stderr, exit with its status |
 | `--forward HOSTPORT:GUESTPORT` | Forward the host's 127.0.0.1:HOSTPORT to the guest's 127.0.0.1:GUESTPORT (repeatable) |
+| `--mount HOSTDIR:GUESTPATH[:ro]` | Mount a host directory in the guest (9p over vsock; repeatable) |
 | `--no-net` | No network. By default the guest is 10.0.2.15, the gateway 10.0.2.2 is the host's 127.0.0.1, DNS is 10.0.2.3 |
 | `--net-mtu N` | The MTU handed out by DHCP |
-| `--no-vsock` | Do not offer the vsock device (`--exec` and `--forward` need it) |
+| `--no-vsock` | Do not offer the vsock device (`--exec`, `--forward` and `--mount` need it) |
 | `--input "TEXT"` | Text to type into the console. `\n` is Enter, `^C` is Ctrl-C, `{N}` waits N seconds |
 | `--timeout SECONDS` | Stop after SECONDS (exit code 124) |
 | `-v`, `--verbose` | Timings, statistics and host diagnostics |
@@ -86,6 +88,10 @@ dotnet run --project src/Nunkernel.Cli -c Release -- --exec 'cat /etc/os-release
 
 ```bash
 dotnet run --project src/Nunkernel.Cli -c Release -- --distro none --data data.img
+```
+
+```bash
+dotnet run --project src/Nunkernel.Cli -c Release -- --mount .:/work --exec 'ls -la /work'
 ```
 
 The exit codes match the upstream CLI: 0 power off, 1 halt, 2 restart, 124 timeout, 253 panic, 254 trap, 255 host error.
@@ -122,6 +128,10 @@ Console.WriteLine(await new StreamReader(process.StandardOutput).ReadToEndAsync(
 // Reach a port on the guest's loopback, or forward a host port to it
 using var forward = machine.ForwardPort(8080, 80);
 
+// Mount a host directory in the guest
+await using var mount = await machine.MountAsync(".", "/work", readOnly: true);
+Console.WriteLine((await machine.ExecuteAsync("ls", ["/work"])).StandardOutput);
+
 await machine.StopAsync();
 ```
 
@@ -133,12 +143,12 @@ The console API (`SendConsoleInput`, `WaitForConsoleOutputAsync`) automates the 
 | Project | Contents |
 |---|---|
 | `src/Nunkernel.Runtime` | Wasm parser, Wasm-to-CIL compiler (Reflection.Emit), linear memory, instantiation |
-| `src/Nunkernel.Host` | The kernel host: WASI, unkernel imports, task switching, IRQs, console, devices (block, vsock, network) |
-| `src/Nunkernel` | The public API: `LinuxMachine`, guest programs, port forwarding, distro images |
+| `src/Nunkernel.Host` | The kernel host: WASI, unkernel imports, task switching, IRQs, console, devices (block, vsock, 9p, network) |
+| `src/Nunkernel` | The public API: `LinuxMachine`, guest programs, port forwarding, mounts, distro images |
 | `src/Nunkernel.Cli` | The console CLI |
 | `src/Nunkernel.Tools.Inspect` | Prints the imports, exports and instruction statistics of a Wasm module as JSON |
 | `tests/Nunkernel.Runtime.Test` | Compiler unit tests (Wasm modules built in C#) |
-| `tests/Nunkernel.Host.Test` | Task switcher, block device, vsock and network stack unit tests |
+| `tests/Nunkernel.Host.Test` | Task switcher, block device, vsock, 9p backend and network stack unit tests |
 | `tests/Nunkernel.Test` | Integration tests that boot the kernel (skipped without the kernel) |
 | `upstream/manifest.json` | Version and hashes of the upstream artifacts |
 | `eng/` | Scripts that fetch the upstream artifacts |

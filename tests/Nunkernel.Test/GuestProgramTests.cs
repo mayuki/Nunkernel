@@ -105,4 +105,36 @@ public class GuestProgramTests(BootedMachine booted) : IClassFixture<BootedMachi
         var ex = await Assert.ThrowsAsync<GuestProcessException>(() => Machine.ConnectGuestAsync(7778, cancellationToken: Token));
         Assert.Equal("ECONNREFUSED", ex.Code);
     }
+
+    [Fact]
+    public async Task HostDirectoriesMountInTheGuest()
+    {
+        string dir = Directory.CreateTempSubdirectory("nunkernel-mount-").FullName;
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(dir, "from-host.txt"), "written on the host\n", Token);
+            await using (var mount = await Machine.MountAsync(dir, "/mnt/share", cancellationToken: Token))
+            {
+                var r = await Machine.ExecuteAsync("sh", ["-c", "cat /mnt/share/from-host.txt; mkdir /mnt/share/d && echo from-guest > /mnt/share/d/note && mv /mnt/share/d/note /mnt/share/d/moved"], cancellationToken: Token);
+                Assert.Equal(0, r.ExitCode);
+                Assert.Equal("written on the host\n", r.StandardOutput);
+                Assert.Equal("from-guest\n", await File.ReadAllTextAsync(Path.Combine(dir, "d", "moved"), Token));
+                Assert.True(mount.Statistics.Requests > 0);
+                await mount.UnmountAsync(Token);
+            }
+            var after = await Machine.ExecuteAsync("sh", ["-c", "mountpoint -q /mnt/share; echo $?"], cancellationToken: Token);
+            Assert.Equal("1\n", after.StandardOutput); // unmounted
+
+            await using var ro = await Machine.MountAsync(dir, "/mnt/ro", readOnly: true, cancellationToken: Token);
+            var w = await Machine.ExecuteAsync("sh", ["-c", "cat /mnt/ro/d/moved && echo x > /mnt/ro/new"], cancellationToken: Token);
+            Assert.Equal("from-guest\n", w.StandardOutput);
+            Assert.NotEqual(0, w.ExitCode);
+            Assert.Contains("Read-only", w.StandardError);
+            Assert.False(File.Exists(Path.Combine(dir, "new")));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
 }

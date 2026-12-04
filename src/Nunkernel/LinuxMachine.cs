@@ -342,6 +342,47 @@ public sealed class LinuxMachine : IAsyncDisposable
         return new PortForward(this, new System.Net.IPEndPoint(bindAddress ?? System.Net.IPAddress.Loopback, hostPort), guestPort, _options.Log);
     }
 
+    private readonly Lock _mountLock = new();
+    private P9Server? _p9;
+
+    /// <summary>
+    /// Mounts the host directory <paramref name="hostDirectory"/> at <paramref name="guestPath"/> in the guest (9P2000.L
+    /// over vsock, served by this host; the guest's <c>kwbox 9p</c> mounts it, creating the directory if needed).
+    /// Symlinks in it are shown as symlinks and never followed on the host. Waits for the guest while it boots.
+    /// </summary>
+    /// <exception cref="GuestMountException">The guest could not mount it (its message says why).</exception>
+    public async Task<GuestMount> MountAsync(string hostDirectory, string guestPath, bool readOnly = false, CancellationToken cancellationToken = default)
+    {
+        if (!guestPath.StartsWith('/') || guestPath.Contains('\0')) throw new ArgumentException($"bad guest path {guestPath}", nameof(guestPath));
+        var vsock = RequireVsock();
+        var fileSystem = new HostDirectoryFileSystem(hostDirectory);
+        P9Server server;
+        lock (_mountLock) server = _p9 ??= new P9Server(vsock, _options.Log ?? (_ => { }));
+        var export = server.Add(fileSystem, readOnly);
+        try
+        {
+            string[] args = readOnly ? ["9p", export.Name, guestPath, "ro"] : ["9p", export.Name, guestPath];
+            var r = await ExecuteAsync("/usr/bin/kwbox", args, new GuestProcessOptions { User = "root", Timeout = TimeSpan.FromSeconds(60) }, cancellationToken).ConfigureAwait(false);
+            if (r.ExitCode != 0)
+            {
+                // kw9p's last line is "kw9p: what: text (errno N)"
+                string text = (r.StandardError.Length > 0 ? r.StandardError : r.StandardOutput).Trim().Split('\n')[^1];
+                throw new GuestMountException($"mount {guestPath}: {text}");
+            }
+        }
+        catch (Exception ex) when (ex is not GuestMountException)
+        {
+            server.Remove(export);
+            throw new GuestMountException($"mount {guestPath}: {ex.Message}", ex);
+        }
+        catch
+        {
+            server.Remove(export);
+            throw;
+        }
+        return new GuestMount(this, server, export, fileSystem.Root, guestPath);
+    }
+
     /// <summary>Runs a guest program to completion and collects its output and exit status.</summary>
     /// <exception cref="TimeoutException">It ran longer than <see cref="GuestProcessOptions.Timeout"/> (it was killed).</exception>
     public async Task<GuestExecResult> ExecuteAsync(string file, IEnumerable<string>? args = null, GuestProcessOptions? options = null, CancellationToken cancellationToken = default)

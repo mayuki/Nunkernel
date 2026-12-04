@@ -19,9 +19,9 @@ if (kernelPath is null || !File.Exists(kernelPath))
 var stdout = Console.OpenStandardOutput();
 var stderr = Console.OpenStandardError();
 var stdoutLock = new Lock();
-if ((opts.Exec is not null || opts.Forwards.Count > 0) && opts.NoVsock)
+if ((opts.Exec is not null || opts.Forwards.Count > 0 || opts.Mounts.Count > 0) && opts.NoVsock)
 {
-    Console.Error.WriteLine("[host] --exec and --forward need vsock (drop --no-vsock)");
+    Console.Error.WriteLine("[host] --exec, --forward and --mount need vsock (drop --no-vsock)");
     return 2;
 }
 
@@ -167,10 +167,45 @@ foreach (var spec in opts.Forwards)
     }
 }
 
+// --mount HOSTDIR:GUESTPATH[:ro]: 9p over vsock, mounted once the guest's kwtty server is up
+var mounts = new List<Task<GuestMount?>>();
+foreach (var spec in opts.Mounts)
+{
+    bool ro = spec.EndsWith(":ro", StringComparison.Ordinal);
+    string body = ro ? spec[..^3] : spec;
+    int split = body.LastIndexOf(":/", StringComparison.Ordinal);
+    if (split <= 0)
+    {
+        Console.Error.WriteLine($"[host] --mount HOSTDIR:GUESTPATH[:ro], not {spec}");
+        return 2;
+    }
+    string hostDir = body[..split], guestPath = body[(split + 1)..];
+    if (!Directory.Exists(hostDir))
+    {
+        Console.Error.WriteLine($"[host] --mount: no directory {hostDir}");
+        return 2;
+    }
+    mounts.Add(Task.Run(async () =>
+    {
+        try
+        {
+            var m = await machine.MountAsync(hostDir, guestPath, ro);
+            if (opts.Verbose || opts.Exec is null) Console.Error.WriteLine($"\r[host] mounted {m.HostPath} at {guestPath}{(ro ? " (read-only)" : "")}");
+            return m;
+        }
+        catch (Exception ex) when (ex is GuestMountException or GuestProcessException)
+        {
+            Console.Error.WriteLine($"\r[host] --mount {spec}: {ex.Message}");
+            return (GuestMount?)null;
+        }
+    }));
+}
+
 using var cts = new CancellationTokenSource();
 if (opts.Exec is not null)
 {
     // --exec: run the command in the guest through kwtty, relay stdio, exit with its status
+    await Task.WhenAll(mounts);
     int status = await ExecCommand.RunAsync(machine, opts.Exec, opts.TimeoutSeconds, stdout, stderr);
     await machine.StopAsync();
     return status;
@@ -259,6 +294,7 @@ internal sealed record CliOptions
     public bool NoNet { get; init; }
     public int? NetMtu { get; init; }
     public IReadOnlyList<string> Forwards { get; init; } = [];
+    public IReadOnlyList<string> Mounts { get; init; } = [];
 
     public const string Usage = """
         usage: Nunkernel.Cli [options]
@@ -281,6 +317,8 @@ internal sealed record CliOptions
           --forward HOSTPORT:GUESTPORT
                              forward the host's 127.0.0.1:HOSTPORT to the guest's 127.0.0.1:GUESTPORT (over vsock;
                              repeatable)
+          --mount HOSTDIR:GUESTPATH[:ro]
+                             mount a host directory in the guest (9p over vsock; repeatable)
           --input "TEXT"     type TEXT into the console (\n = Enter, ^C = Ctrl-C, {N} = wait N seconds)
           --timeout SECONDS  stop after SECONDS (exit code 124)
           -v, --verbose      timings and statistics
@@ -315,6 +353,7 @@ internal sealed record CliOptions
                     "--no-net" => o with { NoNet = true },
                     "--net-mtu" => o with { NetMtu = int.Parse(Next()) },
                     "--forward" => o with { Forwards = [.. o.Forwards, Next()] },
+                    "--mount" => o with { Mounts = [.. o.Mounts, Next()] },
                     "-h" or "--help" => throw new OperationCanceledException(),
                     var a => throw new ArgumentException($"unknown option {a}"),
                 };

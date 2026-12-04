@@ -17,9 +17,9 @@ WasmInstance.Instantiate           … host-allocated memory, imports, table, da
   ▼
 KernelHost                         … runs _start on a dedicated thread; WASI and unkernel imports in C#
   │                                   every wasm_switch_to wakes a task thread and parks the caller
-  │                                   devices: kwblk (BlockHost), kwvsock (VsockDevice/VsockHost), kwnet (NetDevice)
+  │                                   devices: kwblk (BlockHost), kwvsock (VsockDevice/VsockHost, P9Server), kwnet (NetDevice)
   ▼
-LinuxMachine / Nunkernel.Cli       … lifecycle, console, guest programs (kwtty), port forwarding, distro images
+LinuxMachine / Nunkernel.Cli       … lifecycle, console, guest programs (kwtty), port forwarding, mounts, distro images
 ```
 
 ## Upstream artifacts
@@ -184,6 +184,25 @@ is retried while the server is not listening yet, so these calls also wait for t
 CONNECT option makes the guest connect to a port on its own loopback and turns the session into a raw byte stream:
 `ConnectGuestAsync` and `PortForward` (`--forward`) build on it, without any network device.
 
+### Host directories (9P2000.L over vsock)
+
+`P9Server` is a port of upstream's 9p server: it listens on vsock port 564 and serves each mounted host directory under
+a made-up attach name (fs1, fs2, ...). `LinuxMachine.MountAsync` runs `kwbox 9p NAME PATH [ro]` in the guest as root
+(through kwtty); the guest connects to the server and mounts 9p with `trans=fd` on that socket, so the guest kernel's 9p
+client talks to the server directly (`cache=readahead`, `metatimeout=1000`: host changes show within a second, guest
+writes reach the host before they return). The first connection that attaches to an export owns it.
+
+Departures from upstream: each connection is served one request at a time, in order (the host calls are short), so
+there is no request window, no Tflush of a running request and no per-request timeout; there are no snapshots; and
+.NET gives no inode numbers or hard links, so qid paths are hashes of the path and Tlink answers EPERM.
+
+`HostDirectoryFileSystem` (upstream nodeFs) never follows a symlink on the host: symlinks are listed and read as
+links (the guest resolves them in its own tree), opening a final symlink fails with ELOOP, and every directory on a path
+must be a real directory (no symlink or other reparse point), checked on each request. Together with the server marking
+the fids below a removed or replaced path stale, the guest cannot reach outside the directory through a link it made.
+Every file shows uid and gid 1000 (the distro images' user) and chown is ignored; on Windows files and directories get
+the execute bits where they have read. A read-only export answers every change with EROFS.
+
 ### Network (kwnet)
 
 `NetDevice` is the kernel's end: Ethernet frames from the guest go to an `INetworkDevice`, frames for the guest are queued
@@ -210,6 +229,7 @@ connections are not supported (port forwarding goes through vsock instead).
 - Console: `SendConsoleInput`, `ConsoleText`, `WaitForConsoleOutputAsync(text, timeout)`, `SkipConsoleOutput`, `ResizeConsole`.
 - Devices: `DistroImage`, `Disks`, `DataDiskPath`, `EnableVsock`, `Network` options.
 - Guest programs: `SpawnAsync`, `ExecuteAsync` (the design document's `ExecuteAsync`), `ConnectGuestAsync`, `ForwardPort`.
+- Host directories: `MountAsync` (a `GuestMount` to unmount).
 - A stopped machine cannot be restarted; create a new instance.
 
 Departure from the plan: `StartAsync` completes when the kernel starts, not when the guest is ready. The guest programs
@@ -221,11 +241,12 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
   `br_table`, block parameters, unreachable code, memory bounds checks, bulk memory, data segments, `call_indirect` type checks, imports, globals,
   the start function and instance isolation.
 - `tests/Nunkernel.Host.Test` checks that a round robin of tasks never runs two tasks at once, that stopped and re-forked tasks unwind their
-  stacks, and fatal errors; the block devices and kwsparse images; the kwblk request protocol (synchronous and asynchronous completion,
+  stacks, and fatal errors; the block devices and kwsparse images; the 9p host directory backend (including that symlinks are never followed); the kwblk request protocol (synchronous and asynchronous completion,
   errors); the vsock host against a scripted guest (credit, shutdown, reset, listeners); and the network stack fed with hand-built frames
   (ARP, DHCP, ICMP, DNS, TCP, UDP).
 - `tests/Nunkernel.Test` boots the kernel and runs `uname -a`, `cat /proc/meminfo`, `echo`, a pipe into awk, Ctrl-C (`$?` = 130) and `poweroff`
-  on the console; runs guest programs (output, exit codes, stdin, signals, timeouts, streaming, guest ports); keeps a file on the data disk
+  on the console; runs guest programs (output, exit codes, stdin, signals, timeouts, streaming, guest ports); mounts host directories
+  read-write and read-only; keeps a file on the data disk
   across boots; reaches a host server through the NAT; and boots Alpine from its distro image.
   It is skipped when `artifacts/unkernel.wasm` is missing (the Alpine test also when the image cannot be downloaded).
 
@@ -254,7 +275,6 @@ Performance:
 
 Features:
 
-- Host directories in the guest: upstream's 9P2000.L server on vsock port 564, mounted by the guest's `kwbox 9p`.
 - Host commands (programs of the host that the guest runs, vsock port 1020) and pty sessions (an interactive shell over vsock).
 - Disks over HTTP (range requests) and persistent copy-on-write overlays.
 - The SMP kernel (shared memory and atomics) and the memory64 kernel.
