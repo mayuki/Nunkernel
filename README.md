@@ -20,7 +20,7 @@ emulator linked into the kernel.
 
 ## Status
 
-Milestones M0–M5 of the design document work:
+Milestones M0–M6 of the design document work:
 
 - The whole kernel (15,328 functions, 7 MB of code) is compiled to CIL at start-up (about 2.6 s) and runs on CoreCLR.
 - **Console**: interactive (terminal keys go to the guest tty), scripted or piped input.
@@ -31,10 +31,12 @@ Milestones M0–M5 of the design document work:
   (port forwarding).
 - **Network** (kwnet): a user-mode NAT of TCP and UDP over host sockets, with DHCP, DNS and ping to the gateway.
 - **Host directories** in the guest: a 9P2000.L server over vsock, read-write or read-only.
+- **Guest JIT**: kwemu translates hot guest code into Wasm modules, which the host compiles to CIL in the background and
+  installs in the kernel's function table; released code is unloaded. Guest code runs 1.6 to 3 times faster.
 - A public API, `LinuxMachine`.
 
 Not supported yet: host commands run by the guest, pty sessions over vsock, the GPU, sound and the other devices,
-kwemu's guest JIT (M6), SMP, the memory64 kernel, snapshots. See [docs/architecture.md](docs/architecture.md).
+SIMD in the guest JIT, SMP, the memory64 kernel, snapshots. See [docs/architecture.md](docs/architecture.md).
 
 ## Requirements
 
@@ -78,9 +80,10 @@ As upstream's CLI, it boots Alpine with networking by default. Started from a te
 | `--no-net` | No network. By default the guest is 10.0.2.15, the gateway 10.0.2.2 is the host's 127.0.0.1, DNS is 10.0.2.3 |
 | `--net-mtu N` | The MTU handed out by DHCP |
 | `--no-vsock` | Do not offer the vsock device (`--exec`, `--forward` and `--mount` need it) |
+| `--no-jit` | Interpret guest code only (by default kwemu's JIT tier compiles hot code) |
 | `--input "TEXT"` | Text to type into the console. `\n` is Enter, `^C` is Ctrl-C, `{N}` waits N seconds |
 | `--timeout SECONDS` | Stop after SECONDS (exit code 124) |
-| `-v`, `--verbose` | Timings, statistics and host diagnostics |
+| `-v`, `--verbose` | Timings, statistics (the guest JIT's too) and host diagnostics |
 
 ```bash
 dotnet run --project src/Nunkernel.Cli -c Release -- --exec 'cat /etc/os-release; id'

@@ -1,6 +1,6 @@
 # Nunkernel architecture and design decisions
 
-This document describes the implementation of milestones M0–M5 of the design document
+This document describes the implementation of milestones M0–M6 of the design document
 "unkernel.NET — a pure .NET unkernel: design and implementation plan", focusing on where and why it departs from the plan.
 
 ## Overview
@@ -18,6 +18,7 @@ WasmInstance.Instantiate           … host-allocated memory, imports, table, da
 KernelHost                         … runs _start on a dedicated thread; WASI and unkernel imports in C#
   │                                   every wasm_switch_to wakes a task thread and parks the caller
   │                                   devices: kwblk (BlockHost), kwvsock (VsockDevice/VsockHost, P9Server), kwnet (NetDevice)
+  │                                   guest JIT (JitHost): kwemu's Wasm modules → CompileLinked → the kernel's table
   ▼
 LinuxMachine / Nunkernel.Cli       … lifecycle, console, guest programs (kwtty), port forwarding, mounts, distro images
 ```
@@ -73,7 +74,7 @@ WACS and the other existing compilers were not evaluated. They remain candidates
 
 CoreCLR compiles methods with too much IL, too many basic blocks or too many locals with MinOpts instead of optimizing them, and the release runtime
 offers no setting to change that. kwemu's instruction loop `kw_run` (107 KB of IL) and its decoder `.La64.decode.exec` (172 KB of IL) fall in this category
-and are the main bottleneck for guest user space.
+and are the main bottleneck for guest code that the guest JIT has not compiled (yet).
 
 ## Task switching
 
@@ -109,7 +110,7 @@ Booting and powering off takes about 70 task threads and 500 to 700 switches.
 | `wasm_driver_console_size` | The terminal size (rows << 16 \| columns) |
 | `wasm_dump_stacktrace` | The CLR stack trace (generated method names = kernel function names) |
 | `wasm_snapshot_point` | Returns 0 (no snapshot support) |
-| `kw_host_jit_caps` / `kw_host_jit_compile` / `kw_host_jit_free` | Guest JIT disabled (0 / −1 / no-op); kwemu interprets |
+| `kw_host_jit_caps` / `kw_host_jit_compile` / `kw_host_jit_free` | The guest JIT: `JitHost` (below) |
 | `wasm_driver_block_*` | kwblk: `BlockHost` (below) |
 | `wasm_driver_vsock_*` | kwvsock: `VsockDevice` (below) |
 | `wasm_driver_net_*` | kwnet: `NetDevice` (below) |
@@ -221,6 +222,46 @@ through per-flow backend sockets that expire after 60 s idle. `SocketNetworkBack
 resolver: the guest reaches what this process can reach. ICMP echo to other hosts, IPv6, IP fragments and inbound
 connections are not supported (port forwarding goes through vsock instead).
 
+## Guest JIT (M6)
+
+kwemu, the aarch64 emulator inside the kernel, has a JIT tier: it translates hot blocks of guest code (regions of up
+to 16 blocks) into small Wasm modules and asks the host to install each one in a slot of the kernel's function table;
+it then enters the block through `call_indirect` instead of interpreting it. The modules import `env.memory` and
+`env.table` from the kernel and export `f(x, cpu, irqp, jl) -> i64`. `JitHost` implements the three imports
+(contract in upstream src/emu/jitcore.zig, host in js/core/jit.ts):
+
+| Import | Implementation |
+|---|---|
+| `kw_host_jit_caps` | Available, 32-bit memory, the kernel's table offered as `env.table` (no SIMD, no tail calls: the compiler has neither) |
+| `kw_host_jit_compile(ptr, len, slot, flags)` | Copies the module, answers "installed" and queues it for a background compiler thread |
+| `kw_host_jit_free(slot)` | Puts the slot's stub back and drops the module (discarding a compile still in progress) |
+
+`WasmCompiler.CompileLinked` compiles a module against the kernel's compiled module: the generated code reads the
+kernel's static fields for the memory pointer, its bounds and the function table directly (so the module shares the
+kernel's memory and table, and its own `call_indirect`s reach kwemu's helper functions), and it takes its canonical
+type IDs from the kernel's `WasmTypeRegistry`, so type checks agree in both directions. Only its globals are its own.
+Each module goes into its own collectible assembly with its functions marked `AggressiveOptimization`; its entry
+point (`RuntimeMethodHandle.GetFunctionPointer`) replaces the slot's entry in the kernel's `TableFuncs` array.
+
+Two departures from upstream's host:
+
+- **Background compilation.** CoreCLR's JIT compiles these modules at about 0.4 ms per KiB of IL (a 10 KiB module gives
+  about 27 KiB of IL and takes about 12 ms), some twenty times slower than a browser's baseline Wasm compiler, and
+  neither tier-0 nor full optimization changes that much. Compiling inside `kw_host_jit_compile` would stall the guest,
+  so the import only copies the module and answers at once, and up to four background threads compile it and then swap
+  the entry point in (a pointer-sized store: a kernel thread entering the slot sees the stub or the code). The contract
+  allows this: kwemu's stubs answer "handed back at op 0", so until the code arrives the interpreter runs the block as
+  before. A generation per slot discards a result whose slot was freed or recompiled meanwhile.
+- **Releasing code.** The only strong reference to a module is the host's record of the slot. A free puts the stub back
+  and drops it; the runtime then unloads the collectible assembly once no thread runs its code. That includes a kernel
+  task parked in `wasm_switch_to` in the middle of a compiled block (it may have called into the kernel through a
+  helper): a method on any thread's stack keeps its collectible assembly loaded, as JSPI's suspended stacks keep a
+  Wasm instance alive upstream.
+
+The JIT is on by default, as upstream's (`EnableJit`, CLI `--no-jit`); `-v` prints its counters. Results match the
+interpreter's (tests compare the output of floating-point, integer and string workloads with and without the JIT), and
+in a long run most released modules are unloaded (238 freed, 216 unloaded in the benchmark below).
+
 ## Public API
 
 `LinuxMachine` follows the lifecycle of section 9.1 of the design document (`Created → Starting → Running → Stopping → Stopped`, `Faulted` on failure).
@@ -244,10 +285,13 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
   stacks, and fatal errors; the block devices and kwsparse images; the 9p host directory backend (including that symlinks are never followed); the kwblk request protocol (synchronous and asynchronous completion,
   errors); the vsock host against a scripted guest (credit, shutdown, reset, listeners); and the network stack fed with hand-built frames
   (ARP, DHCP, ICMP, DNS, TCP, UDP).
+- `tests/Nunkernel.Runtime.Test` also compiles modules linked to a host module: shared memory and table, `call_indirect`
+  in both directions, separate globals, and that a released module is unloaded.
 - `tests/Nunkernel.Test` boots the kernel and runs `uname -a`, `cat /proc/meminfo`, `echo`, a pipe into awk, Ctrl-C (`$?` = 130) and `poweroff`
   on the console; runs guest programs (output, exit codes, stdin, signals, timeouts, streaming, guest ports); mounts host directories
   read-write and read-only; keeps a file on the data disk
-  across boots; reaches a host server through the NAT; and boots Alpine from its distro image.
+  across boots; reaches a host server through the NAT; boots Alpine from its distro image; and checks that a workload
+  computes the same with and without the guest JIT.
   It is skipped when `artifacts/unkernel.wasm` is missing (the Alpine test also when the image cannot be downloaded).
 
 ## Performance
@@ -258,20 +302,34 @@ Indicative numbers on a 4-core Linux x64 container, .NET 11 runtime, Release bui
 |---|---|---|
 | Compiling the kernel to CIL | about 2.6 s | — |
 | Kernel start to `/init` (kernel time) | about 0.65–0.8 s | about 0.05 s |
-| A 20,000-iteration shell loop (`while [ $i -lt 20000 ]; do i=$((i+1)); done`) | about 6.8–7.7 s | 2.4 s (`--no-jit`), 1.2 s (guest JIT on) |
 | From `StartAsync` to the first `ExecuteAsync` result (Alpine, compile included) | about 4.5 s | — |
 | Downloading 8 MB from the host through the NAT (`wget` in the guest) | about 0.9 s | — |
 
-Guest user space runs in kwemu's interpreter, whose core methods are not optimized (see above); it is about three times slower than upstream without its guest JIT.
+Guest workloads in the base shell (seconds of guest time, one run each; this container's timings vary by ±20%):
+
+| Workload | Nunkernel `--no-jit` | Nunkernel | Upstream `--no-jit` | Upstream |
+|---|---|---|---|---|
+| A 20,000-iteration shell loop (`while [ $i -lt 20000 ]; do i=$((i+1)); done`) | 5.5 | 3.4 | 2.1 | 1.1 |
+| `seq 1 300000 \| awk '{s+=$1} END {print s}'` | 57.4 | 19.3 | 13.3 | 4.4 |
+| `seq 1 100000 \| sort -r` | 16.2 | 5.1 | 4.0 | 1.7 |
+| md5sum of 4 MB | 2.9 | 0.9 | 0.8 | 0.3 |
+| gzip of 1.3 MB of text | 16.7 | 8.2 | 2.9 | 1.5 |
+
+The guest JIT makes guest code 1.6 to 3 times faster, about as fast as upstream without its JIT; upstream with its JIT
+is still about three times faster. A CPU profile of the awk run shows why: 30% of the time is kwemu's interpreter
+`kw_run` itself (blocks not compiled yet, and the dispatch around compiled ones), which CoreCLR runs as unoptimized
+MinOpts code (see above), about 40% is compiled guest code, and 10% kwemu's helpers for ops the JIT leaves generic.
 
 ## Next steps
 
 Performance:
 
-- Split kwemu's huge functions (for example one method per switch case) or shrink their IL so that the JIT optimizes them.
-- Save the compiled kernel as an assembly with `PersistedAssemblyBuilder` and precompile it with crossgen2 (ReadyToRun).
-  Ahead-of-time compilation is not subject to the JIT size limits, and it removes the 2.6 s compile at start-up.
-- Guest JIT (M6): compile the Wasm modules kwemu generates to CIL at run time and run them on the kernel's memory and table.
+- Get kwemu's interpreter optimized: split its huge functions (for example one method per switch case) or shrink their
+  IL so that the JIT optimizes them, or save the compiled kernel as an assembly with `PersistedAssemblyBuilder` and
+  precompile it with crossgen2 (ReadyToRun), which is not subject to the JIT size limits and also removes the 2.6 s
+  compile at start-up (M8).
+- Smaller IL for the guest JIT's modules (cheaper bounds checks, fewer temporaries), so that they compile sooner.
+- SIMD (v128) and tail calls in the compiler, so that the host can offer kwemu's SIMD and chaining capabilities.
 
 Features:
 
