@@ -303,6 +303,45 @@ public sealed class LinuxMachine : IAsyncDisposable
         return GuestProcess.StartAsync(RequireVsock(), file, [.. args ?? []], options ?? new GuestProcessOptions(), cancellationToken);
     }
 
+    /// <summary>
+    /// Connects to a TCP port on the guest's 127.0.0.1 (the guest's kwtty server makes the connection; it travels over
+    /// vsock, so no network device is needed).
+    /// </summary>
+    /// <exception cref="GuestProcessException">ECONNREFUSED: nothing listens there; ETIMEDOUT: no kwtty server in time.</exception>
+    public async Task<GuestSocket> ConnectGuestAsync(int port, TimeSpan? timeout = null, CancellationToken cancellationToken = default)
+    {
+        if (State is not (LinuxMachineState.Starting or LinuxMachineState.Running)) throw new InvalidOperationException($"the machine is {State}");
+        var vsock = RequireVsock();
+        VsockConnection connection;
+        Kwtty.FrameReader reader;
+        Kwtty.OpenedInfo opened;
+        try
+        {
+            (connection, reader, opened) = await Kwtty.OpenSessionAsync(vsock, Kwtty.EncodeConnect(port), timeout ?? TimeSpan.FromSeconds(60), cancellationToken).ConfigureAwait(false);
+        }
+        catch (GuestProcessException ex) when (ex.Code == "EREMOTE" && ex.Message.IndexOf(':') is > 0 and var colon && ex.Message[..colon].All(char.IsAsciiLetterUpper))
+        {
+            // "ECONNREFUSED: connect to 127.0.0.1:80: ..."
+            throw new GuestProcessException(ex.Message[..colon], ex.Message, ex);
+        }
+        if ((opened.Features & Kwtty.FeatureConnect) == 0)
+        {
+            connection.Reset();
+            throw new GuestProcessException("EREMOTE", "kwtty: the guest does not support CONNECT");
+        }
+        return new GuestSocket(connection, reader.TakeRest());
+    }
+
+    /// <summary>
+    /// Listens on <paramref name="hostPort"/> (on 127.0.0.1 unless <paramref name="bindAddress"/> says otherwise; 0 picks
+    /// a free port) and forwards each connection to the guest's 127.0.0.1:<paramref name="guestPort"/>.
+    /// </summary>
+    public PortForward ForwardPort(int hostPort, int guestPort, System.Net.IPAddress? bindAddress = null)
+    {
+        RequireVsock();
+        return new PortForward(this, new System.Net.IPEndPoint(bindAddress ?? System.Net.IPAddress.Loopback, hostPort), guestPort, _options.Log);
+    }
+
     /// <summary>Runs a guest program to completion and collects its output and exit status.</summary>
     /// <exception cref="TimeoutException">It ran longer than <see cref="GuestProcessOptions.Timeout"/> (it was killed).</exception>
     public async Task<GuestExecResult> ExecuteAsync(string file, IEnumerable<string>? args = null, GuestProcessOptions? options = null, CancellationToken cancellationToken = default)

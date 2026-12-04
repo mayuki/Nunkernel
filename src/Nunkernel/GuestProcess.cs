@@ -255,6 +255,74 @@ public sealed class GuestProcess : IAsyncDisposable
 }
 
 /// <summary>
+/// A TCP connection to a port on the guest's loopback, made by the guest's kwtty server (CONNECT) and carried over vsock
+/// (<see cref="LinuxMachine.ConnectGuestAsync"/>). <see cref="ShutdownSend"/> is a half-close: the guest passes it on as
+/// shutdown(SHUT_WR); disposing closes both directions.
+/// </summary>
+public sealed class GuestSocket : Stream
+{
+    private readonly VsockConnection _connection;
+    private byte[] _pending;
+    private int _pendingOffset;
+
+    internal GuestSocket(VsockConnection connection, byte[] pending)
+    {
+        _connection = connection;
+        _pending = pending;
+    }
+
+    public override bool CanRead => true;
+    public override bool CanWrite => true;
+    public override bool CanSeek => false;
+    public override long Length => throw new NotSupportedException();
+    public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+    public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        if (_pendingOffset < _pending.Length)
+        {
+            int n = Math.Min(buffer.Length, _pending.Length - _pendingOffset);
+            _pending.AsSpan(_pendingOffset, n).CopyTo(buffer.Span);
+            _pendingOffset += n;
+            if (_pendingOffset == _pending.Length) _pending = [];
+            return ValueTask.FromResult(n);
+        }
+        return _connection.ReadAsync(buffer, cancellationToken);
+    }
+
+    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+    public override int Read(byte[] buffer, int offset, int count)
+        => ReadAsync(buffer.AsMemory(offset, count)).AsTask().GetAwaiter().GetResult();
+
+    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        => new(_connection.WriteAsync(buffer, cancellationToken));
+
+    public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        => _connection.WriteAsync(buffer.AsMemory(offset, count), cancellationToken);
+
+    public override void Write(byte[] buffer, int offset, int count)
+        => _connection.WriteAsync(buffer.AsMemory(offset, count)).GetAwaiter().GetResult();
+
+    /// <summary>Half-close: no more data from the host; the guest's side reads EOF.</summary>
+    public void ShutdownSend() => _connection.ShutdownSend();
+
+    /// <summary>Completes once the connection is gone.</summary>
+    public Task<VsockCloseReason> Closed => _connection.Closed;
+
+    public override void Flush() { }
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) _connection.Close();
+        base.Dispose(disposing);
+    }
+}
+
+/// <summary>
 /// The kwtty wire format (guest/src/kwtty.c, upstream js/core/tty.ts): frames of u8 type, u8 flags (bit 0 CRITICAL),
 /// u16 length and the payload, little-endian. The host sends OPEN first (u16 max_version, u16 rows, cols, xpixel,
 /// ypixel, then TLV options u8 tag (bit 7 critical), u16 length, value); the guest answers OPENED (u16 version,
@@ -343,6 +411,19 @@ internal static class Kwtty
         return [.. b];
     }
 
+    /// <summary>OPEN's payload for CONNECT: the guest connects to its 127.0.0.1:<paramref name="port"/> and the session becomes a raw byte stream.</summary>
+    public static byte[] EncodeConnect(int port)
+    {
+        if (port is < 1 or > 65535) throw new ArgumentOutOfRangeException(nameof(port));
+        var b = new byte[10 + 3 + 2];
+        BinaryPrimitives.WriteUInt16LittleEndian(b, Version);
+        b[10] = OptConnect | OptCritical;
+        b[11] = 2;
+        b[12] = 0;
+        BinaryPrimitives.WriteUInt16LittleEndian(b.AsSpan(13), (ushort)port);
+        return b;
+    }
+
     /// <summary>
     /// Connects to the guest's kwtty server (retrying while it is not listening yet), sends OPEN and waits for OPENED.
     /// </summary>
@@ -420,6 +501,14 @@ internal static class Kwtty
     {
         private readonly byte[] _buffer = new byte[64 * 1024];
         private byte[] _pending = [];
+
+        /// <summary>Takes the bytes received after the last frame (for a switch to a raw byte stream).</summary>
+        public byte[] TakeRest()
+        {
+            var rest = _pending;
+            _pending = [];
+            return rest;
+        }
 
         public async ValueTask<Frame?> ReadFrameAsync(CancellationToken cancellationToken = default)
         {

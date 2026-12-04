@@ -19,9 +19,9 @@ if (kernelPath is null || !File.Exists(kernelPath))
 var stdout = Console.OpenStandardOutput();
 var stderr = Console.OpenStandardError();
 var stdoutLock = new Lock();
-if (opts.Exec is not null && opts.NoVsock)
+if ((opts.Exec is not null || opts.Forwards.Count > 0) && opts.NoVsock)
 {
-    Console.Error.WriteLine("[host] --exec needs vsock (drop --no-vsock)");
+    Console.Error.WriteLine("[host] --exec and --forward need vsock (drop --no-vsock)");
     return 2;
 }
 
@@ -145,6 +145,28 @@ if (opts.Verbose && machine.Timings is { } t)
     Console.Error.WriteLine($"[host] parse {t.Parse.TotalMilliseconds:F0} ms, compile {t.Compile.TotalMilliseconds:F0} ms, instantiate {t.Instantiate.TotalMilliseconds:F0} ms");
 }
 
+var forwards = new List<PortForward>();
+foreach (var spec in opts.Forwards)
+{
+    var parts = spec.Split(':');
+    if (parts.Length != 2 || !int.TryParse(parts[0], out int hostPort) || !int.TryParse(parts[1], out int guestPort)
+        || hostPort is < 1 or > 65535 || guestPort is < 1 or > 65535)
+    {
+        Console.Error.WriteLine($"[host] --forward HOSTPORT:GUESTPORT (ports 1 to 65535), not {spec}");
+        return 2;
+    }
+    try
+    {
+        forwards.Add(machine.ForwardPort(hostPort, guestPort));
+        Console.Error.WriteLine($"[host] forwarding 127.0.0.1:{hostPort} to the guest's 127.0.0.1:{guestPort}");
+    }
+    catch (System.Net.Sockets.SocketException ex)
+    {
+        Console.Error.WriteLine($"[host] --forward {spec}: {ex.Message}");
+        return 2;
+    }
+}
+
 using var cts = new CancellationTokenSource();
 if (opts.Exec is not null)
 {
@@ -201,6 +223,7 @@ if (opts.Verbose)
     var st = machine.Statistics;
     Console.Error.WriteLine($"[host] {sw.Elapsed.TotalSeconds:F2} s, {st.TaskSwitches} task switches, {st.TaskThreads} task threads, {st.Idles} idles");
 }
+foreach (var f in forwards) f.Dispose();
 foreach (var d in disks) d.Dispose();
 return code;
 
@@ -235,6 +258,7 @@ internal sealed record CliOptions
     public bool NoVsock { get; init; }
     public bool NoNet { get; init; }
     public int? NetMtu { get; init; }
+    public IReadOnlyList<string> Forwards { get; init; } = [];
 
     public const string Usage = """
         usage: Nunkernel.Cli [options]
@@ -254,6 +278,9 @@ internal sealed record CliOptions
           --no-net           no network (by default a user-mode NAT of TCP and UDP over host sockets:
                              the guest is 10.0.2.15, the gateway 10.0.2.2 is the host's 127.0.0.1, DNS 10.0.2.3)
           --net-mtu N        the MTU handed out by DHCP
+          --forward HOSTPORT:GUESTPORT
+                             forward the host's 127.0.0.1:HOSTPORT to the guest's 127.0.0.1:GUESTPORT (over vsock;
+                             repeatable)
           --input "TEXT"     type TEXT into the console (\n = Enter, ^C = Ctrl-C, {N} = wait N seconds)
           --timeout SECONDS  stop after SECONDS (exit code 124)
           -v, --verbose      timings and statistics
@@ -286,6 +313,7 @@ internal sealed record CliOptions
                     "--no-vsock" => o with { NoVsock = true },
                     "--no-net" => o with { NoNet = true },
                     "--net-mtu" => o with { NetMtu = int.Parse(Next()) },
+                    "--forward" => o with { Forwards = [.. o.Forwards, Next()] },
                     "-h" or "--help" => throw new OperationCanceledException(),
                     var a => throw new ArgumentException($"unknown option {a}"),
                 };
