@@ -19,8 +19,10 @@ public sealed record KernelOptions
     public (int Columns, int Rows)? ConsoleSize { get; init; }
     /// <summary>コンソール出力。カーネルのスレッドから同期的に呼ばれる。</summary>
     public Action<ReadOnlySpan<byte>>? ConsoleOutput { get; init; }
-    /// <summary>ホストの診断ログ。</summary>
+    /// <summary>ホストのエラー (パニック、トラップ、致命的エラー)。null なら標準エラー出力。</summary>
     public Action<string>? Log { get; init; }
+    /// <summary>ホストの詳細な診断メッセージ。</summary>
+    public Action<string>? Trace { get; init; }
     /// <summary>カーネルタスク用 CLR スレッドのスタックサイズ (予約量)。</summary>
     public int TaskStackSize { get; init; } = 16 * 1024 * 1024;
     /// <summary>CIL 変換の設定。</summary>
@@ -83,6 +85,8 @@ public sealed class KernelHost : IDisposable
     public long Idles => Interlocked.Read(ref _idles);
 
     public void Log(string message) => (_options.Log ?? (m => Console.Error.WriteLine(m)))(message);
+
+    internal void Trace(string message) => _options.Trace?.Invoke(message);
 
     /// <summary>バンドルされた initramfs とコマンドライン (bundle.mjs のカスタムセクション)。</summary>
     public static (byte[]? Initrd, string? CommandLine) GetBundledBoot(WasmModule module)
@@ -306,7 +310,7 @@ public sealed class KernelHost : IDisposable
         }));
         imports.AddFunction(M, "wasm_snapshot_point", new Func<int, long, long, long, int>((result, blocker, freeMap, freeBits) =>
         {
-            Log("[host] wasm_snapshot_point called without a snapshot in progress");
+            Trace("[host] wasm_snapshot_point called without a snapshot in progress");
             return 0;
         }));
         imports.AddFunction(M, "wasm_dump_stacktrace", new Action<long, long>((buf, max) =>
@@ -348,8 +352,8 @@ public sealed class KernelHost : IDisposable
                 : ImportStubs.Throwing(ft, $"{imp.Module}.{imp.Name}"));
             if (!isProbe) stubbed.Add($"{imp.Module}.{imp.Name}");
         }
-        if (stubbed.Count > 0 && _options.Log is not null)
-            Log($"[host] imports without a device (trap if called): {stubbed.Count}");
+        if (stubbed.Count > 0)
+            Trace($"[host] imports without a device (trap if called): {stubbed.Count}");
     }
 
     public void Dispose()

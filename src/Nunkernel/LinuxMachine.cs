@@ -42,8 +42,10 @@ public sealed record LinuxMachineOptions
     /// コンソール出力の文字数の上限。0 なら保持しない。
     /// </summary>
     public int ConsoleCaptureLimit { get; init; } = 1024 * 1024;
-    /// <summary>ホストのログ (診断メッセージ)。</summary>
+    /// <summary>ホストのエラー (パニック、トラップ、致命的エラー)。終了の理由は <see cref="LinuxMachine.ExitResult"/> にも入る。</summary>
     public Action<string>? Log { get; init; }
+    /// <summary>ホストの詳細な診断メッセージ。</summary>
+    public Action<string>? Trace { get; init; }
 }
 
 /// <summary>実行中のカーネルの統計。</summary>
@@ -82,6 +84,7 @@ public sealed class LinuxMachine : IAsyncDisposable
             ConsoleSize = options.ConsoleSize,
             ConsoleOutput = OnConsoleOutput,
             Log = options.Log ?? (_ => { }),
+            Trace = options.Trace,
         });
     }
 

@@ -48,6 +48,7 @@ await using var machine = LinuxMachine.Create(new LinuxMachineOptions
     },
     ConsoleCaptureLimit = 0,
     Log = msg => Console.Error.WriteLine(msg),
+    Trace = opts.Verbose ? msg => Console.Error.WriteLine(msg) : null,
 });
 
 try
