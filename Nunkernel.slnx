@@ -1,0 +1,11 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Nunkernel/Nunkernel.csproj" />
+    <Project Path="src/Nunkernel.Runtime/Nunkernel.Runtime.csproj" />
+    <Project Path="src/Nunkernel.Host/Nunkernel.Host.csproj" />
+    <Project Path="src/Nunkernel.Cli/Nunkernel.Cli.csproj" />
+    <Project Path="src/Nunkernel.Tools.Inspect/Nunkernel.Tools.Inspect.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+  </Folder>
+</Solution>

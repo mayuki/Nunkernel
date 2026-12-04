@@ -1,0 +1,14 @@
+<Project>
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <!-- 実行時は .NET 10 以降の最新ランタイムで動作させる -->
+    <RollForward>LatestMajor</RollForward>
+    <Authors>Nunkernel contributors</Authors>
+    <Copyright>Nunkernel contributors</Copyright>
+  </PropertyGroup>
+</Project>

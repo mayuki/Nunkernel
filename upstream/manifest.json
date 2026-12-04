@@ -1,0 +1,20 @@
+{
+  "upstream": "https://github.com/pithings/unkernel",
+  "npmPackage": "unkernel",
+  "npmVersion": "0.3.0-261202-b033dc7",
+  "upstreamCommit": "b033dc7",
+  "tarball": {
+    "url": "https://registry.npmjs.org/unkernel/-/unkernel-0.3.0-261202-b033dc7.tgz",
+    "sha256": "8d080d9446794c444e5a86704781d23e7ce33638c795d2293338a728977a91c3"
+  },
+  "artifacts": {
+    "unkernel.wasm": {
+      "pathInTarball": "package/dist/unkernel.wasm",
+      "sha256": "afc466ff6a95373c20806ca3f78def37481f80556c396cddfec0cf6cd9e80fae",
+      "description": "vmlinux32.wasm (UP, 32-bit memory and table) with base.cpio, the command line and the data disk template in custom sections",
+      "linuxBanner": "Linux version 7.3.4+ (unkernel@unkernel) (Ubuntu clang version 22.1.8, LLD 22.1.8) #c7a405545d92 Tue Dec  1 05:18:16 UTC 2026",
+      "kwAbiVersion": 4,
+      "targetFeatures": ["mutable-globals", "nontrapping-fptoint", "bulk-memory", "sign-ext", "reference-types", "multivalue", "bulk-memory-opt", "call-indirect-overlong"]
+    }
+  }
+}
