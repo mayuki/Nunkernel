@@ -4,4 +4,8 @@
     <ProjectReference Include="..\Nunkernel.Runtime\Nunkernel.Runtime.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="Nunkernel.Host.Test" />
+  </ItemGroup>
+
 </Project>

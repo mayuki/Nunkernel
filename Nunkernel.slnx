@@ -7,5 +7,7 @@
     <Project Path="src/Nunkernel.Tools.Inspect/Nunkernel.Tools.Inspect.csproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/Nunkernel.Host.Test/Nunkernel.Host.Test.csproj" />
+    <Project Path="tests/Nunkernel.Runtime.Test/Nunkernel.Runtime.Test.csproj" />
   </Folder>
 </Solution>
