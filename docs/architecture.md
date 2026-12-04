@@ -1,7 +1,7 @@
 # Nunkernel architecture and design decisions
 
-This document describes the implementation of the initial prototype (milestones M0–M4 of the design document
-"unkernel.NET — a pure .NET unkernel: design and implementation plan"), focusing on where and why it departs from the plan.
+This document describes the implementation of milestones M0–M5 of the design document
+"unkernel.NET — a pure .NET unkernel: design and implementation plan", focusing on where and why it departs from the plan.
 
 ## Overview
 
@@ -17,8 +17,9 @@ WasmInstance.Instantiate           … host-allocated memory, imports, table, da
   ▼
 KernelHost                         … runs _start on a dedicated thread; WASI and unkernel imports in C#
   │                                   every wasm_switch_to wakes a task thread and parks the caller
+  │                                   devices: kwblk (BlockHost), kwvsock (VsockDevice/VsockHost), kwnet (NetDevice)
   ▼
-LinuxMachine / Nunkernel.Cli       … lifecycle, console input and output
+LinuxMachine / Nunkernel.Cli       … lifecycle, console, guest programs (kwtty), port forwarding, distro images
 ```
 
 ## Upstream artifacts
@@ -30,7 +31,7 @@ Nunkernel uses `dist/unkernel.wasm`: the UP `vmlinux32.wasm` (32-bit memory and 
 |---|---|
 | `unkernel.initrd` | The base initramfs (BusyBox) |
 | `unkernel.cmdline` | The kernel command line |
-| `unkernel.datadisk` | The data disk template |
+| `unkernel.datadisk` | The data disk template (a gzipped kwsparse image) |
 | `unkernel.kernel.smp.kwpatch` | The patch to the SMP kernel (unused) |
 
 `Nunkernel.Tools.Inspect` reports 15,328 defined functions, 83 imported functions plus the memory, 368 types, a table of 8,615 elements and 7.0 MB of code.
@@ -109,13 +110,15 @@ Booting and powering off takes about 70 task threads and 500 to 700 switches.
 | `wasm_dump_stacktrace` | The CLR stack trace (generated method names = kernel function names) |
 | `wasm_snapshot_point` | Returns 0 (no snapshot support) |
 | `kw_host_jit_caps` / `kw_host_jit_compile` / `kw_host_jit_free` | Guest JIT disabled (0 / −1 / no-op); kwemu interprets |
-| `wasm_driver_*_init` | No device (`-ENODEV`) |
-| `block_info`, `net_init`, ... | No-device answers |
+| `wasm_driver_block_*` | kwblk: `BlockHost` (below) |
+| `wasm_driver_vsock_*` | kwvsock: `VsockDevice` (below) |
+| `wasm_driver_net_*` | kwnet: `NetDevice` (below) |
+| Other `wasm_driver_*_init` | No device (`-ENODEV`): display, input, sound, camera, serial, USB, Bluetooth, shm, virtio |
 | Everything else | Stubs that trap when called (none is called during boot) |
 
 ### IRQs and console input
 
-The kernel takes pending IRQs from a 32-bit word at `wasm_host_irqs` (console = 1, net = 2, block = 3, sync = 4).
+The kernel takes pending IRQs from a 32-bit word at `wasm_host_irqs` (bit 1 console, 2 net, 3 block, 4 sync, 6 vsock).
 The UP kernel reads and writes the word non-atomically, so writing it from a host thread could lose updates.
 The host keeps its own pending bits instead and copies them into the word when a kernel thread enters the host (`clock_time_get`, `sched_yield`, `poll_oneoff`).
 New input wakes a waiting `poll_oneoff` through an `AutoResetEvent`.
@@ -135,27 +138,98 @@ Console input is a byte queue; the guest tty echoes and edits lines. The interac
 
 Task threads do not necessarily stop at once after a stop (they unwind the next time they call the host), so the linear memory is not freed before the process exits.
 
+## Devices (M5)
+
+The devices follow upstream's host (js/core/block.ts, vsock.ts, tty.ts, net.ts). The kernel calls the device imports on a
+kernel thread and they never block; host-side work (file I/O, sockets, the API) runs on other threads and reaches the
+kernel only through queues and IRQ bits, as described above.
+
+### Block devices (kwblk)
+
+The kernel describes a request in guest memory (`struct kwblk_req`: device, operation, sector, length, segments) and calls
+`wasm_driver_block_submit`. `BlockHost` wraps each segment of guest memory in a `Memory<byte>` (a `MemoryManager` over the
+native pointer) and calls the disk's `IBlockDevice` method. A request that completes synchronously returns its status
+(0 or −errno) at once; one that completes later returns 1, and on completion its status is written into the request,
+the request is queued for `wasm_driver_block_reap` and the block IRQ is raised (the request's pages stay pinned until
+the kernel reaps it, like DMA).
+
+`IBlockDevice` (the design document's section 9.2, with `IDisposable`):
+
+| Implementation | Use |
+|---|---|
+| `FileBlockDevice` | An image file read and written in place with `RandomAccess` (short reads past the end return zeros) |
+| `MemoryBlockDevice` | An in-memory disk of 4 KiB blocks, or a copy-on-write overlay over another device (`--snapshot`) |
+| `KwsparseImage` | Decodes upstream's sparse format: the data disk template, into memory or into a sparse image file |
+
+Distro images (`DistroImages`) are upstream's erofs file systems labelled `kwroot`, published with each release next to a
+`distros.json` (size and SHA-256). They are downloaded once into a cache directory and verified; a sidecar file records
+the size, mtime and hash a cached image was checked with. The image is attached read-only as `/dev/wda`; the bundled base
+initramfs finds it by label, mounts it as the lower layer of an overlay root and runs its init (the upper layer is the
+data disk's `/data/distros/NAME/` when there is one, else memory). The data disk (label `kwdata`, mounted at `/data`)
+is created on first use as a 4 GiB sparse file from the template (marked sparse on NTFS).
+
+### vsock (kwvsock) and guest programs (kwtty)
+
+`VsockDevice` is the kernel's end: a packet pipe (`wasm_driver_vsock_send` copies the guest's packet out, packets for the
+guest are queued and announced with IRQ 6). `VsockHost` is the host's end of the virtio-vsock protocol (host CID 2, guest
+CID 3): connections, listeners, half-close and reset, and credit flow control. The host never sends more than the guest's
+`buf_alloc - (tx_cnt - fwd_cnt)` (Linux drops data beyond it), and it gives the guest credit only as the host's reader
+consumes data, so a slow reader slows the guest's writer. `VsockConnection` exposes `ReadAsync`/`WriteAsync` and a `Stream`.
+
+The guest's init starts `kwbox tty serve` on vsock port 1022. The kwtty client speaks its framed protocol: OPEN with the
+program, its arguments, environment, working directory, user and PIPES; the guest answers OPENED (pid) and then streams
+stdout and stderr and finally the exit status (or the killing signal). `LinuxMachine.SpawnAsync` gives a `GuestProcess`
+with stdin, stdout and stderr streams; `ExecuteAsync` collects the output (with a timeout that sends SIGKILL). A connect
+is retried while the server is not listening yet, so these calls also wait for the guest to finish booting. kwtty's
+CONNECT option makes the guest connect to a port on its own loopback and turns the session into a raw byte stream:
+`ConnectGuestAsync` and `PortForward` (`--forward`) build on it, without any network device.
+
+### Network (kwnet)
+
+`NetDevice` is the kernel's end: Ethernet frames from the guest go to an `INetworkDevice`, frames for the guest are queued
+and announced with IRQ 2. `NetStack` is a port of upstream's user-mode stack ("slirp-lite", without its tunnel support):
+
+| | |
+|---|---|
+| 10.0.2.15 | the guest, handed out by the stack's DHCP server |
+| 10.0.2.2 | the gateway; answers ARP and ping; with `HostLoopback`, TCP and UDP to it go to the host's 127.0.0.1 |
+| 10.0.2.3 | the DNS server: A queries go to the backend's resolver |
+
+TCP connections are terminated in the stack (MSS and window scale options, retransmission with exponential back-off,
+zero-window probes, flow control both ways: the guest's window shrinks while the backend has unsent data, and the
+backend is paused while too much waits for the guest) and bridged to an `INetworkBackend` connection; UDP datagrams go
+through per-flow backend sockets that expire after 60 s idle. `SocketNetworkBackend` uses this machine's sockets and
+resolver: the guest reaches what this process can reach. ICMP echo to other hosts, IPv6, IP fragments and inbound
+connections are not supported (port forwarding goes through vsock instead).
+
 ## Public API
 
 `LinuxMachine` follows the lifecycle of section 9.1 of the design document (`Created → Starting → Running → Stopping → Stopped`, `Faulted` on failure).
 
 - `LinuxMachine.Create(options)` → `StartAsync()` (compiles and starts; completes once the kernel runs) → `Completion` (the exit result).
 - Console: `SendConsoleInput`, `ConsoleText`, `WaitForConsoleOutputAsync(text, timeout)`, `SkipConsoleOutput`, `ResizeConsole`.
+- Devices: `DistroImage`, `Disks`, `DataDiskPath`, `EnableVsock`, `Network` options.
+- Guest programs: `SpawnAsync`, `ExecuteAsync` (the design document's `ExecuteAsync`), `ConnectGuestAsync`, `ForwardPort`.
 - A stopped machine cannot be restarted; create a new instance.
 
-Departure from the plan: `StartAsync` completes when the kernel starts, not when the guest is ready (a shell is up). There is no way to learn
-that the guest is ready yet (upstream's guest agent), so callers wait for a prompt or other output.
+Departure from the plan: `StartAsync` completes when the kernel starts, not when the guest is ready. The guest programs
+API waits for the guest's kwtty server instead, which is up once the guest has booted.
 
 ## Verification
 
 - `tests/Nunkernel.Runtime.Test` builds Wasm modules in C# (`WasmModuleBuilder`) and checks integer and float semantics and traps, branches that drop extra operands,
   `br_table`, block parameters, unreachable code, memory bounds checks, bulk memory, data segments, `call_indirect` type checks, imports, globals,
   the start function and instance isolation.
-- `tests/Nunkernel.Host.Test` checks that a round robin of tasks never runs two tasks at once, that stopped and re-forked tasks unwind their stacks, and fatal errors.
-- `tests/Nunkernel.Test` boots the kernel and runs `uname -a`, `cat /proc/meminfo`, `echo`, a pipe into awk, Ctrl-C (`$?` = 130) and `poweroff`.
-  It is skipped when `artifacts/unkernel.wasm` is missing.
+- `tests/Nunkernel.Host.Test` checks that a round robin of tasks never runs two tasks at once, that stopped and re-forked tasks unwind their
+  stacks, and fatal errors; the block devices and kwsparse images; the kwblk request protocol (synchronous and asynchronous completion,
+  errors); the vsock host against a scripted guest (credit, shutdown, reset, listeners); and the network stack fed with hand-built frames
+  (ARP, DHCP, ICMP, DNS, TCP, UDP).
+- `tests/Nunkernel.Test` boots the kernel and runs `uname -a`, `cat /proc/meminfo`, `echo`, a pipe into awk, Ctrl-C (`$?` = 130) and `poweroff`
+  on the console; runs guest programs (output, exit codes, stdin, signals, timeouts, streaming, guest ports); keeps a file on the data disk
+  across boots; reaches a host server through the NAT; and boots Alpine from its distro image.
+  It is skipped when `artifacts/unkernel.wasm` is missing (the Alpine test also when the image cannot be downloaded).
 
-## Performance (prototype)
+## Performance
 
 Indicative numbers on a 4-core Linux x64 container, .NET 11 runtime, Release build.
 
@@ -164,6 +238,8 @@ Indicative numbers on a 4-core Linux x64 container, .NET 11 runtime, Release bui
 | Compiling the kernel to CIL | about 2.6 s | — |
 | Kernel start to `/init` (kernel time) | about 0.65–0.8 s | about 0.05 s |
 | A 20,000-iteration shell loop (`while [ $i -lt 20000 ]; do i=$((i+1)); done`) | about 6.8–7.7 s | 2.4 s (`--no-jit`), 1.2 s (guest JIT on) |
+| From `StartAsync` to the first `ExecuteAsync` result (Alpine, compile included) | about 4.5 s | — |
+| Downloading 8 MB from the host through the NAT (`wget` in the guest) | about 0.9 s | — |
 
 Guest user space runs in kwemu's interpreter, whose core methods are not optimized (see above); it is about three times slower than upstream without its guest JIT.
 
@@ -178,8 +254,9 @@ Performance:
 
 Features:
 
-- Block devices (the data disk, distro disks), vsock and command execution (M5).
-- A structured command execution API (`ExecuteAsync`) and detecting that the guest is ready.
+- Host directories in the guest: upstream's 9P2000.L server on vsock port 564, mounted by the guest's `kwbox 9p`.
+- Host commands (programs of the host that the guest runs, vsock port 1020) and pty sessions (an interactive shell over vsock).
+- Disks over HTTP (range requests) and persistent copy-on-write overlays.
 - The SMP kernel (shared memory and atomics) and the memory64 kernel.
 - Snapshots (`wasm_snapshot_point`).
 - Windows x64 / Arm64 testing and CI.

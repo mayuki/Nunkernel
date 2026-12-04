@@ -6,8 +6,8 @@ using Nunkernel.Host;
 using Nunkernel.Networking;
 
 // Nunkernel CLI: compiles the unkernel Linux kernel (Wasm) to CIL, boots it and attaches the console.
-var opts = CliOptions.Parse(args);
-if (opts is null) return 2;
+var opts = CliOptions.Parse(args, out int usageExit);
+if (opts is null) return usageExit;
 
 string? kernelPath = opts.KernelPath ?? LinuxMachine.FindKernel();
 if (kernelPath is null || !File.Exists(kernelPath))
@@ -288,8 +288,9 @@ internal sealed record CliOptions
         Exit codes: 0 power off, 1 halt, 2 restart, 124 timeout, 253 panic, 254 trap, 255 fatal.
         """;
 
-    public static CliOptions? Parse(string[] args)
+    public static CliOptions? Parse(string[] args, out int exitCode)
     {
+        exitCode = 0;
         var o = new CliOptions();
         for (int i = 0; i < args.Length; i++)
         {
@@ -327,6 +328,7 @@ internal sealed record CliOptions
             {
                 Console.Error.WriteLine(ex.Message);
                 Console.Error.WriteLine(Usage);
+                exitCode = 2;
                 return null;
             }
         }

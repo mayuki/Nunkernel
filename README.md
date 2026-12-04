@@ -6,27 +6,34 @@ The upstream JavaScript host is rewritten in C#, so Linux boots from managed cod
 ```text
 $ dotnet run --project src/Nunkernel.Cli -c Release
 [    0.000000] Linux version 7.3.4+ (unkernel@unkernel) (Ubuntu clang version 22.1.8 ...
-[    0.000000] random: crng init done
 ...
-[    0.648435] Run /init as init process
-unkernel base shell (base-6db7b6735e907f23): no distro image (no disk labelled kwroot)
-base ~ # uname -a
+[    0.542974] kwblk: wda: 3 MiB, ro
+...
+[    1.204305] erofs (device wda): mounted with root inode @ nid 128.
+Welcome to Alpine Linux v3.24 on unkernel (aarch64)
+~ ⇒ uname -a
 Linux unkernel 7.3.4+ #c7a405545d92 Tue Dec  1 05:18:16 UTC 2026 aarch64 Linux
 ```
 
-The guest user space is aarch64 BusyBox, executed by kwemu, the aarch64 user-mode emulator linked into the kernel.
+The guest user space is aarch64 (Alpine, Debian or the BusyBox base shell), executed by kwemu, the aarch64 user-mode
+emulator linked into the kernel.
 
 ## Status
 
-The initial prototype (milestones M0–M4 of the design document) works:
+Milestones M0–M5 of the design document work:
 
 - The whole kernel (15,328 functions, 7 MB of code) is compiled to CIL at start-up (about 2.6 s) and runs on CoreCLR.
-- It boots to the BusyBox shell; `uname`, `cat /proc/meminfo`, `echo`, pipes, Ctrl-C and `poweroff` work.
-- Interactive console (terminal keys go to the guest tty), scripted input and piped input.
-- A public API, `LinuxMachine`: start, stop, console input and output, waiting for output.
+- **Console**: interactive (terminal keys go to the guest tty), scripted or piped input.
+- **Block devices** (kwblk): disk image files, in-memory and copy-on-write disks; upstream's distro images (Alpine, Debian)
+  boot read-only under an overlay root; the persistent data disk (`/data`) is created from the kernel's template.
+- **vsock**: the host end of virtio-vsock. On top of it, guest programs run from the host with their stdin, stdout,
+  stderr and exit status (the guest's kwtty server), and TCP ports on the guest's loopback are reachable from the host
+  (port forwarding).
+- **Network** (kwnet): a user-mode NAT of TCP and UDP over host sockets, with DHCP, DNS and ping to the gateway.
+- A public API, `LinuxMachine`.
 
-Not supported yet: block devices, networking and vsock (M5), kwemu's guest JIT (M6), SMP, the memory64 kernel.
-See [docs/architecture.md](docs/architecture.md) for the details.
+Not supported yet: host directory sharing (9p), host commands run by the guest, the GPU, sound and the other devices,
+kwemu's guest JIT (M6), SMP, the memory64 kernel, snapshots. See [docs/architecture.md](docs/architecture.md).
 
 ## Requirements
 
@@ -42,6 +49,8 @@ eng/fetch-unkernel.ps1
 ```
 
 The scripts download the version pinned in `upstream/manifest.json`, verify its SHA-256 and place it at `artifacts/unkernel.wasm`.
+Distro images are downloaded on first use from the matching upstream release and kept in a cache directory
+(`~/.cache/nunkernel`, `%LOCALAPPDATA%\Nunkernel\cache` on Windows, or `NUNKERNEL_CACHE_DIR`).
 
 ## Usage
 
@@ -49,7 +58,8 @@ The scripts download the version pinned in `upstream/manifest.json`, verify its 
 dotnet run --project src/Nunkernel.Cli -c Release
 ```
 
-Started from a terminal, the CLI is interactive. `Ctrl-]` quits (`Ctrl-C` goes to the guest).
+As upstream's CLI, it boots Alpine with networking by default. Started from a terminal, the CLI is interactive.
+`Ctrl-]` quits (`Ctrl-C` goes to the guest).
 
 | Option | Description |
 |---|---|
@@ -57,51 +67,79 @@ Started from a terminal, the CLI is interactive. `Ctrl-]` quits (`Ctrl-C` goes t
 | `--mem MiB` | Guest memory (default 256) |
 | `--append "ARGS"` | Kernel command line (default: the bundled one) |
 | `--initrd FILE\|none` | The initramfs (default: the bundled one) |
+| `--distro NAME\|FILE\|none` | Distro image: `alpine` (default), `debian`, an image file, or `none` for the base shell |
+| `--disk FILE[:ro]` | Attach a disk image (`/dev/wda`, `wdb`, ... after the distro; repeatable). Without a distro it boots `root=/dev/wda` |
+| `--snapshot` | Keep writes to `--disk` images in memory |
+| `--data FILE` | Attach the persistent data disk (mounted at `/data`), created from the kernel's template if missing |
+| `--exec "COMMAND"` | Run `sh -c COMMAND` in the guest, relay stdin, stdout and stderr, exit with its status |
+| `--forward HOSTPORT:GUESTPORT` | Forward the host's 127.0.0.1:HOSTPORT to the guest's 127.0.0.1:GUESTPORT (repeatable) |
+| `--no-net` | No network. By default the guest is 10.0.2.15, the gateway 10.0.2.2 is the host's 127.0.0.1, DNS is 10.0.2.3 |
+| `--net-mtu N` | The MTU handed out by DHCP |
+| `--no-vsock` | Do not offer the vsock device (`--exec` and `--forward` need it) |
 | `--input "TEXT"` | Text to type into the console. `\n` is Enter, `^C` is Ctrl-C, `{N}` waits N seconds |
 | `--timeout SECONDS` | Stop after SECONDS (exit code 124) |
 | `-v`, `--verbose` | Timings, statistics and host diagnostics |
 
 ```bash
-dotnet run --project src/Nunkernel.Cli -c Release -- --input '{2}uname -a\ncat /proc/meminfo | head -3\npoweroff\n' --timeout 60
+dotnet run --project src/Nunkernel.Cli -c Release -- --exec 'cat /etc/os-release; id'
+```
+
+```bash
+dotnet run --project src/Nunkernel.Cli -c Release -- --distro none --data data.img
 ```
 
 The exit codes match the upstream CLI: 0 power off, 1 halt, 2 restart, 124 timeout, 253 panic, 254 trap, 255 host error.
+With `--exec` the exit code is the command's.
 
 ### As a library
 
 ```csharp
 using Nunkernel;
+using Nunkernel.Networking;
+
+string alpine = await DistroImages.FetchAsync("alpine");
+using var network = new NetStack(new NetStackOptions { HostLoopback = true });
 
 await using var machine = LinuxMachine.Create(new LinuxMachineOptions
 {
     KernelPath = "artifacts/unkernel.wasm",
-    MemoryMiB = 256,
+    DistroImage = alpine,
+    DataDiskPath = "data.img",
+    Network = network,
 });
-
 await machine.StartAsync();
-await machine.WaitForConsoleOutputAsync("~ # ", TimeSpan.FromMinutes(1));
 
-machine.SendConsoleInput("uname -a\r");
-string output = await machine.WaitForConsoleOutputAsync("~ # ", TimeSpan.FromSeconds(30));
-Console.WriteLine(output);
+// Run a program in the guest (waits for the guest's kwtty server while it boots)
+var result = await machine.ExecuteAsync("sh", ["-c", "uname -a; exit 3"]);
+Console.WriteLine($"{result.StandardOutput} (exit code {result.ExitCode})");
+
+// Stream a program's stdio
+await using var process = await machine.SpawnAsync("cat");
+await process.StandardInput.WriteAsync("hello\n"u8.ToArray());
+await process.StandardInput.DisposeAsync();
+Console.WriteLine(await new StreamReader(process.StandardOutput).ReadToEndAsync());
+
+// Reach a port on the guest's loopback, or forward a host port to it
+using var forward = machine.ForwardPort(8080, 80);
 
 await machine.StopAsync();
 ```
 
-`WaitForConsoleOutputAsync` waits until the text appears in the output after the read position and returns the output up to it (expect-style automation).
+Disks are `IBlockDevice`s: `FileBlockDevice`, `MemoryBlockDevice` (also a copy-on-write overlay over another device) or your own.
+The console API (`SendConsoleInput`, `WaitForConsoleOutputAsync`) automates the console expect-style.
 
 ## Layout
 
 | Project | Contents |
 |---|---|
 | `src/Nunkernel.Runtime` | Wasm parser, Wasm-to-CIL compiler (Reflection.Emit), linear memory, instantiation |
-| `src/Nunkernel.Host` | The kernel host: WASI, unkernel imports, task switching, IRQs, console |
-| `src/Nunkernel` | The public API (`LinuxMachine`) |
+| `src/Nunkernel.Host` | The kernel host: WASI, unkernel imports, task switching, IRQs, console, devices (block, vsock, network) |
+| `src/Nunkernel` | The public API: `LinuxMachine`, guest programs, port forwarding, distro images |
 | `src/Nunkernel.Cli` | The console CLI |
 | `src/Nunkernel.Tools.Inspect` | Prints the imports, exports and instruction statistics of a Wasm module as JSON |
 | `tests/Nunkernel.Runtime.Test` | Compiler unit tests (Wasm modules built in C#) |
-| `tests/Nunkernel.Host.Test` | Task switcher unit tests |
-| `tests/Nunkernel.Test` | Integration tests that boot the kernel and run shell commands (skipped without the kernel) |
+| `tests/Nunkernel.Host.Test` | Task switcher, block device, vsock and network stack unit tests |
+| `tests/Nunkernel.Test` | Integration tests that boot the kernel (skipped without the kernel) |
 | `upstream/manifest.json` | Version and hashes of the upstream artifacts |
 | `eng/` | Scripts that fetch the upstream artifacts |
 
@@ -112,9 +150,11 @@ dotnet test
 ```
 
 The tests run on Microsoft.Testing.Platform (xUnit v3), selected in `global.json`.
+The Alpine integration test downloads the Alpine image on first run and is skipped when it cannot.
 
 ## License
 
-Upstream unkernel, including the Linux kernel, is GPL-2.0. Translating Wasm to CIL mechanically does not make the result independent of that license.
-This repository contains neither the kernel binary nor compiled output; the kernel the user fetched is compiled at run time.
+Upstream unkernel, including the Linux kernel, is GPL-2.0, and its distro images contain GPL software.
+Translating Wasm to CIL mechanically does not make the result independent of that license.
+This repository contains neither the kernel binary, the images nor compiled output; the kernel the user fetched is compiled at run time.
 Distributing a compiled kernel needs a separate review of the license obligations first.
