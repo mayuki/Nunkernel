@@ -1,15 +1,16 @@
 using System.Diagnostics;
 using System.Text;
+using Nunkernel;
 using Nunkernel.Host;
 
 // Nunkernel CLI: unkernel の Linux カーネル (Wasm) を CIL に変換して起動し、コンソールをつなぐ。
 var opts = CliOptions.Parse(args);
 if (opts is null) return 2;
 
-string? kernelPath = opts.KernelPath ?? FindDefaultKernel();
+string? kernelPath = opts.KernelPath ?? LinuxMachine.FindKernel();
 if (kernelPath is null || !File.Exists(kernelPath))
 {
-    Console.Error.WriteLine("[host] kernel not found: pass --kernel PATH (unkernel.wasm or vmlinux32.wasm)");
+    Console.Error.WriteLine("[host] kernel not found: pass --kernel PATH (unkernel.wasm or vmlinux32.wasm) or run eng/fetch-unkernel");
     return 2;
 }
 
@@ -30,8 +31,9 @@ try
 catch (IOException) { }
 
 var sw = Stopwatch.StartNew();
-using var kernel = KernelHost.Load(kernelPath, new KernelOptions
+await using var machine = LinuxMachine.Create(new LinuxMachineOptions
 {
+    KernelPath = kernelPath,
     MemoryMiB = opts.MemoryMiB,
     CommandLine = opts.Append,
     Initrd = initrd,
@@ -44,13 +46,13 @@ using var kernel = KernelHost.Load(kernelPath, new KernelOptions
             stdout.Flush();
         }
     },
+    ConsoleCaptureLimit = 0,
     Log = msg => Console.Error.WriteLine(msg),
 });
 
-Task<ExitResult> exited;
 try
 {
-    exited = kernel.StartAsync();
+    await machine.StartAsync();
 }
 catch (Exception ex)
 {
@@ -59,34 +61,34 @@ catch (Exception ex)
     return ExitResult.CodeFatal;
 }
 
-if (opts.Verbose && kernel.Timings is { } t)
+if (opts.Verbose && machine.Timings is { } t)
 {
-    Console.Error.WriteLine($"[host] {kernel.Banner}");
+    Console.Error.WriteLine($"[host] {machine.Banner}");
     Console.Error.WriteLine($"[host] parse {t.Parse.TotalMilliseconds:F0} ms, compile {t.Compile.TotalMilliseconds:F0} ms, instantiate {t.Instantiate.TotalMilliseconds:F0} ms");
 }
 
 using var cts = new CancellationTokenSource();
 bool interactive = opts.Input is null && !Console.IsInputRedirected;
 ConsoleMode? rawMode = null;
-Task inputTask;
 if (opts.Input is not null)
 {
-    inputTask = Task.Run(() => ScriptInput.RunAsync(kernel, opts.Input, cts.Token));
+    _ = Task.Run(() => ScriptInput.RunAsync(machine, opts.Input, cts.Token));
 }
 else if (interactive)
 {
     rawMode = ConsoleMode.Enter();
-    inputTask = Task.Factory.StartNew(() =>
+    _ = Task.Factory.StartNew(() =>
     {
-        try { InteractiveInput.Run(kernel, cts.Token); }
+        try { InteractiveInput.Run(machine, cts.Token); }
         catch (Exception ex) { Console.Error.WriteLine($"[host] console input failed: {ex}"); }
     }, TaskCreationOptions.LongRunning);
 }
 else
 {
-    inputTask = Task.Run(() => PipeInput.RunAsync(kernel, cts.Token));
+    _ = Task.Run(() => PipeInput.RunAsync(machine, cts.Token));
 }
 
+var exited = machine.Completion;
 Task finished = opts.TimeoutSeconds > 0
     ? await Task.WhenAny(exited, Task.Delay(TimeSpan.FromSeconds(opts.TimeoutSeconds)))
     : await Task.WhenAny(exited);
@@ -98,7 +100,7 @@ int code;
 if (finished != exited)
 {
     Console.Error.WriteLine($"\n[host] timeout after {opts.TimeoutSeconds} s");
-    kernel.Stop("timeout");
+    await machine.StopAsync();
     code = 124;
 }
 else
@@ -110,21 +112,11 @@ else
 }
 
 if (opts.Verbose)
-    Console.Error.WriteLine($"[host] {sw.Elapsed.TotalSeconds:F2} s, {kernel.TaskSwitches} task switches, {kernel.TaskThreads} task threads, {kernel.Idles} idles");
-return code;
-
-static string? FindDefaultKernel()
 {
-    foreach (var baseDir in new[] { Environment.CurrentDirectory, AppContext.BaseDirectory })
-    {
-        for (var dir = new DirectoryInfo(baseDir); dir is not null; dir = dir.Parent)
-        {
-            var candidate = Path.Combine(dir.FullName, "artifacts", "unkernel.wasm");
-            if (File.Exists(candidate)) return candidate;
-        }
-    }
-    return null;
+    var st = machine.Statistics;
+    Console.Error.WriteLine($"[host] {sw.Elapsed.TotalSeconds:F2} s, {st.TaskSwitches} task switches, {st.TaskThreads} task threads, {st.Idles} idles");
 }
+return code;
 
 internal sealed record CliOptions
 {
@@ -189,7 +181,7 @@ internal sealed record CliOptions
 /// <summary>--input のスクリプト: \n は Enter、^C は Ctrl-C、{N} は N 秒待機。</summary>
 internal static class ScriptInput
 {
-    public static async Task RunAsync(KernelHost kernel, string script, CancellationToken ct)
+    public static async Task RunAsync(LinuxMachine machine, string script, CancellationToken ct)
     {
         var text = new StringBuilder();
         for (int i = 0; i < script.Length && !ct.IsCancellationRequested; i++)
@@ -221,7 +213,7 @@ internal static class ScriptInput
         void Flush()
         {
             if (text.Length == 0) return;
-            kernel.SendInput(text.ToString());
+            machine.SendConsoleInput(text.ToString());
             text.Clear();
         }
     }
@@ -230,7 +222,7 @@ internal static class ScriptInput
 /// <summary>パイプされた標準入力をそのままコンソール入力にする。</summary>
 internal static class PipeInput
 {
-    public static async Task RunAsync(KernelHost kernel, CancellationToken ct)
+    public static async Task RunAsync(LinuxMachine machine, CancellationToken ct)
     {
         using var stdin = Console.OpenStandardInput();
         var buf = new byte[4096];
@@ -238,7 +230,7 @@ internal static class PipeInput
         {
             int n = await stdin.ReadAsync(buf, ct).ConfigureAwait(false);
             if (n <= 0) break;
-            kernel.SendInput(buf.AsSpan(0, n));
+            machine.SendConsoleInput(buf.AsSpan(0, n));
         }
     }
 }
@@ -246,7 +238,7 @@ internal static class PipeInput
 /// <summary>端末からのキー入力をバイト列に変換して送る (ゲスト側の tty がエコーと行編集を行う)。</summary>
 internal static class InteractiveInput
 {
-    public static void Run(KernelHost kernel, CancellationToken ct)
+    public static void Run(LinuxMachine machine, CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
         {
@@ -260,10 +252,10 @@ internal static class InteractiveInput
             if (bytes is [0x1d])
             {
                 Console.Error.WriteLine("\n[host] Ctrl-] pressed, exiting");
-                kernel.Stop("Ctrl-]");
+                _ = machine.StopAsync();
                 return;
             }
-            if (bytes.Length > 0) kernel.SendInput(bytes);
+            if (bytes.Length > 0) machine.SendConsoleInput(bytes);
         }
     }
 
