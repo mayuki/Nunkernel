@@ -427,6 +427,11 @@ the loads and stores between the local and the register file, the prologue's and
 - The IL of a load or store through the parameter's address base is larger than a local's (2–4 instructions for
   one), and what was left out makes up for it only in part: 3% more IL over a run's modules. A function that fits
   the JIT's limits must still fit them, so near the limits the candidates that add most keep their locals.
+- A store to the register file takes its value from a temporary of that register's own, and a `local.get` of the
+  register that follows in the same straight stretch of code reads the temporary: no load, and no wait for a store
+  that has only just been issued (kwemu's code often increments a register and uses it as an address at once). A
+  stretch ends where other code can come in (a loop's start, an `else`, an `end`) and at a call, which may write
+  the register file. It costs no IL (a `ldloc` for a load).
 
 Of the 2,977 register locals in the 157 modules of a run, 2,350 stay in the register file (in 143 modules), and the
 methods have a third fewer locals. `EnableJitRegisterHomes` (on by default; CLI `--jit-local-registers`) turns it
@@ -581,8 +586,9 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
   memory compute the same, results and memory (hand-written ones, and random regions with kwemu's prologue, exit and
   helper calls); a register keeps its local when a member uses it often, when it is not written back before a call
   or on some way out, when it is used after a call without being loaded again or read before it is loaded, when its
-  memory is accessed otherwise or is another local's too, and near the JIT's limits; and the planner's estimate
-  changes by exactly what the change emits and leaves out. Tail calls: five million in a row in constant stack space (direct, indirect, between linked
+  memory is accessed otherwise or is another local's too, and near the JIT's limits; a register read after it was
+  written costs one instruction, and is loaded again after an `if`, an `else`, a block that a branch leaves, a loop's
+  start and a call; and the planner's estimate changes by exactly what the change emits and leaves out. Tail calls: five million in a row in constant stack space (direct, indirect, between linked
   modules through the host's table, and in a function that is split), the table's type check, operands left below the arguments. Guarded memories: the reservation's layout (from `/proc/self/maps` on Linux), accesses up to the
   last byte and above 2 GiB, saved and linked modules, and split regions; `NUNKERNEL_TEST_GUARDED=1` runs the whole suite on code compiled
   without bounds checks (and `NUNKERNEL_TEST_SPLIT=1` or `seq` with every function split).
@@ -626,23 +632,24 @@ Indicative numbers on a 4-core Linux x64 container, .NET 11 runtime, Release bui
 Downloading 8 MB from the host through the NAT (`wget` in the guest) takes about 0.9 s (kernel compiled at start-up).
 
 Guest workloads in the base shell (seconds of guest time, `time` in the guest; the `--precompile` and Upstream
-columns are medians of eight runs taken in turns and the default column of four; the columns without the guest JIT
-are from an earlier session, medians of three runs or one run; this container's timings vary by ±10% from run to run
-and drift by as much within minutes, and between sessions):
+columns are medians of eight runs taken in turns and the default column of four, in a slower session; the columns
+without the guest JIT are from an earlier session, medians of three runs or one run; this container's timings vary by
+±10% from run to run and drift by as much within minutes, and between sessions):
 
 | Workload | `--precompile --no-jit` | `--precompile` | `--no-jit` | default | Upstream `--no-jit` | Upstream |
 |---|---|---|---|---|---|---|
-| A 20,000-iteration shell loop (`while [ $i -lt 20000 ]; do i=$((i+1)); done`) | 2.8 | 1.0 | 5.0 | 1.6 | 2.9 | 1.2 |
-| `seq 1 300000 \| awk '{s+=$1} END {print s}'` | 16.6 | 4.6 | 34.9 | 7.2 | 16.2 | 5.2 |
-| `seq 1 100000 \| sort -r \| tail -1` | 5.7 | 1.7 | 12.5 | 2.5 | 5.7 | 2.3 |
-| md5sum of 32 MB | 1.07 | 0.19 | 2.1 | 0.26 | 1.14 | 0.22 |
-| gzip of 1.3 MB of text | 1.7 | 0.71 | 4.1 | 2.0 | 1.8 | 1.03 |
+| A 20,000-iteration shell loop (`while [ $i -lt 20000 ]; do i=$((i+1)); done`) | 2.8 | 0.83 | 5.0 | 1.6 | 2.9 | 1.09 |
+| `seq 1 300000 \| awk '{s+=$1} END {print s}'` | 16.6 | 4.0 | 34.9 | 7.2 | 16.2 | 4.5 |
+| `seq 1 100000 \| sort -r \| tail -1` | 5.7 | 1.5 | 12.5 | 2.5 | 5.7 | 1.9 |
+| md5sum of 32 MB | 1.07 | 0.14 | 2.1 | 0.26 | 1.14 | 0.19 |
+| gzip of 1.3 MB of text | 1.7 | 0.62 | 4.1 | 2.0 | 1.8 | 0.90 |
 
-With the kernel precompiled, guest code with the guest JIT runs faster than upstream's: the shell loop takes 0.82
-of upstream's time, awk 0.90, sort 0.74, md5sum 0.86 and gzip 0.69. These short runs include the warm-up, which is
+With the kernel precompiled, guest code with the guest JIT runs faster than upstream's: the shell loop takes 0.76
+of upstream's time, awk 0.88, sort 0.79, md5sum 0.74 and gzip 0.69. These short runs include the warm-up, which is
 longer here (see compile latency below); with three times as much work each, the shell loop takes 2.5 s against
 upstream's 3.3, awk 14.4 against 16.1, sort 6.3 against 7.5 and gzip 2.1 against 3.2 (medians of five runs taken in
-turns, in a session in which everything ran slower than in the one of the table). kwemu's interpreter runs within 6%
+turns, in a session in which everything ran slower than in the one of the table, and before the last of the changes
+below). kwemu's interpreter runs within 6%
 of its speed on V8. Before the changes described above the guest JIT's runs took 2.6, 13.1, 4.1, 0.25 and 1.8 s, two
 to nearly three times upstream's:
 
@@ -669,6 +676,10 @@ to nearly three times upstream's:
   code, the new and upstream in turns, eight rounds), those with three times the work 11.5 ± 3.1%. md5sum, whose
   working registers keep their locals, runs as before once it is warm (1.03 ± 0.06 of the time); its 0.2 s in the
   table, most of them warm-up, went from 0.17 to 0.19.
+- Reading a register that the same stretch of code has just written from the temporary the store took it from
+  instead of from the register file: about 3% (four comparisons of six or eight rounds gave 5.8 ± 1.9%,
+  2.5 ± 2.5%, and twice nothing within ± 3–6%), with the shell loop and sort ahead. In the profile below, taken
+  before it, such reads were 1.6–2.8% of the time in the modules.
 
 The first of these gains were measured with runs in a fixed order (the old code, then the new, several times). A
 later session showed that the place of a run in such a round can be worth several percent either way on this
@@ -731,7 +742,16 @@ What remains, as far as it is understood:
   register file, a fifth to a half read a register that the code has read or written within sixty instructions. A
   method pushes six registers at its entry as before: it still uses all there are. The soft TLB's compares (a `cmp`
   with memory and a `setcc` each, combined without short-circuit as in the Wasm), the extensions and the constants
-  are in kwemu's code as upstream's engine compiles it too.
+  are in kwemu's code as upstream's engine compiles it too. (The profile is from before a register that was just
+  written was read from its store's temporary.)
+
+  Why the temporaries are in the frame: few of the fourteen registers do the work. In awk's hottest module (6,500
+  instructions) four registers take 4,000 of the 4,600 writes to registers; the others hold, for the whole method,
+  the memory's base, the four parameters (`x` and `irqp` are named nine and seven times, at the entry and the
+  exits), the parameters' address bases and the guest registers that keep their locals. The JIT weighs a value by
+  where it is used, and what is used at a method's entry and exits outweighs what one member of sixteen computes
+  and uses three instructions later; a higher limit on the locals it tracks changes nothing. What was tried against
+  that is below.
 
 The runtime's stubs on the kernel's side. Where the kernel's own code runs (the interpreter; system calls, `fork`
 and `exec` with the guest JIT), samples in the runtime's stubs were 1.6–2.7% of the time, of three kinds:
@@ -766,6 +786,19 @@ code, a quarter of them) gained nothing measurable (2 ± 3%): the gain comes wit
 the register file, the working registers of a long computation too, made md5sum 36% slower. Taking kwemu's word
 for what its helpers read and write instead of checking each call (a sixth more registers, those written in regions
 with a slow path for floating point) made no measurable difference.
+For the temporaries in the frame: a temporary of its own, per stretch of code, for every local that is assigned
+(`stloc` to it, `ldloc`, `stloc` to the local, and reads from it up to the next label) is 11–15% more IL, two
+instructions per assignment. Without regard for that, 40 to 55 of a run's modules passed the JIT's limit of 20,000
+instructions and were split, and sort took 15–19% and gzip 6–9% longer; applied only where a function stays within
+the limits, the temporaries for kwemu's own locals gained nothing measurable (1 ± 3%), and those for all locals
+7.6 ± 2.3% in one comparison and 1.6 ± 3.0% in the next. What gains is the part that costs no IL, the registers in
+the register file (above). Keeping the first read of a register in such a temporary too, and with that every
+register in the register file instead of the limit of sixteen uses, gained nothing (5% more IL, a module split).
+Copying the parameters that are hardly read to the frame (a local read through its address with a `volatile.` load,
+which the JIT keeps out of registers; `x` and `irqp` then hold no register) made the shell loop 5–8% faster and
+gzip 8–10% slower: a store per parameter at every entry and a load at every exit, which weigh more the shorter the
+entries are. Limited to the functions that call (where the parameters cannot stay in the registers they arrive
+in), it gained nothing.
 For the JIT's time: keeping all but the most used locals out of registers (their address taken in a block that never
 runs: 15% less JIT time at best, within the noise, and no faster code), and routing the branches to a label with many
 of them through relay blocks of sixteen each, to shorten the phi lists (no difference). For the code: starting each
@@ -777,11 +810,11 @@ of varying size compiled first made no measurable difference).
 
 Performance:
 
-- Values that live in a straight stretch of code only: kwemu's temporaries, and a guest register that is read
-  again after it was read or written. A temporary of its own for each, until paths join, would let the JIT keep
-  them in machine registers. By the profile above the frame traffic it could spare is at most 9–12% of the time in
-  the modules for awk and the shell loop and 5–7% for gzip and sort (the reloads of what was just stored, and as
-  many stores), the repeated loads from the register file 2–4%; what it gains has to be measured.
+- The registers that the modules' long-lived values hold (see the profile): kwemu's temporaries would fit in
+  machine registers if the parameters, their address bases and the memory's base did not hold eight of them for a
+  whole method. The cheap ways around the JIT's choice were tried and cost elsewhere; what is left is not to have
+  those values (address bases formed where they are used when that is seldom, as `irqp`'s is), or a profile for the
+  JIT to weigh by, which methods compiled at full optimization at once do not get.
 - Shorter compiles for the guest JIT. What is left outside the JIT is small: about 0.25 ms per module for its
   dynamic assembly, type and entry point (a `DynamicMethod` would be cheaper to create but has no function pointer
   for `calli`), and the emitter itself (an IL writer of its own in place of `ILGenerator` might halve that, a few

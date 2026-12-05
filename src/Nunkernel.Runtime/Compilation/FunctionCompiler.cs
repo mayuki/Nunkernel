@@ -209,6 +209,7 @@ internal sealed partial class FunctionCompiler
 
     private void HandleElse()
     {
+        EndStretch();
         var c = _ctrl[^1];
         if (c.Kind != CtrlKind.If) throw new WasmCompileException($"{_name}: else without if");
         if (!_unreachable)
@@ -226,6 +227,7 @@ internal sealed partial class FunctionCompiler
 
     private void HandleEnd()
     {
+        EndStretch();
         var c = _ctrl[^1];
         if (c.Kind == CtrlKind.Function)
         {
@@ -478,7 +480,7 @@ internal sealed partial class FunctionCompiler
         }
         else if (IsInMemory(index, out int parameter, out int offset))
         {
-            EmitLoadHome(parameter, offset);
+            EmitLoadHome(index, parameter, offset);
         }
         else
         {
@@ -499,7 +501,7 @@ internal sealed partial class FunctionCompiler
         }
         else if (IsInMemory(index, out int parameter, out int offset))
         {
-            EmitStoreHome(parameter, offset);
+            EmitStoreHome(index, parameter, offset);
         }
         else
         {
@@ -851,6 +853,7 @@ internal sealed partial class FunctionCompiler
             case 0x03: // loop
                 {
                     var c = PushCtrl(CtrlKind.Loop, ins.BlockType);
+                    EndStretch(); // branches come back here
                     c.Label = _il.DefineLabel();
                     _il.MarkLabel(c.Label);
                     if (c.Params.Length == 0)
@@ -892,9 +895,11 @@ internal sealed partial class FunctionCompiler
                 break;
             case 0x10: // call
                 EmitCall((int)ins.Imm);
+                EndStretch(); // the callee may have written what this code stored
                 break;
             case 0x11: // call_indirect
                 EmitCallIndirect((int)ins.Imm, (int)ins.Imm2, tail: false);
+                EndStretch();
                 break;
             case 0x12: // return_call
                 EmitReturnCall((int)ins.Imm);

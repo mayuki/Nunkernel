@@ -16,6 +16,10 @@ namespace Nunkernel.Runtime.Compilation;
 /// <item>local.get, local.set and local.tee of such a local are a load from and a store to its home.</item>
 /// <item>The loads of the local from its home and the stores of it to its home (the prologue's, the exit's, and
 /// those around a call) are left out.</item>
+/// <item>A local.get that follows a local.set of the same local in a straight stretch of code (no label between
+/// them where other code comes in, and no call) takes the value from the temporary the store took it from: no load,
+/// and above all no wait for a store that has only just been issued (a register incremented and then used as an
+/// address).</item>
 /// </list>
 /// A local that one member of the region uses many times keeps its local (the working registers of a long
 /// straight-line computation, md5's rounds: there a load and a store per use cost more than the entry and exit do).
@@ -37,6 +41,11 @@ internal sealed partial class FunctionCompiler
     private const int MaxMemberReferences = 16;
 
     private int[]? _homes; // per Wasm local: -1 (a local of the method), or parameter << 16 | offset of its home
+    // Per Wasm local in memory: the temporary that its stores take the value from, and the stretch of code of the last
+    // one. Stretches are numbered: a new one starts where paths join (a loop's start, an else, an end) and after a call
+    private LocalBuilder?[]? _stored;
+    private int[]? _storedIn;
+    private int _stretch = 1;
 
     /// <summary>The locals compiled as the memory they mirror.</summary>
     public int RegistersInMemory { get; private set; }
@@ -47,7 +56,8 @@ internal sealed partial class FunctionCompiler
         public int Local, Parameter, Offset;
         public bool Shared;                         // another local has the same home
         public int Member, InMember, MaxInMember;   // the member that used it last, its uses there, and the most in one member
-        public int Gets, Sets, Tees, Loads, Stores; // those in code that is compiled, and the loads and stores left out
+        public int Gets, Sets, Tees, Loads, Stores; // those in code that is compiled (Gets: of memory, not of the temporary
+                                                    // of a store in the same stretch), and the loads and stores left out
         public Cost Delta;                          // what leaving it in memory adds to the IL
     }
 
@@ -239,6 +249,8 @@ internal sealed partial class FunctionCompiler
 
         _homes = new int[_localTypes.Length];
         Array.Fill(_homes, -1);
+        _stored = new LocalBuilder?[_localTypes.Length];
+        _storedIn = new int[_localTypes.Length];
         for (int h = 0; h < count; h++)
         {
             if ((kept >> h & 1) != 0) _homes[homes[h].Local] = homes[h].Parameter << 16 | homes[h].Offset;
@@ -292,12 +304,17 @@ internal sealed partial class FunctionCompiler
     /// memory for what it assigns; a branch back to it must bring as much.</item>
     /// </list>
     /// A trap is no way out that matters: what is in memory after one is not the guest's state any more.
+    /// <para>
+    /// It also counts what the function costs with a candidate in memory: a local.get after an assignment in the
+    /// same stretch of code reads a temporary, as <see cref="EmitLoadHome"/> does, and is no load.
+    /// </para>
     /// </summary>
     private ulong CheckHomes(ReadOnlySpan<byte> code, Span<Home> homes, int[] homeOf, List<HomeAccess> accesses, List<ulong> loopWrites)
     {
         var frames = new CheckFrame[32];
         int depth = 0, skipDepth = 0, nextAccess = 0, nextLoop = 0;
         ulong local = 0, memory = ulong.MaxValue, failed = 0;
+        ulong assigned = 0; // in this stretch of code (see _stretch)
         bool reachable = true;
         var reader = new InstructionReader(code);
         while (reader.Read(out var ins))
@@ -325,7 +342,11 @@ internal sealed partial class FunctionCompiler
             {
                 case 0x02 or 0x03 or 0x04:
                     if (depth == frames.Length) Array.Resize(ref frames, depth * 2);
-                    if (ins.Opcode == 0x03) memory &= ~loopWrites[nextLoop++];
+                    if (ins.Opcode == 0x03)
+                    {
+                        memory &= ~loopWrites[nextLoop++];
+                        assigned = 0;
+                    }
                     frames[depth++] = ins.Opcode switch
                     {
                         0x03 => new CheckFrame { Kind = 0x03, Local = local, Memory = memory },
@@ -335,6 +356,7 @@ internal sealed partial class FunctionCompiler
                     break;
                 case 0x05:
                     {
+                        assigned = 0;
                         ref var f = ref frames[depth - 1];
                         if (reachable)
                         {
@@ -348,6 +370,7 @@ internal sealed partial class FunctionCompiler
                     }
                 case 0x0B:
                     {
+                        assigned = 0;
                         if (depth == 0)
                         {
                             if (reachable) failed |= ~memory; // the function's end returns
@@ -395,6 +418,7 @@ internal sealed partial class FunctionCompiler
                 case 0x10 or 0x11:
                     failed |= ~memory;
                     local = 0;
+                    assigned = 0;
                     break;
                 case 0x20:
                     {
@@ -419,7 +443,7 @@ internal sealed partial class FunctionCompiler
                         }
                         else if (ins.Imm < homeOf.Length && homeOf[ins.Imm] is >= 0 and var h)
                         {
-                            homes[h].Gets++;
+                            if ((assigned >> h & 1) == 0) homes[h].Gets++;
                             failed |= ~local & (1UL << h);
                         }
                         break;
@@ -431,6 +455,7 @@ internal sealed partial class FunctionCompiler
                         else homes[h].Tees++;
                         local |= 1UL << h;
                         memory &= ~(1UL << h);
+                        assigned |= 1UL << h;
                         break;
                     }
             }
@@ -469,20 +494,32 @@ internal sealed partial class FunctionCompiler
     /// <summary>Whether the instruction at <paramref name="offset"/> emits nothing: part of a load or store of a local that stays in memory.</summary>
     private bool IsOmitted(int offset) => _homes is not null && _marks![_codeOffset + offset] == OmitMark;
 
-    /// <summary>local.get of a local that stays in memory: a load from its home.</summary>
-    private void EmitLoadHome(int parameter, int offset)
+    /// <summary>A new stretch of code starts: what the code before has stored may not be what memory holds here.</summary>
+    private void EndStretch() => _stretch++;
+
+    /// <summary>
+    /// local.get of a local that stays in memory: a load from its home, or, when this stretch of code has stored the
+    /// local, the temporary that the store took its value from.
+    /// </summary>
+    private void EmitLoadHome(int local, int parameter, int offset)
     {
+        if (_storedIn![local] == _stretch)
+        {
+            _il.Emit(OpCodes.Ldloc, _stored![local]!);
+            return;
+        }
         EmitBasedAddress(parameter, offset);
         _il.Emit(OpCodes.Ldind_I8);
     }
 
-    /// <summary>local.set of a local that stays in memory: a store to its home.</summary>
-    private void EmitStoreHome(int parameter, int offset)
+    /// <summary>local.set of a local that stays in memory: a store to its home, through a temporary of the local's own.</summary>
+    private void EmitStoreHome(int local, int parameter, int offset)
     {
-        var value = Temp(ValType.I64, 0);
+        var value = _stored![local] ??= _il.DeclareLocal(typeof(long));
         _il.Emit(OpCodes.Stloc, value);
         EmitBasedAddress(parameter, offset);
         _il.Emit(OpCodes.Ldloc, value);
         _il.Emit(OpCodes.Stind_I8);
+        _storedIn![local] = _stretch;
     }
 }
