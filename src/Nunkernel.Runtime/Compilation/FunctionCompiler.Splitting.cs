@@ -368,8 +368,9 @@ internal sealed partial class FunctionCompiler
                 case (>= 0x74 and <= 0x76) or (>= 0x86 and <= 0x88) when constantShift: Add(1, 1); break;
                 case >= 0x74 and <= 0x76: Add(4, 3); break;                             // the amount masked
                 case >= 0x86 and <= 0x88: Add(5, 4); break;
-                // Calls of helpers
-                case (>= 0x67 and <= 0x69) or 0x6F or 0x77 or 0x78 or (>= 0x79 and <= 0x7B) or 0x81 or 0x89 or 0x8A
+                case 0x89 or 0x8A: Add(6, 2); break;                                    // the count narrowed: conv.i4
+                // Calls of helpers (and of BitOperations' rotations)
+                case (>= 0x67 and <= 0x69) or 0x6F or 0x77 or 0x78 or (>= 0x79 and <= 0x7B) or 0x81
                     or 0x8B or (>= 0x8D and <= 0x91) or (>= 0x96 and <= 0x99) or (>= 0x9B and <= 0x9F) or (>= 0xA4 and <= 0xA6)
                     or (>= 0xA8 and <= 0xAB) or (>= 0xAE and <= 0xB1) or 0xB3 or 0xB5 or 0xB8 or 0xBA or (>= 0xBC and <= 0xBF)
                     or (>= 0xFC00 and <= 0xFC07):

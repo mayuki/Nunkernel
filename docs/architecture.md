@@ -82,11 +82,17 @@ WACS and the other existing compilers were not evaluated. They remain candidates
 - Unreachable code (after `br` and similar) is not emitted; the polymorphic stack there is skipped rather than validated.
 - `memory.grow` succeeds only for 0 pages. The upstream host also gives the kernel a fixed-size memory.
 - SIMD (v128, the fixed-width SIMD proposal and relaxed SIMD; the kernel uses none, the guest JIT's modules do):
-  a v128 is a `Vector128<byte>` on the evaluation stack and in locals, and each instruction is a call of the
-  `SimdOps` method named after it (`i16x8.add_sat_s` is `I16x8AddSatS`, found by name through
-  `SimdInstructions`), which the JIT inlines, so that what remains is the vector instructions. Immediates are
-  constants in the IL (a lane index, the two halves of a `v128.const` or of a shuffle's indices), which the JIT
-  folds. Loads and stores form their address as the scalar ones do (through a parameter's address base too); a
+  a v128 is a `Vector128<byte>` on the evaluation stack and in locals. Most instructions are calls of
+  `Vector128`'s own APIs (`i32x4.add` is `Vector128.Add<int>` between two `Vector128.As` reinterpretations,
+  `i32x4.extract_lane` `GetElement`, a shuffle `Vector128.Shuffle` of constant indices, the loads and stores
+  `ldobj`/`stobj`), which the JIT expands as intrinsics wherever they are; the others (the relaxed ones, extended
+  multiplications, pairwise additions, float minimum and maximum and a few more) call the `SimdOps` method named
+  after them (`i16x8.q15mulr_sat_s` is `I16x8Q15mulrSatS`, found by name through `SimdInstructions`). A helper
+  is inlined only within the JIT's inlining budget, which kwemu's large methods have spent: as calls, the
+  helpers made the crypto workloads up to 7 times slower than they are now (see Performance;
+  `SimdInstructions.IsDirect` says which instructions are which). Immediates are constants in the IL (a lane
+  index, the two halves of a `v128.const` or of a shuffle's indices), which the JIT folds. The scalar rotations
+  call `BitOperations` for the same reason. Loads and stores form their address as the scalar ones do (through a parameter's address base too); a
   checked 16-byte access compares `ea + 8` with `MemLimit8`. The relaxed instructions take one of the results
   their specification allows, always the same: the strict instruction's, and fused multiply-adds. Every
   instruction is checked against V8's results (`SimdConformanceTests`: 410 functions, one per instruction, lane,
@@ -741,24 +747,31 @@ Indicative numbers on a 4-core Linux x64 container, .NET 11 runtime, Release bui
 
 Downloading 8 MB from the host through the NAT (`wget` in the guest) takes about 0.9 s (kernel compiled at start-up).
 
-Guest SIMD (Alpine with the `openssl`, `xz` and `zstd` packages, kernel compiled at start-up; `openssl speed -seconds
-3 -bytes 16384 -evp ...`, warm-up included; medians of three runs taken in turns):
+Guest SIMD (Alpine with the `openssl`, `xz` and `zstd` packages, the repository's precompiled kernel; `openssl speed
+-seconds 3 -bytes 16384 -evp ...`, warm-up included; Nunkernel: medians of three runs of both, taken in turns;
+upstream: the npm package's CLI on Node.js 24.23, one run):
 
-| Workload | default | `--no-jit-simd` | |
-|---|---|---|---|
-| AES-128-GCM | 12.7 MB/s | 1.35 MB/s | 9.4× |
-| AES-128-CBC (encryption) | 120 MB/s | 2.05 MB/s | 59× |
-| SHA-1 | 78 MB/s | 1.80 MB/s | 43× |
-| SHA-256 | 12.2 MB/s | 1.76 MB/s | 6.9× |
-| SHA-512 | 17.4 MB/s | 0.69 MB/s | 25× |
-| ChaCha20 | 86 MB/s | 0.72 MB/s | 119× |
-| `zstd -19` of 2.6 MB of text | 15.3 s | 17.5 s | 0.87 of the time |
-| `xz` of 1.3 MB of text | 8.3 s | 7.7 s | within the noise |
+| Workload | default | `--no-jit-simd` | Upstream | default / upstream |
+|---|---|---|---|---|
+| AES-128-GCM | 63 MB/s | 1.9 MB/s | 98 MB/s | 0.64 |
+| AES-128-CBC (encryption) | 148 MB/s | 2.8 MB/s | 159 MB/s | 0.93 |
+| SHA-1 | 112 MB/s | 2.7 MB/s | 264 MB/s | 0.42 |
+| SHA-256 | 82 MB/s | 2.6 MB/s | 163 MB/s | 0.50 |
+| SHA-512 | 85 MB/s | 0.85 MB/s | 244 MB/s | 0.35 |
+| ChaCha20 | 131 MB/s | 0.99 MB/s | 281 MB/s | 0.47 |
+| `zstd -19` of 2.6 MB of text | 12.3 s | 14.0 s | 9.8 s | 1.26 of the time |
+| `xz` of 1.3 MB of text | 6.3 s | 6.4 s | 5.4 s | 1.16 of the time |
+| `md5sum` of 32 MiB (no SIMD) | 0.20 s | 0.22 s | 0.20 s | |
+
+With the SIMD instructions as helper calls (which the JIT did not inline in these methods), GCM ran at 13 MB/s,
+SHA-256 at 12, SHA-512 at 17 and ChaCha20 at 86. What separates the rest from upstream's numbers is not the vector
+instructions any more: a profile of SHA-256 spends about a quarter of its samples in the kernel's interpreter
+(`La64.decode.exec`, guest code not yet compiled or not compiled at all) and the rest in the compiled module, GCM
+a third of its time in a split region of its largest function.
 
 The base shell's workloads of the table below, nine rounds of both in turns (ratio of the times within a round,
-median): awk 0.78 of the time (a third of its modules use SIMD), the shell loop 1.04, sort 0.99, md5sum 0.89 and
-gzip 1.03, the last four within the runs' spread (±16%). Upstream's numbers for these were not taken: its CLI needs
-JSPI, which the Node.js of this container (22) does not have.
+median, measured with the SIMD helpers): awk 0.78 of the time (a third of its modules use SIMD), the shell loop
+1.04, sort 0.99, md5sum 0.89 and gzip 1.03, the last four within the runs' spread (±16%).
 
 Guest workloads in the base shell (seconds of guest time, `time` in the guest; the `--precompile` and Upstream
 columns are medians of eight runs taken in turns and the default column of four; the columns without the guest JIT
@@ -902,10 +915,11 @@ Performance:
   dynamic assembly, type and entry point (a `DynamicMethod` would be cheaper to create but has no function pointer
   for `calli`), and the emitter itself (an IL writer of its own in place of `ILGenerator` might halve that, a few
   percent of a compile).
-- SIMD: the guest's vector registers stay v128 locals of the compiled methods (the register homes are for i64
-  locals); a profile of the crypto workloads, whose translations work lane by lane, would show whether keeping
-  them in the register file too, or other code for the lane accesses, pays. Upstream's numbers for the SIMD
-  workloads, from a Node.js with JSPI.
+- SIMD: the crypto workloads run at 0.35–0.93 of upstream's speed. The guest's vector registers stay v128 locals of
+  the compiled methods (the register homes are for i64 locals); a longer profile would show how much the interpreter
+  (guest code kwemu leaves to it), the splitting of the largest crypto functions and the lane-by-lane translations
+  each cost. The SIMD instructions that still call a helper (`SimdInstructions.IsDirect`) could follow if a workload
+  needs them.
 - Split the huge kernel functions too, so that a kernel compiled at start-up (and a platform without crossgen2) is
   fast as well: `kw_run` and the decoder need regions chosen for LLVM's shape (sequences of the big switch arms rather
   than small loops).

@@ -22,8 +22,9 @@ public enum SimdImmediate : byte
 
 /// <summary>
 /// The SIMD instructions (0xFD prefix): the fixed-width SIMD proposal and relaxed SIMD. Their opcodes are
-/// <see cref="Instruction.SimdBase"/> | the sub-opcode. Each is compiled to a call of the <see cref="SimdOps"/> method
-/// named after it, whose parameters and result are the instruction's operands and result (plus its immediates).
+/// <see cref="Instruction.SimdBase"/> | the sub-opcode. Each has a <see cref="SimdOps"/> method named after it, whose
+/// parameters and result are the instruction's operands and result (plus its immediates): the compiler calls it for
+/// the instructions it does not emit as Vector128's own APIs (<see cref="IsDirect"/>), and takes every signature from it.
 /// </summary>
 public static class SimdInstructions
 {
@@ -37,6 +38,12 @@ public static class SimdInstructions
 
     /// <summary>The instruction's name (i8x16.add), or null for an unassigned sub-opcode.</summary>
     public static string? GetName(int sub) => (uint)sub < (uint)s_names.Length ? s_names[sub] : null;
+
+    /// <summary>
+    /// Whether the compiler emits <paramref name="sub"/> as calls of <see cref="System.Runtime.Intrinsics.Vector128"/>'s
+    /// own APIs, which the JIT expands wherever they are, rather than as a call of its helper.
+    /// </summary>
+    public static bool IsDirect(int sub) => FunctionCompiler.IsSimdDirect(sub);
 
     public static SimdImmediate GetImmediate(int sub) => sub switch
     {

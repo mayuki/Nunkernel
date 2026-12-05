@@ -154,4 +154,25 @@ public class SimdCompilerTests
         sum.AsByte().CopyTo(sumBytes);
         Assert.Equal(sumBytes, expected.Memory.AsSpan(0, 16).ToArray());
     }
+
+    /// <summary>
+    /// The instructions a kernel's crypto and compression code is made of are calls of Vector128's own APIs: a helper
+    /// stays a call in a function past the JIT's inlining budget.
+    /// </summary>
+    [Fact]
+    public void FrequentInstructionsAreVectorApis()
+    {
+        string[] frequent =
+        [
+            "v128.load", "v128.store", "v128.const", "i8x16.shuffle", "v128.and", "v128.or", "v128.xor", "v128.not", "v128.andnot",
+            "v128.bitselect", "v128.any_true", "i8x16.splat", "i32x4.splat", "i64x2.splat",
+            "i8x16.extract_lane_u", "i32x4.extract_lane", "i64x2.extract_lane", "i32x4.replace_lane", "i64x2.replace_lane",
+            "i8x16.add", "i32x4.add", "i64x2.add", "i32x4.sub", "i32x4.mul", "i32x4.shl", "i32x4.shr_u", "i32x4.shr_s",
+            "i64x2.shl", "i64x2.shr_u", "i16x8.shl", "i8x16.eq", "i32x4.eq", "i8x16.all_true", "i8x16.bitmask",
+            "v128.load32_zero", "v128.load64_zero", "v128.load8x8_u", "v128.load32_splat", "v128.load32_lane", "v128.store64_lane",
+            "i16x8.extend_low_i8x16_u", "i8x16.min_u", "i8x16.add_sat_u", "i8x16.narrow_i16x8_s", "f32x4.abs", "f32x4.neg",
+        ];
+        var indirect = frequent.Where(name => !SimdInstructions.IsDirect(Enumerable.Range(0, SimdInstructions.Count).First(s => SimdInstructions.GetName(s) == name))).ToArray();
+        Assert.Empty(indirect);
+    }
 }

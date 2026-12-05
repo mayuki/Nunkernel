@@ -7,8 +7,8 @@ namespace Nunkernel.Runtime.Compilation;
 
 /// <summary>
 /// SIMD (v128). A v128 is a <see cref="System.Runtime.Intrinsics.Vector128{T}"/> of bytes on the evaluation stack and
-/// in locals, and every instruction is a call of its <see cref="SimdOps"/> helper, which the JIT inlines: what is left
-/// is the vector instructions themselves. Immediates are constants in the IL (a lane index; the two halves of a
+/// in locals. Most instructions are calls of Vector128's own APIs (FunctionCompiler.SimdDirect.cs), the others of
+/// their <see cref="SimdOps"/> helper. Immediates are constants in the IL (a lane index; the two halves of a
 /// v128.const or of a shuffle's indices), which the JIT folds. Loads and stores form their address as the scalar
 /// ones do (through a parameter's address base too) and hand the helper the pointer.
 /// </summary>
@@ -31,6 +31,13 @@ internal sealed partial class FunctionCompiler
     {
         int sub = ins.SimdOpcode;
         var info = SimdInstructions.Get(sub);
+        if (s_simdDirect[sub] is { } direct)
+        {
+            for (int i = info.Params.Length - 1; i >= 0; i--) Pop(info.Params[i]);
+            direct.Emit(this, in ins);
+            foreach (var r in info.Results) Push(r);
+            return;
+        }
         switch (info.Immediate)
         {
             case SimdImmediate.None:
@@ -61,6 +68,11 @@ internal sealed partial class FunctionCompiler
                     Pop(ValType.I32);
                     if (AddressBaseOf(ins.Offset) is >= 0 and var parameter) EmitBasedAddress(parameter, ins.Imm);
                     else EmitAddress(ins.Imm, SimdInstructions.AccessSize(sub));
+                    if (SimdAccessDirect(sub))
+                    {
+                        EmitSimdAccessDirect(sub, vector, ins.Lane);
+                        break;
+                    }
                     if (vector is not null) _il.Emit(OpCodes.Ldloc, vector);
                     if (info.Immediate == SimdImmediate.MemoryLane) EmitI32Const(ins.Lane);
                     _il.Emit(OpCodes.Call, info.Method);
@@ -83,6 +95,22 @@ internal sealed partial class FunctionCompiler
         int offsetInstructions = ins.Imm == 0 ? 0 : 2;
         bool vector = info.Params.Length == 2; // a store or lane access keeps its vector in a temporary
         int lane = info.Immediate is SimdImmediate.Lane or SimdImmediate.MemoryLane ? 1 : 0;
+        if (s_simdDirect[sub] is { } direct)
+        {
+            if (sub == 0x0D) // i8x16.shuffle
+            {
+                var (bytes, instructions, localRefs) = ShuffleCost(ins.Imm, ins.Imm2);
+                cost.Add(bytes, instructions, 0, localRefs);
+            }
+            else cost.Add(direct.Bytes, direct.Instructions, 0, direct.LocalRefs);
+            return true;
+        }
+        if (SimdAccessDirect(sub))
+        {
+            // What the access emits in the place of the helper's call
+            var (bytes, instructions, localRefs) = SimdAccessCost(sub);
+            cost.Add(bytes - 5, instructions - 1, 0, localRefs);
+        }
         switch (info.Immediate)
         {
             case SimdImmediate.None: cost.Add(5, 1); break;

@@ -663,6 +663,21 @@ internal sealed partial class FunctionCompiler
         Push(t);
     }
 
+    // Rotations call BitOperations, which the JIT expands as an instruction wherever it is, not WasmOps, which it inlines
+    // only within its budget: an i32 is passed as the uint it is, an i64's count narrowed to the int it is taken modulo
+    private static readonly MethodInfo RotateLeft32 = typeof(System.Numerics.BitOperations).GetMethod("RotateLeft", [typeof(uint), typeof(int)])!;
+    private static readonly MethodInfo RotateRight32 = typeof(System.Numerics.BitOperations).GetMethod("RotateRight", [typeof(uint), typeof(int)])!;
+    private static readonly MethodInfo RotateLeft64 = typeof(System.Numerics.BitOperations).GetMethod("RotateLeft", [typeof(ulong), typeof(int)])!;
+    private static readonly MethodInfo RotateRight64 = typeof(System.Numerics.BitOperations).GetMethod("RotateRight", [typeof(ulong), typeof(int)])!;
+
+    private void RotateI64(MethodInfo m)
+    {
+        Pop(ValType.I64); Pop(ValType.I64);
+        _il.Emit(OpCodes.Conv_I4);
+        _il.Emit(OpCodes.Call, m);
+        Push(ValType.I64);
+    }
+
     private void BinaryCall(ValType t, MethodInfo m)
     {
         Pop(t); Pop(t);
@@ -1068,8 +1083,8 @@ internal sealed partial class FunctionCompiler
             case 0x74: Shift(I32, OpCodes.Shl); break;
             case 0x75: Shift(I32, OpCodes.Shr); break;
             case 0x76: Shift(I32, OpCodes.Shr_Un); break;
-            case 0x77: BinaryCall(I32, CompilationContext.Op("I32Rotl")); break;
-            case 0x78: BinaryCall(I32, CompilationContext.Op("I32Rotr")); break;
+            case 0x77: BinaryCall(I32, RotateLeft32); break;
+            case 0x78: BinaryCall(I32, RotateRight32); break;
 
             // i64 arithmetic
             case 0x79: UnaryCall(I64, I64, CompilationContext.Op("I64Clz")); break;
@@ -1088,8 +1103,8 @@ internal sealed partial class FunctionCompiler
             case 0x86: Shift(I64, OpCodes.Shl); break;
             case 0x87: Shift(I64, OpCodes.Shr); break;
             case 0x88: Shift(I64, OpCodes.Shr_Un); break;
-            case 0x89: BinaryCall(I64, CompilationContext.Op("I64Rotl")); break;
-            case 0x8A: BinaryCall(I64, CompilationContext.Op("I64Rotr")); break;
+            case 0x89: RotateI64(RotateLeft64); break;
+            case 0x8A: RotateI64(RotateRight64); break;
 
             // f32 arithmetic
             case 0x8B: UnaryCall(F32, F32, CompilationContext.MathFAbs); break;
