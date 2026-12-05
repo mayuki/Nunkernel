@@ -124,6 +124,7 @@ await using var machine = LinuxMachine.Create(new LinuxMachineOptions
     },
     EnableVsock = !opts.NoVsock,
     EnableJit = !opts.NoJit,
+    JitCompilerThreads = opts.JitThreads,
     Precompile = opts.Precompile,
     PrecompilerOptions = new KernelPrecompilerOptions { Progress = PrecompileProgress() },
     GuardedMemory = !opts.CheckedMemory,
@@ -332,6 +333,7 @@ internal sealed record CliOptions
     public bool NoVsock { get; init; }
     public bool NoNet { get; init; }
     public bool NoJit { get; init; }
+    public int JitThreads { get; init; }
     public bool Precompile { get; init; }
     public bool CheckedMemory { get; init; }
     public int? NetMtu { get; init; }
@@ -355,6 +357,8 @@ internal sealed record CliOptions
           --user NAME        the guest user --exec runs as (default: the distro's, root in the base shell)
           --no-vsock         do not offer the vsock device
           --no-jit           interpret guest code only (by default kwemu's JIT tier compiles hot code)
+          --jit-threads N    background threads compiling the guest JIT's code (default: the processors less one,
+                             four at most)
           --precompile       run the kernel precompiled to native code by crossgen2 (faster guest code and boot;
                              the first run builds the image, about 10 s, and downloads crossgen2 once; the image
                              is cached per kernel)
@@ -404,6 +408,7 @@ internal sealed record CliOptions
                     "--no-vsock" => o with { NoVsock = true },
                     "--no-net" => o with { NoNet = true },
                     "--no-jit" => o with { NoJit = true },
+                    "--jit-threads" => o with { JitThreads = int.Parse(Next()) },
                     "--precompile" => o with { Precompile = true },
                     "--checked-memory" => o with { CheckedMemory = true },
                     "--net-mtu" => o with { NetMtu = int.Parse(Next()) },

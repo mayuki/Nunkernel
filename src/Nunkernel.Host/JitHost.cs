@@ -69,6 +69,7 @@ internal sealed class JitHost
     private sealed record Request(int Slot, long Generation, byte[] Module);
 
     private readonly bool _enabled, _chaining;
+    private readonly int _compilerThreads;
     private readonly Action<string> _log;
     private readonly Lock _lock = new();
     // Per slot (kwemu's view): the stub it held before its first compile, and a generation that every compile and
@@ -88,12 +89,23 @@ internal sealed class JitHost
     private int _maxLive, _logged;
 
     /// <param name="chaining">Offer tail calls and chaining: compiled modules enter one another without returning to kwemu's run loop.</param>
-    public JitHost(bool enabled, bool chaining, Action<string> log)
+    /// <param name="compilerThreads">The background compiler threads; 0: as many as the machine suggests (<see cref="CompilerThreads"/>).</param>
+    public JitHost(bool enabled, bool chaining, int compilerThreads, Action<string> log)
     {
         _enabled = enabled;
         _chaining = chaining;
+        _compilerThreads = CompilerThreads(compilerThreads, Environment.ProcessorCount);
         _log = log;
     }
+
+    /// <summary>
+    /// The number of compiler threads: the requested one, or, for 0, the machine's processors less the one the kernel
+    /// runs on (it runs one guest task at a time), four at most. A module waits for a free thread, and its code runs
+    /// interpreted until it is compiled; but two threads already keep up with the benchmark's workloads (one makes
+    /// them 7% slower, a third changes nothing).
+    /// </summary>
+    internal static int CompilerThreads(int requested, int processors)
+        => requested > 0 ? Math.Min(requested, 64) : Math.Clamp(processors - 1, 1, 4);
 
     /// <summary>Binds to the kernel instance; call after instantiation, before _start.</summary>
     public void Attach(WasmInstance kernel)
@@ -197,9 +209,8 @@ internal sealed class JitHost
         lock (_lock)
         {
             if (_compilers is not null) return;
-            // CoreCLR's JIT runs on these threads, beside the kernel's (which runs one task at a time)
-            int n = Math.Clamp(Environment.ProcessorCount - 1, 1, 4);
-            _compilers = [.. Enumerable.Range(0, n).Select(i => new Thread(CompileLoop) { IsBackground = true, Name = $"kwemu JIT compiler {i}" })];
+            // CoreCLR's JIT runs on these threads, beside the kernel's
+            _compilers = [.. Enumerable.Range(0, _compilerThreads).Select(i => new Thread(CompileLoop) { IsBackground = true, Name = $"kwemu JIT compiler {i}" })];
             foreach (var t in _compilers) t.Start();
         }
     }

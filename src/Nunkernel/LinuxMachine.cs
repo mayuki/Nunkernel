@@ -78,6 +78,11 @@ public sealed record LinuxMachineOptions
     /// </summary>
     public bool EnableJitChaining { get; init; } = true;
     /// <summary>
+    /// The threads that compile the guest JIT's modules in the background (guest code runs interpreted until its
+    /// module is compiled). 0, the default: the machine's processors less one for the kernel, four at most.
+    /// </summary>
+    public int JitCompilerThreads { get; init; }
+    /// <summary>
     /// Run the kernel precompiled to native code (ReadyToRun, see <see cref="KernelPrecompiler"/>) instead of compiling
     /// it to CIL at start-up: kwemu's interpreter runs about twice as fast, and the kernel starts without
     /// compiling. The image is cached; when it is missing, <see cref="LinuxMachine.StartAsync"/> builds it first (about
@@ -172,6 +177,7 @@ public sealed class LinuxMachine : IAsyncDisposable
             Network = options.Network,
             EnableJit = options.EnableJit,
             EnableJitChaining = options.EnableJitChaining,
+            JitCompilerThreads = options.JitCompilerThreads,
             GuardedMemory = options.GuardedMemory,
         });
     }

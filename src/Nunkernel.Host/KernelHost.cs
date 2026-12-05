@@ -43,6 +43,11 @@ public sealed record KernelOptions
     /// </summary>
     public bool EnableJitChaining { get; init; } = true;
     /// <summary>
+    /// The threads that compile the guest JIT's modules in the background (code runs interpreted until its module is
+    /// compiled). 0: the machine's processors less one for the kernel, four at most.
+    /// </summary>
+    public int JitCompilerThreads { get; init; }
+    /// <summary>
     /// Give the guest a guarded memory (<see cref="LinearMemory.TryAllocateGuarded"/>): the kernel and the guest JIT's
     /// code then access it without bounds checks, which is markedly faster. An access out of bounds (a bug in the
     /// kernel or in generated code) then stops the process with an access violation instead of a trap this host
@@ -100,7 +105,7 @@ public sealed class KernelHost : IDisposable
         _block = new BlockHost(options.Disks, () => Memory, RaiseIrq, Log);
         _vsockDevice = new VsockDevice(options.EnableVsock, () => Memory, RaiseIrq);
         _net = new NetDevice(options.Network, () => Memory, RaiseIrq);
-        _jit = new JitHost(options.EnableJit, options.EnableJitChaining, Log);
+        _jit = new JitHost(options.EnableJit, options.EnableJitChaining, options.JitCompilerThreads, Log);
         if (options.EnableVsock)
         {
             Vsock = new VsockHost(_vsockDevice.Deliver, Log);

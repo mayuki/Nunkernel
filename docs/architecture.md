@@ -441,7 +441,7 @@ Notes:
   not cached; completes once the kernel runs) → `Completion` (the exit result).
 - `Precompile` (default false) and `PrecompilerOptions`; `KernelPrecompiler` for building images ahead (`PrecompileAsync`, `FindCached`).
 - `GuardedMemory` (default true; the `GuardedMemory` property tells what the started machine got): see Guarded memory.
-- `EnableJit` and `EnableJitChaining` (both default true); `JitStatistics`.
+- `EnableJit` and `EnableJitChaining` (both default true), `JitCompilerThreads`; `JitStatistics`.
 - Console: `SendConsoleInput`, `ConsoleText`, `WaitForConsoleOutputAsync(text, timeout)`, `SkipConsoleOutput`, `ResizeConsole`.
 - Devices: `DistroImage`, `Disks`, `DataDiskPath`, `EnableVsock`, `Network` options.
 - Guest programs: `SpawnAsync`, `ExecuteAsync` (the design document's `ExecuteAsync`), `ConnectGuestAsync`, `ForwardPort`.
@@ -526,8 +526,9 @@ What remains, as far as it is understood:
 
 - Compile latency. kwemu grows a region one member at a time and compiles it again each time (upstream's host
   compiles a module in under a millisecond, synchronously); here each compile takes 10–60 ms in the background, and
-  the region runs interpreted meanwhile. A 20,000-iteration loop spends a visible part of its 1.3 s that way, and a
-  ten times longer loop is still 1.26 times upstream's. The old code cannot bridge the gap: kwemu frees the slot
+  the region runs interpreted meanwhile. It costs less than it looks: with a single compiler thread instead of three
+  (`JitCompilerThreads`, CLI `--jit-threads`) the benchmark's workloads take 7% longer together, and with two the
+  same as with three, so the compilers keep up; a ten times longer shell loop is still 1.26 times upstream's. The old code cannot bridge the gap: kwemu frees the slot
   first, and a member's place in the new region's dispatch table need not be its place in the old one.
 
   Of a compile, the JIT takes 85–90% and the rest is emitting the IL. The emitter's share was halved (a tree of the

@@ -14,9 +14,12 @@ public class JitTests
         seq 1 5000 | sed 's/\(.\)\(.\)/\2\1/' | sort | uniq -c | sort -rn | head -3 | md5sum
         """;
 
-    private static async Task<(string Output, Host.JitStatistics Jit)> RunAsync(bool jit, bool guardedMemory = true, bool chaining = true)
+    private static async Task<(string Output, Host.JitStatistics Jit)> RunAsync(bool jit, bool guardedMemory = true, bool chaining = true, int compilerThreads = 0)
     {
-        await using var m = BootedMachine.CreateOrSkip(o => o with { EnableJit = jit, GuardedMemory = guardedMemory, EnableJitChaining = chaining });
+        await using var m = BootedMachine.CreateOrSkip(o => o with
+        {
+            EnableJit = jit, GuardedMemory = guardedMemory, EnableJitChaining = chaining, JitCompilerThreads = compilerThreads,
+        });
         await m.StartAsync(Token);
         Assert.Equal(guardedMemory && LinearMemory.IsGuardSupported, m.GuardedMemory);
         var r = await m.ExecuteAsync("sh", ["-c", Workload], new GuestProcessOptions { Timeout = TimeSpan.FromMinutes(3) }, Token);
@@ -47,6 +50,15 @@ public class JitTests
         var compiled = await RunAsync(jit: true, chaining: false);
         Assert.True(compiled.Jit.Compiled > 0, "no block was compiled");
         Assert.Equal(0, compiled.Jit.Chained);
+        Assert.Equal(0, compiled.Jit.Failed);
+        Assert.StartsWith("421.208834342082 1.782438e+05\n", compiled.Output);
+    }
+
+    [Fact]
+    public async Task CompiledCodeComputesTheSameOnOneCompilerThread()
+    {
+        var compiled = await RunAsync(jit: true, compilerThreads: 1);
+        Assert.True(compiled.Jit.Compiled > 0, "no block was compiled");
         Assert.Equal(0, compiled.Jit.Failed);
         Assert.StartsWith("421.208834342082 1.782438e+05\n", compiled.Output);
     }
