@@ -702,20 +702,36 @@ What remains, as far as it is understood:
   optimization would take a third of the time and give code slower than kwemu's interpreter. The registers in the
   register file leave a compile as long as it was: the methods have a third fewer locals and 3% more IL, the JIT
   takes 2–4% less, and the emitter's two passes that choose and check the registers add 15–25% to its own time.
-- The code of the modules themselves, 93% of awk's time on the processor in the steady state (kwemu's helpers for
-  exclusive loads, block validation and the instructions it does not translate have 4%, the kernel's other code 3%).
-  The profile is from before the registers stayed in the register file, and it is what led there. A sixth of the
-  time was the prologue: kwemu loads every guest register the region uses into a local at the entry (23 in awk's
-  hottest module) and stores them back at the exit, and an entry runs a block or two. Half of the time was in `mov`
-  instructions: between registers 13%, stores to the frame 12%, reloads from it 9%, constants 5%. With some forty
-  values live around the dispatch loop and fourteen machine registers, the JIT's register allocator stored more than
-  half of the guest registers to the frame as soon as they were loaded (14 of those 23) and often the temporaries of
-  an expression too (kwemu's flag computations show it most; a shift count stored and reloaded on the next line).
-  By instruction, the entry's loads with their stores to the frame and the exit's stores with their reloads had
-  8–9% of the time in the modules, other reloads from the frame 9–10% and other stores to it 8–9%. Most registers
-  are no locals now; where the time goes since has not been sampled again. The soft TLB's compares (a `cmp` with
-  memory and a `setcc` each, combined without short-circuit as in the Wasm) took about 7%, which upstream's engine
-  pays as well.
+- The code of the modules themselves: 92% of awk's time on the processor in the steady state, 98% of the shell
+  loop's, 97% of sort's and 78% of a loop of gzip runs (the rest is the kernel's own code: kwemu's helpers for
+  exclusive loads, block validation and the instructions it does not translate, and system calls). Sampled by
+  instruction, with the registers in the register file and, in the same session, in locals (in parentheses where
+  that differs by more than a point):
+
+  | Share of the time in the modules | awk | Shell loop | gzip | sort |
+  |---|---|---|---|---|
+  | Loads from and stores to the frame | 16% (26%) | 11% (24%) | 8% (25%) | 7% (32%) |
+  | Loads from and stores to the register file | 13% (6%) | 14% (5%) | 11% (12%) | 19% (3%) |
+  | Arithmetic, logic and `lea` | 20% | 23% (20%) | 20% (15%) | 21% (17%) |
+  | Compares, `setcc`, `cmov` and conditional branches | 15% | 16% | 17% (13%) | 14% (12%) |
+  | Zero and sign extensions between registers (`i32.wrap_i64` mostly) | 11% | 11% | 14% (10%) | 13% (11%) |
+  | Guest memory and kwemu's state | 6% | 6% | 6% | 8% |
+  | The soft TLB's entries (a `cmp` with one, an `add` from one) | 6% | 6% | 4% | 6% |
+  | Constants | 6% | 5% | 5% | 5% |
+  | Copies between registers | 5% | 5% | 7% | 4% |
+  | Pushes, pops and the stack pointer at the entry and the exits | 2% | 3% | 5% (3%) | 1% |
+
+  The frame and the register file together went from 29–36% to 19–29%. With the registers in locals the frame was
+  where most of them lived (more than half of them were stored there as soon as the prologue had loaded them, 14 of
+  23 in awk's hottest module), and the prologue's loads and the exit's stores came on top, 8–9% of the time. What the
+  frame holds now are kwemu's temporaries, the Wasm locals in which it computes addresses, TLB entries and flags.
+  Each is one local of the method, assigned in hundreds of places and alive in none for long, and the JIT gives such
+  a local a slot in the frame instead of a register: 72–94% of the loads from the frame read a slot that the code
+  stored within the sixty instructions before, and a method's frame is still 300–900 bytes. Of the loads from the
+  register file, a fifth to a half read a register that the code has read or written within sixty instructions. A
+  method pushes six registers at its entry as before: it still uses all there are. The soft TLB's compares (a `cmp`
+  with memory and a `setcc` each, combined without short-circuit as in the Wasm), the extensions and the constants
+  are in kwemu's code as upstream's engine compiles it too.
 
 The runtime's stubs on the kernel's side. Where the kernel's own code runs (the interpreter; system calls, `fork`
 and `exec` with the guest JIT), samples in the runtime's stubs were 1.6–2.7% of the time, of three kinds:
@@ -761,8 +777,11 @@ of varying size compiled first made no measurable difference).
 
 Performance:
 
-- A profile of the guest JIT's code as it is now, with the registers in the register file: what the working
-  registers that keep their locals and the temporaries of kwemu's expressions still cost.
+- Values that live in a straight stretch of code only: kwemu's temporaries, and a guest register that is read
+  again after it was read or written. A temporary of its own for each, until paths join, would let the JIT keep
+  them in machine registers. By the profile above the frame traffic it could spare is at most 9–12% of the time in
+  the modules for awk and the shell loop and 5–7% for gzip and sort (the reloads of what was just stored, and as
+  many stores), the repeated loads from the register file 2–4%; what it gains has to be measured.
 - Shorter compiles for the guest JIT. What is left outside the JIT is small: about 0.25 ms per module for its
   dynamic assembly, type and entry point (a `DynamicMethod` would be cheaper to create but has no function pointer
   for `calli`), and the emitter itself (an IL writer of its own in place of `ILGenerator` might halve that, a few
