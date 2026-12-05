@@ -112,6 +112,8 @@ internal sealed partial class FunctionCompiler
                 case 0x0F: Add(1, 1, 1); break;
                 case 0x10: Add(5, 1); break;
                 case 0x11: Add(49, 16, 2, 4); break;                                    // type check, calli
+                case 0x12: Add(8, 3, 1); break;                                         // tail. call, ret
+                case 0x13: Add(52, 18, 3, 4); break;
                 case 0x1A: Add(1, 1); break;
                 case 0x1B or 0x1C: Add(5, 1); break;
                 case 0x20 or 0x21: Add(2, 1, 0, 1); break;
@@ -170,6 +172,8 @@ internal sealed partial class FunctionCompiler
         open.Push(root);
         int height = 0;
         bool unreachable = false, cuts = true;
+        // Tail calls stay in the function itself: a region method could only call and return, keeping two frames
+        var tailCalls = new List<int>();
         var reader = new InstructionReader(_body.Code.Span);
         while (reader.Read(out var ins))
         {
@@ -208,6 +212,10 @@ internal sealed partial class FunctionCompiler
                     break;
                 case 0x0B:
                     break;
+                case 0x12 or 0x13:
+                    tailCalls.Add(ins.Offset);
+                    unreachable = true;
+                    break;
                 case 0x00 or 0x0C or 0x0E or 0x0F:
                     unreachable = true;
                     break;
@@ -234,6 +242,7 @@ internal sealed partial class FunctionCompiler
                 foreach (var list in n.Cuts) Chunk(list);
             }
         }
+        candidates.RemoveAll(c => tailCalls.Exists(offset => c.Start <= offset && offset < c.Stop));
         // Leaves first, then the largest
         var ordered = candidates
             .OrderBy(c => candidates.Any(o => o != c && c.Start <= o.Start && o.Stop <= c.Stop))

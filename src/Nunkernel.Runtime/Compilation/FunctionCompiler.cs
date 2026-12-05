@@ -42,6 +42,9 @@ internal sealed partial class FunctionCompiler
     private bool _unreachable;
     private int _skipDepth;
 
+    /// <summary>The tail calls compiled (return_call and return_call_indirect).</summary>
+    public int TailCalls { get; private set; }
+
     public FunctionCompiler(CompilationContext ctx, MethodBuilder method, FuncType type, FunctionBody body, string name)
     {
         _ctx = ctx;
@@ -643,7 +646,15 @@ internal sealed partial class FunctionCompiler
                 EmitCall((int)ins.Imm);
                 break;
             case 0x11: // call_indirect
-                EmitCallIndirect((int)ins.Imm, (int)ins.Imm2);
+                EmitCallIndirect((int)ins.Imm, (int)ins.Imm2, tail: false);
+                break;
+            case 0x12: // return_call
+                EmitReturnCall((int)ins.Imm);
+                _unreachable = true;
+                break;
+            case 0x13: // return_call_indirect
+                EmitCallIndirect((int)ins.Imm, (int)ins.Imm2, tail: true);
+                _unreachable = true;
                 break;
             case 0x1A: // drop
                 Pop();
@@ -933,14 +944,41 @@ internal sealed partial class FunctionCompiler
         foreach (var r in ft.Results) Push(r);
     }
 
-    private void EmitCallIndirect(int typeIndex, int tableIndex)
+    /// <summary>
+    /// A tail call's arguments: the stack must hold nothing else (CIL's rule for the tail. prefix), so operands below
+    /// them are dropped, as a return would drop them.
+    /// </summary>
+    private void EmitTailCallArguments(FuncType callee)
+    {
+        TailCalls++;
+        // The split planner keeps tail calls in the function itself (PlanSplit): a region method has its own frame
+        if (_outline is not null) throw new WasmCompileException($"{_name}: a tail call in a region split off the function");
+        EmitStackAdjust(0, callee.Params);
+        for (int i = callee.Params.Length - 1; i >= 0; i--) Pop(callee.Params[i]);
+    }
+
+    /// <summary>
+    /// return_call: the callee's results are this function's, and the call replaces this frame (tail. call, ret), so
+    /// any number of tail calls in a row run in constant stack space.
+    /// </summary>
+    private void EmitReturnCall(int funcIndex)
+    {
+        EmitTailCallArguments(_ctx.Module.GetFunctionType(funcIndex));
+        _il.Emit(OpCodes.Tailcall);
+        _il.Emit(OpCodes.Call, _ctx.Functions[funcIndex]);
+        _il.Emit(OpCodes.Ret);
+    }
+
+    /// <summary>call_indirect, or return_call_indirect (<paramref name="tail"/>: the call replaces this frame).</summary>
+    private void EmitCallIndirect(int typeIndex, int tableIndex, bool tail)
     {
         if (tableIndex != 0) throw new WasmCompileException($"{_name}: call_indirect on table {tableIndex} is not supported");
         var ft = _ctx.Module.Types[typeIndex];
         Pop(ValType.I32);
-        var idx = Temp(ValType.I32, 15);
+        var idx = Temp(ValType.I32, Math.Max(15, ft.Params.Length)); // past the slots a stack adjustment uses
         _il.Emit(OpCodes.Stloc, idx);
-        for (int i = ft.Params.Length - 1; i >= 0; i--) Pop(ft.Params[i]);
+        if (tail) EmitTailCallArguments(ft);
+        else for (int i = ft.Params.Length - 1; i >= 0; i--) Pop(ft.Params[i]);
 
         // Type check (uninitialized entries have type ID -1)
         var ok = _il.DefineLabel();
@@ -960,9 +998,11 @@ internal sealed partial class FunctionCompiler
         _il.Emit(OpCodes.Ldsfld, _ctx.TableFuncsField);
         _il.Emit(OpCodes.Ldloc, idx);
         _il.Emit(OpCodes.Ldelem_I);
+        if (tail) _il.Emit(OpCodes.Tailcall);
         _il.EmitCalli(OpCodes.Calli, CallingConventions.Standard,
             CompilationContext.ReturnType(ft), CompilationContext.ParamTypes(ft), null);
-        foreach (var r in ft.Results) Push(r);
+        if (tail) _il.Emit(OpCodes.Ret);
+        else foreach (var r in ft.Results) Push(r);
     }
 }
 

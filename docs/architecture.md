@@ -296,7 +296,7 @@ it then enters the block through `call_indirect` instead of interpreting it. The
 
 | Import | Implementation |
 |---|---|
-| `kw_host_jit_caps` | Available, 32-bit memory, the kernel's table offered as `env.table` (no SIMD, no tail calls: the compiler has neither; module format v1) |
+| `kw_host_jit_caps` | Available, 32-bit memory, the kernel's table offered as `env.table`, tail calls and chaining (no SIMD: the compiler has no v128; module format v1) |
 | `kw_host_jit_compile(ptr, len, slot, flags)` | Copies the module, answers "installed" and queues it for a background compiler thread |
 | `kw_host_jit_free(slot)` | Puts the slot's stub back and drops the module (discarding a compile still in progress) |
 
@@ -308,7 +308,20 @@ type IDs from the kernel's `WasmTypeRegistry`, so type checks agree in both dire
 Each module goes into its own collectible assembly with its functions marked `AggressiveOptimization`; its entry
 point (`RuntimeMethodHandle.GetFunctionPointer`) replaces the slot's entry in the kernel's `TableFuncs` array.
 
-Two departures from upstream's host:
+**Chaining.** A block of guest code is short, and branchy code leaves a module after a block or two: in a shell loop
+two thirds of the entries into compiled code run one block and leave, and an entry runs 17 guest instructions on
+average. Returning to kwemu's run loop for each of those transfers (the block lookup, the checks, a `call_indirect`
+back in) took about a third of the guest's time. With the tail-call and chaining capabilities kwemu ends each module
+with that fast path itself and a `return_call_indirect` into the next block's slot. `FunctionCompiler` compiles
+`return_call` and `return_call_indirect` to CIL tail calls (`tail.` `call`/`calli`, `ret`), which the JIT turns into
+a jump when the arguments fit the caller's own argument area, as they do between functions of one signature: the
+chained modules share one frame and return to the run loop only when the chain ends. The table's type check stays. A
+slot whose code has not arrived from the background compiler still holds its stub, which hands the block back to the
+interpreter exactly as it does when the run loop enters it. `EnableJitChaining` (on by default) turns it off;
+`JitStatistics.Chained` counts the modules compiled with a chained exit. In the benchmark below it takes another
+10–20% off the transfer-heavy workloads.
+
+Departures from upstream's host:
 
 - **Background compilation.** CoreCLR's JIT compiles these modules at about 0.4 ms per KiB of IL (a 10 KiB module gives
   about 27 KiB of IL and takes about 12 ms), some twenty times slower than a browser's baseline Wasm compiler, and
@@ -349,6 +362,8 @@ Two departures from upstream's host:
   around them hold the dispatch, which must stay in the caller so that branches between the members that stay remain
   jumps. Each region costs a call and copies of locals per entry, so only as much moves out as needed: splitting
   every module past 4,000 instructions instead made the shell loop twice as slow.
+- A block that contains a tail call is never a region: its method would have a frame of its own, and the tail call
+  would replace that one, not the function's.
 
 In the benchmark's modules the largest function left is 40 KB of IL, and no method is compiled with MinOpts any more
 (six of 80 in a gzip run before, with up to 109 KB of IL). The IL grows by about 15% (the copies of locals), and the
@@ -404,6 +419,7 @@ Notes:
   not cached; completes once the kernel runs) → `Completion` (the exit result).
 - `Precompile` (default false) and `PrecompilerOptions`; `KernelPrecompiler` for building images ahead (`PrecompileAsync`, `FindCached`).
 - `GuardedMemory` (default true; the `GuardedMemory` property tells what the started machine got): see Guarded memory.
+- `EnableJit` and `EnableJitChaining` (both default true); `JitStatistics`.
 - Console: `SendConsoleInput`, `ConsoleText`, `WaitForConsoleOutputAsync(text, timeout)`, `SkipConsoleOutput`, `ResizeConsole`.
 - Devices: `DistroImage`, `Disks`, `DataDiskPath`, `EnableVsock`, `Network` options.
 - Guest programs: `SpawnAsync`, `ExecuteAsync` (the design document's `ExecuteAsync`), `ConnectGuestAsync`, `ForwardPort`.
@@ -418,7 +434,8 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
 
 - `tests/Nunkernel.Runtime.Test` builds Wasm modules in C# (`WasmModuleBuilder`) and checks integer and float semantics and traps, branches that drop extra operands,
   `br_table`, block parameters, unreachable code, memory bounds checks, bulk memory, data segments, `call_indirect` type checks, imports, globals,
-  the start function and instance isolation. Guarded memories: the reservation's layout (from `/proc/self/maps` on Linux), accesses up to the
+  the start function and instance isolation. Tail calls: five million in a row in constant stack space (direct, indirect, between linked
+  modules through the host's table, and in a function that is split), the table's type check, operands left below the arguments. Guarded memories: the reservation's layout (from `/proc/self/maps` on Linux), accesses up to the
   last byte and above 2 GiB, saved and linked modules, and split regions; `NUNKERNEL_TEST_GUARDED=1` runs the whole suite on code compiled
   without bounds checks (and `NUNKERNEL_TEST_SPLIT=1` or `seq` with every function split).
 - `tests/Nunkernel.Host.Test` checks that a round robin of tasks never runs two tasks at once, that stopped and re-forked tasks unwind their
@@ -437,7 +454,7 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
   read-write and read-only; keeps a file on the data disk
   across boots; reaches a host server through the NAT; boots Alpine from its distro image; checks that a workload
   computes the same with and without the guest JIT (with modules split), and with the kernel precompiled and compiled
-  at start-up; that the guest JIT computes the same with bounds checks (`GuardedMemory` off); and that an unusable
+  at start-up; that the guest JIT computes the same with bounds checks (`GuardedMemory` off) and without chaining; and that an unusable
   precompiled image, or one for a guarded memory on a checked one, falls back to compiling. On Debian it runs the guest .NET programs:
   the CoreCLR runtime checks (with an HTTP request to the host), the Native AOT build when eng/build-guest-aot.sh has
   made it, Kestrel serving the host through a forwarded port, and (explicit) the SDK creating, building and running an
@@ -489,7 +506,7 @@ Performance:
   fast as well: `kw_run` and the decoder need regions chosen for LLVM's shape (sequences of the big switch arms rather
   than small loops).
 - Remove old precompiled images from the cache.
-- SIMD (v128) and tail calls in the compiler, so that the host can offer kwemu's SIMD and chaining capabilities.
+- SIMD (v128) in the compiler, so that the host can offer kwemu's SIMD capability (guest NEON and crypto code).
 
 Features:
 

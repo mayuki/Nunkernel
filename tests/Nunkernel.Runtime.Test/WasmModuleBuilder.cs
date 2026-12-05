@@ -235,6 +235,8 @@ internal sealed class Code : Bytes
     public Code GlobalSet(int global) => Imm(0x24, global);
     public Code Call(int function) => Imm(0x10, function);
     public Code CallIndirect(int type) { Imm(0x11, type); U32(0); return this; }
+    public Code ReturnCall(int function) => Imm(0x12, function);
+    public Code ReturnCallIndirect(int type) { Imm(0x13, type); U32(0); return this; }
 
     public Code Block(params ValType[] results) => Structured(0x02, results);
     public Code Loop(params ValType[] results) => Structured(0x03, results);

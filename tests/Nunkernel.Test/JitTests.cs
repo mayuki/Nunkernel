@@ -14,9 +14,9 @@ public class JitTests
         seq 1 5000 | sed 's/\(.\)\(.\)/\2\1/' | sort | uniq -c | sort -rn | head -3 | md5sum
         """;
 
-    private static async Task<(string Output, Host.JitStatistics Jit)> RunAsync(bool jit, bool guardedMemory = true)
+    private static async Task<(string Output, Host.JitStatistics Jit)> RunAsync(bool jit, bool guardedMemory = true, bool chaining = true)
     {
-        await using var m = BootedMachine.CreateOrSkip(o => o with { EnableJit = jit, GuardedMemory = guardedMemory });
+        await using var m = BootedMachine.CreateOrSkip(o => o with { EnableJit = jit, GuardedMemory = guardedMemory, EnableJitChaining = chaining });
         await m.StartAsync(Token);
         Assert.Equal(guardedMemory && LinearMemory.IsGuardSupported, m.GuardedMemory);
         var r = await m.ExecuteAsync("sh", ["-c", Workload], new GuestProcessOptions { Timeout = TimeSpan.FromMinutes(3) }, Token);
@@ -35,8 +35,19 @@ public class JitTests
         Assert.True(compiled.Jit.Requested);
         Assert.True(compiled.Jit.Compiled > 0, "no block was compiled");
         Assert.True(compiled.Jit.SplitRegions > 0, "no module was large enough to be split");
+        Assert.True(compiled.Jit.Chained > 0, "no module enters another one itself");
         Assert.Equal(0, compiled.Jit.Failed);
         Assert.Equal(interpreted.Output, compiled.Output);
+        Assert.StartsWith("421.208834342082 1.782438e+05\n", compiled.Output);
+    }
+
+    [Fact]
+    public async Task CompiledCodeComputesTheSameWithoutChaining()
+    {
+        var compiled = await RunAsync(jit: true, chaining: false);
+        Assert.True(compiled.Jit.Compiled > 0, "no block was compiled");
+        Assert.Equal(0, compiled.Jit.Chained);
+        Assert.Equal(0, compiled.Jit.Failed);
         Assert.StartsWith("421.208834342082 1.782438e+05\n", compiled.Output);
     }
 

@@ -21,9 +21,10 @@ namespace Nunkernel.Host;
 /// <param name="ILBytes">Total size of the IL generated for them.</param>
 /// <param name="Unloaded">Released modules whose code the runtime has unloaded.</param>
 /// <param name="SplitRegions">Blocks, loops and sequences of huge functions compiled into methods of their own (<see cref="FunctionSplitOptions"/>).</param>
+/// <param name="Chained">Modules compiled that enter other modules themselves, by a tail call (chaining).</param>
 public sealed record JitStatistics(
     bool Enabled, bool Requested, long Compiled, int Live, int MaxLive, long Freed, long Failed, long Discarded,
-    double CompileMilliseconds, double MaxCompileMilliseconds, long Bytes, long ILBytes, long Unloaded, long SplitRegions = 0);
+    double CompileMilliseconds, double MaxCompileMilliseconds, long Bytes, long ILBytes, long Unloaded, long SplitRegions = 0, long Chained = 0);
 
 /// <summary>
 /// The host side of kwemu's JIT tier (upstream js/core/jit.ts; contract in src/emu/jitcore.zig). kwemu translates hot
@@ -47,16 +48,23 @@ public sealed record JitStatistics(
 /// The module's collectible assembly stays referenced while it is installed; a free puts the stub back and drops the
 /// reference, so the code is unloaded once no thread (a parked kernel task included) runs it.
 /// </para>
+/// <para>
+/// Chaining (upstream's cap_chain): told that tail calls pay, kwemu ends a module with the lookup of the next block
+/// and a return_call_indirect into that block's slot, instead of returning to its run loop for every transfer. The
+/// compiler turns that into a CIL tail call, which the JIT compiles to a jump: the modules run in one frame however
+/// many follow one another. A slot whose code has not arrived yet still holds its stub, which hands the block back to
+/// the interpreter as it does when the run loop enters it.
+/// </para>
 /// </remarks>
 internal sealed class JitHost
 {
-    private const int CapAvailable = 1, CapMem32 = 2, CapTable = 16;
+    private const int CapAvailable = 1, CapMem32 = 2, CapTable = 16, CapTail = 128, CapChain = 512;
     private const int MaxModule = 1 << 20;
     private const int MaxLogged = 5;
 
     private sealed record Request(int Slot, long Generation, byte[] Module);
 
-    private readonly bool _enabled;
+    private readonly bool _enabled, _chaining;
     private readonly Action<string> _log;
     private readonly Lock _lock = new();
     // Per slot (kwemu's view): the stub it held before its first compile, and a generation that every compile and
@@ -71,12 +79,14 @@ internal sealed class JitHost
     private nint[]? _table;
     private int[]? _types;
     private bool _requested, _stopped;
-    private long _nextGeneration, _compiled, _freed, _failed, _discarded, _bytes, _ilBytes, _splitRegions, _unloaded, _ticks, _maxTicks;
+    private long _nextGeneration, _compiled, _freed, _failed, _discarded, _bytes, _ilBytes, _splitRegions, _chained, _unloaded, _ticks, _maxTicks;
     private int _maxLive, _logged;
 
-    public JitHost(bool enabled, Action<string> log)
+    /// <param name="chaining">Offer tail calls and chaining: compiled modules enter one another without returning to kwemu's run loop.</param>
+    public JitHost(bool enabled, bool chaining, Action<string> log)
     {
         _enabled = enabled;
+        _chaining = chaining;
         _log = log;
     }
 
@@ -103,17 +113,20 @@ internal sealed class JitHost
             {
                 SweepReleased();
                 return new(_enabled, _requested, _compiled, _installed.Count, _maxLive, _freed, _failed, _discarded,
-                    _ticks * 1000.0 / Stopwatch.Frequency, _maxTicks * 1000.0 / Stopwatch.Frequency, _bytes, _ilBytes, _unloaded, _splitRegions);
+                    _ticks * 1000.0 / Stopwatch.Frequency, _maxTicks * 1000.0 / Stopwatch.Frequency, _bytes, _ilBytes, _unloaded, _splitRegions, _chained);
             }
         }
     }
 
-    /// <summary>kw_host_jit_caps(): available, 32-bit memory, the kernel's table as env.table (no SIMD, no tail calls).</summary>
+    /// <summary>
+    /// kw_host_jit_caps(): available, 32-bit memory, the kernel's table as env.table, and (with chaining) tail calls
+    /// that pay and chaining, which needs both of those. No SIMD.
+    /// </summary>
     public int Caps()
     {
         _requested = true;
         if (!_enabled || _table is null) return 0;
-        return CapAvailable | CapMem32 | CapTable;
+        return CapAvailable | CapMem32 | CapTable | (_chaining ? CapTail | CapChain : 0);
     }
 
     /// <summary>
@@ -229,6 +242,7 @@ internal sealed class JitHost
             _bytes += request.Module.Length;
             _ilBytes += linked.ILSize;
             _splitRegions += linked.SplitRegions;
+            if (linked.TailCalls > 0) _chained++;
             if (_stopped || !_generation.TryGetValue(request.Slot, out long current) || current != request.Generation)
             {
                 _discarded++;

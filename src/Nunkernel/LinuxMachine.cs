@@ -73,6 +73,11 @@ public sealed record LinuxMachineOptions
     /// <summary>Offer kwemu's JIT tier (hot guest code translated to Wasm, then compiled to CIL); false interprets only.</summary>
     public bool EnableJit { get; init; } = true;
     /// <summary>
+    /// With the JIT: compiled blocks enter one another by tail calls instead of returning to kwemu's run loop for every
+    /// transfer (upstream's chaining), which is what branchy guest code spends much of its time on. On by default.
+    /// </summary>
+    public bool EnableJitChaining { get; init; } = true;
+    /// <summary>
     /// Run the kernel precompiled to native code (ReadyToRun, see <see cref="KernelPrecompiler"/>) instead of compiling
     /// it to CIL at start-up: kwemu's interpreter runs two to four times faster, and the kernel starts without
     /// compiling. The image is cached; when it is missing, <see cref="LinuxMachine.StartAsync"/> builds it first (about
@@ -166,6 +171,7 @@ public sealed class LinuxMachine : IAsyncDisposable
             EnableVsock = options.EnableVsock,
             Network = options.Network,
             EnableJit = options.EnableJit,
+            EnableJitChaining = options.EnableJitChaining,
             GuardedMemory = options.GuardedMemory,
         });
     }

@@ -304,7 +304,7 @@ public static class WasmCompiler
             Split = split ?? FunctionSplitOptions.Default,
             GuardedMemory = host.GuardedMemory,
         };
-        int ilSize = 0, regions = 0;
+        int ilSize = 0, regions = 0, tailCalls = 0;
         for (int i = 0; i < module.FunctionTypeIndices.Count; i++)
         {
             var ft = module.Types[module.FunctionTypeIndices[i]];
@@ -312,6 +312,7 @@ public static class WasmCompiler
             fc.Compile();
             ilSize += functions[i].GetILGenerator().ILOffset + fc.SplitILSize;
             regions += fc.SplitRegions;
+            tailCalls += fc.TailCalls;
         }
 
         var stateType = state.CreateType();
@@ -336,6 +337,7 @@ public static class WasmCompiler
             ILSize = ilSize,
             FunctionCount = module.FunctionTypeIndices.Count,
             SplitRegions = regions,
+            TailCalls = tailCalls,
         };
     }
 
@@ -380,6 +382,9 @@ public sealed class LinkedModule(MethodInfo function, int canonicalTypeId, FuncT
 
     /// <summary>Blocks and loops of huge functions compiled into methods of their own (<see cref="FunctionSplitOptions"/>).</summary>
     public int SplitRegions { get; init; }
+
+    /// <summary>The tail calls in the code (return_call and return_call_indirect): how kwemu's modules enter one another.</summary>
+    public int TailCalls { get; init; }
 
     /// <summary>Compiles the function now (it is compiled at its first call otherwise).</summary>
     public void Prepare() => System.Runtime.CompilerServices.RuntimeHelpers.PrepareMethod(Function.MethodHandle);
