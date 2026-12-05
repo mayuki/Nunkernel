@@ -101,6 +101,12 @@ public sealed record LinuxMachineOptions
     /// Off by default, so that nothing is built or downloaded unasked.
     /// </summary>
     public bool Precompile { get; init; }
+    /// <summary>
+    /// Run the kernel's saved assembly (<see cref="KernelAssembly"/>: <c>unkernel.cil.dll</c> next to the kernel, as
+    /// the repository's <c>kernel/</c> has) instead of compiling the kernel to CIL at start-up, when it is current.
+    /// On by default.
+    /// </summary>
+    public bool UseKernelAssembly { get; init; } = true;
     /// <summary>Where precompiled kernels are kept, where crossgen2 comes from, progress.</summary>
     public KernelPrecompilerOptions? PrecompilerOptions { get; init; }
     /// <summary>
@@ -204,13 +210,14 @@ public sealed class LinuxMachine : IAsyncDisposable
     {
         options ??= new LinuxMachineOptions();
         string path = options.KernelPath ?? FindKernel()
-            ?? throw new FileNotFoundException("unkernel.wasm was not found: set LinuxMachineOptions.KernelPath, NUNKERNEL_KERNEL or run eng/fetch-unkernel");
+            ?? throw new FileNotFoundException("unkernel.wasm was not found: set LinuxMachineOptions.KernelPath or NUNKERNEL_KERNEL, or run from the repository (kernel/unkernel.wasm)");
         return new LinuxMachine(path, options);
     }
 
     /// <summary>
-    /// Finds the default kernel: the NUNKERNEL_KERNEL environment variable, then artifacts/unkernel.wasm in the current
-    /// directory or the application directory or any of their parents.
+    /// Finds the default kernel: the NUNKERNEL_KERNEL environment variable, then kernel/unkernel.wasm (the
+    /// repository's) or artifacts/unkernel.wasm in the current directory or the application directory or any of their
+    /// parents.
     /// </summary>
     public static string? FindKernel()
     {
@@ -219,8 +226,11 @@ public sealed class LinuxMachine : IAsyncDisposable
         {
             for (var dir = new DirectoryInfo(baseDir); dir is not null; dir = dir.Parent)
             {
-                var candidate = Path.Combine(dir.FullName, "artifacts", "unkernel.wasm");
-                if (File.Exists(candidate)) return candidate;
+                foreach (var folder in (ReadOnlySpan<string>)["kernel", "artifacts"])
+                {
+                    var candidate = Path.Combine(dir.FullName, folder, "unkernel.wasm");
+                    if (File.Exists(candidate)) return candidate;
+                }
             }
         }
         return null;
@@ -256,7 +266,7 @@ public sealed class LinuxMachine : IAsyncDisposable
     public bool GuardedMemory => _host.GuardedMemory;
 
     /// <summary>
-    /// Starts the kernel: compiled to CIL, or precompiled (<see cref="LinuxMachineOptions.Precompile"/>, building the
+    /// Starts the kernel: compiled to CIL (or its saved assembly, <see cref="KernelAssembly"/>, when it is current), or precompiled (<see cref="LinuxMachineOptions.Precompile"/>, building the
     /// image first when it is not cached). Completes once the kernel is running (it does not wait for a shell). Only
     /// building the precompiled image can be cancelled.
     /// </summary>
@@ -276,17 +286,26 @@ public sealed class LinuxMachine : IAsyncDisposable
         Task<ExitResult> exited;
         try
         {
-            string? precompiled = null;
+            // The kernel compiled to CIL ahead of time (the repository's kernel/unkernel.cil.dll), when it is current
+            string assemblyPath = KernelAssembly.GetPath(KernelPath);
+            var assemblyStatus = _options.UseKernelAssembly ? KernelAssembly.Check(_module, assemblyPath, _options.GuardedMemory) : KernelAssemblyStatus.Missing;
+            string? precompiled = assemblyStatus == KernelAssemblyStatus.Current ? assemblyPath : null;
+            if (assemblyStatus is KernelAssemblyStatus.Stale or KernelAssemblyStatus.Invalid)
+                _options.Trace?.Invoke($"[host] {assemblyPath} is not of this kernel and compiler (eng/update-kernel saves it again); compiling the kernel");
             if (_options.Precompile)
             {
                 try
                 {
-                    var precompilerOptions = (_options.PrecompilerOptions ?? new KernelPrecompilerOptions()) with { GuardedMemory = _options.GuardedMemory };
+                    var precompilerOptions = (_options.PrecompilerOptions ?? new KernelPrecompilerOptions()) with
+                    {
+                        GuardedMemory = _options.GuardedMemory,
+                        KernelAssemblyPath = _options.PrecompilerOptions?.KernelAssemblyPath ?? precompiled,
+                    };
                     precompiled = await KernelPrecompiler.PrecompileAsync(_module, precompilerOptions, cancellationToken).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
-                    _options.Log?.Invoke($"[host] the kernel cannot be precompiled ({ex.Message}); compiling it at start-up");
+                    _options.Log?.Invoke($"[host] the kernel cannot be precompiled ({ex.Message}); {(precompiled is null ? "compiling it at start-up" : $"running {precompiled}")}");
                 }
             }
             // Task.Run would unwrap and wait for the inner task (the kernel's exit); StartNew waits only for compile and start

@@ -1,0 +1,2 @@
+kernel/*.wasm binary
+kernel/*.dll binary

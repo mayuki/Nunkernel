@@ -1,0 +1,98 @@
+# Licenses and third-party software
+
+Nunkernel's own code is under the MIT license ([LICENSE](LICENSE)). Everything that comes from elsewhere keeps the
+license of where it comes from. This file lists what the repository holds that is not only Nunkernel's own, what it
+downloads, and under which license each is.
+
+| Where | What | License |
+|---|---|---|
+| `src/`, `tests/`, `eng/`, `docs/`, the build files | Nunkernel's own code, except as below | MIT ([LICENSE](LICENSE)) |
+| `src/Nunkernel.Host`, `src/Nunkernel` (the parts listed [below](#ports-of-unkernels-javascript-sdk)) | Ports of upstream unkernel's JavaScript SDK to C# | MIT: Nunkernel's and unkernel's notices ([below](#ports-of-unkernels-javascript-sdk)) |
+| `kernel/unkernel.wasm` | The upstream unkernel kernel, unmodified | GPL-2.0-only as a whole ([kernel/COPYING](kernel/COPYING)) |
+| `kernel/unkernel.cil.dll` | `kernel/unkernel.wasm` compiled to CIL by Nunkernel's compiler | GPL-2.0-only, as the kernel it is translated from |
+| `upstream/manifest.json` | Version and hashes of the upstream kernel | Facts about upstream; MIT as the rest |
+
+## Ports of unkernel's JavaScript SDK
+
+The host of the kernel is a C# rewrite of the host in upstream unkernel's JavaScript SDK
+(<https://github.com/pithings/unkernel>, `js/`), which is MIT-licensed. The ports follow the upstream files named in
+their documentation comments:
+
+- `src/Nunkernel.Host/WasiHost.cs` (`js/core/wasi.ts`), `KernelHost.cs` and `KernelTypes.cs` (`js/core/kernel.ts`),
+  `JitHost.cs` (`js/core/jit.ts`)
+- `src/Nunkernel.Host/Devices/`: `BlockHost.cs` (`js/core/block.ts`), `VsockHost.cs`, `VsockDevice.cs`
+  (`js/core/vsock.ts`), `P9Server.cs` (`js/core/9p.ts`), `P9FileSystem.cs` (the SDK's `node/nodefs.ts`),
+  `KwsparseImage.cs` (upstream's kwsparse format)
+- `src/Nunkernel.Host/Networking/`: `NetStack.cs`, `INetworkBackend.cs`, `TcpConnection.cs`, `NetDevice.cs`
+  (`js/core/net.ts`, `js/core/kernel.ts`), `SocketNetworkBackend.cs` (the SDK's `node/net.ts`)
+- `src/Nunkernel/GuestProcess.cs` (`js/core/tty.ts`), `DistroImages.cs` (upstream's distro release layout)
+- The CLI's options and exit codes follow upstream's CLI.
+
+These files are under Nunkernel's MIT license and, for what they take from upstream, under unkernel's:
+
+```
+MIT License
+
+Copyright (c) 2026 Pooya Parsa <pooya@pi0.io>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+The host speaks to the kernel's drivers (`arch/wasm`, `drivers/block/kwblk.c`, `drivers/net/kwnet.c`, ...), to kwemu
+(`src/emu/jitcore.zig`) and to the guest's tools (`guest/src/kwtty.c`) through the interfaces they define. Those are
+GPL upstream; Nunkernel implements the interfaces and copies none of their code. The comments name them as the other
+end of each interface.
+
+## The kernel (`kernel/`)
+
+`kernel/unkernel.wasm` is `dist/unkernel.wasm` of the npm package
+[`unkernel`](https://www.npmjs.com/package/unkernel), at the version and SHA-256 pinned in
+[upstream/manifest.json](upstream/manifest.json), unmodified. It holds, as upstream's own THIRD-PARTY.md lists:
+
+- **Linux** 7.3.4, GPL-2.0-only, with unkernel's patches (`kernel/patches/linux`, GPL-2.0-only; `arch/wasm` grew
+  from [linux-wasm](https://github.com/joelseverin/linux-wasm) by Joel Severin)
+- **kwemu**, unkernel's aarch64 user-mode emulator and its JIT, linked into the kernel, GPL-2.0-or-later
+- the base initramfs: **BusyBox** 1.37.0 (Alpine Linux's `busybox-static`), GPL-2.0, and unkernel's own guest tools,
+  GPL-2.0-or-later
+- the kernel command line and the data disk template
+
+`kernel/unkernel.cil.dll` is that kernel compiled to CIL (a .NET assembly) by Nunkernel's Wasm-to-CIL compiler
+(`src/Nunkernel.Runtime`), so that it does not need to be compiled at every start. A mechanical translation is
+still the same work: it is under the kernel's license, GPL-2.0-only, like `unkernel.wasm`.
+
+Where the corresponding source of both is, and how to get it, is in [kernel/SOURCE.md](kernel/SOURCE.md).
+The GPL-2.0 text is [kernel/COPYING](kernel/COPYING).
+
+Nunkernel's position is that it runs the kernel as a separate program, as an emulator runs a guest: the host talks to
+it only through the kernel's import and export interface and contains none of its code, so the host's code stays
+under the MIT license.
+
+## Downloaded, not in the repository
+
+These are downloaded by Nunkernel or its scripts and are not distributed by this repository:
+
+- **Distro images** (`DistroImages`, `--distro`): upstream unkernel's Alpine Linux and Debian images, from the upstream
+  release. They hold those distributions' packages under their own licenses (Debian's in
+  `/usr/share/doc/*/copyright` in the guest), and the files unkernel adds, listed in `/usr/share/licenses/unkernel`
+  in the guest.
+- **crossgen2** (`--precompile`): the `Microsoft.NETCore.App.Crossgen2` package of .NET, MIT. The precompiled
+  kernel images it builds are kept in the local cache; they are translations of the kernel, GPL-2.0-only, as above.
+- **The .NET SDK for linux-arm64** (`eng/fetch-guest-sdk.sh`), MIT, and **Debian's arm64 packages** for the Native AOT
+  sysroot (`eng/build-guest-aot.sh`), under their own licenses.
+- **NuGet packages** of the build and tests (xunit.v3, Apache-2.0, and its dependencies).

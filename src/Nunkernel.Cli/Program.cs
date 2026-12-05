@@ -13,8 +13,18 @@ if (opts is null) return usageExit;
 string? kernelPath = opts.KernelPath ?? LinuxMachine.FindKernel();
 if (kernelPath is null || !File.Exists(kernelPath))
 {
-    Console.Error.WriteLine("[host] kernel not found: pass --kernel PATH (unkernel.wasm or vmlinux32.wasm) or run eng/fetch-unkernel");
+    Console.Error.WriteLine("[host] kernel not found: pass --kernel PATH (unkernel.wasm or vmlinux32.wasm) or run from the repository (kernel/unkernel.wasm)");
     return 2;
+}
+
+// --save-assembly PATH: compile the kernel to CIL, save it (the repository's kernel/unkernel.cil.dll) and exit
+if (opts.SaveAssembly is not null)
+{
+    var saveTime = Stopwatch.StartNew();
+    var kernel = Nunkernel.Runtime.Wasm.WasmModule.Parse(File.ReadAllBytes(kernelPath));
+    await KernelAssembly.SaveAsync(kernel, opts.SaveAssembly, guardedMemory: !opts.CheckedMemory);
+    Console.Error.WriteLine($"[host] saved {opts.SaveAssembly} ({new FileInfo(opts.SaveAssembly).Length / 1048576.0:F1} MiB, {saveTime.Elapsed.TotalSeconds:F1} s)");
+    return 0;
 }
 
 var stdout = Console.OpenStandardOutput();
@@ -341,10 +351,12 @@ internal sealed record CliOptions
     public int? NetMtu { get; init; }
     public IReadOnlyList<string> Forwards { get; init; } = [];
     public IReadOnlyList<string> Mounts { get; init; } = [];
+    public string? SaveAssembly { get; init; }
 
     public const string Usage = """
         usage: Nunkernel.Cli [options]
-          --kernel PATH      unkernel.wasm (bundle) or vmlinux32.wasm (default: artifacts/unkernel.wasm)
+          --kernel PATH      unkernel.wasm (bundle) or vmlinux32.wasm (default: the repository's
+                             kernel/unkernel.wasm)
           --mem MiB          guest memory (default 256)
           --append "ARGS"    kernel command line (default: the bundled one)
           --initrd FILE|none initramfs (default: the bundled one)
@@ -383,6 +395,9 @@ internal sealed record CliOptions
           --input "TEXT"     type TEXT into the console (\n = Enter, ^C = Ctrl-C, {N} = wait N seconds)
           --timeout SECONDS  stop after SECONDS (exit code 124)
           -v, --verbose      timings and statistics
+          --save-assembly PATH
+                             compile the kernel to CIL, save it as an assembly and exit (kernel/unkernel.cil.dll:
+                             eng/update-kernel does it); with --checked-memory, for checked memory
         Interactive when stdin is a terminal; Ctrl-] quits.
         Exit codes: 0 power off, 1 halt, 2 restart, 124 timeout, 253 panic, 254 trap, 255 fatal.
         """;
@@ -421,6 +436,7 @@ internal sealed record CliOptions
                     "--net-mtu" => o with { NetMtu = int.Parse(Next()) },
                     "--forward" => o with { Forwards = [.. o.Forwards, Next()] },
                     "--mount" => o with { Mounts = [.. o.Mounts, Next()] },
+                    "--save-assembly" => o with { SaveAssembly = Next() },
                     "-h" or "--help" => throw new OperationCanceledException(),
                     var a => throw new ArgumentException($"unknown option {a}"),
                 };

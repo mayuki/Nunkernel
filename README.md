@@ -22,7 +22,9 @@ emulator linked into the kernel.
 
 Milestones M0–M7 of the design document work, and the precompiled kernel of M8:
 
-- The whole kernel (15,328 functions, 7 MB of code) is compiled to CIL at start-up (about 2 s) and runs on CoreCLR.
+- The whole kernel (15,328 functions, 7 MB of code) is compiled to CIL and runs on CoreCLR. The repository carries it
+  compiled (`kernel/unkernel.cil.dll`), so it starts without compiling; when that is stale, it is compiled at start-up
+  (about 2 s).
   Optionally (`--precompile`) it is precompiled to native code once (ReadyToRun, with crossgen2; about 11 s, then
   cached), so that it starts in a second and kwemu's huge interpreter functions are optimized, which the JIT does not do.
 - **Console**: interactive (terminal keys go to the guest tty), scripted or piped input.
@@ -47,17 +49,15 @@ SIMD in the guest JIT, SMP, the memory64 kernel, snapshots. See [docs/architectu
 ## Requirements
 
 - .NET 10 SDK or later
-- The unkernel kernel (`unkernel.wasm`). It is GPL-2.0, so it is not checked in; a script extracts it from the npm package.
 
-```bash
-eng/fetch-unkernel.sh
-```
+The kernel is in the repository: `kernel/unkernel.wasm`, upstream unkernel's kernel at the version pinned in
+`upstream/manifest.json`, and `kernel/unkernel.cil.dll`, that kernel compiled to CIL. Both are GPL-2.0 (see
+[License](#license)).
 
-```powershell
-eng/fetch-unkernel.ps1
-```
-
-The scripts download the version pinned in `upstream/manifest.json`, verify its SHA-256 and place it at `artifacts/unkernel.wasm`.
+The saved CIL is tied to the source of `src/Nunkernel.Runtime`. After that changes, the kernel is compiled at
+start-up as before, until `eng/update-kernel.sh` (or `eng/update-kernel.ps1`) saves it again. The same script updates
+the kernel after a bump of `upstream/manifest.json`: it downloads the pinned version, verifies its SHA-256 and saves
+its CIL. See [kernel/SOURCE.md](kernel/SOURCE.md).
 Distro images are downloaded on first use from the matching upstream release and kept in a cache directory
 (`~/.cache/nunkernel`, `%LOCALAPPDATA%\Nunkernel\cache` on Windows, or `NUNKERNEL_CACHE_DIR`).
 Precompiled kernels (`--precompile`) go to the same cache. They are built with crossgen2 of the running runtime's version
@@ -75,7 +75,7 @@ As upstream's CLI, it boots Alpine with networking by default. Started from a te
 
 | Option | Description |
 |---|---|
-| `--kernel PATH` | The kernel (`unkernel.wasm` or `vmlinux32.wasm`). Default: `artifacts/unkernel.wasm` |
+| `--kernel PATH` | The kernel (`unkernel.wasm` or `vmlinux32.wasm`). Default: the repository's `kernel/unkernel.wasm`. A saved `unkernel.cil.dll` next to it is used when current |
 | `--mem MiB` | Guest memory (default 256) |
 | `--append "ARGS"` | Kernel command line (default: the bundled one) |
 | `--initrd FILE\|none` | The initramfs (default: the bundled one) |
@@ -98,6 +98,7 @@ As upstream's CLI, it boots Alpine with networking by default. Started from a te
 | `--input "TEXT"` | Text to type into the console. `\n` is Enter, `^C` is Ctrl-C, `{N}` waits N seconds |
 | `--timeout SECONDS` | Stop after SECONDS (exit code 124) |
 | `-v`, `--verbose` | Timings, statistics (the guest JIT's too) and host diagnostics |
+| `--save-assembly PATH` | Compile the kernel to CIL, save it as an assembly and exit (what `eng/update-kernel` does for `kernel/unkernel.cil.dll`) |
 
 ```bash
 dotnet run --project src/Nunkernel.Cli -c Release -- --exec 'cat /etc/os-release; id'
@@ -140,7 +141,7 @@ using var network = new NetStack(new NetStackOptions { HostLoopback = true });
 
 await using var machine = LinuxMachine.Create(new LinuxMachineOptions
 {
-    KernelPath = "artifacts/unkernel.wasm",
+    KernelPath = "kernel/unkernel.wasm",
     DistroImage = alpine,
     DataDiskPath = "data.img",
     Network = network,
@@ -167,6 +168,8 @@ Console.WriteLine((await machine.ExecuteAsync("ls", ["/work"])).StandardOutput);
 await machine.StopAsync();
 ```
 
+`StartAsync` runs the kernel's saved assembly (`unkernel.cil.dll` next to the kernel, `KernelAssembly`) when it is
+current, and compiles the kernel otherwise (`UseKernelAssembly = false` always compiles).
 With `Precompile = true`, `StartAsync` runs the precompiled kernel and builds it first when it is not cached
 (`KernelPrecompiler.PrecompileAsync` builds it ahead of time).
 The guest runs on a guarded memory by default (`GuardedMemory`): 8 GiB of address space is reserved behind it so that
@@ -188,8 +191,9 @@ The console API (`SendConsoleInput`, `WaitForConsoleOutputAsync`) automates the 
 | `tests/Nunkernel.Host.Test` | Task switcher, block device, vsock, 9p backend and network stack unit tests |
 | `tests/Nunkernel.Test` | Integration tests that boot the kernel (skipped without the kernel) |
 | `tests/guest` | .NET programs for the guest (runtime checks, an ASP.NET Core app), built into `artifacts/guest` |
+| `kernel/` | The upstream kernel (`unkernel.wasm`) and its CIL (`unkernel.cil.dll`), GPL-2.0, with where their source is (`SOURCE.md`) |
 | `upstream/manifest.json` | Version and hashes of the upstream artifacts |
-| `eng/` | Scripts that fetch the upstream artifacts, build the Native AOT guest program and fetch the guest SDK |
+| `eng/` | Scripts that update the kernel, build the Native AOT guest program and fetch the guest SDK |
 
 ## Tests
 
@@ -204,8 +208,14 @@ The guest .NET tests run the programs the solution builds into `artifacts/guest`
 
 ## License
 
-Upstream unkernel, including the Linux kernel, is GPL-2.0, and its distro images contain GPL software.
-Translating Wasm to CIL mechanically does not make the result independent of that license.
-This repository contains neither the kernel binary, the images nor compiled output; the kernel the user fetched is compiled
-on the user's machine (precompiled images stay in the local cache). Distributing a compiled kernel needs a separate review of
-the license obligations first.
+Nunkernel's own code is under the [MIT license](LICENSE). Everything that comes from elsewhere keeps its upstream
+license; [THIRD-PARTY.md](THIRD-PARTY.md) lists what and where:
+
+- Parts of the host are ports of upstream unkernel's JavaScript SDK (MIT, © Pooya Parsa); its notice is in
+  THIRD-PARTY.md.
+- The kernel in `kernel/` (Linux, kwemu and the base initramfs with BusyBox) is GPL-2.0, and so is its translation to
+  CIL (`kernel/unkernel.cil.dll`) and any precompiled image built from it: translating Wasm to CIL mechanically does
+  not make the result independent of the kernel's license. [kernel/SOURCE.md](kernel/SOURCE.md) says where the
+  corresponding source is, and [kernel/COPYING](kernel/COPYING) is the license's text.
+- The distro images, crossgen2 and the other things downloaded at run time keep their own licenses and are not part
+  of this repository.

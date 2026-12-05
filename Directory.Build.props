@@ -8,7 +8,7 @@
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
     <!-- Run on the latest installed runtime (.NET 10 or later) -->
     <RollForward>LatestMajor</RollForward>
-    <Authors>Nunkernel contributors</Authors>
-    <Copyright>Nunkernel contributors</Copyright>
+    <Authors>Mayuki Sawatari</Authors>
+    <Copyright>Mayuki Sawatari</Copyright>
   </PropertyGroup>
 </Project>
