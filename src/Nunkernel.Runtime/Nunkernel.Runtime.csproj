@@ -4,10 +4,11 @@
     <RootNamespace>Nunkernel.Runtime</RootNamespace>
     <!--
       Precompiled kernels are cached per build of this assembly (its MVID, see WasmCompiler.GetCompilationId).
-      Without the commit hash in the informational version, the same source builds the same assembly, so a commit
-      that leaves the compiler alone does not invalidate the cached images.
+      Without the commit (in the informational version and the Source Link data of the PDB, which the assembly
+      references), the same source builds the same assembly, so a commit that leaves the compiler alone does not
+      invalidate the cached images.
     -->
-    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
   </PropertyGroup>
 
 </Project>
