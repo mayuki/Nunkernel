@@ -311,9 +311,9 @@ point (`RuntimeMethodHandle.GetFunctionPointer`) replaces the slot's entry in th
 The entry point is taken after the code is compiled (`LinkedModule.Prepare`, then `EntryPoint`). For a method that
 has no code yet the runtime answers with the address of a stub of its own, which jumps through a pointer to the code
 once there is some; for one that has code, with the code's address. Both are valid for good, but through the stub
-every entry into a module pays a second indirect jump, and the stubs of the modules sit at the same offset of a page
-each (one loader heap per collectible assembly), which is hard on the branch predictor and the caches: entering the
-code directly made the shell loop of the benchmark 20% faster, awk 15% and sort 7%. For the same reason `Prepare`
+every entry into a module, from kwemu's run loop or from a chained module, pays a second indirect jump through a
+pointer on another page: entering the code directly made the shell loop of the benchmark 20% faster, awk 15% and
+sort 7% (see Performance). For the same reason `Prepare`
 compiles the regions split off a function before the function: the JIT turns a call to a method that has code into
 a call to the code, and a call to one that has none yet into a call to its stub.
 
@@ -526,16 +526,18 @@ are medians of three runs, the others one run; this container's timings vary by 
 
 | Workload | `--precompile --no-jit` | `--precompile` | `--no-jit` | default | Upstream `--no-jit` | Upstream |
 |---|---|---|---|---|---|---|
-| A 20,000-iteration shell loop (`while [ $i -lt 20000 ]; do i=$((i+1)); done`) | 2.7 | 1.3 | 4.4 | 1.9 | 2.6 | 1.2 |
-| `seq 1 300000 \| awk '{s+=$1} END {print s}'` | 16.8 | 6.2 | 38.5 | 8.6 | 16.0 | 4.9 |
-| `seq 1 100000 \| sort -r \| tail -1` | 5.6 | 2.2 | 12.5 | 2.9 | 5.1 | 2.2 |
-| md5sum of 32 MB | 0.94 | 0.18 | 1.9 | 0.25 | 1.1 | 0.23 |
-| gzip of 1.3 MB of text | 1.7 | 0.95 | 3.5 | 1.6 | 1.7 | 1.0 |
+| A 20,000-iteration shell loop (`while [ $i -lt 20000 ]; do i=$((i+1)); done`) | 2.7 | 1.0 | 4.7 | 1.4 | 2.7 | 1.3 |
+| `seq 1 300000 \| awk '{s+=$1} END {print s}'` | 17.5 | 5.7 | 39.4 | 7.4 | 16.6 | 5.0 |
+| `seq 1 100000 \| sort -r \| tail -1` | 6.2 | 2.4 | 12.2 | 2.9 | 5.3 | 2.3 |
+| md5sum of 32 MB | 1.08 | 0.20 | 2.0 | 0.22 | 1.22 | 0.20 |
+| gzip of 1.3 MB of text | 1.9 | 1.14 | 3.6 | 1.65 | 1.6 | 1.12 |
 
-With the kernel precompiled, kwemu's interpreter now runs as fast as on V8 (between 15% faster and 9% slower), and
-guest code with the guest JIT within about 10% of upstream's, except awk, which takes 1.25 times as long. Before the
-three changes described above the same runs took 2.6, 13.1, 4.1, 0.25 and 1.8 s, two to nearly three times
-upstream's:
+With the kernel precompiled, guest code with the guest JIT runs about as fast as upstream's: the shell loop 20%
+faster, md5sum and gzip the same, sort 6% and awk 12% slower. These short runs include the warm-up, which is longer
+here (see compile latency below); with three times as much work each, the shell loop takes 2.55 s against upstream's
+2.73, sort 6.0 against 6.3, gzip 2.66 against 2.75 and awk 15.1 against 13.9 (8% slower). kwemu's interpreter runs
+between 11% faster and 20% slower than on V8. Before the changes described above the guest JIT's runs took 2.6, 13.1,
+4.1, 0.25 and 1.8 s, two to nearly three times upstream's:
 
 - Guarded memory: 1.3–1.7 times as fast with the guest JIT, 10–30% interpreted. A bounds check cost far more than
   its compare (reloads of static fields, IL size, two basic blocks each).
@@ -543,6 +545,15 @@ upstream's:
   two thirds of the entries run a single block, so the way from one module to the next matters as much as the code.
 - Smaller IL, so that the big modules are compiled whole: another 15–25% (sort gained nothing). The modules past the
   JIT's limits were the hot ones, and a region method costs its copies of locals at every entry.
+- Entering a module at its code instead of through the runtime's stub for the method: the shell loop 20%, awk 15%,
+  sort 7%. Sampled in the shell loop, the stubs' jumps had 1.9% of the time and the first instruction of the
+  modules, where a processor waits when it has mispredicted the jump to it, 9.0%; afterwards 0.1% and 1.3%.
+- Direct branches between the members of a region instead of the dispatch table: the shell loop 14%.
+
+Where the time goes was measured by stopping the kernel's thread with ptrace every 0.7 ms and attributing its
+instruction pointer to the JIT's listings (`DOTNET_JitDisasm` with code bytes, the perf map for the addresses). The
+runtime's own sampling profiler stops a thread at its next safepoint, which in this code is the kernel's clock
+function, wherever the time went.
 
 What remains, as far as it is understood:
 
@@ -561,16 +572,30 @@ What remains, as far as it is understood:
   arguments, which is quadratic in a block's predecessors, and kwemu's single exit has 150 to 270 of them), value
   numbering and assertion propagation (8% each), redundant branches (6%), and thirty smaller phases. Compiling without
   optimization would take a third of the time and give code slower than kwemu's interpreter.
-- The JIT's register allocation in the big modules: with some forty guest registers live around the dispatch loop,
-  temporaries of an expression are often spilled to the stack (kwemu's flag computations show it most).
+- The code of the modules themselves, 93% of awk's time on the processor in the steady state (kwemu's helpers for
+  exclusive loads, block validation and the instructions it does not translate have 4%, the kernel's other code 3%).
+  A sixth of it is the prologue: kwemu loads every guest register the region uses into a local at the entry (23 in
+  awk's hottest module) and stores them back at the exit, and an entry runs a block or two. Half of the time is in
+  `mov` instructions: between registers 13%, stores to the frame 12%, reloads from it 9%, constants 5%. With some
+  forty guest registers live around the dispatch loop and fourteen machine registers, the JIT's register allocator
+  stores more than half of the guest registers to the frame as soon as they are loaded (14 of those 23) and often
+  the temporaries of an expression too (kwemu's flag computations show it most; a shift count stored and reloaded
+  on the next line). The soft TLB's compares (a `cmp` with memory and a `setcc` each, combined without
+  short-circuit as in the Wasm) take about 7%, and
+  the table lookup of a chained exit (two arrays, each with its bounds check, thirteen instructions) under 2%. None
+  of this is specific to this compiler except the spills; upstream's engine compiles the same loads, stores and
+  compares.
 
 Things that were tried and made no difference: a higher limit on the locals the JIT tracks for the guest JIT's
 modules, compiling the newest request first instead of the oldest, telling kwemu that compiles are costly (its
 compile threshold doubles), and a cheaper clock read (the sampling profiler attributes 5% to the kernel's clock
 function, but that is where a kernel thread is first stopped after a slice of guest code, not where it spends time).
 For the JIT's time: keeping all but the most used locals out of registers (their address taken in a block that never
-runs: 15% less JIT time at best, within the noise), and routing the branches to a label with many of them through
-relay blocks of sixteen each, to shorten the phi lists (no difference).
+runs: 15% less JIT time at best, within the noise, and no faster code), and routing the branches to a label with many
+of them through relay blocks of sixteen each, to shorten the phi lists (no difference). For the code: starting each
+module's code at a different offset (every collectible assembly has a code heap of its own, so the code of every
+module starts 32 bytes into a 64 KiB boundary and their prologues compete for the same cache sets; a padding method
+of varying size compiled first made no measurable difference).
 
 ## Next steps
 
@@ -580,6 +605,11 @@ Performance:
   dynamic assembly, type and entry point (a `DynamicMethod` would be cheaper to create but has no function pointer
   for `calli`), and the emitter itself (an IL writer of its own in place of `ILGenerator` might halve that, a few
   percent of a compile).
+- The table of an indirect call as one array of (type, entry point) pairs behind a pinned pointer: a chained exit and
+  a helper call read two arrays with a bounds check each today. A percent or two at most.
+- Entry points of the kernel's own functions in the table are the runtime's stubs (the functions are tiered:
+  precompiled code first, recompiled when hot), so an indirect call into the kernel makes two jumps. It matters for
+  kwemu's helpers and for the kernel's own indirect calls, not for the modules.
 - SIMD (v128) in the compiler, so that the host can offer kwemu's SIMD capability: guest NEON and crypto code runs
   2–13 times slower without it by upstream's measurements (none of the workloads above uses any).
 - Precompiled code calls `WasmOps` helpers (rotations, bit counts, conversions) across the version bubble, so they are
