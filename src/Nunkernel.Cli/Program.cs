@@ -133,6 +133,7 @@ await using var machine = LinuxMachine.Create(new LinuxMachineOptions
         }
     },
     EnableVsock = !opts.NoVsock,
+    EnableShm = opts.Shm,
     EnableJit = !opts.NoJit,
     JitCompilerThreads = opts.JitThreads,
     EnableJitRegisterHomes = !opts.JitLocalRegisters,
@@ -342,6 +343,7 @@ internal sealed record CliOptions
     public string? Exec { get; init; }
     public string? User { get; init; }
     public bool NoVsock { get; init; }
+    public bool Shm { get; init; }
     public bool NoNet { get; init; }
     public bool NoJit { get; init; }
     public int JitThreads { get; init; }
@@ -370,6 +372,7 @@ internal sealed record CliOptions
                              and exit with its status; the console is shown on stderr with -v
           --user NAME        the guest user --exec runs as (default: the distro's, root in the base shell)
           --no-vsock         do not offer the vsock device
+          --shm              offer kwshm (/dev/kwshm: guest shmem files the host reads in place)
           --no-jit           interpret guest code only (by default kwemu's JIT tier compiles hot code)
           --jit-threads N    background threads compiling the guest JIT's code (default: the processors less one,
                              four at most)
@@ -427,6 +430,7 @@ internal sealed record CliOptions
                     "--exec" => o with { Exec = Next() },
                     "--user" => o with { User = Next() },
                     "--no-vsock" => o with { NoVsock = true },
+                    "--shm" => o with { Shm = true },
                     "--no-net" => o with { NoNet = true },
                     "--no-jit" => o with { NoJit = true },
                     "--jit-threads" => o with { JitThreads = int.Parse(Next()) },

@@ -1,0 +1,164 @@
+using System.IO;
+using System.Text;
+using Nunkernel.Devices;
+using Nunkernel.Networking;
+using Nunkernel.Wayland.Link;
+
+namespace Nunkernel.Desktop.Windows;
+
+/// <summary>What the desktop boots.</summary>
+internal sealed record SessionOptions
+{
+    public string Distro { get; init; } = "debian";
+    public int MemoryMiB { get; init; } = 2048;
+    /// <summary>The persistent data disk (installed packages survive restarts); created when missing.</summary>
+    public string DataDisk { get; init; } = Path.Combine(DistroImages.DefaultCacheDirectory, "..", "desktop", "debian-data.img");
+    public bool Precompile { get; init; } = true;
+}
+
+/// <summary>
+/// The guest: a Linux machine booted with kwshm and <c>kw.wayland=1</c>, so its relay (wlandr) serves Wayland apps
+/// and dials the host's compositor on vsock port 1023 when the first app connects.
+/// </summary>
+internal sealed class GuestSession(CompositorHost host) : IAsyncDisposable
+{
+    /// <summary>The vsock port the guest's relay dials (wland's convention).</summary>
+    public const uint WaylandPort = 1023;
+
+    private readonly CancellationTokenSource _cts = new();
+    private LinuxMachine? _machine;
+    private NetStack? _network;
+    private VsockListener? _listener;
+
+    /// <summary>Log lines (on any thread).</summary>
+    public event Action<string>? Log;
+
+    /// <summary>The kernel exited.</summary>
+    public event Action<string>? Exited;
+
+    public LinuxMachine? Machine => _machine;
+
+    public async Task StartAsync(SessionOptions options, CancellationToken cancellationToken = default)
+    {
+        Log?.Invoke($"[host] fetching the {options.Distro} image");
+        string distro = await DistroImages.FetchAsync(options.Distro, new DistroFetchOptions
+        {
+            Progress = p => Log?.Invoke($"[host] {p.Stage} {p.Name}{(p.Total is { } t && t > 0 ? $" {p.Loaded * 100 / t}%" : "")}"),
+        }, cancellationToken).ConfigureAwait(false);
+
+        string dataDisk = Path.GetFullPath(options.DataDisk);
+        Directory.CreateDirectory(Path.GetDirectoryName(dataDisk)!);
+        _network = new NetStack(new NetStackOptions { HostLoopback = true });
+        var console = new ConsoleLines(line => Log?.Invoke($"[console] {line}"));
+        _machine = LinuxMachine.Create(new LinuxMachineOptions
+        {
+            MemoryMiB = options.MemoryMiB,
+            DistroImage = distro,
+            DataDiskPath = dataDisk,
+            ExtraCommandLine = "kw.wayland=1",
+            EnableShm = true,
+            Precompile = options.Precompile,
+            PrecompilerOptions = new KernelPrecompilerOptions { Progress = p => Log?.Invoke($"[host] precompile: {p.Stage}") },
+            Network = _network,
+            ConsoleSize = (120, 40),
+            ConsoleOutput = data => console.Write(data),
+            ConsoleCaptureLimit = 0,
+            Log = msg => Log?.Invoke($"[host] {msg}"),
+        });
+        _ = _machine.Completion.ContinueWith(t =>
+        {
+            string why = t.IsCompletedSuccessfully ? t.Result.ToString() : t.Exception?.GetBaseException().Message ?? "?";
+            Exited?.Invoke(why);
+        }, TaskScheduler.Default);
+
+        Log?.Invoke($"[host] booting ({options.MemoryMiB} MiB, data disk {dataDisk})");
+        await _machine.StartAsync(cancellationToken).ConfigureAwait(false);
+        Log?.Invoke($"[host] {_machine.Banner}");
+
+        var shm = _machine.Shm ?? throw new InvalidOperationException("the kernel has no kwshm device");
+        var buffers = new KwshmBufferSource(shm);
+        _listener = _machine.Vsock!.Listen(WaylandPort, connection =>
+        {
+            Log?.Invoke("[host] the Wayland relay connected");
+            var link = new StreamLinkTransport(connection.AsStream());
+            _ = host.ServeAsync(link, buffers, _cts.Token).ContinueWith(_ => Log?.Invoke("[host] the Wayland relay disconnected"), TaskScheduler.Default);
+        });
+    }
+
+    /// <summary>
+    /// Runs a shell command in the guest with the Wayland session's environment (wland sets XDG_RUNTIME_DIR,
+    /// WAYLAND_DISPLAY and the toolkit hints), its output going to <paramref name="output"/> line by line.
+    /// </summary>
+    public async Task<int> RunAsync(string command, Action<string> output, bool wayland = true, string? user = null, CancellationToken cancellationToken = default)
+    {
+        var machine = _machine ?? throw new InvalidOperationException("the guest is not running");
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _cts.Token);
+        string[] args = wayland ? ["wland", "sh", "-lc", command] : ["sh", "-lc", command];
+        await using var process = await machine.SpawnAsync(args[0], args[1..], new GuestProcessOptions { User = user }, linked.Token).ConfigureAwait(false);
+        await process.StandardInput.DisposeAsync().ConfigureAwait(false);
+        var stdout = PumpAsync(process.StandardOutput, output, linked.Token);
+        var stderr = PumpAsync(process.StandardError, output, linked.Token);
+        var status = await process.Exited.WaitAsync(linked.Token).ConfigureAwait(false);
+        await Task.WhenAll(stdout, stderr).ConfigureAwait(false);
+        return status.ShellExitCode;
+    }
+
+    private static async Task PumpAsync(Stream stream, Action<string> output, CancellationToken cancellationToken)
+    {
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        try
+        {
+            while (await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false) is { } line) output(line);
+        }
+        catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException)
+        {
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await _cts.CancelAsync().ConfigureAwait(false);
+        _listener?.Dispose();
+        if (_machine is not null) await _machine.DisposeAsync().ConfigureAwait(false);
+        _network?.Dispose();
+        _cts.Dispose();
+    }
+
+    /// <summary>Splits console output into lines (escape sequences dropped).</summary>
+    private sealed class ConsoleLines(Action<string> onLine)
+    {
+        private readonly StringBuilder _line = new();
+        private readonly Decoder _decoder = Encoding.UTF8.GetDecoder();
+        private readonly object _gate = new();
+
+        public void Write(ReadOnlySpan<byte> data)
+        {
+            Span<char> chars = data.Length <= 2048 ? stackalloc char[data.Length + 4] : new char[data.Length + 4];
+            lock (_gate)
+            {
+                int n = _decoder.GetChars(data, chars, flush: false);
+                bool escape = false;
+                foreach (char c in chars[..n])
+                {
+                    if (escape)
+                    {
+                        if (char.IsAsciiLetter(c)) escape = false;
+                        continue;
+                    }
+                    switch (c)
+                    {
+                        case '\x1b': escape = true; break;
+                        case '\n':
+                            onLine(_line.ToString());
+                            _line.Clear();
+                            break;
+                        case '\r': break;
+                        default:
+                            if (c >= ' ' || c == '\t') _line.Append(c);
+                            break;
+                    }
+                }
+            }
+        }
+    }
+}
