@@ -32,7 +32,7 @@ internal sealed partial class FunctionCompiler
     private readonly FunctionBody _body;
     private readonly string _name;
     private readonly int _paramCount;
-    private readonly LocalBuilder[] _locals;
+    private readonly LocalBuilder?[] _locals; // the Wasm locals past the parameters, declared at their first use
     private readonly ValType[] _localTypes;
     private readonly List<ValType> _stack = new(64);
     private readonly List<Ctrl> _ctrl = new(64);
@@ -62,12 +62,18 @@ internal sealed partial class FunctionCompiler
         _type = type;
         _body = body;
         _name = name;
-        EmitMemoryBase(body.Code.Span);
         _paramCount = type.Params.Length;
         _localTypes = [.. type.Params, .. body.Locals];
-        _locals = new LocalBuilder[body.Locals.Length];
-        for (int i = 0; i < _locals.Length; i++) _locals[i] = _il.DeclareLocal(CompilationContext.ClrType(body.Locals[i]));
+        // kwemu's functions declare every guest register and scratch value and use a part of them
+        _locals = new LocalBuilder?[body.Locals.Length];
+        Scan();
+        if (_usesMemory) EmitMemoryBase();
+        EmitAddressBases();
     }
+
+    /// <summary>The IL local of a Wasm local that is not a parameter.</summary>
+    private LocalBuilder Local(int index)
+        => _locals[index - _paramCount] ??= _il.DeclareLocal(CompilationContext.ClrType(_localTypes[index]));
 
     public void Compile()
     {
@@ -392,7 +398,7 @@ internal sealed partial class FunctionCompiler
         }
         else
         {
-            _il.Emit(OpCodes.Ldloc, _locals[index - _paramCount]);
+            _il.Emit(OpCodes.Ldloc, Local(index));
         }
     }
 
@@ -409,7 +415,7 @@ internal sealed partial class FunctionCompiler
         }
         else
         {
-            _il.Emit(OpCodes.Stloc, _locals[index - _paramCount]);
+            _il.Emit(OpCodes.Stloc, Local(index));
         }
     }
 
@@ -417,21 +423,76 @@ internal sealed partial class FunctionCompiler
 
     /// <summary>
     /// For a guarded memory: keeps the memory's base in a local of the method (the first one declared, for the
-    /// shortest IL), if <paramref name="code"/> accesses memory at all. The memory never moves, and a local is what
-    /// the JIT keeps in a register: a static field it would load again after every store.
+    /// shortest IL). The memory never moves, and a local is what the JIT keeps in a register: a static field it would
+    /// load again after every store.
     /// </summary>
-    private void EmitMemoryBase(ReadOnlySpan<byte> code)
+    private void EmitMemoryBase()
     {
-        if (!_ctx.GuardedMemory) return;
+        _memBase = _il.DeclareLocal(typeof(nint));
+        _il.Emit(OpCodes.Ldsfld, _ctx.MemField);
+        _il.Emit(OpCodes.Stloc, _memBase);
+    }
+
+    /// <summary>Whether code accesses memory with loads and stores (on a guarded memory, those need the base).</summary>
+    private static bool UsesMemory(ReadOnlySpan<byte> code)
+    {
         var reader = new InstructionReader(code);
         while (reader.Read(out var ins))
         {
-            if (ins.Opcode is < 0x28 or > 0x3E) continue;
-            _memBase = _il.DeclareLocal(typeof(nint));
-            _il.Emit(OpCodes.Ldsfld, _ctx.MemField);
-            _il.Emit(OpCodes.Stloc, _memBase);
-            return;
+            if (ins.Opcode is >= 0x28 and <= 0x3E) return true;
         }
+        return false;
+    }
+
+    /// <summary>
+    /// At the method's entry: base + parameter, for every parameter whose loads and stores use that instead of forming
+    /// the address each time (<see cref="Scan"/>). <paramref name="map"/>: a region method's own copies of the locals.
+    /// </summary>
+    private void EmitAddressBases(LocalBuilder?[]? map = null)
+    {
+        if (_hoisted is null) return;
+        _addressBases = new LocalBuilder?[_hoisted.Length];
+        for (int p = 0; p < _hoisted.Length; p++)
+        {
+            if (!_hoisted[p] || (map is not null && map[p] is null)) continue;
+            _addressBases[p] = _il.DeclareLocal(typeof(nint));
+            _il.Emit(OpCodes.Ldloc, _memBase!);
+            if (map is not null) _il.Emit(OpCodes.Ldloc, map[p]!);
+            else EmitLoadLocal(p);
+            if (_localTypes[p] == ValType.I64) _il.Emit(OpCodes.Conv_U4); // i32.wrap_i64
+            _il.Emit(OpCodes.Conv_U);
+            _il.Emit(OpCodes.Add);
+            _il.Emit(OpCodes.Stloc, _addressBases[p]!);
+        }
+    }
+
+    /// <summary>The parameter whose address base the load or store at <paramref name="offset"/> uses, or -1.</summary>
+    private int AddressBaseOf(int offset)
+    {
+        int mark = _marks is null ? 0 : _marks[_codeOffset + offset];
+        return mark is > 0 and < SkipMark ? mark - 1 : -1;
+    }
+
+    /// <summary>Pushes the pointer of an access relative to a parameter's address base.</summary>
+    private void EmitBasedAddress(int parameter, long offset)
+    {
+        _il.Emit(OpCodes.Ldloc, _addressBases![parameter]!);
+        EmitOffset(offset);
+    }
+
+    private void EmitOffset(long offset)
+    {
+        if (offset == 0) return;
+        if (offset <= int.MaxValue)
+        {
+            EmitI32Const((int)offset);
+        }
+        else
+        {
+            _il.Emit(OpCodes.Ldc_I8, offset);
+            _il.Emit(OpCodes.Conv_U);
+        }
+        _il.Emit(OpCodes.Add);
     }
 
     private static int SizeLog2(int size) => size switch { 1 => 0, 2 => 1, 4 => 2, 8 => 3, _ => throw new ArgumentOutOfRangeException(nameof(size)) };
@@ -448,19 +509,7 @@ internal sealed partial class FunctionCompiler
             _il.Emit(OpCodes.Conv_U); // zero-extends
             _il.Emit(OpCodes.Ldloc, _memBase!);
             _il.Emit(OpCodes.Add);
-            if (offset != 0)
-            {
-                if (offset <= int.MaxValue)
-                {
-                    EmitI32Const((int)offset);
-                }
-                else
-                {
-                    _il.Emit(OpCodes.Ldc_I8, offset);
-                    _il.Emit(OpCodes.Conv_U);
-                }
-                _il.Emit(OpCodes.Add);
-            }
+            EmitOffset(offset);
             return;
         }
         var ea = EaTemp;
@@ -485,22 +534,25 @@ internal sealed partial class FunctionCompiler
         _il.Emit(OpCodes.Add);
     }
 
-    private void EmitLoad(long offset, int size, OpCode load, OpCode? convert, ValType result)
+    private void EmitLoad(in Instruction ins, int size, OpCode load, OpCode? convert, ValType result)
     {
         Pop(ValType.I32);
-        EmitAddress(offset, size);
+        // The address is on the stack, or it is relative to a parameter's address base (then nothing was pushed)
+        if (AddressBaseOf(ins.Offset) is >= 0 and var parameter) EmitBasedAddress(parameter, ins.Imm);
+        else EmitAddress(ins.Imm, size);
         _il.Emit(load);
         if (convert is { } c) _il.Emit(c);
         Push(result);
     }
 
-    private void EmitStore(long offset, int size, OpCode store, ValType valueType, OpCode? convert)
+    private void EmitStore(in Instruction ins, int size, OpCode store, ValType valueType, OpCode? convert)
     {
         Pop(valueType);
         Pop(ValType.I32);
         var tmp = Temp(valueType, 0);
         _il.Emit(OpCodes.Stloc, tmp);
-        EmitAddress(offset, size);
+        if (AddressBaseOf(ins.Offset) is >= 0 and var parameter) EmitBasedAddress(parameter, ins.Imm);
+        else EmitAddress(ins.Imm, size);
         _il.Emit(OpCodes.Ldloc, tmp);
         if (convert is { } c) _il.Emit(c);
         _il.Emit(store);
@@ -776,7 +828,8 @@ internal sealed partial class FunctionCompiler
                     break;
                 }
             case 0x20: // local.get
-                EmitLoadLocal((int)ins.Imm);
+                // Nothing to push when the value is only the address of a load or store that uses the parameter's address base
+                if (!IsSkipped(ins.Offset)) EmitLoadLocal((int)ins.Imm);
                 Push(_localTypes[ins.Imm]);
                 break;
             case 0x21: // local.set
@@ -799,31 +852,31 @@ internal sealed partial class FunctionCompiler
                 break;
 
             // loads
-            case 0x28: EmitLoad(ins.Imm, 4, OpCodes.Ldind_I4, null, I32); break;
-            case 0x29: EmitLoad(ins.Imm, 8, OpCodes.Ldind_I8, null, I64); break;
-            case 0x2A: EmitLoad(ins.Imm, 4, OpCodes.Ldind_R4, null, F32); break;
-            case 0x2B: EmitLoad(ins.Imm, 8, OpCodes.Ldind_R8, null, F64); break;
-            case 0x2C: EmitLoad(ins.Imm, 1, OpCodes.Ldind_I1, null, I32); break;
-            case 0x2D: EmitLoad(ins.Imm, 1, OpCodes.Ldind_U1, null, I32); break;
-            case 0x2E: EmitLoad(ins.Imm, 2, OpCodes.Ldind_I2, null, I32); break;
-            case 0x2F: EmitLoad(ins.Imm, 2, OpCodes.Ldind_U2, null, I32); break;
-            case 0x30: EmitLoad(ins.Imm, 1, OpCodes.Ldind_I1, OpCodes.Conv_I8, I64); break;
-            case 0x31: EmitLoad(ins.Imm, 1, OpCodes.Ldind_U1, OpCodes.Conv_U8, I64); break;
-            case 0x32: EmitLoad(ins.Imm, 2, OpCodes.Ldind_I2, OpCodes.Conv_I8, I64); break;
-            case 0x33: EmitLoad(ins.Imm, 2, OpCodes.Ldind_U2, OpCodes.Conv_U8, I64); break;
-            case 0x34: EmitLoad(ins.Imm, 4, OpCodes.Ldind_I4, OpCodes.Conv_I8, I64); break;
-            case 0x35: EmitLoad(ins.Imm, 4, OpCodes.Ldind_U4, OpCodes.Conv_U8, I64); break;
+            case 0x28: EmitLoad(in ins, 4, OpCodes.Ldind_I4, null, I32); break;
+            case 0x29: EmitLoad(in ins, 8, OpCodes.Ldind_I8, null, I64); break;
+            case 0x2A: EmitLoad(in ins, 4, OpCodes.Ldind_R4, null, F32); break;
+            case 0x2B: EmitLoad(in ins, 8, OpCodes.Ldind_R8, null, F64); break;
+            case 0x2C: EmitLoad(in ins, 1, OpCodes.Ldind_I1, null, I32); break;
+            case 0x2D: EmitLoad(in ins, 1, OpCodes.Ldind_U1, null, I32); break;
+            case 0x2E: EmitLoad(in ins, 2, OpCodes.Ldind_I2, null, I32); break;
+            case 0x2F: EmitLoad(in ins, 2, OpCodes.Ldind_U2, null, I32); break;
+            case 0x30: EmitLoad(in ins, 1, OpCodes.Ldind_I1, OpCodes.Conv_I8, I64); break;
+            case 0x31: EmitLoad(in ins, 1, OpCodes.Ldind_U1, OpCodes.Conv_U8, I64); break;
+            case 0x32: EmitLoad(in ins, 2, OpCodes.Ldind_I2, OpCodes.Conv_I8, I64); break;
+            case 0x33: EmitLoad(in ins, 2, OpCodes.Ldind_U2, OpCodes.Conv_U8, I64); break;
+            case 0x34: EmitLoad(in ins, 4, OpCodes.Ldind_I4, OpCodes.Conv_I8, I64); break;
+            case 0x35: EmitLoad(in ins, 4, OpCodes.Ldind_U4, OpCodes.Conv_U8, I64); break;
 
             // stores
-            case 0x36: EmitStore(ins.Imm, 4, OpCodes.Stind_I4, I32, null); break;
-            case 0x37: EmitStore(ins.Imm, 8, OpCodes.Stind_I8, I64, null); break;
-            case 0x38: EmitStore(ins.Imm, 4, OpCodes.Stind_R4, F32, null); break;
-            case 0x39: EmitStore(ins.Imm, 8, OpCodes.Stind_R8, F64, null); break;
-            case 0x3A: EmitStore(ins.Imm, 1, OpCodes.Stind_I1, I32, null); break;
-            case 0x3B: EmitStore(ins.Imm, 2, OpCodes.Stind_I2, I32, null); break;
-            case 0x3C: EmitStore(ins.Imm, 1, OpCodes.Stind_I1, I64, OpCodes.Conv_I4); break;
-            case 0x3D: EmitStore(ins.Imm, 2, OpCodes.Stind_I2, I64, OpCodes.Conv_I4); break;
-            case 0x3E: EmitStore(ins.Imm, 4, OpCodes.Stind_I4, I64, OpCodes.Conv_I4); break;
+            case 0x36: EmitStore(in ins, 4, OpCodes.Stind_I4, I32, null); break;
+            case 0x37: EmitStore(in ins, 8, OpCodes.Stind_I8, I64, null); break;
+            case 0x38: EmitStore(in ins, 4, OpCodes.Stind_R4, F32, null); break;
+            case 0x39: EmitStore(in ins, 8, OpCodes.Stind_R8, F64, null); break;
+            case 0x3A: EmitStore(in ins, 1, OpCodes.Stind_I1, I32, null); break;
+            case 0x3B: EmitStore(in ins, 2, OpCodes.Stind_I2, I32, null); break;
+            case 0x3C: EmitStore(in ins, 1, OpCodes.Stind_I1, I64, OpCodes.Conv_I4); break;
+            case 0x3D: EmitStore(in ins, 2, OpCodes.Stind_I2, I64, OpCodes.Conv_I4); break;
+            case 0x3E: EmitStore(in ins, 4, OpCodes.Stind_I4, I64, OpCodes.Conv_I4); break;
 
             case 0x3F: // memory.size
                 _il.Emit(OpCodes.Ldsfld, _ctx.MemSizeField);
@@ -957,7 +1010,10 @@ internal sealed partial class FunctionCompiler
             case 0xA6: BinaryCall(F64, CompilationContext.MathCopySign); break;
 
             // conversions
-            case 0xA7: Convert(I64, I32, OpCodes.Conv_I4); break;
+            case 0xA7: // i32.wrap_i64
+                if (IsSkipped(ins.Offset)) { Pop(I64); Push(I32); }
+                else Convert(I64, I32, OpCodes.Conv_I4);
+                break;
             case 0xA8: UnaryCall(F32, I32, CompilationContext.Op("I32TruncF32S")); break;
             case 0xA9: UnaryCall(F32, I32, CompilationContext.Op("I32TruncF32U")); break;
             case 0xAA: UnaryCall(F64, I32, CompilationContext.Op("I32TruncF64S")); break;

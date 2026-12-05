@@ -332,6 +332,7 @@ public static class WasmCompiler
             CanonicalTypeIds = typeIds,
             Split = split,
             GuardedMemory = host.GuardedMemory,
+            HoistAddresses = true,
         };
         int ilSize = 0, regions = 0, tailCalls = 0;
         var estimated = default(ILCost);

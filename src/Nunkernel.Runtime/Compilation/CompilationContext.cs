@@ -26,6 +26,11 @@ internal sealed class CompilationContext
     public FunctionSplitOptions? Split { get; init; }
     /// <summary>The memory has guard pages behind it: accesses are not bounds-checked.</summary>
     public bool GuardedMemory { get; init; }
+    /// <summary>
+    /// On a guarded memory: compute base + parameter once per method for the parameters that loads and stores are
+    /// addressed through (kwemu's modules; see FunctionCompiler.Scan).
+    /// </summary>
+    public bool HoistAddresses { get; init; }
 
     public static Type ClrType(ValType t) => WasmClrTypes.ClrType(t);
     public static Type ReturnType(FuncType type) => WasmClrTypes.ReturnType(type);

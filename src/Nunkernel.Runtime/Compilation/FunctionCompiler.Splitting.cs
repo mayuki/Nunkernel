@@ -60,6 +60,19 @@ internal sealed partial class FunctionCompiler
     /// <summary>What the planner takes the function's IL to be, whole (only with <see cref="CompilationContext.Split"/>).</summary>
     public ILCost Estimated { get; private set; }
 
+    // What Scan found, shared with the region methods' compilers
+    private bool _usesMemory;
+    // Per offset of the function's code: 0, the mark of a local.get or i32.wrap_i64 that emits nothing (its value is
+    // only the address of a load or store relative to a parameter's address base), or 1 + that parameter at the load
+    // or store. Null when no parameter has an address base
+    private byte[]? _marks;
+    private bool[]? _hoisted;              // per parameter: base + parameter is kept in a local
+    private LocalBuilder?[]? _addressBases; // those locals, of this method
+    private int _codeOffset;               // of this method's code in the function's (a region's start)
+    private Cost _scanned;
+    private const byte SkipMark = 0xFF;
+    private const int MaxHoistedParameters = 64, AccessWindow = 64;
+
     /// <summary>A compiler for one region of <paramref name="parent"/>'s function, emitting into <paramref name="method"/>.</summary>
     private FunctionCompiler(FunctionCompiler parent, MethodBuilder method, Outline outline, int[] referenced, Region region)
     {
@@ -72,11 +85,191 @@ internal sealed partial class FunctionCompiler
         _localTypes = parent._localTypes;
         _locals = [];
         _outline = outline;
+        _marks = parent._marks;
+        _hoisted = parent._hoisted;
+        _codeOffset = region.Start;
         _il = method.GetILGenerator();
-        EmitMemoryBase(_body.Code.Span[region.Start..region.Stop]);
+        if (_ctx.GuardedMemory && UsesMemory(_body.Code.Span[region.Start..region.Stop])) EmitMemoryBase();
         _localMap = new LocalBuilder?[_localTypes.Length];
         foreach (int l in referenced) _localMap[l] = _il.DeclareLocal(CompilationContext.ClrType(_localTypes[l]));
     }
+
+    // ---- The scan before compiling ----
+
+    /// <summary>
+    /// One pass over the function before any IL is emitted. It finds out whether the function accesses memory, and for
+    /// a function that may be split (<see cref="CompilationContext.Split"/>) what its IL will come to
+    /// (<see cref="Estimated"/>): the planner, which builds a tree of the function's blocks, only runs past the
+    /// threshold. With <see cref="CompilationContext.HoistAddresses"/> it also finds the parameters to keep an address
+    /// base for: those that are never assigned and whose value is the address of at least two loads or stores
+    /// (local.get, i32.wrap_i64 for an i64, then the load, or the store after its value). kwemu's functions address
+    /// most of what they access that way, through cpu and the pointer to the registers.
+    /// </summary>
+    private void Scan()
+    {
+        var code = _body.Code.Span;
+        bool estimate = _ctx.Split is not null;
+        bool hoist = _ctx.HoistAddresses && _ctx.GuardedMemory && _paramCount > 0;
+        if (!estimate && !hoist)
+        {
+            _usesMemory = _ctx.GuardedMemory && UsesMemory(code);
+            return;
+        }
+
+        int parameters = Math.Min(_paramCount, MaxHoistedParameters);
+        Span<bool> assigned = stackalloc bool[parameters];
+        Span<int> uses = stackalloc int[parameters];
+        var saved = hoist ? new Cost[parameters] : null;
+        // The accesses found: the offsets of the local.get, of its wrap (or -1) and of the load or store, and the parameter
+        List<(int Get, int Wrap, int Access, int Parameter)>? found = null;
+        var total = default(Cost);
+        // Reachability as the planner tracks it: code after a block is reachable if the block was
+        var entered = new List<bool>(32);
+        bool unreachable = false, constantShift = false;
+        var reader = new InstructionReader(code);
+        while (reader.Read(out var ins))
+        {
+            int next = reader.EndOfCode ? -1 : code[reader.Position];
+            if (ins.Opcode is >= 0x28 and <= 0x3E) _usesMemory |= _ctx.GuardedMemory;
+            if (!unreachable || ins.Opcode is 0x05 or 0x0B) total.Add(in ins, _ctx.GuardedMemory, next, constantShift, mark: 0);
+            constantShift = (ins.Opcode == 0x41 && next is >= 0x74 and <= 0x76) || (ins.Opcode == 0x42 && next is >= 0x86 and <= 0x88);
+            switch (ins.Opcode)
+            {
+                case 0x02 or 0x03 or 0x04:
+                    entered.Add(unreachable);
+                    break;
+                case 0x05 when entered.Count > 0:
+                    unreachable = entered[^1];
+                    break;
+                case 0x0B when entered.Count > 0:
+                    unreachable = entered[^1];
+                    entered.RemoveAt(entered.Count - 1);
+                    break;
+                case 0x00 or 0x0C or 0x0E or 0x0F or 0x12 or 0x13:
+                    unreachable = true;
+                    break;
+                case 0x21 or 0x22 when ins.Imm < parameters:
+                    assigned[(int)ins.Imm] = true;
+                    break;
+                case 0x20 when hoist && !unreachable && ins.Imm < parameters && !assigned[(int)ins.Imm]:
+                    {
+                        // The value's only use is the address of a load or store? Then base + parameter can stand for it
+                        int p = (int)ins.Imm;
+                        bool wrap = _localTypes[p] == ValType.I64;
+                        if (!wrap && _localTypes[p] != ValType.I32) break;
+                        if (!FindAccess(code, reader.Position, wrap, out var access)) break;
+                        (found ??= []).Add((ins.Offset, wrap ? reader.Position : -1, access.Offset, p));
+                        uses[p]++;
+                        // What the local.get, the wrap and the access cost as they are, less the access through the base
+                        var plain = default(Cost);
+                        plain.Add(in ins, _ctx.GuardedMemory, -1, false, mark: 0);
+                        if (wrap) plain.Add(1, 1);
+                        plain.Add(in access, _ctx.GuardedMemory, -1, false, mark: 0);
+                        var based = default(Cost);
+                        based.Add(in access, _ctx.GuardedMemory, -1, false, mark: (byte)(1 + p));
+                        saved![p] += plain - based;
+                        break;
+                    }
+            }
+        }
+
+        if (found is not null)
+        {
+            // An address base pays from the second access on; a parameter assigned anywhere keeps none
+            var hoisted = new bool[_paramCount];
+            bool any = false;
+            for (int p = 0; p < parameters; p++)
+            {
+                hoisted[p] = uses[p] >= 2 && !assigned[p];
+                any |= hoisted[p];
+                if (hoisted[p]) total = total - saved![p] + Cost.AddressBase;
+            }
+            if (any)
+            {
+                var marks = new byte[code.Length];
+                foreach (var (get, wrap, access, p) in found)
+                {
+                    if (!hoisted[p]) continue;
+                    marks[get] = SkipMark;
+                    if (wrap >= 0) marks[wrap] = SkipMark;
+                    marks[access] = (byte)(1 + p);
+                }
+                _marks = marks;
+                _hoisted = hoisted;
+            }
+        }
+        _scanned = total;
+        // The whole function: with the memory's base loaded at its entry and the ret at its end
+        if (estimate) Estimated = new ILCost(total.Bytes + 7, total.Instructions + 3, total.Blocks + 1, total.LocalRefs + 1, _localTypes.Length);
+    }
+
+    /// <summary>
+    /// Whether the value a local.get pushes (after an i32.wrap_i64 at <paramref name="position"/> when
+    /// <paramref name="wrap"/>) is consumed as the address of a load or store, reached through straight-line code
+    /// only: that instruction then.
+    /// </summary>
+    private bool FindAccess(ReadOnlySpan<byte> code, int position, bool wrap, out Instruction access)
+    {
+        access = default;
+        var reader = new InstructionReader(code[position..]);
+        if (wrap && (!reader.Read(out var first) || first.Opcode != 0xA7)) return false;
+        int above = 0; // operands pushed after the address and not consumed yet
+        for (int i = 0; i < AccessWindow && reader.Read(out var ins); i++)
+        {
+            if (!TryGetStackUse(in ins, out int pops, out int pushes)) return false; // control flow, or unknown
+            if (pops > above)
+            {
+                // The instruction consumes the value: as its address, if a load takes it from the top or a store from under its value
+                bool address = ins.Opcode is >= 0x28 and <= 0x35 ? above == 0 : ins.Opcode is >= 0x36 and <= 0x3E && above == 1;
+                if (!address) return false;
+                ins.Offset += position;
+                access = ins;
+                return true;
+            }
+            above += pushes - pops;
+        }
+        return false;
+    }
+
+    /// <summary>What an instruction of straight-line code pops and pushes; false for control flow and instructions this does not know.</summary>
+    private bool TryGetStackUse(in Instruction ins, out int pops, out int pushes)
+    {
+        (pops, pushes) = ins.Opcode switch
+        {
+            0x01 => (0, 0),
+            0x10 => _ctx.Module.GetFunctionType((int)ins.Imm) is var f ? (f.Params.Length, f.Results.Length) : default,
+            0x11 => _ctx.Module.Types[(int)ins.Imm] is var t ? (t.Params.Length + 1, t.Results.Length) : default,
+            0x1A => (1, 0),
+            0x1B or 0x1C => (3, 1),
+            0x20 or 0x23 => (0, 1),
+            0x21 or 0x24 => (1, 0),
+            0x22 => (1, 1),
+            >= 0x28 and <= 0x35 => (1, 1),
+            >= 0x36 and <= 0x3E => (2, 0),
+            0x3F => (0, 1),
+            0x40 => (1, 1),
+            >= 0x41 and <= 0x44 => (0, 1),
+            0x45 or 0x50 => (1, 1),
+            >= 0x46 and <= 0x66 => (2, 1),
+            >= 0x67 and <= 0x69 => (1, 1),
+            >= 0x6A and <= 0x78 => (2, 1),
+            >= 0x79 and <= 0x7B => (1, 1),
+            >= 0x7C and <= 0x8A => (2, 1),
+            >= 0x8B and <= 0x91 => (1, 1),
+            >= 0x92 and <= 0x98 => (2, 1),
+            >= 0x99 and <= 0x9F => (1, 1),
+            >= 0xA0 and <= 0xA6 => (2, 1),
+            >= 0xA7 and <= 0xC4 => (1, 1),
+            >= 0xFC00 and <= 0xFC07 => (1, 1),
+            0xFC08 or 0xFC0A or 0xFC0B => (3, 0),
+            0xFC09 => (0, 0),
+            _ => (-1, 0),
+        };
+        return pops >= 0;
+    }
+
+    /// <summary>Whether the local.get or i32.wrap_i64 at <paramref name="offset"/> emits nothing (see <see cref="Scan"/>).</summary>
+    private bool IsSkipped(int offset) => _marks is not null && _marks[_codeOffset + offset] == SkipMark;
 
     // ---- Planning ----
 
@@ -108,10 +301,19 @@ internal sealed partial class FunctionCompiler
         /// <param name="guarded">Memory accesses carry no bounds check (<see cref="CompilationContext.GuardedMemory"/>).</param>
         /// <param name="next">The opcode byte after the instruction (-1: none): an integer compare before an if or a br_if, and a constant before a shift, leave their IL to that instruction.</param>
         /// <param name="constantShift">The instruction is a shift whose amount is the constant before it.</param>
-        public void Add(in Instruction ins, bool guarded, int next, bool constantShift)
+        /// <param name="mark">The instruction's mark (<see cref="_marks"/>): a skipped local.get or wrap emits nothing, a load or store with a parameter's address base less.</param>
+        public void Add(in Instruction ins, bool guarded, int next, bool constantShift, byte mark)
         {
             switch (ins.Opcode)
             {
+                case 0x20 or 0xA7 when mark == SkipMark: break;
+                // Through a parameter's address base: the base (+ offset) and the access
+                case >= 0x28 and <= 0x35 when mark != 0:
+                    Add(2 + OffsetBytes(ins.Imm) + (ins.Opcode >= 0x30 ? 1 : 0), 2 + (ins.Imm != 0 ? 2 : 0) + (ins.Opcode >= 0x30 ? 1 : 0), 0, 1);
+                    break;
+                case >= 0x36 and <= 0x3E when mark != 0:
+                    Add(6 + OffsetBytes(ins.Imm) + (ins.Opcode >= 0x3C ? 1 : 0), 4 + (ins.Imm != 0 ? 2 : 0) + (ins.Opcode >= 0x3C ? 1 : 0), 0, 3);
+                    break;
                 case 0x01 or 0x02: break;
                 case 0x03 or 0x0B: Add(0, 0, 1); break;                                 // a label that may start a block
                 case 0x04 or 0x05 or 0x0C or 0x0D: Add(5, 1, 1); break;                 // one branch
@@ -173,6 +375,9 @@ internal sealed partial class FunctionCompiler
             }
         }
 
+        /// <summary>base + parameter at the method's entry: ldloc, ldarg, conv.u4, conv.u, add, stloc.</summary>
+        public static Cost AddressBase => new() { Bytes = 8, Instructions = 6, LocalRefs = 3 };
+
         private static int I32ConstBytes(int value) => value is >= -1 and <= 8 ? 1 : value is >= sbyte.MinValue and <= sbyte.MaxValue ? 2 : 5;
 
         /// <summary>The IL that adds a memory access's offset: the constant and the add.</summary>
@@ -207,7 +412,8 @@ internal sealed partial class FunctionCompiler
     private Dictionary<int, Region>? PlanSplit()
     {
         var options = _ctx.Split;
-        if (options is null || _outline is not null) return null;
+        // Scan has estimated the whole function: most need no plan
+        if (options is null || _outline is not null || Estimated.Load <= options.Threshold) return null;
 
         // The tree of blocks, loops and ifs with the cost of each (everything inside it included), and the cuts
         var root = new Node { Start = -1 };
@@ -228,7 +434,7 @@ internal sealed partial class FunctionCompiler
             int next = reader.EndOfCode ? -1 : code[reader.Position];
             var cost = default(Cost);
             // Unreachable code is not emitted, but for the labels at its ends
-            if (!unreachable || ins.Opcode is 0x05 or 0x0B) cost.Add(in ins, _ctx.GuardedMemory, next, constantShift);
+            if (!unreachable || ins.Opcode is 0x05 or 0x0B) cost.Add(in ins, _ctx.GuardedMemory, next, constantShift, _marks is null ? (byte)0 : _marks[ins.Offset]);
             constantShift = (ins.Opcode == 0x41 && next is >= 0x74 and <= 0x76) || (ins.Opcode == 0x42 && next is >= 0x86 and <= 0x88);
             foreach (var n in open) n.Cost += cost;
             switch (ins.Opcode)
@@ -274,9 +480,8 @@ internal sealed partial class FunctionCompiler
                     break;
             }
         }
-        // The whole function: with the memory's base loaded at its entry and the ret at its end
-        Estimated = new ILCost(root.Cost.Bytes + 7, root.Cost.Instructions + 3, root.Cost.Blocks + 1, root.Cost.LocalRefs + 1, _localTypes.Length);
-        if (Estimated.Load <= options.Threshold) return null;
+        // The tree's root has every instruction's cost; Scan's total has the address bases on top
+        System.Diagnostics.Debug.Assert((root.Cost + AddressBaseCosts()).Equals(_scanned), "the planner and the scan disagree about the function's IL");
 
         var candidates = new List<Candidate>();
         foreach (var n in nodes)
@@ -301,7 +506,7 @@ internal sealed partial class FunctionCompiler
 
         var taken = new List<Candidate>();
         var regions = new Dictionary<int, Region>();
-        var remaining = root.Cost;
+        var remaining = root.Cost + AddressBaseCosts();
         foreach (var c in ordered)
         {
             if (remaining.Load <= options.Target) break;
@@ -330,6 +535,17 @@ internal sealed partial class FunctionCompiler
                 i = last;
             }
         }
+    }
+
+    private Cost AddressBaseCosts()
+    {
+        var cost = default(Cost);
+        if (_hoisted is not null)
+        {
+            foreach (bool hoisted in _hoisted)
+                if (hoisted) cost += Cost.AddressBase;
+        }
+        return cost;
     }
 
     /// <summary>How an instruction changes the height of the operand stack, or null for one this does not know.</summary>
@@ -437,7 +653,7 @@ internal sealed partial class FunctionCompiler
         {
             if (_localMap is not null) _il.Emit(OpCodes.Ldloca, _localMap[l]!);
             else if (l < _paramCount) _il.Emit(OpCodes.Ldarga, (short)l);
-            else _il.Emit(OpCodes.Ldloca, _locals[l - _paramCount]);
+            else _il.Emit(OpCodes.Ldloca, Local(l));
         }
         foreach (var key in valueParams.OrderBy(kv => kv.Value).Select(kv => kv.Key))
             _il.Emit(OpCodes.Ldloca, ValueSlot(key.Item1, key.Item2));
@@ -518,6 +734,7 @@ internal sealed partial class FunctionCompiler
             _il.Emit(LoadIndirect(_localTypes[l]));
             _il.Emit(OpCodes.Stloc, _localMap![l]!);
         }
+        if (_memBase is not null) EmitAddressBases(_localMap);
 
         _ctrl.Add(new Ctrl { Kind = CtrlKind.Outline, Height = 0 });
         var code = _body.Code.Span[region.Start..region.Stop];

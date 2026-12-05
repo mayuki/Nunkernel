@@ -345,3 +345,163 @@ public class LargeFunctionTests
         GC.KeepAlive(linked);
     }
 }
+
+/// <summary>
+/// Less IL to emit and to compile for the guest JIT's modules: only the locals a function uses are declared, and the
+/// address a never-assigned parameter stands for (kwemu's cpu and register file pointers) is computed once.
+/// </summary>
+public class CompactAddressTests
+{
+    private static readonly ValType[] Sig = KwemuLikeModule.Signature;
+    private const int Cpu = 1024;
+
+    private static WasmInstance Host(LinearMemory? memory = null)
+    {
+        Assert.SkipUnless(LinearMemory.IsGuardSupported, "address space cannot be reserved here");
+        var b = new WasmModuleBuilder().Table(4);
+        if (memory is null) b.Memory(1);
+        else b.ImportMemory("env", "memory", 1);
+        // Slot 1: helper(x, ...) = x * 2
+        b.Elements(1, b.Function(Sig, I64, c => c.Get(0).I64(2).Op(Op.I64Mul)));
+        return Instantiate(b, memory is null ? null : new WasmImports { Memory = memory }, guarded: true);
+    }
+
+    private static LinkedModule Link(WasmInstance host, Action<Code> body, FunctionSplitOptions? split = null, params ValType[] locals)
+    {
+        var b = new WasmModuleBuilder().ImportMemory("env", "memory", 0).ImportTable("env", "table", 0);
+        b.Export("f", b.Function(Sig, I64, body, locals));
+        return WasmCompiler.CompileLinked(WasmModule.Parse(b.Build()), host.Compiled, "f", split: split);
+    }
+
+    private static long Run(LinkedModule module, long x, long cpu = Cpu)
+        => module.Function.CreateDelegate<Func<long, long, long, long, long>>()(x, cpu, 0, 0);
+
+    [Fact]
+    public void OnlyTheLocalsAFunctionUsesAreDeclared()
+    {
+        var host = Host();
+        // 200 locals: one written and read, one only read (zero, as every local starts)
+        var linked = Link(host, c => c.Get(0).Set(150).Get(150).Get(7).Op(Op.I64Add), null, [.. Enumerable.Repeat(ValType.I64, 200)]);
+        Assert.Equal(4 + 2, linked.Measured.Locals);
+        Assert.Equal(42, Run(linked, 42));
+    }
+
+    [Fact]
+    public void AnAddressRelativeToAParameterIsComputedOnce()
+    {
+        var host = Host();
+        // mem[cpu + 16] = mem[cpu + 8] + mem[cpu + 8] + x; the result is mem[cpu + 16]
+        var linked = Link(host, c => c
+            .Get(1).Op(Op.I32WrapI64)
+            .Get(1).Op(Op.I32WrapI64).Load(Op.I64Load, offset: 8)
+            .Get(1).Op(Op.I32WrapI64).Load(Op.I64Load, offset: 8)
+            .Op(Op.I64Add).Get(0).Op(Op.I64Add)
+            .Store(Op.I64Store, offset: 16)
+            .Get(1).Op(Op.I32WrapI64).Load(Op.I64Load, offset: 16));
+        // The memory's base and base + cpu at the entry (2 + 6 instructions); then a load is ldloc, ldc, add, ldind
+        // and a store two more for its value's temporary: 30 instructions, where each access forming its own
+        // address from cpu takes 40
+        Assert.Equal(30, linked.Measured.Instructions);
+        Assert.Equal(linked.Measured.Instructions, linked.Estimated.Instructions);
+
+        host.Memory.WriteU64(Cpu + 8, 5);
+        Assert.Equal(13, Run(linked, 3));
+        Assert.Equal(13ul, host.Memory.ReadU64(Cpu + 16));
+    }
+
+    [Fact]
+    public void AParameterUsedOnceOrAssignedKeepsFormingItsAddresses()
+    {
+        var host = Host();
+        host.Memory.WriteU64(Cpu + 8, 5);
+        host.Memory.WriteU64(Cpu + 16, 70);
+        // One use: nothing to gain
+        var once = Link(host, c => c.Get(1).Op(Op.I32WrapI64).Load(Op.I64Load, offset: 8));
+        Assert.Equal(2 + 8 + 1, once.Measured.Instructions);
+        Assert.Equal(5, Run(once, 0));
+
+        // cpu is assigned between the accesses: each must see its value then
+        var assigned = Link(host, c => c
+            .Get(1).Op(Op.I32WrapI64).Load(Op.I64Load, offset: 8)
+            .Get(1).I64(8).Op(Op.I64Add).Set(1)
+            .Get(1).Op(Op.I32WrapI64).Load(Op.I64Load, offset: 8)
+            .Op(Op.I64Add));
+        Assert.Equal(75, Run(assigned, 0));
+    }
+
+    [Fact]
+    public void StoresTakeTheirValuesFromAnyStraightLineCode()
+    {
+        var host = Host();
+        int type = 0;
+        var b = new WasmModuleBuilder().ImportMemory("env", "memory", 0).ImportTable("env", "table", 0);
+        type = b.Type(Sig, I64);
+        b.Export("f", b.Function(Sig, I64, c => c
+            // mem[cpu] = helper(mem[cpu + 8] + x) + clz(x): the value holds a load through cpu, an indirect call and a helper
+            .Get(1).Op(Op.I32WrapI64)
+            .Get(1).Op(Op.I32WrapI64).Load(Op.I64Load, offset: 8).Get(0).Op(Op.I64Add).I64(0).I64(0).I64(0).I32(1).CallIndirect(type)
+            .Get(0).Op(Op.I64Clz).Op(Op.I64Add)
+            .Store(Op.I64Store)
+            // mem[cpu + 24] = cpu itself, and its low half at cpu + 32: here cpu is the value, not the address
+            .Get(1).Op(Op.I32WrapI64).Get(1).Store(Op.I64Store, offset: 24)
+            .Get(1).Op(Op.I32WrapI64).Get(1).Op(Op.I32WrapI64).Store(Op.I32Store, offset: 32)
+            // mem[cpu + 40] = a block's result: control flow between the address and the store
+            .Get(1).Op(Op.I32WrapI64).Block(ValType.I64).Get(0).I64(1).Op(Op.I64Add).End().Store(Op.I64Store, offset: 40)
+            // A narrow store and a narrow, sign-extending load
+            .Get(1).Op(Op.I32WrapI64).I64(-2).Store(0x3C /* i64.store8 */, offset: 48)
+            .Get(1).Op(Op.I32WrapI64).Load(0x30 /* i64.load8_s */, offset: 48)));
+        var linked = WasmCompiler.CompileLinked(WasmModule.Parse(b.Build()), host.Compiled, "f");
+
+        host.Memory.WriteU64(Cpu + 8, 100);
+        Assert.Equal(-2, Run(linked, 4));
+        Assert.Equal((ulong)((100 + 4) * 2 + 61), host.Memory.ReadU64(Cpu));
+        Assert.Equal((ulong)Cpu, host.Memory.ReadU64(Cpu + 24));
+        Assert.Equal((uint)Cpu, host.Memory.ReadU32(Cpu + 32));
+        Assert.Equal(5ul, host.Memory.ReadU64(Cpu + 40));
+        Assert.Equal(0xFE, host.Memory.ReadU8(Cpu + 48));
+    }
+
+    [Fact]
+    public void RegionsSplitOffComputeTheAddressesTheyUse()
+    {
+        var host = Host();
+        // Sums mem[cpu + 8 i] for i < x into mem[cpu + 800], in a loop that moves into a method of its own
+        Action<Code> body = c => c
+            .Block().Loop()
+                .Get(4).Get(0).Op(0x5A /* i64.ge_u */).BrIf(1)
+                .Get(1).Op(Op.I32WrapI64)
+                .Get(1).Op(Op.I32WrapI64).Load(Op.I64Load, offset: 800)
+                .Get(1).Get(4).I64(3).Op(Op.I64Shl).Op(Op.I64Add).Op(Op.I32WrapI64).Load(Op.I64Load)
+                .Op(Op.I64Add)
+                .Store(Op.I64Store, offset: 800)
+                .Get(4).I64(1).Op(Op.I64Add).Set(4)
+                .Br(0)
+            .End().End()
+            .Get(1).Op(Op.I32WrapI64).Load(Op.I64Load, offset: 800);
+        var whole = Link(host, body, FunctionSplitOptions.Never, ValType.I64);
+        var split = Link(host, body, Forced, ValType.I64);
+        Assert.True(split.SplitRegions > 0);
+        foreach (var module in new[] { whole, split })
+        {
+            for (int i = 0; i < 50; i++) host.Memory.WriteU64((ulong)(Cpu + 8 * i), (ulong)(i + 1));
+            host.Memory.WriteU64(Cpu + 800, 0);
+            Assert.Equal(50 * 51 / 2, Run(module, 50));
+        }
+    }
+
+    [Fact]
+    public void AParametersAddressAboveTwoGiBIsNotSignExtended()
+    {
+        using var memory = LinearMemory.IsGuardSupported ? LinearMemory.TryAllocateGuarded(0x8001) : null;
+        Assert.SkipWhen(memory is null, "2 GiB cannot be committed here");
+        var host = Host(memory);
+        var linked = Link(host, c => c
+            .Get(1).Op(Op.I32WrapI64).Get(0).Store(Op.I64Store, offset: 8)
+            .Get(1).Op(Op.I32WrapI64).Load(Op.I64Load, offset: 8)
+            .Get(1).Op(Op.I32WrapI64).Load(Op.I64Load, offset: 16).Op(Op.I64Add));
+        memory!.WriteU64(0x80000020, 1000);
+        // The upper half of cpu is not part of the address either
+        Assert.Equal(1042, Run(linked, 42, unchecked((long)0xABCD_0000_8000_0010)));
+        Assert.Equal(42ul, memory.ReadU64(0x80000018));
+    }
+}
