@@ -169,6 +169,14 @@ public static class KernelPrecompiler
                     $"--opt-cross-module:{Path.GetFileNameWithoutExtension(runtimeAssembly)}",
                 ];
                 foreach (var option in s_codegenOptions) args.AddRange(["--codegenopt", option]);
+                // Diagnostics: a perf map of the image (method names by RVA) for profilers that cannot read
+                // ReadyToRun code. It does not change the code, so the image keeps its name; an image already
+                // cached is not built again (use another NUNKERNEL_CACHE_DIR to get the map).
+                if (Environment.GetEnvironmentVariable("NUNKERNEL_PERFMAP_DIR") is { Length: > 0 } perfMapDir)
+                    args.AddRange(["--perfmap", "--perfmap-path", perfMapDir]);
+                // Diagnostics: more JIT options for crossgen2 (NUNKERNEL_CROSSGEN2_CODEGENOPTS="A=1;B=2"), e.g. to list a method
+                if (Environment.GetEnvironmentVariable("NUNKERNEL_CROSSGEN2_CODEGENOPTS") is { Length: > 0 } extra)
+                    foreach (var option in extra.Split(';', StringSplitOptions.RemoveEmptyEntries)) args.AddRange(["--codegenopt", option]);
                 await RunAsync(crossgen2, args, cancellationToken).ConfigureAwait(false);
                 if (!File.Exists(output)) throw new InvalidOperationException("crossgen2 wrote no image");
 

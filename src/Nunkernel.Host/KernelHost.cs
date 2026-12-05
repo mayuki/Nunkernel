@@ -291,6 +291,7 @@ public sealed class KernelHost : IDisposable
             IsBackground = true,
             Name = "kernel _start",
         };
+        HostProfile.Start();
         thread.Start();
         return _exited.Task;
     }
@@ -307,6 +308,8 @@ public sealed class KernelHost : IDisposable
         _net.Close();
         _shm.Close();
         _wake.Set();
+        if (_instance is not null && _memory is not null) HostProfile.KwemuStats(_instance, _memory);
+        HostProfile.Report();
         _exited.TrySetResult(result);
     }
 
@@ -422,7 +425,9 @@ public sealed class KernelHost : IDisposable
         Interlocked.Increment(ref _idles);
         if (timeoutNs <= 0) return;
         int ms = timeoutNs >= (long)int.MaxValue * 1_000_000 ? Timeout.Infinite : (int)((timeoutNs + 999_999) / 1_000_000);
+        long start = HostProfile.Now();
         _wake.WaitOne(ms);
+        if (HostProfile.Enabled) HostProfile.Idle(start);
     }
 
     // ---- unkernel imports ----
@@ -450,7 +455,7 @@ public sealed class KernelHost : IDisposable
         imports.AddFunction(M, "wasm_driver_console_size", new Func<int>(() => Volatile.Read(ref _consoleSize)));
 
         // kwemu's JIT tier (kw_host_jit_*)
-        imports.AddFunction(M, "kw_host_jit_caps", new Func<int>(_jit.Caps));
+        imports.AddFunction(M, "kw_host_jit_caps", new Func<int>(() => { HostProfile.TuneKwemu(Memory); return _jit.Caps(); }));
         imports.AddFunction(M, "kw_host_jit_compile", new Func<long, long, int, int, int>((ptr, len, slot, flags) => _jit.Compile(ptr, len, slot, flags, Memory)));
         imports.AddFunction(M, "kw_host_jit_free", new Action<int>(_jit.Free));
 

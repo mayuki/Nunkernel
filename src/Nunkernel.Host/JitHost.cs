@@ -67,7 +67,11 @@ internal sealed class JitHost
     private const int MaxModule = 1 << 20;
     private const int MaxLogged = 5;
 
-    private sealed record Request(int Slot, long Generation, byte[] Module);
+    private sealed record Request(int Slot, long Generation, byte[] Module)
+    {
+        /// <summary>When the module was queued (<see cref="HostProfile"/>).</summary>
+        public long Queued { get; } = HostProfile.Now();
+    }
 
     private readonly bool _enabled, _chaining, _registerHomes;
     private readonly int _compilerThreads;
@@ -160,10 +164,13 @@ internal sealed class JitHost
             if (length <= 0 || length > MaxModule) throw new ArgumentException($"bad module size {length}");
             var bytes = memory.GetSpan((ulong)ptr, (int)length).ToArray(); // kwemu reuses its emit buffer
             Request request;
+            bool replaced;
+            int live;
             lock (_lock)
             {
                 if (_stopped) throw new InvalidOperationException("the kernel exited");
                 if (!ValidSlot(slot)) throw new ArgumentException($"bad slot {slot}");
+                replaced = _saved.ContainsKey(slot);
                 // A compile into an installed slot (after a second kw_cpu_init) replaces it and keeps the original stub
                 if (_installed.Remove(slot, out var old))
                 {
@@ -173,8 +180,16 @@ internal sealed class JitHost
                 else _saved.TryAdd(slot, _table[slot]);
                 request = new Request(slot, ++_nextGeneration, bytes);
                 _generation[slot] = request.Generation;
+                live = _saved.Count;
             }
             StartCompiler();
+            HostProfile.KwemuJitBuffer = ptr;
+            if (HostProfile.Enabled)
+            {
+                HostProfile.JitTaken(slot, replaced, live, bytes);
+                HostProfile.KwemuRing(memory);
+                HostProfile.JitQueued();
+            }
             _queue.Writer.TryWrite(request);
             return 0;
         }
@@ -189,6 +204,7 @@ internal sealed class JitHost
     /// <summary>kw_host_jit_free(slot): puts the slot's original function back (and discards a compile in progress).</summary>
     public void Free(int slot)
     {
+        int live;
         lock (_lock)
         {
             if (_table is null || !_saved.Remove(slot, out nint stub))
@@ -201,7 +217,9 @@ internal sealed class JitHost
             _table[slot] = stub;
             _freed++;
             if (_installed.Remove(slot, out var linked)) Released(linked);
+            live = _saved.Count;
         }
+        if (HostProfile.Enabled) HostProfile.JitFreed(slot, live);
     }
 
     private void StartCompiler()
@@ -227,6 +245,7 @@ internal sealed class JitHost
 
     private void CompileInBackground(Request request)
     {
+        if (HostProfile.Enabled) HostProfile.JitDequeued(request.Queued);
         lock (_lock)
         {
             if (_stopped) return;
@@ -253,6 +272,7 @@ internal sealed class JitHost
             return;
         }
         long ticks = Stopwatch.GetTimestamp() - start;
+        if (HostProfile.Enabled) HostProfile.JitCompiled(ticks);
         lock (_lock)
         {
             _ticks += ticks;
@@ -272,6 +292,7 @@ internal sealed class JitHost
             }
             // A pointer-sized store: a kernel thread entering the slot sees the stub or the code, both valid
             Volatile.Write(ref _table![request.Slot], linked.EntryPoint);
+            if (HostProfile.Enabled) HostProfile.JitInstalled(request.Queued);
             _installed[request.Slot] = linked;
             _compiled++;
             _maxLive = Math.Max(_maxLive, _installed.Count);

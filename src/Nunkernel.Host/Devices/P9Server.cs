@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Text;
+using Nunkernel.Host;
 
 namespace Nunkernel.Devices;
 
@@ -109,8 +110,12 @@ internal sealed class P9Server : IDisposable
                     if (length - at < size) break;
                     var frame = pending.AsSpan(at, size).ToArray();
                     at += size;
+                    long served = HostProfile.Now();
                     byte[]? reply = Dispatch(connection, ref session, ref msize, frame);
+                    long written = HostProfile.Now();
+                    if (HostProfile.Enabled) HostProfile.P9Served(frame[4], served, written, reply?.Length ?? 0);
                     if (reply is not null) await connection.WriteAsync(reply).ConfigureAwait(false);
+                    if (HostProfile.Enabled) HostProfile.P9Written(written);
                 }
                 if (at > 0)
                 {
