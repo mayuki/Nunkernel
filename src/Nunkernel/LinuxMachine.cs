@@ -83,6 +83,11 @@ public sealed record LinuxMachineOptions
     /// </summary>
     public int JitCompilerThreads { get; init; }
     /// <summary>
+    /// Wake a guest task's thread on the processor of the task that hands over to it (Linux; ignored elsewhere): see
+    /// <see cref="KernelOptions.PlaceTasks"/>. On by default.
+    /// </summary>
+    public bool PlaceTasks { get; init; } = true;
+    /// <summary>
     /// Run the kernel precompiled to native code (ReadyToRun, see <see cref="KernelPrecompiler"/>) instead of compiling
     /// it to CIL at start-up: kwemu's interpreter runs about twice as fast, and the kernel starts without
     /// compiling. The image is cached; when it is missing, <see cref="LinuxMachine.StartAsync"/> builds it first (about
@@ -103,7 +108,11 @@ public sealed record LinuxMachineOptions
 }
 
 /// <summary>Statistics of the running kernel.</summary>
-public sealed record LinuxMachineStatistics(long TaskSwitches, int TaskThreads, long Idles);
+/// <param name="TaskSwitches">Switches from one guest task to another.</param>
+/// <param name="TaskThreads">Host threads started for tasks (a dead task's thread runs the next new task).</param>
+/// <param name="Idles">Times the kernel had nothing to run and waited for an event.</param>
+/// <param name="TasksStarted">Tasks started: the guest's processes and threads, and the kernel's own threads.</param>
+public sealed record LinuxMachineStatistics(long TaskSwitches, int TaskThreads, long Idles, int TasksStarted = 0);
 
 /// <summary>
 /// A virtual machine that runs the unkernel Linux kernel (Wasm) compiled to CIL.
@@ -178,6 +187,7 @@ public sealed class LinuxMachine : IAsyncDisposable
             EnableJit = options.EnableJit,
             EnableJitChaining = options.EnableJitChaining,
             JitCompilerThreads = options.JitCompilerThreads,
+            PlaceTasks = options.PlaceTasks,
             GuardedMemory = options.GuardedMemory,
         });
     }
@@ -230,7 +240,7 @@ public sealed class LinuxMachine : IAsyncDisposable
     /// <summary>Where the start-up time went. Available once started.</summary>
     public BootTimings? Timings => _host.Timings;
 
-    public LinuxMachineStatistics Statistics => new(_host.TaskSwitches, _host.TaskThreads, _host.Idles);
+    public LinuxMachineStatistics Statistics => new(_host.TaskSwitches, _host.TaskThreads, _host.Idles, _host.TasksStarted);
 
     /// <summary>Counters of the guest JIT.</summary>
     public JitStatistics JitStatistics => _host.JitStatistics;

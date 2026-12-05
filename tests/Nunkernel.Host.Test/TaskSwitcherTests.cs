@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+
 namespace Nunkernel.Host.Test;
 
 /// <summary>
@@ -16,15 +18,27 @@ public class TaskSwitcherTests
     }
 
     /// <summary>Like the host, stops every task on a fatal error or a task exception.</summary>
-    private static TaskSwitcher Create(Action<TaskSwitcher, long, long> retFromFork, Faults faults)
+    private static TaskSwitcher Create(Action<TaskSwitcher, long, long> retFromFork, Faults faults, bool placeTasks = true, bool portableWaits = false)
     {
         TaskSwitcher? switcher = null;
         switcher = new TaskSwitcher(
             (prev, next) => retFromFork(switcher!, prev, next),
             ex => { lock (faults) faults.TaskFaults.Add(ex); switcher!.Stop(); },
             msg => { lock (faults) faults.Fatal.Add(msg); switcher!.Stop(); },
-            StackSize);
+            StackSize, placeTasks, portableWaits);
         return switcher;
+    }
+
+    [DllImport("libc")] private static extern int sched_getcpu();
+    [DllImport("libc")] private static extern unsafe int sched_getaffinity(int pid, nuint size, ulong* mask);
+
+    /// <summary>The processors the calling thread may run on (Linux), as a string of the mask's words.</summary>
+    private static unsafe string AllowedProcessors()
+    {
+        ulong* mask = stackalloc ulong[16];
+        new Span<ulong>(mask, 16).Clear();
+        Assert.True(sched_getaffinity(0, 128, mask) >= 0);
+        return string.Join(',', new Span<ulong>(mask, 16).ToArray().Select(w => w.ToString("x")));
     }
 
     private static Task RunOnThread(Action action)
@@ -74,8 +88,10 @@ public class TaskSwitcherTests
         Assert.Empty(faults.TaskFaults);
     }
 
-    [Fact]
-    public async Task OnlyOneTaskRunsAtATime()
+    // With the platform's wait (a futex on Linux) and with the semaphore of the other platforms
+    [Theory]
+    [InlineData(false), InlineData(true)]
+    public async Task OnlyOneTaskRunsAtATime(bool portableWaits)
     {
         const int Tasks = 6, Rounds = 300;
         var faults = new Faults();
@@ -102,7 +118,7 @@ public class TaskSwitcherTests
             }
         }
 
-        var switcher = Create((s, prev, next) => Body(s, next), faults);
+        var switcher = Create((s, prev, next) => Body(s, next), faults, portableWaits: portableWaits);
         await RunOnThread(() => Body(switcher, 1));
 
         // When task 1 resumes for the last time, the other tasks have finished all rounds and are parked
@@ -184,6 +200,175 @@ public class TaskSwitcherTests
         Assert.Equal(2, forks);
         Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref unwinds) == 2, Timeout));
         Assert.Empty(faults.TaskFaults);
+    }
+
+    [Theory]
+    [InlineData(false), InlineData(true)]
+    public async Task ADeadTasksThreadRunsTheNextNewTask(bool portableWaits)
+    {
+        const int Tasks = 40;
+        var faults = new Faults();
+        var threads = new HashSet<int>();
+        long sum = 0;
+        // Each task works a little, on a stack of some depth, and dies: as a process that a shell starts and waits for
+        var switcher = Create((s, prev, next) =>
+        {
+            lock (threads) threads.Add(Environment.CurrentManagedThreadId);
+            Deep(20, () =>
+            {
+                sum += next;
+                s.SwitchTo(next, prev, 0, prevDead: 1);
+            });
+        }, faults, portableWaits: portableWaits);
+
+        await RunOnThread(() =>
+        {
+            for (long task = 2; task < 2 + Tasks; task++)
+            {
+                Assert.Equal(task, switcher.SwitchTo(1, task, isNew: 1, 0));
+                // The dead task's stack unwinds on its thread after it has woken us
+                Assert.True(SpinWait.SpinUntil(() => switcher.IdleThreads == 1, Timeout));
+            }
+        });
+
+        Assert.Equal(Enumerable.Range(2, Tasks).Sum(), sum);
+        Assert.Equal(Tasks, switcher.TasksStarted);
+        Assert.Equal(1, switcher.ThreadsStarted);
+        Assert.Single(threads);
+        Assert.Equal(0, switcher.ParkedCount);
+        Assert.Empty(faults.Fatal);
+        Assert.Empty(faults.TaskFaults);
+        switcher.Stop();
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static void Deep(int depth, Action action)
+        {
+            if (depth == 0) action();
+            else Deep(depth - 1, action);
+            GC.KeepAlive(action); // not a tail call
+        }
+    }
+
+    [Fact]
+    public async Task ADroppedStacksThreadIsReusedToo()
+    {
+        var faults = new Faults();
+        int forks = 0;
+        var switcher = Create((s, prev, next) =>
+        {
+            Interlocked.Increment(ref forks);
+            s.SwitchTo(next, prev, 0, 0); // stays parked until its stack is dropped
+        }, faults);
+
+        await RunOnThread(() =>
+        {
+            switcher.SwitchTo(1, 2, 1, 0);
+            switcher.SwitchTo(1, 2, 1, 0); // task 2 again on a fresh stack: a second thread, and the first is free
+            Assert.True(SpinWait.SpinUntil(() => switcher.IdleThreads == 1, Timeout));
+            switcher.SwitchTo(1, 3, 1, 0); // runs on the freed thread
+        });
+
+        Assert.Equal(3, forks);
+        Assert.Equal(3, switcher.TasksStarted);
+        Assert.Equal(2, switcher.ThreadsStarted);
+        Assert.Equal(0, switcher.IdleThreads);
+        Assert.Empty(faults.TaskFaults);
+        switcher.Stop();
+    }
+
+    [Theory]
+    [InlineData(false), InlineData(true)]
+    public async Task IdleThreadsEndWhenTheKernelStops(bool portableWaits)
+    {
+        var faults = new Faults();
+        var threads = new List<Thread>();
+        var switcher = Create((s, prev, next) =>
+        {
+            lock (threads) threads.Add(Thread.CurrentThread);
+            if (next < 5) s.SwitchTo(next, next + 1, isNew: 1, 0); // a chain of tasks, all alive at once
+            else s.SwitchTo(next, 1, 0, prevDead: 1);
+            s.SwitchTo(next, 1, 0, prevDead: 1);
+        }, faults, portableWaits: portableWaits);
+
+        await RunOnThread(() =>
+        {
+            Assert.Equal(5, switcher.SwitchTo(1, 2, isNew: 1, 0));
+            for (long task = 4; task >= 2; task--) Assert.Equal(task, switcher.SwitchTo(1, task, 0, 0)); // let them die
+            Assert.True(SpinWait.SpinUntil(() => switcher.IdleThreads == 4, Timeout));
+        });
+
+        Assert.Equal(4, switcher.ThreadsStarted);
+        Assert.All(threads, t => Assert.True(t.IsAlive));
+        switcher.Stop();
+        Assert.Equal(0, switcher.IdleThreads);
+        Assert.All(threads, t => Assert.True(t.Join(Timeout)));
+        Assert.Empty(faults.Fatal);
+        Assert.Empty(faults.TaskFaults);
+    }
+
+    [Fact]
+    public async Task OnlySoManyIdleThreadsAreKept()
+    {
+        int tasks = TaskSwitcher.MaxIdleThreads + 6;
+        var faults = new Faults();
+        var threads = new List<Thread>();
+        var switcher = Create((s, prev, next) =>
+        {
+            lock (threads) threads.Add(Thread.CurrentThread);
+            if (next <= tasks) s.SwitchTo(next, next + 1, isNew: 1, 0);
+            else s.SwitchTo(next, 1, 0, prevDead: 1);
+            s.SwitchTo(next, 1, 0, prevDead: 1);
+        }, faults);
+
+        await RunOnThread(() =>
+        {
+            switcher.SwitchTo(1, 2, isNew: 1, 0);
+            for (long task = tasks; task >= 2; task--) switcher.SwitchTo(1, task, 0, 0);
+        });
+
+        // The others have ended
+        Assert.True(SpinWait.SpinUntil(() => threads.Count(t => t.IsAlive) == TaskSwitcher.MaxIdleThreads, Timeout));
+        Assert.Equal(TaskSwitcher.MaxIdleThreads, switcher.IdleThreads);
+        Assert.Equal(tasks, switcher.ThreadsStarted);
+        switcher.Stop();
+        Assert.All(threads, t => Assert.True(t.Join(Timeout)));
+    }
+
+    [Theory]
+    [InlineData(true), InlineData(false)]
+    public async Task AResumedTaskStartsOnTheProcessorOfTheTaskThatWokeIt(bool placeTasks)
+    {
+        Assert.SkipUnless(OperatingSystem.IsLinux() && Environment.ProcessorCount > 1, "needs Linux and more than one processor");
+        const int Rounds = 400;
+        var faults = new Faults();
+        int same = 0, resumes = 0, waker = -1;
+        string? allowedAtStart = null, allowedAfterwards = null;
+
+        // Two tasks hand over to each other; each notes where it was when it handed over and where the other woke up
+        void Body(TaskSwitcher s, long self, long other)
+        {
+            allowedAtStart ??= AllowedProcessors();
+            for (int r = 0; r < Rounds; r++)
+            {
+                Thread.SpinWait(2000); // long enough for the other thread to have gone to sleep
+                waker = sched_getcpu();
+                s.SwitchTo(self, other, self == 1 && r == 0 ? 1 : 0, 0);
+                resumes++;
+                if (sched_getcpu() == waker) same++;
+            }
+            allowedAfterwards = AllowedProcessors();
+        }
+
+        var switcher = Create((s, prev, next) => Body(s, next, prev), faults, placeTasks);
+        await RunOnThread(() => Body(switcher, 1, 2));
+        switcher.Stop();
+        Assert.Empty(faults.Fatal);
+        Assert.Empty(faults.TaskFaults);
+
+        // A running task may use every processor it could before: only its wake-up is placed
+        Assert.Equal(allowedAtStart, allowedAfterwards);
+        if (placeTasks && TaskSwitcher.CanPlaceTasks)
+            Assert.True(same >= resumes * 9 / 10, $"{same} of {resumes} resumes on the waker's processor");
     }
 
     [Fact]

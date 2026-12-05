@@ -27,6 +27,13 @@ public sealed record KernelOptions
     public Action<string>? Trace { get; init; }
     /// <summary>The stack size (reservation) of the CLR threads that run kernel tasks.</summary>
     public int TaskStackSize { get; init; } = 16 * 1024 * 1024;
+    /// <summary>
+    /// Wake a task's thread on the processor of the task that hands over to it (Linux; ignored elsewhere). The
+    /// kernel runs one task at a time, each on a thread of its own, and a thread woken on another processor starts
+    /// late and with cold caches: a guest that switches tasks often (pipes, fork and exec) runs up to twice as fast
+    /// with it. Only the wake-up is placed: a running task may use every processor it could before. On by default.
+    /// </summary>
+    public bool PlaceTasks { get; init; } = true;
     /// <summary>CIL compiler options (when the kernel is compiled at start-up).</summary>
     public WasmCompilerOptions? CompilerOptions { get; init; }
     /// <summary>kwblk disks: /dev/wda, /dev/wdb, ... in this order (at most 16).</summary>
@@ -132,7 +139,10 @@ public sealed class KernelHost : IDisposable
     public BootTimings? Timings { get; private set; }
     public string? Banner { get; private set; }
     public long TaskSwitches => _tasks?.Switches ?? 0;
+    /// <summary>The threads started for tasks; a dead task's thread runs the next new task.</summary>
     public int TaskThreads => _tasks?.ThreadsStarted ?? 0;
+    /// <summary>The tasks started (processes and threads of the guest, and the kernel's own threads).</summary>
+    public int TasksStarted => _tasks?.TasksStarted ?? 0;
     public long Idles => Interlocked.Read(ref _idles);
 
     public void Log(string message) => (_options.Log ?? (m => Console.Error.WriteLine(m)))(message);
@@ -237,7 +247,7 @@ public sealed class KernelHost : IDisposable
         }
 
         var retFromFork = _instance.GetFunction<Action<long, long>>("ret_from_fork");
-        _tasks = new TaskSwitcher(retFromFork, OnTrap, Fatal, _options.TaskStackSize);
+        _tasks = new TaskSwitcher(retFromFork, OnTrap, Fatal, _options.TaskStackSize, _options.PlaceTasks);
         var start0 = _instance.GetFunction<Action>("_start");
         Timings = new BootTimings(parse, compile, sw.Elapsed - parse - compile, precompiled);
 

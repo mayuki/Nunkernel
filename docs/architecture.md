@@ -158,15 +158,31 @@ these two functions runs the interpreter three times slower.
 
 Upstream suspends and resumes a Wasm stack per Linux task with JSPI. Nunkernel follows section 7.2 of the design document and gives every task its own CLR thread (`TaskSwitcher`).
 
-- `wasm_switch_to(prev, next, isNew, prevDead)` registers `prev` as parked, wakes `next` and waits. With `isNew` it starts a new thread running
+- `wasm_switch_to(prev, next, isNew, prevDead)` registers `prev` as parked, wakes `next` and waits. With `isNew` it has a thread run
   `ret_from_fork(prev, next)`. When the caller is resumed, it returns the task that switched back to it.
 - Exactly one thread holds the right to run (the UP kernel model). Handing it over waits and wakes threads, which also orders memory accesses.
 - Dead tasks (`prevDead`) and the parked tasks of a stopped machine unwind only their CLR stacks with `StackDroppedException`
   (upstream's STACK_DROPPED). Generated code has no try/finally, so no kernel code runs during the unwind.
 - When a task ID restarts on a fresh stack (`isNew` while parked), the old stack is dropped.
 - Task threads reserve 16 MiB of stack (64 MiB for `_start`).
+- The thread of a dead task (or of a dropped stack) does not end: it waits for the next new task, up to 16 of them
+  (`TaskSwitcher.MaxIdleThreads`). A loop of `fork` and `exec` otherwise starts a thread per process: a stack to map
+  and unmap, and the runtime's set-up for a thread.
+- What a thread waits on (`TaskBaton`) is a futex on Linux and a `SemaphoreSlim` elsewhere. A parked task is not
+  resumed soon, so the wait does not spin first, as a semaphore does (some hundred `sched_yield` calls each time).
+- On Linux the task that hands over first allows the sleeping thread only the processor it is on itself
+  (`sched_setaffinity`), then wakes it; the woken thread, once it runs, allows itself its own processors again
+  (`KernelOptions.PlaceTasks`, on by default). Left to the scheduler, the woken thread goes to an idle processor: it
+  starts running some 12 µs later instead of 1 µs (2 µs with the two system calls), and without the kernel's data
+  in its caches. Nothing stays pinned: the scheduler can move whichever task is running, and the next one follows
+  it. The runtime gives new threads the process's processors, not their creator's, so the JIT's and the runtime's
+  own threads are not affected.
 
-Booting and powering off takes about 70 task threads and 500 to 700 switches.
+Booting the base shell and powering off takes about 60 tasks on 30 threads and 450 switches. A shell loop that starts
+`/bin/true` 1,500 times took 2.7 s with a new thread per task, a semaphore and no placement, and takes 1.2 s now
+(upstream: 1.05 s); a pipeline that passes 245 MB through two pipes takes 6.3–6.7 s instead of 8.6 s (upstream:
+6.75 s). What is left of a hand-over was measured in that loop: 10 µs from the wake-up until the woken task runs,
+and 18 µs to unwind the stack of a dead task, together a tenth of the loop's time.
 
 ## Host (Nunkernel.Host)
 
@@ -476,6 +492,7 @@ Notes:
 - `Precompile` (default false) and `PrecompilerOptions`; `KernelPrecompiler` for building images ahead (`PrecompileAsync`, `FindCached`).
 - `GuardedMemory` (default true; the `GuardedMemory` property tells what the started machine got): see Guarded memory.
 - `EnableJit` and `EnableJitChaining` (both default true), `JitCompilerThreads`; `JitStatistics`.
+- `PlaceTasks` (default true): see Task switching. `Statistics`: task switches, tasks started and the threads they ran on, idles.
 - Console: `SendConsoleInput`, `ConsoleText`, `WaitForConsoleOutputAsync(text, timeout)`, `SkipConsoleOutput`, `ResizeConsole`.
 - Devices: `DistroImage`, `Disks`, `DataDiskPath`, `EnableVsock`, `Network` options.
 - Guest programs: `SpawnAsync`, `ExecuteAsync` (the design document's `ExecuteAsync`), `ConnectGuestAsync`, `ForwardPort`.
@@ -503,7 +520,9 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
   last byte and above 2 GiB, saved and linked modules, and split regions; `NUNKERNEL_TEST_GUARDED=1` runs the whole suite on code compiled
   without bounds checks (and `NUNKERNEL_TEST_SPLIT=1` or `seq` with every function split).
 - `tests/Nunkernel.Host.Test` checks that a round robin of tasks never runs two tasks at once, that stopped and re-forked tasks unwind their
-  stacks, and fatal errors; the block devices and kwsparse images; the 9p host directory backend (including that symlinks are never followed); the kwblk request protocol (synchronous and asynchronous completion,
+  stacks, and fatal errors; that the thread of a dead task or of a dropped stack runs the next new task, that only so many idle threads
+  are kept and that they end when the kernel stops (with the futex and with the semaphore); on Linux, that a resumed task starts on the
+  processor of the task that woke it and may use all its processors afterwards; the block devices and kwsparse images; the 9p host directory backend (including that symlinks are never followed); the kwblk request protocol (synchronous and asynchronous completion,
   errors); the vsock host against a scripted guest (credit, shutdown, reset, listeners); and the network stack fed with hand-built frames
   (ARP, DHCP, ICMP, DNS, TCP, UDP).
 - `tests/Nunkernel.Runtime.Test` also compiles modules linked to a host module: shared memory and table, `call_indirect`
@@ -544,18 +563,18 @@ are medians of three runs, the others one run; this container's timings vary by 
 
 | Workload | `--precompile --no-jit` | `--precompile` | `--no-jit` | default | Upstream `--no-jit` | Upstream |
 |---|---|---|---|---|---|---|
-| A 20,000-iteration shell loop (`while [ $i -lt 20000 ]; do i=$((i+1)); done`) | 2.6 | 1.0 | 4.7 | 1.4 | 2.7 | 1.3 |
-| `seq 1 300000 \| awk '{s+=$1} END {print s}'` | 17.0 | 5.7 | 39.4 | 7.4 | 15.6 | 5.0 |
-| `seq 1 100000 \| sort -r \| tail -1` | 5.4 | 2.4 | 12.2 | 2.9 | 5.2 | 2.3 |
-| md5sum of 32 MB | 0.99 | 0.20 | 2.0 | 0.22 | 1.15 | 0.20 |
-| gzip of 1.3 MB of text | 1.6 | 1.14 | 3.6 | 1.65 | 1.7 | 1.12 |
+| A 20,000-iteration shell loop (`while [ $i -lt 20000 ]; do i=$((i+1)); done`) | 2.8 | 1.0 | 5.0 | 1.3 | 2.9 | 1.4 |
+| `seq 1 300000 \| awk '{s+=$1} END {print s}'` | 16.6 | 5.5 | 34.9 | 6.4 | 16.2 | 5.2 |
+| `seq 1 100000 \| sort -r \| tail -1` | 5.7 | 2.0 | 12.5 | 2.6 | 5.7 | 2.2 |
+| md5sum of 32 MB | 1.07 | 0.20 | 2.1 | 0.25 | 1.14 | 0.23 |
+| gzip of 1.3 MB of text | 1.7 | 0.94 | 4.1 | 1.8 | 1.8 | 1.10 |
 
-With the kernel precompiled, guest code with the guest JIT runs about as fast as upstream's: the shell loop 20%
-faster, md5sum and gzip the same, sort 6% and awk 12% slower. These short runs include the warm-up, which is longer
-here (see compile latency below); with three times as much work each, the shell loop takes 2.55 s against upstream's
-2.73, sort 6.0 against 6.3, gzip 2.66 against 2.75 and awk 15.1 against 13.9 (8% slower). kwemu's interpreter runs
-between 14% faster and 9% slower than on V8. Before the changes described above the guest JIT's runs took 2.6, 13.1,
-4.1, 0.25 and 1.8 s, two to nearly three times upstream's:
+With the kernel precompiled, guest code with the guest JIT runs as fast as upstream's or faster: the shell loop
+takes 0.72 of upstream's time, sort 0.90, md5sum 0.87, gzip 0.86, and awk 1.07. These short runs include the warm-up,
+which is longer here (see compile latency below); with three times as much work each, the shell loop takes 2.45 s
+against upstream's 2.66, awk 14.5 against 14.4, sort 5.9 against 6.5 and gzip 2.94 against 3.21. kwemu's interpreter
+runs within 6% of its speed on V8. Before the changes described above the guest JIT's runs took 2.6, 13.1, 4.1, 0.25
+and 1.8 s, two to nearly three times upstream's:
 
 - Guarded memory: 1.3–1.7 times as fast with the guest JIT, 10–30% interpreted. A bounds check cost far more than
   its compare (reloads of static fields, IL size, two basic blocks each).
@@ -567,6 +586,9 @@ between 14% faster and 9% slower than on V8. Before the changes described above 
   sort 7%. Sampled in the shell loop, the stubs' jumps had 1.9% of the time and the first instruction of the
   modules, where a processor waits when it has mispredicted the jump to it, 9.0%; afterwards 0.1% and 1.3%.
 - Direct branches between the members of a region instead of the dispatch table: the shell loop 14%.
+- Task switches that wake the next task's thread on the same processor, without spinning, and threads that are
+  reused (see Task switching): awk 11%, sort 6%, gzip 5% (each is a pipeline, whose processes take turns), and
+  half the time of a loop of `fork` and `exec`.
 - The function table as one array of entries behind an address instead of two arrays (entry points, type IDs): a
   chained exit's lookup went from twelve instructions with six loads (two array references, two lengths, the type,
   the entry point) to eight with three, and from 1.25 to 1.0 ns in a benchmark of nothing but chained exits. In the
@@ -584,7 +606,9 @@ What remains, as far as it is understood:
   compiles a module in under a millisecond, synchronously); here each compile takes 10–60 ms in the background, and
   the region runs interpreted meanwhile. It costs less than it looks: with a single compiler thread instead of three
   (`JitCompilerThreads`, CLI `--jit-threads`) the benchmark's workloads take 7% longer together, and with two the
-  same as with three, so the compilers keep up; a ten times longer shell loop is still 1.26 times upstream's. The old code cannot bridge the gap: kwemu frees the slot
+  same as with three, so the compilers keep up. A loop of `fork` and `exec` shows the latency most: 1,500 processes
+  take 1.2–1.5 s in its first rounds with the guest JIT and 0.8–0.9 s without it, where upstream's JIT makes the
+  loop faster (0.75 s against 0.9–1.0 s). The old code cannot bridge the gap: kwemu frees the slot
   first, and a member's place in the new region's dispatch table need not be its place in the old one.
 
   Of a compile, the JIT takes 85–90% and the rest is emitting the IL. The emitter's share was halved (a tree of the
