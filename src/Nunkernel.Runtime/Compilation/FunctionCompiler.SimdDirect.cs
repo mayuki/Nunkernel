@@ -8,8 +8,10 @@ namespace Nunkernel.Runtime.Compilation;
 /// <summary>
 /// The SIMD instructions that are calls of <see cref="Vector128"/>'s own APIs in the IL rather than of their
 /// <see cref="Execution.SimdOps"/> helper. The JIT expands those APIs as intrinsics wherever they are called, while it
-/// inlines a helper only within its inlining budget, which a kernel function of thousands of instructions has long
-/// spent: there each helper stayed a call, and a lane access in it, its lane no longer a constant, took the slow path.
+/// inlines nothing into a method that has come close to the locals it tracks (JitMaxLocalsToTrack, 1,024: 90% of
+/// them, its own temporaries counted), as kwemu's large modules do: there each helper stayed a call, and a lane access
+/// in it, its lane no longer a constant, took the slow path. For the same reason the APIs that only call an operator
+/// of <see cref="Vector128{T}"/> (Add, Xor, ShiftLeft, ...) are that operator (<see cref="OperatorOf"/>).
 /// A v128 stays a vector of bytes between instructions; an instruction on other lanes reinterprets its operands with
 /// <see cref="Vector128.As{TFrom, TTo}"/> (no instruction at all) and its result back. The instructions that no single
 /// API matches (the relaxed ones, extended multiplications, pairwise additions and the like) keep their helper.
@@ -30,10 +32,10 @@ internal sealed partial class FunctionCompiler
 
     private static readonly MethodInfo s_vectorCreate = typeof(Vector128).GetMethod(nameof(Vector128.Create), [typeof(long), typeof(long)])!;
     private static readonly MethodInfo s_vectorShuffle = typeof(Vector128).GetMethod(nameof(Vector128.Shuffle), [typeof(Vector128<byte>), typeof(Vector128<byte>)])!;
-    private static readonly MethodInfo s_vectorOr = Generic(nameof(Vector128.BitwiseOr), typeof(byte), 2)!;
-    private static readonly MethodInfo s_vectorAnd = Generic(nameof(Vector128.BitwiseAnd), typeof(byte), 2)!;
-    private static readonly MethodInfo s_vectorXor = Generic(nameof(Vector128.Xor), typeof(byte), 2)!;
-    private static readonly MethodInfo s_vectorAndNot = Generic(nameof(Vector128.AndNot), typeof(byte), 2)!;
+    private static readonly MethodInfo s_vectorOr = VectorApi(nameof(Vector128.BitwiseOr), typeof(byte), 2)!;
+    private static readonly MethodInfo s_vectorAnd = VectorApi(nameof(Vector128.BitwiseAnd), typeof(byte), 2)!;
+    private static readonly MethodInfo s_vectorXor = VectorApi(nameof(Vector128.Xor), typeof(byte), 2)!;
+    private static readonly MethodInfo s_vectorAndNot = VectorApi(nameof(Vector128.AndNot), typeof(byte), 2)!;
 
     /// <summary>Whether <paramref name="sub"/> is emitted as a <see cref="Vector128"/> API rather than a helper call.</summary>
     internal static bool IsSimdDirect(int sub) => (uint)sub < (uint)s_simdDirect.Length && s_simdDirect[sub] is not null
@@ -146,12 +148,37 @@ internal sealed partial class FunctionCompiler
         return method?.MakeGenericMethod(lane);
     }
 
-    /// <summary>A <c>Vector128.<paramref name="name"/></c> of exactly these parameters, or else its generic form.</summary>
+    /// <summary>
+    /// A <c>Vector128.<paramref name="name"/></c> of exactly these parameters, or else its generic form; for the APIs
+    /// that only call an operator of <see cref="Vector128{T}"/>, that operator. The JIT knows the operators as
+    /// intrinsics but expands such an API only by inlining it, and it inlines nothing more into a method that has
+    /// come close to the locals it tracks (JitMaxLocalsToTrack, 1,024), as kwemu's large modules do: there an Add
+    /// stayed a call.
+    /// </summary>
     private static MethodInfo? VectorApi(string name, Type lane, int arity)
     {
         var vector = typeof(Vector128<>).MakeGenericType(lane);
+        if (OperatorOf(name) is { } op && vector.GetMethod(op, [.. Enumerable.Repeat(vector, arity)]) is { } method) return method;
         return typeof(Vector128).GetMethod(name, 0, [.. Enumerable.Repeat(vector, arity)]) ?? Generic(name, lane, arity);
     }
+
+    /// <summary>The operator of <see cref="Vector128{T}"/> that the API <paramref name="name"/> is a call of.</summary>
+    private static string? OperatorOf(string name) => name switch
+    {
+        nameof(Vector128.Add) => "op_Addition",
+        nameof(Vector128.Subtract) => "op_Subtraction",
+        nameof(Vector128.Multiply) => "op_Multiply",
+        nameof(Vector128.Divide) => "op_Division",
+        nameof(Vector128.BitwiseAnd) => "op_BitwiseAnd",
+        nameof(Vector128.BitwiseOr) => "op_BitwiseOr",
+        nameof(Vector128.Xor) => "op_ExclusiveOr",
+        nameof(Vector128.OnesComplement) => "op_OnesComplement",
+        nameof(Vector128.Negate) => "op_UnaryNegation",
+        nameof(Vector128.ShiftLeft) => "op_LeftShift",
+        nameof(Vector128.ShiftRightArithmetic) => "op_RightShift",
+        nameof(Vector128.ShiftRightLogical) => "op_UnsignedRightShift",
+        _ => null,
+    };
 
     private static MethodInfo VectorAs(Type from, Type to) => typeof(Vector128).GetMethod(nameof(Vector128.As))!.MakeGenericMethod(from, to);
 
@@ -185,7 +212,7 @@ internal sealed partial class FunctionCompiler
     {
         if (VectorApi(name, lane, 2) is not { } method) return null;
         var result = ResultLane(method);
-        var complement = not ? Generic(nameof(Vector128.OnesComplement), result, 1) : null;
+        var complement = not ? VectorApi(nameof(Vector128.OnesComplement), result, 1) : null;
         int calls = 1 + (not ? 1 : 0) + 2 * AsCount(typeof(byte), lane) + AsCount(result, typeof(byte));
         int locals = lane == typeof(byte) ? 0 : 2; // the top operand kept while the other is reinterpreted
         return new((c, in _) =>
@@ -215,7 +242,9 @@ internal sealed partial class FunctionCompiler
 
     private static SimdDirect? Shift(Type lane, string name)
     {
-        if (typeof(Vector128).GetMethod(name, 0, [typeof(Vector128<>).MakeGenericType(lane), typeof(int)]) is not { } method) return null;
+        var vector = typeof(Vector128<>).MakeGenericType(lane);
+        var method = (OperatorOf(name) is { } op ? vector.GetMethod(op, [vector, typeof(int)]) : null) ?? typeof(Vector128).GetMethod(name, 0, [vector, typeof(int)]);
+        if (method is null) return null;
         int mask = System.Runtime.InteropServices.Marshal.SizeOf(lane) * 8 - 1;
         int calls = 1 + 2 * AsCount(typeof(byte), lane);
         int locals = lane == typeof(byte) ? 0 : 2;
@@ -399,7 +428,7 @@ internal sealed partial class FunctionCompiler
         _il.Emit(OpCodes.Call, s_vectorXor);
     }
 
-    private static readonly MethodInfo s_vectorEqualsAll = Generic(nameof(Vector128.EqualsAll), typeof(byte), 2)!;
+    private static readonly MethodInfo s_vectorEqualsAll = typeof(Vector128<byte>).GetMethod("op_Equality", [typeof(Vector128<byte>), typeof(Vector128<byte>)])!; // what EqualsAll calls
     private static readonly MethodInfo s_vectorZero = typeof(Vector128<byte>).GetProperty(nameof(Vector128<byte>.Zero))!.GetMethod!;
 
     private void EmitAnyTrue()

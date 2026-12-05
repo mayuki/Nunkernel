@@ -663,8 +663,8 @@ internal sealed partial class FunctionCompiler
         Push(t);
     }
 
-    // Rotations call BitOperations, which the JIT expands as an instruction wherever it is, not WasmOps, which it inlines
-    // only within its budget: an i32 is passed as the uint it is, an i64's count narrowed to the int it is taken modulo
+    // Rotations call BitOperations, which the JIT expands as an instruction wherever it is, not WasmOps, which it does not
+    // inline into a method with many locals (see FunctionCompiler.SimdDirect.cs): an i32 is passed as the uint it is, an i64's count narrowed to the int it is taken modulo
     private static readonly MethodInfo RotateLeft32 = typeof(System.Numerics.BitOperations).GetMethod("RotateLeft", [typeof(uint), typeof(int)])!;
     private static readonly MethodInfo RotateRight32 = typeof(System.Numerics.BitOperations).GetMethod("RotateRight", [typeof(uint), typeof(int)])!;
     private static readonly MethodInfo RotateLeft64 = typeof(System.Numerics.BitOperations).GetMethod("RotateLeft", [typeof(ulong), typeof(int)])!;

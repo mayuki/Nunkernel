@@ -38,14 +38,16 @@ public class SimdConformanceTests
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(false, true)]
-    public void MatchesV8(bool guarded, bool split)
+    [InlineData(true, false, true)]
+    public void MatchesV8(bool guarded, bool split, bool manyLocals = false)
     {
         Assert.SkipWhen(guarded && !LinearMemory.IsGuardSupported, "no guarded memory here");
         var fixture = ReadFixture();
-        var module = WasmModule.Parse(fixture.Module);
+        // With more locals than the JIT tracks, as kwemu's large modules have: it inlines nothing into such a method
+        var module = WasmModule.Parse(manyLocals ? WithExtraLocals(fixture.Module, 1100) : fixture.Module);
         var compiled = WasmCompiler.Compile(module, new WasmCompilerOptions
         {
-            AssemblyName = $"Nunkernel.Test.Simd{(guarded ? "G" : "")}{(split ? "S" : "")}",
+            AssemblyName = $"Nunkernel.Test.Simd{(guarded ? "G" : "")}{(split ? "S" : "")}{(manyLocals ? "L" : "")}",
             Collectible = true,
             GuardedMemory = guarded,
             SplitFunctions = split ? TestModule.Forced : null,
@@ -98,6 +100,80 @@ public class SimdConformanceTests
             if (!bothNaN) return false;
         }
         return true;
+    }
+
+    /// <summary><paramref name="module"/> with <paramref name="count"/> more i64 locals in every function.</summary>
+    private static byte[] WithExtraLocals(byte[] module, int count)
+    {
+        static uint Leb(byte[] b, ref int p)
+        {
+            uint v = 0;
+            for (int shift = 0; ; shift += 7)
+            {
+                byte x = b[p++];
+                v |= (uint)(x & 0x7F) << shift;
+                if (x < 0x80) return v;
+            }
+        }
+        static void WriteLeb(List<byte> o, uint v)
+        {
+            do
+            {
+                byte x = (byte)(v & 0x7F);
+                v >>= 7;
+                o.Add(v != 0 ? (byte)(x | 0x80) : x);
+            } while (v != 0);
+        }
+        var output = new List<byte>(module.AsSpan(0, 8).ToArray());
+        for (int p = 8; p < module.Length;)
+        {
+            byte id = module[p++];
+            int size = (int)Leb(module, ref p), end = p + size;
+            if (id != 10)
+            {
+                output.Add(id);
+                WriteLeb(output, (uint)size);
+                output.AddRange(module.AsSpan(p, size).ToArray());
+                p = end;
+                continue;
+            }
+            var code = new List<byte>();
+            uint bodies = Leb(module, ref p);
+            WriteLeb(code, bodies);
+            for (uint i = 0; i < bodies; i++)
+            {
+                int bodySize = (int)Leb(module, ref p), bodyEnd = p + bodySize;
+                // The extra locals after the function's own, whose indices stay
+                // (the case functions take no parameters), each read once so that the compiler declares it
+                var body = new List<byte>();
+                uint groups = Leb(module, ref p), own = 0;
+                WriteLeb(body, groups + 1);
+                for (uint g = 0; g < groups; g++)
+                {
+                    uint n = Leb(module, ref p);
+                    own += n;
+                    WriteLeb(body, n);
+                    body.Add(module[p++]);
+                }
+                WriteLeb(body, (uint)count);
+                body.Add((byte)ValType.I64);
+                for (uint l = 0; l < count; l++)
+                {
+                    body.Add(0x20); // local.get
+                    WriteLeb(body, own + l);
+                    body.Add(0x1A); // drop
+                }
+                body.AddRange(module.AsSpan(p, bodyEnd - p).ToArray());
+                WriteLeb(code, (uint)body.Count);
+                code.AddRange(body);
+                p = bodyEnd;
+            }
+            output.Add(id);
+            WriteLeb(output, (uint)code.Count);
+            output.AddRange(code);
+            p = end;
+        }
+        return [.. output];
     }
 
     private static Fixture ReadFixture()

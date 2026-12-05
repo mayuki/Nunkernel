@@ -157,7 +157,7 @@ public class SimdCompilerTests
 
     /// <summary>
     /// The instructions a kernel's crypto and compression code is made of are calls of Vector128's own APIs: a helper
-    /// stays a call in a function past the JIT's inlining budget.
+    /// stays a call in a method with as many locals as kwemu's large modules have.
     /// </summary>
     [Fact]
     public void FrequentInstructionsAreVectorApis()
