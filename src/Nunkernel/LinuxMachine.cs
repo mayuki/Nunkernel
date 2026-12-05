@@ -79,7 +79,7 @@ public sealed record LinuxMachineOptions
     public bool EnableJitChaining { get; init; } = true;
     /// <summary>
     /// Run the kernel precompiled to native code (ReadyToRun, see <see cref="KernelPrecompiler"/>) instead of compiling
-    /// it to CIL at start-up: kwemu's interpreter runs two to four times faster, and the kernel starts without
+    /// it to CIL at start-up: kwemu's interpreter runs about twice as fast, and the kernel starts without
     /// compiling. The image is cached; when it is missing, <see cref="LinuxMachine.StartAsync"/> builds it first (about
     /// ten seconds, and crossgen2 is downloaded the first time). If that fails, the kernel is compiled at start-up.
     /// Off by default, so that nothing is built or downloaded unasked.

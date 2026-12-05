@@ -79,9 +79,21 @@ internal sealed class WasiHost
     }
 
     public long MonotonicNs()
+        => TicksToNanoseconds(System.Diagnostics.Stopwatch.GetTimestamp() - _monoStart, System.Diagnostics.Stopwatch.Frequency);
+
+    /// <summary>
+    /// Stopwatch ticks as nanoseconds, in 64-bit arithmetic (whole seconds and the rest apart, so nothing overflows)
+    /// rather than a 128-bit multiplication and division: the kernel reads this clock at every scheduler decision and
+    /// at the end of every slice of guest code. The frequency is a constant to the JIT; where a tick is a nanosecond
+    /// nothing is left to compute.
+    /// </summary>
+    internal static long TicksToNanoseconds(long ticks, long frequency)
     {
-        long elapsed = System.Diagnostics.Stopwatch.GetTimestamp() - _monoStart;
-        return (long)((Int128)elapsed * 1_000_000_000 / System.Diagnostics.Stopwatch.Frequency);
+        const long second = 1_000_000_000;
+        if (frequency == second) return ticks;
+        (long seconds, long rest) = Math.DivRem(ticks, frequency);
+        // rest < frequency: the product fits below 9.2e9 ticks per second
+        return seconds * second + (frequency <= long.MaxValue / second ? rest * second / frequency : (long)((Int128)rest * second / frequency));
     }
 
     private long ClockNs(int id)

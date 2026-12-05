@@ -96,7 +96,7 @@ CLI `--checked-memory` to turn it off) chooses; where the address space cannot b
 on the address space) the host falls back to checked accesses by itself. Host functions always go through
 `LinearMemory`'s checked accessors, and bulk memory instructions through `WasmOps`, which checks.
 
-With the precompiled kernel the interpreter-only workloads of the table below run 13–23% faster on a guarded memory
+With the precompiled kernel the interpreter-only workloads of the table below run 10–30% faster on a guarded memory
 (the kernel is the interpreter), and the guest JIT's modules gain more, since their IL shrinks by a third.
 
 ### Huge functions and the precompiled kernel
@@ -323,9 +323,9 @@ interpreter exactly as it does when the run loop enters it. `EnableJitChaining` 
 
 Departures from upstream's host:
 
-- **Background compilation.** CoreCLR's JIT compiles these modules at about 0.4 ms per KiB of IL (a 10 KiB module gives
-  about 27 KiB of IL and takes about 12 ms), some twenty times slower than a browser's baseline Wasm compiler, and
-  neither tier-0 nor full optimization changes that much. Compiling inside `kw_host_jit_compile` would stall the guest,
+- **Background compilation.** Compiling these modules takes about 1.4 ms per KiB of Wasm (a 10 KiB module gives about
+  15 KiB of IL and takes about 14 ms: a quarter of it emitting and loading the IL, the rest in the JIT), some twenty
+  times slower than a browser's Wasm compilers, and neither tier-0 nor full optimization changes that much. Compiling inside `kw_host_jit_compile` would stall the guest,
   so the import only copies the module and answers at once, and up to four background threads compile it and then swap
   the entry point in (a pointer-sized store: a kernel thread entering the slot sees the stub or the code). The contract
   allows this: kwemu's stubs answer "handed back at op 0", so until the code arrives the interpreter runs the block as
@@ -349,10 +349,11 @@ Departures from upstream's host:
   - a constant followed by a shift (a fifth of kwemu's instructions are constants, a third of those shift amounts)
     becomes the shift's `ldc.i4` operand, already reduced to the operand's width: two instructions instead of five.
 
-  A region then takes about 1.2 IL instructions per Wasm instruction, and only the very largest still need
-  splitting: 10 modules of 590 in the benchmark below (15 regions), where it was 40 of 186. kwemu's own module
-  format v2 (one function per strongly connected group of members, `cap_v2`) would not help: a loop over several
-  members stays one function, and upstream measured it slower.
+  A region then takes about 1.3 IL instructions per Wasm instruction and 1.5 times its bytes, so that a region of
+  the largest size kwemu emits comes to about 19,000 IL instructions, just within the limits. In the benchmark below
+  3 modules of 600 are still split (4 regions), where it was 40 of 186. kwemu's own module format v2 (one function
+  per strongly connected group of members, `cap_v2`) would not help: a loop over several members stays one function,
+  and upstream measured it slower.
 
 ### Splitting huge functions
 
@@ -367,9 +368,9 @@ Departures from upstream's host:
   `switch`es on that to take the branch. The values that leave with it, and the region's results, go through
   references to locals of the caller.
 - The planner estimates the IL of every Wasm instruction in the units of the JIT's limits. The estimate mirrors the
-  emitter instruction for instruction (a test compiles kwemu-shaped functions and holds it to within 10% above the
-  measured IL, never below). A function past 95% of a limit (`Threshold`) gives up regions until 85% remains
-  (`Target`). Regions that contain no other candidate go first, the largest first: kwemu's members are such loops,
+  emitter instruction for instruction and skips unreachable code as the emitter does (a test compiles kwemu-shaped
+  functions and holds it to within 10% above the measured IL, never below; for kwemu's real modules its instruction
+  count is exact). A function past 98% of a limit (`Threshold`) gives up regions until 88% remains (`Target`). Regions that contain no other candidate go first, the largest first: kwemu's members are such loops,
   while the blocks around them hold the dispatch, which must stay in the caller so that branches between the members
   that stay remain jumps. Each region costs a call and copies of locals per entry, and the locals it shares stay in
   memory in the caller, so a function that fits is left whole and one that does not gives up as little as it can.
@@ -488,40 +489,60 @@ Indicative numbers on a 4-core Linux x64 container, .NET 11 runtime, Release bui
 
 Downloading 8 MB from the host through the NAT (`wget` in the guest) takes about 0.9 s (kernel compiled at start-up).
 
-Guest workloads in the base shell (seconds of guest time, one run each; this container's timings vary by ±20%):
+Guest workloads in the base shell (seconds of guest time, `time` in the guest; the precompiled and upstream columns
+are medians of three runs, the others one run; this container's timings vary by ±10%):
 
 | Workload | `--precompile --no-jit` | `--precompile` | `--no-jit` | default | Upstream `--no-jit` | Upstream |
 |---|---|---|---|---|---|---|
-| A 20,000-iteration shell loop (`while [ $i -lt 20000 ]; do i=$((i+1)); done`) | 2.7 | 2.4 | 5.8 | 3.5 | 2.1 | 1.1 |
-| `seq 1 300000 \| awk '{s+=$1} END {print s}'` | 18.1 | 13.5 | 61.6 | 21.1 | 13.3 | 4.4 |
-| `seq 1 100000 \| sort -r` | 5.7 | 3.4 | 16.7 | 5.7 | 4.0 | 1.7 |
-| md5sum of 4 MB | 1.5 | 0.6 | 3.3 | 1.2 | 0.8 | 0.3 |
-| gzip of 1.3 MB of text | 3.7 | 3.7 | 16.7 | 6.6 | 2.9 | 1.5 |
+| A 20,000-iteration shell loop (`while [ $i -lt 20000 ]; do i=$((i+1)); done`) | 2.7 | 1.3 | 4.4 | 1.9 | 2.6 | 1.2 |
+| `seq 1 300000 \| awk '{s+=$1} END {print s}'` | 16.8 | 6.2 | 38.5 | 8.6 | 16.0 | 4.9 |
+| `seq 1 100000 \| sort -r \| tail -1` | 5.6 | 2.2 | 12.5 | 2.9 | 5.1 | 2.2 |
+| md5sum of 32 MB | 0.94 | 0.18 | 1.9 | 0.25 | 1.1 | 0.23 |
+| gzip of 1.3 MB of text | 1.7 | 0.95 | 3.5 | 1.6 | 1.7 | 1.0 |
 
-Precompiling makes kwemu's interpreter two to four and a half times faster; it takes 1.3 to 1.9 times as long as
-upstream's interpreter on V8. Splitting the guest JIT's big modules took sort, gzip and md5 down by 15–25% and awk by
-about 10% (before it, with the kernel precompiled: 4.6, 4.6, 0.7 and 14.9 s; compiled at start-up: 6.9, 8.5, 1.4
-and 23.0 s). The guest JIT still adds little to the precompiled interpreter for gzip: in its profile kwemu's
-interpreter loop takes 43% of the time with the JIT on, so the remaining cost lies in how much code runs compiled,
-not in how it is compiled. Upstream with its JIT is still two to three times faster.
+With the kernel precompiled, kwemu's interpreter now runs as fast as on V8 (between 15% faster and 9% slower), and
+guest code with the guest JIT within about 10% of upstream's, except awk, which takes 1.25 times as long. Before the
+three changes described above the same runs took 2.6, 13.1, 4.1, 0.25 and 1.8 s, two to nearly three times
+upstream's:
+
+- Guarded memory: 1.3–1.7 times as fast with the guest JIT, 10–30% interpreted. A bounds check cost far more than
+  its compare (reloads of static fields, IL size, two basic blocks each).
+- Chaining: another 10–20%. An entry into compiled code runs 17 guest instructions on average in the shell loop, and
+  two thirds of the entries run a single block, so the way from one module to the next matters as much as the code.
+- Smaller IL, so that the big modules are compiled whole: another 15–25% (sort gained nothing). The modules past the
+  JIT's limits were the hot ones, and a region method costs its copies of locals at every entry.
+
+What remains, as far as it is understood:
+
+- Compile latency. kwemu grows a region one member at a time and compiles it again each time (upstream's host
+  compiles a module in under a millisecond, synchronously); here each compile takes 10–60 ms in the background, and
+  the region runs interpreted meanwhile. A 20,000-iteration loop spends a visible part of its 1.3 s that way, and a
+  ten times longer loop is still 1.26 times upstream's.
+- The JIT's register allocation in the big modules: with some forty guest registers live around the dispatch loop,
+  temporaries of an expression are often spilled to the stack (kwemu's flag computations show it most).
+
+Things that were tried and made no difference: a higher limit on the locals the JIT tracks for the guest JIT's
+modules, compiling the newest request first instead of the oldest, telling kwemu that compiles are costly (its
+compile threshold doubles), and a cheaper clock read (the sampling profiler attributes 5% to the kernel's clock
+function, but that is where a kernel thread is first stopped after a slice of guest code, not where it spends time).
 
 ## Next steps
 
 Performance:
 
-- Find out why kwemu's interpreter loop still takes 43% of a gzip run with the guest JIT on (hand-backs, blocks that
-  are never compiled, transfers between modules) and what upstream's host does differently.
-- Smaller IL for the guest JIT's modules (cheaper bounds checks, fewer temporaries), so that they compile sooner.
-- Cheaper memory accesses: the generated code reloads the memory base and bound (static fields) after every store,
-  since a store through the memory pointer could alias them; keeping them in locals between calls would remove two
-  loads per access.
+- Shorter compiles for the guest JIT: emitting into `DynamicMethod`s instead of an assembly per module (a quarter of
+  the compile time is Reflection.Emit and type loading), and whatever shortens the JIT's own time on methods of
+  10,000 to 20,000 IL instructions.
+- Addresses relative to a parameter that is never assigned (kwemu's `cpu` and `x`) computed once per function: an
+  estimated 7% fewer IL instructions, which would leave room under the JIT's limits for the largest modules.
+- SIMD (v128) in the compiler, so that the host can offer kwemu's SIMD capability: guest NEON and crypto code runs
+  2–13 times slower without it by upstream's measurements (none of the workloads above uses any).
 - Precompiled code calls `WasmOps` helpers (rotations, bit counts, conversions) across the version bubble, so they are
   not inlined: emit them as IL or call the runtime's intrinsics directly.
 - Split the huge kernel functions too, so that a kernel compiled at start-up (and a platform without crossgen2) is
   fast as well: `kw_run` and the decoder need regions chosen for LLVM's shape (sequences of the big switch arms rather
   than small loops).
 - Remove old precompiled images from the cache.
-- SIMD (v128) in the compiler, so that the host can offer kwemu's SIMD capability (guest NEON and crypto code).
 
 Features:
 

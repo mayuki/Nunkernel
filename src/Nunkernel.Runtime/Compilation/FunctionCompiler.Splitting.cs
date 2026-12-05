@@ -227,7 +227,8 @@ internal sealed partial class FunctionCompiler
             if (!unreachable && height == cur.Base && ins.Opcode is not (0x05 or 0x0B)) cur.Cuts[^1].Add((ins.Offset, cur.Cost));
             int next = reader.EndOfCode ? -1 : code[reader.Position];
             var cost = default(Cost);
-            cost.Add(in ins, _ctx.GuardedMemory, next, constantShift);
+            // Unreachable code is not emitted, but for the labels at its ends
+            if (!unreachable || ins.Opcode is 0x05 or 0x0B) cost.Add(in ins, _ctx.GuardedMemory, next, constantShift);
             constantShift = (ins.Opcode == 0x41 && next is >= 0x74 and <= 0x76) || (ins.Opcode == 0x42 && next is >= 0x86 and <= 0x88);
             foreach (var n in open) n.Cost += cost;
             switch (ins.Opcode)
@@ -614,7 +615,7 @@ internal sealed partial class FunctionCompiler
 public sealed record FunctionSplitOptions
 {
     /// <summary>
-    /// The defaults: a function past 95% of a limit is cut down to 85%, with regions of 1% to 50%. A function that
+    /// The defaults: a function past 98% of a limit is cut down to 88%, with regions of 1% to 50%. A function that
     /// fits is left whole, and one that does not gives up no more than needed: a region costs a call and copies of
     /// locals at every entry, and a function's locals that a region shares stay in memory.
     /// </summary>
@@ -624,10 +625,10 @@ public sealed record FunctionSplitOptions
     public static FunctionSplitOptions Never { get; } = new() { Threshold = double.PositiveInfinity };
 
     /// <summary>Functions larger than this are split.</summary>
-    public double Threshold { get; init; } = 0.95;
+    public double Threshold { get; init; } = 0.98;
 
     /// <summary>What may remain of a split function: regions move out until it is down to this.</summary>
-    public double Target { get; init; } = 0.85;
+    public double Target { get; init; } = 0.88;
 
     /// <summary>The largest block or loop that moves into a method of its own.</summary>
     public double MaxRegion { get; init; } = 0.5;

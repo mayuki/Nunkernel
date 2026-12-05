@@ -91,7 +91,7 @@ As upstream's CLI, it boots Alpine with networking by default. Started from a te
 | `--net-mtu N` | The MTU handed out by DHCP |
 | `--no-vsock` | Do not offer the vsock device (`--exec`, `--forward` and `--mount` need it) |
 | `--no-jit` | Interpret guest code only (by default kwemu's JIT tier compiles hot code) |
-| `--precompile` | Run the kernel precompiled to native code (ReadyToRun): guest code runs 2–4 times faster without the guest JIT and boots in a second. The first run builds the image (about 10 s) and downloads crossgen2 once; the image is cached per kernel |
+| `--precompile` | Run the kernel precompiled to native code (ReadyToRun): guest code runs about twice as fast without the guest JIT, a third faster with it, and the kernel boots in a second. The first run builds the image (about 10 s) and downloads crossgen2 once; the image is cached per kernel |
 | `--checked-memory` | Check every guest memory access against the bounds. By default 8 GiB of address space is reserved behind the guest memory and accesses are unchecked, which is markedly faster; an access out of bounds (a kernel or JIT bug) then ends the process with an access violation instead of the "trap" exit |
 | `--input "TEXT"` | Text to type into the console. `\n` is Enter, `^C` is Ctrl-C, `{N}` waits N seconds |
 | `--timeout SECONDS` | Stop after SECONDS (exit code 124) |
