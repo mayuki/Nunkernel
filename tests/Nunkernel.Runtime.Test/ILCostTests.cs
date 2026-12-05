@@ -301,6 +301,27 @@ public class LargeFunctionTests
     }
 
     [Fact]
+    public void RegionsAreCompiledBeforeTheFunctionThatCallsThem()
+    {
+        var host = Host(guarded: true);
+        var module = WasmModule.Parse(KwemuLikeModule.Build(members: 16, statements: 160, seed: 7).Build());
+        var linked = WasmCompiler.CompileLinked(module, host.Compiled, "f");
+        Assert.True(linked.SplitRegions > 1);
+        // A call to a method that has code is compiled into a call to the code; a call to one that has none yet, into
+        // a call to the runtime's stub for it, for good. So Prepare compiles the regions first and the function last.
+        var order = linked.Methods.Select(m => m.Name).ToArray();
+        Assert.Equal(linked.SplitRegions + 1, order.Length);
+        Assert.Equal(linked.Function.Name, order[^1]);
+        Assert.All(order[..^1], name => Assert.StartsWith(linked.Function.Name + "$region", name));
+
+        linked.Prepare();
+        Fill(host, seed: 11);
+        long expected = Run(WasmCompiler.CompileLinked(module, host.Compiled, "f", split: FunctionSplitOptions.Never), 3, 200);
+        Fill(host, seed: 11);
+        Assert.Equal(expected, Run(linked, 3, 200));
+    }
+
+    [Fact]
     public void AFunctionThatFitsIsNotSplit()
     {
         var host = Host(guarded: true);

@@ -70,6 +70,34 @@ public class LinkedModuleTests
     }
 
     [Fact]
+    public void APreparedModulesEntryPointIsWhatTheRuntimeGivesForCompiledCode()
+    {
+        var host = Host();
+        var linked = WasmCompiler.CompileLinked(JitModule(), host.Compiled, "f");
+        linked.Prepare();
+        // Asked before the code exists, the runtime answers with a stub that jumps to it: a second indirect jump at
+        // every entry. The entry point must be the answer from after Prepare (the code itself, where the runtime gives it).
+        Assert.Equal(linked.Function.MethodHandle.GetFunctionPointer(), linked.EntryPoint);
+
+        host.TableFunctions[1] = linked.EntryPoint;
+        Assert.Equal(5 + 1000 + 1, host.GetFunction<Func<long, long, long>>("run")(1, 5));
+    }
+
+    [Fact]
+    public void AnEntryPointTakenBeforePrepareStaysValid()
+    {
+        var host = Host();
+        var linked = WasmCompiler.CompileLinked(JitModule(), host.Compiled, "f");
+        nint early = linked.EntryPoint;
+        linked.Prepare();
+        var run = host.GetFunction<Func<long, long, long>>("run");
+        host.TableFunctions[1] = early;
+        Assert.Equal(5 + 1000 + 1, run(1, 5));
+        host.TableFunctions[1] = linked.EntryPoint;
+        Assert.Equal(5 + 1000 + 2, run(1, 5)); // the same code, the same global
+    }
+
+    [Fact]
     public void LinkedModulesAreIndependent()
     {
         var host = Host();

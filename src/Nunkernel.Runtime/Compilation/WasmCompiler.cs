@@ -364,8 +364,12 @@ public static class WasmCompiler
             stateType.GetField($"G{g}")!.SetValue(null, value);
         }
 
-        // Every method of the module (the functions and the regions split off them), and the largest against the limits
+        // Every method of the module (the functions and the regions split off them), and the largest against the limits.
+        // Last defined first, the order Prepare compiles them in: a region is defined after the method it is split off,
+        // and the JIT compiles a call to a method that has code into a call to that code, but a call to one that has
+        // none yet into a call to the runtime's stub for it (an indirect jump more at every call, for good).
         var methods = codeType.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.DeclaredOnly);
+        Array.Sort(methods, static (a, b) => b.MetadataToken.CompareTo(a.MetadataToken));
         var measured = default(ILCost);
         foreach (var m in methods)
         {
@@ -409,8 +413,13 @@ public sealed class LinkedModule(MethodInfo function, int canonicalTypeId, FuncT
 {
     public MethodInfo Function { get; } = function;
 
-    /// <summary>The function's entry point, for the host's function table (call_indirect uses calli).</summary>
-    public nint EntryPoint { get; } = function.MethodHandle.GetFunctionPointer();
+    /// <summary>
+    /// The function's entry point, for the host's function table (call_indirect uses calli). Read it after
+    /// <see cref="Prepare"/>: for a method with code the runtime gives the code's own address, for one without it a
+    /// stub that jumps to the code once there is some, and every entry through the stub pays a second indirect jump.
+    /// Both stay valid while the assembly is loaded.
+    /// </summary>
+    public nint EntryPoint => Function.MethodHandle.GetFunctionPointer();
 
     public int CanonicalTypeId { get; } = canonicalTypeId;
 
@@ -441,6 +450,9 @@ public sealed class LinkedModule(MethodInfo function, int canonicalTypeId, FuncT
 
     /// <summary>How many times the module was compiled: more than once when a method came out past the JIT's limits and the split was planned again.</summary>
     public int Attempts { get; init; } = 1;
+
+    /// <summary>The module's methods (its functions and the regions split off them), in the order <see cref="Prepare"/> compiles them.</summary>
+    public IReadOnlyList<MethodInfo> Methods => methods;
 
     /// <summary>Compiles the code now, the regions split off the functions too (a method is compiled at its first call otherwise).</summary>
     public void Prepare()

@@ -308,6 +308,15 @@ type IDs from the kernel's `WasmTypeRegistry`, so type checks agree in both dire
 Each module goes into its own collectible assembly with its functions marked `AggressiveOptimization`; its entry
 point (`RuntimeMethodHandle.GetFunctionPointer`) replaces the slot's entry in the kernel's `TableFuncs` array.
 
+The entry point is taken after the code is compiled (`LinkedModule.Prepare`, then `EntryPoint`). For a method that
+has no code yet the runtime answers with the address of a stub of its own, which jumps through a pointer to the code
+once there is some; for one that has code, with the code's address. Both are valid for good, but through the stub
+every entry into a module pays a second indirect jump, and the stubs of the modules sit at the same offset of a page
+each (one loader heap per collectible assembly), which is hard on the branch predictor and the caches: entering the
+code directly made the shell loop of the benchmark 20% faster, awk 15% and sort 7%. For the same reason `Prepare`
+compiles the regions split off a function before the function: the JIT turns a call to a method that has code into
+a call to the code, and a call to one that has none yet into a call to its stub.
+
 **Chaining.** A block of guest code is short, and branchy code leaves a module after a block or two: in a shell loop
 two thirds of the entries into compiled code run one block and leave, and an entry runs 17 guest instructions on
 average. Returning to kwemu's run loop for each of those transfers (the block lookup, the checks, a `call_indirect`
@@ -481,7 +490,8 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
   errors); the vsock host against a scripted guest (credit, shutdown, reset, listeners); and the network stack fed with hand-built frames
   (ARP, DHCP, ICMP, DNS, TCP, UDP).
 - `tests/Nunkernel.Runtime.Test` also compiles modules linked to a host module: shared memory and table, `call_indirect`
-  in both directions, separate globals, and that a released module is unloaded. Every module the tests compile is also
+  in both directions, separate globals, that a released module is unloaded, that the entry point of a prepared module is
+  the one the runtime gives for compiled code, and that regions are compiled before the function that calls them. Every module the tests compile is also
   saved as an assembly, loaded and JIT-compiled method by method; some run from the saved assembly, and `Load` must
   refuse assemblies of other modules. Splitting is checked by compiling modules whole and split and comparing results
   and traps (branches out of regions with values, `br_table` and `return` from inside, values below a region, float
