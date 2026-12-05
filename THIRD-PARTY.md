@@ -22,7 +22,7 @@ their documentation comments:
   `JitHost.cs` (`js/core/jit.ts`)
 - `src/Nunkernel.Host/Devices/`: `BlockHost.cs` (`js/core/block.ts`), `VsockHost.cs`, `VsockDevice.cs`
   (`js/core/vsock.ts`), `P9Server.cs` (`js/core/9p.ts`), `P9FileSystem.cs` (the SDK's `node/nodefs.ts`),
-  `KwsparseImage.cs` (upstream's kwsparse format)
+  `KwsparseImage.cs` (upstream's kwsparse format), `ShmDevice.cs` (`js/core/shm.ts`)
 - `src/Nunkernel.Host/Networking/`: `NetStack.cs`, `INetworkBackend.cs`, `TcpConnection.cs`, `NetDevice.cs`
   (`js/core/net.ts`, `js/core/kernel.ts`), `SocketNetworkBackend.cs` (the SDK's `node/net.ts`)
 - `src/Nunkernel/GuestProcess.cs` (`js/core/tty.ts`), `DistroImages.cs` (upstream's distro release layout)
@@ -58,6 +58,10 @@ The host speaks to the kernel's drivers (`arch/wasm`, `drivers/block/kwblk.c`, `
 (`src/emu/jitcore.zig`) and to the guest's tools (`guest/src/kwtty.c`) through the interfaces they define. Those are
 GPL upstream; Nunkernel implements the interfaces and copies none of their code. The comments name them as the other
 end of each interface.
+
+`src/Nunkernel.Wayland` is the other end of the guest's Wayland relay, wlandr from wland
+(<https://github.com/pithings/wland>): it implements the link protocol wland documents (`protocol/STREAM.md`, MIT, ©
+Pooya Parsa) and the Wayland protocols, and copies no code of wland's compositor or relay (MPL-2.0).
 
 ## The kernel (`kernel/`)
 

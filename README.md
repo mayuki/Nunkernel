@@ -41,10 +41,16 @@ Milestones M0–M7 of the design document work, and the precompiled kernel of M8
 - **.NET in the guest**: CoreCLR apps (threads, GC, P/Invoke, sockets, `Process.Start`, ...), Native AOT apps,
   ASP.NET Core (Kestrel, reached from the host through a forwarded port) and even the .NET SDK (`dotnet new`,
   `dotnet build`, `dotnet run`) run on the Debian image as linux-arm64 programs.
+- **Linux GUI apps**: a Wayland compositor in C# (`Nunkernel.Wayland`, platform-independent, without a UI of its own)
+  serves the guest's Wayland relay over vsock and reads the apps' buffers in place through kwshm (the guest's shared
+  memory device). On Windows, the desktop app (`Nunkernel.Desktop.Windows`, WPF) shows each app window as a window of
+  its own, with menus and popups, the keyboard and mouse, high DPI and window controls. foot, GTK 3 and weston's
+  clients run.
 - A public API, `LinuxMachine`.
 
 Not supported yet: host commands run by the guest, pty sessions over vsock, the GPU, sound and the other devices,
-SIMD in the guest JIT, SMP, the memory64 kernel, snapshots. See [docs/architecture.md](docs/architecture.md).
+SIMD in the guest JIT, SMP, the memory64 kernel, snapshots; the Windows clipboard and input methods for GUI apps.
+See [docs/architecture.md](docs/architecture.md).
 
 ## Requirements
 
@@ -90,6 +96,7 @@ As upstream's CLI, it boots Alpine with networking by default. Started from a te
 | `--no-net` | No network. By default the guest is 10.0.2.15, the gateway 10.0.2.2 is the host's 127.0.0.1, DNS is 10.0.2.3 |
 | `--net-mtu N` | The MTU handed out by DHCP |
 | `--no-vsock` | Do not offer the vsock device (`--exec`, `--forward` and `--mount` need it) |
+| `--shm` | Offer kwshm (`/dev/kwshm`: guest shared memory files the host reads in place; the Wayland relay needs it) |
 | `--no-jit` | Interpret guest code only (by default kwemu's JIT tier compiles hot code) |
 | `--jit-threads N` | Background threads compiling the guest JIT's code (default: the processors less one, four at most) |
 | `--precompile` | Run the kernel precompiled to native code (ReadyToRun): guest code runs about twice as fast without the guest JIT, a third faster with it, and the kernel boots in a second. The first run builds the image (about 10 s) and downloads crossgen2 once; the image is cached per kernel |
@@ -128,6 +135,29 @@ dotnet run --project src/Nunkernel.Cli -c Release -- --distro debian --mem 1024 
 `--precompile` makes such programs start several times faster. `eng/build-guest-aot.sh` shows a Native AOT cross build
 (clang, lld and a Debian arm64 sysroot it assembles), and `eng/fetch-guest-sdk.sh` fetches the linux-arm64 SDK for
 `--mount artifacts/guest-sdk:/sdk:ro`. See [docs/architecture.md](docs/architecture.md) for what was tested.
+
+### Linux GUI apps (Windows)
+
+```powershell
+dotnet run --project src/Nunkernel.Desktop.Windows -c Release -- --run-root "apt-get update && apt-get install -y foot gtk-3-examples" --run foot
+```
+
+The desktop app for Windows boots Debian with the Wayland relay (`kw.wayland=1`), kwshm and the network, and opens a window with
+the guest's console log and a command box: a command runs in the guest as `user` with the Wayland environment
+(`apt-get ...` runs as root), and each window the app opens shows up as a window of its own on the Windows desktop.
+Installed packages stay on the data disk (`%LOCALAPPDATA%\Nunkernel\desktop\debian-data.img`), and the log is written
+next to it (`desktop.log`).
+
+| Option | Description |
+|---|---|
+| `--run "COMMAND"` | Run a command once the guest is up (repeatable: each waits for the one before to end) |
+| `--run-root "COMMAND"` | The same, as root |
+| `--distro NAME\|FILE` | The distro image (default `debian`) |
+| `--mem MiB` | Guest memory (default 2048) |
+| `--data FILE` | The data disk (default above) |
+| `--no-precompile` | Run the kernel compiled at start-up instead of the precompiled one |
+| `--verbose` | Log the compositor's protocol traces (window, pointer and state changes) |
+| `--control` | Listen on the named pipe `nunkernel-desktop` for commands from scripts: `run`, `windows`, `screenshot DIR`, `stats`, `type TEXT`, `key NAME`, `click X Y` |
 
 ### As a library
 
@@ -185,10 +215,13 @@ The console API (`SendConsoleInput`, `WaitForConsoleOutputAsync`) automates the 
 | `src/Nunkernel.Host` | The kernel host: WASI, unkernel imports, task switching, IRQs, console, devices (block, vsock, 9p, network) |
 | `src/Nunkernel` | The public API: `LinuxMachine`, guest programs, port forwarding, mounts, distro images, the kernel precompiler |
 | `src/Nunkernel.Cli` | The console CLI |
+| `src/Nunkernel.Wayland` | A Wayland compositor for the apps behind the guest's relay: the relay's link protocol, the Wayland protocols, buffers, input; platform-independent, no UI |
+| `src/Nunkernel.Desktop.Windows` | The desktop app for Windows (WPF): boots the guest, serves its Wayland relay, a window per app window |
 | `src/Nunkernel.Tools.Inspect` | Prints the imports, exports and instruction statistics of a Wasm module as JSON |
 | `tests/Nunkernel.Runtime.Test` | Compiler unit tests (Wasm modules built in C#) |
 | `tests/Nunkernel.Host.Test` | Task switcher, block device, vsock, 9p backend and network stack unit tests |
 | `tests/Nunkernel.Test` | Integration tests that boot the kernel (skipped without the kernel) |
+| `tests/Nunkernel.Wayland.Test` | Compositor unit tests against a scripted relay (no guest) |
 | `tests/guest` | .NET programs for the guest (runtime checks, an ASP.NET Core app), built into `artifacts/guest` |
 | `kernel/` | The upstream kernel (`unkernel.wasm`) and its CIL (`unkernel.cil.dll`), GPL-2.0, with where their source is (`SOURCE.md`) |
 | `upstream/manifest.json` | Version and hashes of the upstream artifacts |

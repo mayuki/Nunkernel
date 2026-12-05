@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <Description>A Wayland compositor for the guest's Wayland relay (wlandr): the protocol's server side, platform-independent and without a UI of its own; the host's app shows the windows.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Nunkernel.Wayland.Test" />
+  </ItemGroup>
+
+</Project>

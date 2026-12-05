@@ -232,7 +232,8 @@ and 18 µs to unwind the stack of a dead task, together a tenth of the loop's ti
 | `wasm_driver_block_*` | kwblk: `BlockHost` (below) |
 | `wasm_driver_vsock_*` | kwvsock: `VsockDevice` (below) |
 | `wasm_driver_net_*` | kwnet: `NetDevice` (below) |
-| Other `wasm_driver_*_init` | No device (`-ENODEV`): display, input, sound, camera, serial, USB, Bluetooth, shm, virtio |
+| `wasm_driver_shm_*` | kwshm: `ShmDevice` (below; offered with `EnableShm`) |
+| Other `wasm_driver_*_init` | No device (`-ENODEV`): display, input, sound, camera, serial, USB, Bluetooth, virtio |
 | Everything else | Stubs that trap when called (none is called during boot) |
 
 ### IRQs and console input
@@ -339,6 +340,19 @@ backend is paused while too much waits for the guest) and bridged to an `INetwor
 through per-flow backend sockets that expire after 60 s idle. `SocketNetworkBackend` uses this machine's sockets and
 resolver: the guest reaches what this process can reach. ICMP echo to other hosts, IPv6, IP fragments and inbound
 connections are not supported (port forwarding goes through vsock instead).
+
+### Shared memory (kwshm)
+
+The kernel runs in the direct map, so the pages of a guest shmem file (a memfd, a file in `/dev/shm`) already lie in
+the linear memory. kwshm (`drivers/misc/kwshm.c`) exports such a file, or a range of it, by id: a guest program asks
+with an ioctl on `/dev/kwshm` (the Wayland relay does for its apps' buffers), the kernel pins the pages and calls
+`wasm_driver_shm_attach` with their list, and `ShmDevice` keeps it as an `ShmExport` until `wasm_driver_shm_detach`.
+The host then reads and writes the file in place (`Read`, `Write`: runs of consecutive pages are copied as one).
+Ids are reused, so an export the kernel withdrew or refreshed is marked released and reads from it fail instead of
+reaching another file. The host can also open or create files in `/dev/shm` itself (`OpenAsync`, `CreateAsync`,
+`RefreshAsync`, `CloseAsync`): those requests are queued, announced with IRQ 7, taken by a kernel work item
+(`wasm_driver_shm_request`) and answered (`wasm_driver_shm_reply`). No import blocks. The device is off by default
+(`EnableShm`, CLI `--shm`).
 
 ## Guest JIT (M6)
 
@@ -507,6 +521,84 @@ Notes:
 - In this sandbox, HTTPS from the guest fails certificate checks (the sandbox's proxy re-signs connections); plain HTTP
   through the NAT works.
 
+## Wayland desktop
+
+Linux GUI apps of the guest show on the host as windows of their own, one host window per app window, as with WSLg.
+The compositor (`Nunkernel.Wayland`) is platform-independent and has no UI: it hands the windows, their pixels and
+their requests to the host's app, which shows them and feeds it input. `Nunkernel.Desktop.Windows` is that app for
+Windows (WPF).
+
+```text
+guest:  foot, GTK apps ──Wayland──▶ wlandr (the relay)  ──vsock port 1023──▶  host: WaylandCompositor ──▶ host app's windows
+                                       │ keeps the fds                              ▲ reads the pixels in place
+                                       └── buffers exported through kwshm ──────────┘
+```
+
+**The guest side** is upstream's: with `kw.wayland=1` on the kernel command line, the guest's init starts wland's relay
+(`wlandr --link vsock:2:1023 --buffers kwshm --link-on-demand --external-buffers`, with xwayland-satellite for X11 apps)
+listening on `wayland-0`. The relay accepts the apps' connections, keeps their file descriptors and streams everything
+else to the host: the Wayland wire messages as they are, the requests that carry a file descriptor with what the host
+needs of it (the size of an shm pool, the token of a pipe), and for each surface commit the buffer's pixels. With
+`--buffers kwshm` it exports each shm pool through kwshm and sends the export's id instead of the pixels.
+
+**The link** (`Nunkernel.Wayland.Link`) is wland's STREAM framing v2: records of a u32 length and a message of
+self-delimiting frames (WIRE, CONN_OPEN/CLOSE, FDMSG, HANDLE_OPEN/CLOSE, COMMIT, BUFFER, FEATURE, ...; LZ4 for the
+compressed ones). `StreamLinkTransport` runs it over the vsock connection's stream. The relay connects on demand, when
+the first app does.
+
+**The compositor** (`WaylandCompositor`, no UI) is the Wayland server for those apps: objects and their ids per
+connection, the registry and globals (wl_compositor 6, wl_subcompositor, wl_shm 2, wl_output 4, wl_seat 9,
+wl_data_device_manager 3, xdg_wm_base 6, zxdg_decoration_manager_v1, wp_viewporter, wp_fractional_scale_v1,
+wp_cursor_shape_v1), surfaces with double-buffered state (buffers, damage, input regions, buffer scale and transform,
+viewports, sub-surfaces with their synchronized commits), xdg-shell toplevels and popups (configure sequences,
+positioners with flip, slide and resize, popup grabs), the seat (pointer, keyboard with an xkb keymap it generates for
+the layout the host's app names, us or jp, cursor images and shapes) and the clipboard between apps (data offers,
+transfers through the relay's pipes). A protocol error ends the app's connection after wl_display.error, as on Linux.
+
+- *Single-threaded.* The host's app calls it on one thread (its UI thread); the link's reader only queues messages.
+- *One link message per entry point.* Each call (a message from the relay, an input event, a host request) runs in a
+  batch: the host answers the apps' requests (maximize, fullscreen, ...) first, then the configures queued meanwhile
+  go out, then the events, all in one message; only then does the host hear of changes (window mapped, updated, title
+  changed). So the configure that answers a request carries the host's answer, and the host sees a window once all of
+  the message that drew it has been handled.
+- *Buffers.* A COMMIT names the buffer's kwshm export (bound when the relay opened it as a handle), its offset, stride,
+  format and size, and the damaged rectangles. The compositor copies the damage (all of it on a new size) into the
+  surface's content (BGRA, kept per surface), then acknowledges the commit (ACK), and the relay releases the buffer to
+  the app. Without kwshm the relay sends the pixels (BUFFER, RGBA). `IBufferSource` abstracts where the pixels come
+  from; the Windows app's reads `ShmDevice` exports.
+- *Frames.* Frame callbacks fire when the host's app ticks the compositor (the Windows app ticks with WPF's rendering,
+  once per frame while an app waits for one).
+
+**The Windows desktop app** (`Nunkernel.Desktop.Windows`, WPF) boots Debian with the relay, kwshm and the network,
+listens on vsock port 1023 and shows what the compositor maps:
+
+- A toplevel gets a window. An app that lets the host decorate it (xdg-decoration server side: foot, weston's clients)
+  gets a normal Windows frame; the others (GTK) draw their own and get a borderless window (WindowChrome) showing their
+  window geometry, which they move and resize through requests that start Windows' own move and size loops. Until the
+  user resizes or maximizes it, a window takes the size the app draws at; then the app gets the window's size in its
+  configures. Maximized, fullscreen, activated and resizing states follow the window's. Two WPF details: a window that
+  sizes to its content stays that size when maximized, so maximizing turns that off first; and a borderless window is
+  maximized to the work area (WM_GETMINMAXINFO) instead of overhanging the monitor by the frame it does not have.
+- A popup (menus, combo boxes, tooltips) gets a borderless window that never takes the focus, placed over its parent
+  in device pixels. Positioners are constrained to the monitor's work area; a click outside the grabbing app's windows
+  dismisses its popups.
+- Input: Windows' keyboard messages become evdev codes (from the scan codes) for the generated keymap; the mouse over a
+  window goes to the surface under it, with an implicit grab while a button is down; the wheel gives axis events in
+  120ths of a notch. Input methods are off for now.
+- Scale: each window tells its surfaces its monitor's DPI scale (per-monitor DPI v2): the fractional scale for apps
+  that use it (foot draws at 1.5 for 150%), the preferred buffer scale rounded up for the others, and wl_output's scale,
+  rounded up, for GTK 3, which only knows that one: GTK 3 draws at 2 for 150% and the window scales that down, sharper
+  than drawing at 1 and scaling up. Logical pixels are WPF's device-independent pixels.
+- The pixels go into a `WriteableBitmap` per surface (only the damage is written), shown with an image brush.
+
+Verified on Windows 11 at 150% with the Debian image: weston-simple-shm (frame callbacks, shm buffers through kwshm),
+foot (server-side frame, typing through the generated keymap, the close button asking the app), gtk3-demo (its own
+header bar, the window geometry, menus and nested popups of combo boxes, picking an item, dismissing popups by
+clicking elsewhere, maximize and restore, the close button). `--control` lets scripts drive the app for such checks
+(type, click, screenshots of each window). Not done yet: the Windows clipboard (only between the guest's apps), input
+methods (text-input), primary selection, xdg-activation, drag and drop, touch; and the copy of each commit's damage
+into the window's bitmap, which a shared texture could avoid.
+
 ## Public API
 
 `LinuxMachine` follows the lifecycle of section 9.1 of the design document (`Created → Starting → Running → Stopping → Stopped`, `Faulted` on failure).
@@ -518,7 +610,8 @@ Notes:
 - `EnableJit` and `EnableJitChaining` (both default true), `JitCompilerThreads`; `JitStatistics`.
 - `PlaceTasks` (default true): see Task switching. `Statistics`: task switches, tasks started and the threads they ran on, idles.
 - Console: `SendConsoleInput`, `ConsoleText`, `WaitForConsoleOutputAsync(text, timeout)`, `SkipConsoleOutput`, `ResizeConsole`.
-- Devices: `DistroImage`, `Disks`, `DataDiskPath`, `EnableVsock`, `Network` options.
+- Devices: `DistroImage`, `Disks`, `DataDiskPath`, `EnableVsock`, `Network` options; `EnableShm` and `Shm` (kwshm).
+- `ExtraCommandLine`: parameters appended to the kernel command line (`kw.wayland=1` starts the guest's Wayland relay).
 - Guest programs: `SpawnAsync`, `ExecuteAsync` (the design document's `ExecuteAsync`), `ConnectGuestAsync`, `ForwardPort`.
 - Host directories: `MountAsync` (a `GuestMount` to unmount).
 - `GuestProcessOptions.User` runs a guest program as another user (CLI `--user`).
@@ -704,6 +797,8 @@ Performance:
 Features:
 
 - Host commands (programs of the host that the guest runs, vsock port 1020) and pty sessions (an interactive shell over vsock).
+- GUI apps: the Windows clipboard (the relay announces its selection cache), input methods (text-input), primary
+  selection, xdg-activation, drag and drop; showing the apps' pixels without copying them.
 - Disks over HTTP (range requests) and persistent copy-on-write overlays.
 - The SMP kernel (shared memory and atomics) and the memory64 kernel.
 - Snapshots (`wasm_snapshot_point`).
