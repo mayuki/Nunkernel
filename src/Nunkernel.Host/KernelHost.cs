@@ -65,6 +65,11 @@ public sealed record KernelOptions
     /// </summary>
     public bool EnableJitRegisterHomes { get; init; } = true;
     /// <summary>
+    /// With the JIT: offer SIMD (and fused multiply-adds), so that kwemu translates the guest's AdvSIMD and crypto
+    /// instructions (AES, SHA, PMULL) to Wasm SIMD too. False: those run through kwemu's interpreter.
+    /// </summary>
+    public bool EnableJitSimd { get; init; } = true;
+    /// <summary>
     /// The threads that compile the guest JIT's modules in the background (code runs interpreted until its module is
     /// compiled). 0: the machine's processors less one for the kernel, four at most.
     /// </summary>
@@ -129,7 +134,7 @@ public sealed class KernelHost : IDisposable
         _vsockDevice = new VsockDevice(options.EnableVsock, () => Memory, RaiseIrq);
         _net = new NetDevice(options.Network, () => Memory, RaiseIrq);
         _shm = new ShmDevice(options.EnableShm, () => Memory, RaiseIrq);
-        _jit = new JitHost(options.EnableJit, options.EnableJitChaining, options.EnableJitRegisterHomes, options.JitCompilerThreads, Log);
+        _jit = new JitHost(options.EnableJit, options.EnableJitChaining, options.EnableJitRegisterHomes, options.JitCompilerThreads, Log, options.EnableJitSimd);
         if (options.EnableVsock)
         {
             Vsock = new VsockHost(_vsockDevice.Deliver, Log);

@@ -527,7 +527,7 @@ internal sealed partial class FunctionCompiler
         var reader = new InstructionReader(code);
         while (reader.Read(out var ins))
         {
-            if (ins.Opcode is >= 0x28 and <= 0x3E) return true;
+            if (ins.Opcode is >= 0x28 and <= 0x3E || IsSimdAccess(in ins)) return true;
         }
         return false;
     }
@@ -610,6 +610,14 @@ internal sealed partial class FunctionCompiler
         _il.Emit(OpCodes.Stloc, ea);
         var ok = _il.DefineLabel();
         _il.Emit(OpCodes.Ldloc, ea);
+        if (size == 16)
+        {
+            // A v128 access: ea + 16 <= size is ea + 8 <= size - 8 (no field holds size - 16)
+            _il.Emit(OpCodes.Ldc_I4_8);
+            _il.Emit(OpCodes.Conv_U8);
+            _il.Emit(OpCodes.Add);
+            size = 8;
+        }
         _il.Emit(OpCodes.Ldsfld, _ctx.MemLimitFields[SizeLog2(size)]);
         _il.Emit(OpCodes.Ble_Un, ok);
         _il.Emit(OpCodes.Ldloc, ea);
@@ -919,9 +927,10 @@ internal sealed partial class FunctionCompiler
                         I64 => "SelectI64",
                         F32 => "SelectF32",
                         F64 => "SelectF64",
+                        ValType.V128 => null,
                         _ => throw new NotSupportedException($"select on {t.ToShortName()}"),
                     };
-                    _il.Emit(OpCodes.Call, CompilationContext.Op(helper));
+                    _il.Emit(OpCodes.Call, helper is null ? SimdSelect : CompilationContext.Op(helper));
                     Push(t);
                     break;
                 }
@@ -1191,6 +1200,11 @@ internal sealed partial class FunctionCompiler
                 break;
 
             default:
+                if (ins.IsSimd)
+                {
+                    EmitSimd(in ins);
+                    break;
+                }
                 throw new WasmCompileException($"{_name}: unsupported instruction {OpcodeInfo.GetName(ins.Opcode)}");
         }
     }

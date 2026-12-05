@@ -15,12 +15,12 @@ public class JitTests
         """;
 
     private static async Task<(string Output, Host.JitStatistics Jit)> RunAsync(bool jit, bool guardedMemory = true, bool chaining = true, int compilerThreads = 0,
-        bool registerHomes = true)
+        bool registerHomes = true, bool simd = true)
     {
         await using var m = BootedMachine.CreateOrSkip(o => o with
         {
             EnableJit = jit, GuardedMemory = guardedMemory, EnableJitChaining = chaining, JitCompilerThreads = compilerThreads,
-            EnableJitRegisterHomes = registerHomes,
+            EnableJitRegisterHomes = registerHomes, EnableJitSimd = simd,
         });
         await m.StartAsync(Token);
         Assert.Equal(guardedMemory && LinearMemory.IsGuardSupported, m.GuardedMemory);
@@ -42,6 +42,7 @@ public class JitTests
         Assert.Equal(0, compiled.Jit.Unoptimized); // every method within the JIT's limits, split or whole
         Assert.True(compiled.Jit.Chained > 0, "no module enters another one itself");
         Assert.True(compiled.Jit.RegistersInMemory > 0, "no module leaves a register in the register file");
+        Assert.True(compiled.Jit.Simd > 0, "no module uses SIMD");
         Assert.Equal(0, compiled.Jit.Failed);
         Assert.Equal(interpreted.Output, compiled.Output);
         Assert.StartsWith("421.208834342082 1.782438e+05\n", compiled.Output);
@@ -63,6 +64,17 @@ public class JitTests
         var compiled = await RunAsync(jit: true, registerHomes: false);
         Assert.True(compiled.Jit.Compiled > 0, "no block was compiled");
         Assert.Equal(0, compiled.Jit.RegistersInMemory);
+        Assert.Equal(0, compiled.Jit.Failed);
+        Assert.StartsWith("421.208834342082 1.782438e+05\n", compiled.Output);
+    }
+
+    [Fact]
+    public async Task CompiledCodeComputesTheSameWithoutSimd()
+    {
+        // kwemu leaves the guest's vector instructions to the interpreter then
+        var compiled = await RunAsync(jit: true, simd: false);
+        Assert.True(compiled.Jit.Compiled > 0, "no block was compiled");
+        Assert.Equal(0, compiled.Jit.Simd);
         Assert.Equal(0, compiled.Jit.Failed);
         Assert.StartsWith("421.208834342082 1.782438e+05\n", compiled.Output);
     }

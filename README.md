@@ -37,7 +37,8 @@ Milestones M0–M7 of the design document work, and the precompiled kernel of M8
 - **Host directories** in the guest: a 9P2000.L server over vsock, read-write or read-only.
 - **Guest JIT**: kwemu translates hot guest code into Wasm modules, which the host compiles to CIL in the background and
   installs in the kernel's function table; functions too big for the JIT to optimize are split into several methods;
-  released code is unloaded.
+  released code is unloaded. The guest's vector and crypto instructions (AdvSIMD, AES, SHA) are compiled too, to
+  `Vector128` operations: OpenSSL's AES and SHA run 7 to 60 times as fast as through kwemu's interpreter.
 - **.NET in the guest**: CoreCLR apps (threads, GC, P/Invoke, sockets, `Process.Start`, ...), Native AOT apps,
   ASP.NET Core (Kestrel, reached from the host through a forwarded port) and even the .NET SDK (`dotnet new`,
   `dotnet build`, `dotnet run`) run on the Debian image as linux-arm64 programs.
@@ -49,7 +50,7 @@ Milestones M0–M7 of the design document work, and the precompiled kernel of M8
 - A public API, `LinuxMachine`.
 
 Not supported yet: host commands run by the guest, pty sessions over vsock, the GPU, sound and the other devices,
-SIMD in the guest JIT, SMP, the memory64 kernel, snapshots; the Windows clipboard and input methods for GUI apps.
+SMP, the memory64 kernel, snapshots; the Windows clipboard and input methods for GUI apps.
 See [docs/architecture.md](docs/architecture.md).
 
 ## Requirements
@@ -100,6 +101,7 @@ As upstream's CLI, it boots Alpine with networking by default. Started from a te
 | `--no-jit` | Interpret guest code only (by default kwemu's JIT tier compiles hot code) |
 | `--jit-threads N` | Background threads compiling the guest JIT's code (default: the processors less one, four at most) |
 | `--jit-local-registers` | Compiled guest code copies the guest's registers into locals when it is entered and back when it is left, as kwemu emits it (slower; by default it works on kwemu's register file directly) |
+| `--no-jit-simd` | The guest's vector and crypto instructions (AdvSIMD, AES, SHA) run through kwemu's interpreter, as without SIMD in the host (by default they are compiled too) |
 | `--precompile` | Run the kernel precompiled to native code (ReadyToRun): guest code runs about twice as fast without the guest JIT, a third faster with it, and the kernel boots in a second. The first run builds the image (about 10 s) and downloads crossgen2 once; the image is cached per kernel |
 | `--checked-memory` | Check every guest memory access against the bounds. By default 8 GiB of address space is reserved behind the guest memory and accesses are unchecked, which is markedly faster; an access out of bounds (a kernel or JIT bug) then ends the process with an access violation instead of the "trap" exit |
 | `--input "TEXT"` | Text to type into the console. `\n` is Enter, `^C` is Ctrl-C, `{N}` waits N seconds |

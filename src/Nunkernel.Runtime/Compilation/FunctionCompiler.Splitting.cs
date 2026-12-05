@@ -131,7 +131,7 @@ internal sealed partial class FunctionCompiler
         while (reader.Read(out var ins))
         {
             int next = reader.EndOfCode ? -1 : code[reader.Position];
-            if (ins.Opcode is >= 0x28 and <= 0x3E) _usesMemory |= _ctx.GuardedMemory;
+            if (ins.Opcode is >= 0x28 and <= 0x3E || IsSimdAccess(in ins)) _usesMemory |= _ctx.GuardedMemory;
             if (!unreachable || ins.Opcode is 0x05 or 0x0B) total.Add(in ins, _ctx.GuardedMemory, next, constantShift, mark: 0);
             constantShift = (ins.Opcode == 0x41 && next is >= 0x74 and <= 0x76) || (ins.Opcode == 0x42 && next is >= 0x86 and <= 0x88);
             switch (ins.Opcode)
@@ -223,7 +223,7 @@ internal sealed partial class FunctionCompiler
             if (pops > above)
             {
                 // The instruction consumes the value: as its address, if a load takes it from the top or a store from under its value
-                bool address = ins.Opcode is >= 0x28 and <= 0x35 ? above == 0 : ins.Opcode is >= 0x36 and <= 0x3E && above == 1;
+                bool address = ins.Opcode is >= 0x28 and <= 0x35 ? above == 0 : ins.Opcode is >= 0x36 and <= 0x3E ? above == 1 : IsSimdAddress(in ins, above);
                 if (!address) return false;
                 ins.Offset += position;
                 access = ins;
@@ -237,6 +237,7 @@ internal sealed partial class FunctionCompiler
     /// <summary>What an instruction of straight-line code pops and pushes; false for control flow and instructions this does not know.</summary>
     private bool TryGetStackUse(in Instruction ins, out int pops, out int pushes)
     {
+        if (TryGetSimdStackUse(in ins, out pops, out pushes)) return true;
         (pops, pushes) = ins.Opcode switch
         {
             0x01 => (0, 0),
@@ -308,6 +309,7 @@ internal sealed partial class FunctionCompiler
         /// <param name="mark">The instruction's mark (<see cref="_marks"/>): a skipped local.get or wrap emits nothing, a load or store with a parameter's address base less.</param>
         public void Add(in Instruction ins, bool guarded, int next, bool constantShift, byte mark)
         {
+            if (AddSimdCost(ref this, in ins, guarded, mark)) return;
             switch (ins.Opcode)
             {
                 case 0x20 or 0xA7 when mark == SkipMark: break;
@@ -553,7 +555,7 @@ internal sealed partial class FunctionCompiler
     }
 
     /// <summary>How an instruction changes the height of the operand stack, or null for one this does not know.</summary>
-    private int? StackEffect(in Instruction ins) => ins.Opcode switch
+    private int? StackEffect(in Instruction ins) => TryGetSimdStackUse(in ins, out int pops, out int pushes) ? pushes - pops : ins.Opcode switch
     {
         0x01 => 0,
         0x0D => -1,
@@ -735,7 +737,7 @@ internal sealed partial class FunctionCompiler
         {
             if (o.LocalParam[l] < 0) continue;
             _il.Emit(OpCodes.Ldarg, (short)o.LocalParam[l]);
-            _il.Emit(LoadIndirect(_localTypes[l]));
+            EmitLoadIndirect(_localTypes[l]);
             _il.Emit(OpCodes.Stloc, _localMap![l]!);
         }
         if (_memBase is not null) EmitAddressBases(_localMap);
@@ -797,35 +799,43 @@ internal sealed partial class FunctionCompiler
             seen[values[i]] = n + 1;
             _il.Emit(OpCodes.Ldarg, (short)o.ValueParams[(values[i], n)]);
             _il.Emit(OpCodes.Ldloc, Temp(values[i], i));
-            _il.Emit(StoreIndirect(values[i]));
+            EmitStoreIndirect(values[i]);
         }
         foreach (int l in o.Written)
         {
             _il.Emit(OpCodes.Ldarg, (short)o.LocalParam[l]);
             _il.Emit(OpCodes.Ldloc, _localMap![l]!);
-            _il.Emit(StoreIndirect(_localTypes[l]));
+            EmitStoreIndirect(_localTypes[l]);
         }
         _il.Emit(OpCodes.Ldc_I4, code);
         _il.Emit(OpCodes.Ret);
     }
 
-    private static OpCode LoadIndirect(ValType t) => t switch
+    private void EmitLoadIndirect(ValType t)
     {
-        ValType.I32 => OpCodes.Ldind_I4,
-        ValType.I64 => OpCodes.Ldind_I8,
-        ValType.F32 => OpCodes.Ldind_R4,
-        ValType.F64 => OpCodes.Ldind_R8,
-        _ => throw new NotSupportedException(t.ToShortName()),
-    };
+        if (t == ValType.V128) _il.Emit(OpCodes.Ldobj, CompilationContext.ClrType(t));
+        else _il.Emit(t switch
+        {
+            ValType.I32 => OpCodes.Ldind_I4,
+            ValType.I64 => OpCodes.Ldind_I8,
+            ValType.F32 => OpCodes.Ldind_R4,
+            ValType.F64 => OpCodes.Ldind_R8,
+            _ => throw new NotSupportedException(t.ToShortName()),
+        });
+    }
 
-    private static OpCode StoreIndirect(ValType t) => t switch
+    private void EmitStoreIndirect(ValType t)
     {
-        ValType.I32 => OpCodes.Stind_I4,
-        ValType.I64 => OpCodes.Stind_I8,
-        ValType.F32 => OpCodes.Stind_R4,
-        ValType.F64 => OpCodes.Stind_R8,
-        _ => throw new NotSupportedException(t.ToShortName()),
-    };
+        if (t == ValType.V128) _il.Emit(OpCodes.Stobj, CompilationContext.ClrType(t));
+        else _il.Emit(t switch
+        {
+            ValType.I32 => OpCodes.Stind_I4,
+            ValType.I64 => OpCodes.Stind_I8,
+            ValType.F32 => OpCodes.Stind_R4,
+            ValType.F64 => OpCodes.Stind_R8,
+            _ => throw new NotSupportedException(t.ToShortName()),
+        });
+    }
 }
 
 /// <summary>

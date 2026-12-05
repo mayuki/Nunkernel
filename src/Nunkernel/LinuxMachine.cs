@@ -91,6 +91,11 @@ public sealed record LinuxMachineOptions
     /// </summary>
     public bool EnableJitRegisterHomes { get; init; } = true;
     /// <summary>
+    /// With the JIT: the guest's vector and crypto instructions (AdvSIMD, AES, SHA, PMULL) are compiled too, to
+    /// <see cref="System.Runtime.Intrinsics.Vector128{T}"/> operations; false leaves them to kwemu's interpreter. On by default.
+    /// </summary>
+    public bool EnableJitSimd { get; init; } = true;
+    /// <summary>
     /// The threads that compile the guest JIT's modules in the background (guest code runs interpreted until its
     /// module is compiled). 0, the default: the machine's processors less one for the kernel, four at most.
     /// </summary>
@@ -208,6 +213,7 @@ public sealed class LinuxMachine : IAsyncDisposable
             EnableJit = options.EnableJit,
             EnableJitChaining = options.EnableJitChaining,
             EnableJitRegisterHomes = options.EnableJitRegisterHomes,
+            EnableJitSimd = options.EnableJitSimd,
             JitCompilerThreads = options.JitCompilerThreads,
             PlaceTasks = options.PlaceTasks,
             GuardedMemory = options.GuardedMemory,
