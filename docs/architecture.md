@@ -101,9 +101,10 @@ document, brought forward):
   assembly). Instances started this way stay loaded until the process exits (a kernel compiled at start-up is not
   collectible either); the code pages are mapped from the image and shared. An image that cannot be loaded or bound is
   reported, and the kernel is compiled at start-up instead.
-- `LinuxMachine` does all this by default (`LinuxMachineOptions.Precompile`, CLI `--no-precompile`): the first start of
+- `LinuxMachine` does all this when asked (`LinuxMachineOptions.Precompile`, CLI `--precompile`): the first start of
   a kernel builds the image, later ones load it in about 40 ms instead of compiling for 2 s. If the image cannot be
   built (no network for crossgen2, a single-file app, an unsupported platform), the kernel is compiled at start-up.
+  It is off by default: the one-time build and download would make the first start slow and depend on nuget.org.
 
 Tiered compilation stays on. Hot precompiled methods are recompiled at tier 1 like any others (better code for small
 methods: statics and calls without indirections); for `kw_run` and the decoder that recompilation switches to MinOpts,
@@ -301,9 +302,9 @@ in a long run most released modules are unloaded (238 freed, 216 unloaded in the
 
 `LinuxMachine` follows the lifecycle of section 9.1 of the design document (`Created → Starting → Running → Stopping → Stopped`, `Faulted` on failure).
 
-- `LinuxMachine.Create(options)` → `StartAsync()` (loads the precompiled kernel, building it first when it is not cached, or compiles the
-  kernel; completes once the kernel runs) → `Completion` (the exit result).
-- `Precompile` (default true) and `PrecompilerOptions`; `KernelPrecompiler` for building images ahead (`PrecompileAsync`, `FindCached`).
+- `LinuxMachine.Create(options)` → `StartAsync()` (compiles the kernel, or loads the precompiled kernel, building it first when it is
+  not cached; completes once the kernel runs) → `Completion` (the exit result).
+- `Precompile` (default false) and `PrecompilerOptions`; `KernelPrecompiler` for building images ahead (`PrecompileAsync`, `FindCached`).
 - Console: `SendConsoleInput`, `ConsoleText`, `WaitForConsoleOutputAsync(text, timeout)`, `SkipConsoleOutput`, `ResizeConsole`.
 - Devices: `DistroImage`, `Disks`, `DataDiskPath`, `EnableVsock`, `Network` options.
 - Guest programs: `SpawnAsync`, `ExecuteAsync` (the design document's `ExecuteAsync`), `ConnectGuestAsync`, `ForwardPort`.
@@ -338,7 +339,7 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
 
 Indicative numbers on a 4-core Linux x64 container, .NET 11 runtime, Release build.
 
-| | Nunkernel precompiled | Nunkernel `--no-precompile` | Upstream (Node.js 24) |
+| | Nunkernel `--precompile` | Nunkernel | Upstream (Node.js 24) |
 |---|---|---|---|
 | Preparing the kernel | 40 ms to load the image (11 s to build it, once) | about 2 s to compile it to CIL | — |
 | Kernel start to `/init` (kernel time) | about 0.22 s | about 0.65–0.8 s | about 0.05 s |
@@ -348,7 +349,7 @@ Downloading 8 MB from the host through the NAT (`wget` in the guest) takes about
 
 Guest workloads in the base shell (seconds of guest time, one run each; this container's timings vary by ±20%):
 
-| Workload | precompiled `--no-jit` | precompiled | `--no-precompile --no-jit` | `--no-precompile` | Upstream `--no-jit` | Upstream |
+| Workload | `--precompile --no-jit` | `--precompile` | `--no-jit` | default | Upstream `--no-jit` | Upstream |
 |---|---|---|---|---|---|---|
 | A 20,000-iteration shell loop (`while [ $i -lt 20000 ]; do i=$((i+1)); done`) | 2.7 | 2.1 | 5.8 | 3.1 | 2.1 | 1.1 |
 | `seq 1 300000 \| awk '{s+=$1} END {print s}'` | 18.1 | 14.9 | 61.6 | 23.0 | 13.3 | 4.4 |

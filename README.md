@@ -22,10 +22,9 @@ emulator linked into the kernel.
 
 Milestones M0–M6 of the design document work, and the precompiled kernel of M8:
 
-- The whole kernel (15,328 functions, 7 MB of code) is compiled to CIL and runs on CoreCLR. By default it is
-  precompiled to native code once (ReadyToRun, with crossgen2; about 11 s, then cached), so that it starts in a second
-  and kwemu's huge interpreter functions are optimized, which the JIT does not do; without that it is compiled at
-  start-up (about 2 s).
+- The whole kernel (15,328 functions, 7 MB of code) is compiled to CIL at start-up (about 2 s) and runs on CoreCLR.
+  Optionally (`--precompile`) it is precompiled to native code once (ReadyToRun, with crossgen2; about 11 s, then
+  cached), so that it starts in a second and kwemu's huge interpreter functions are optimized, which the JIT does not do.
 - **Console**: interactive (terminal keys go to the guest tty), scripted or piped input.
 - **Block devices** (kwblk): disk image files, in-memory and copy-on-write disks; upstream's distro images (Alpine, Debian)
   boot read-only under an overlay root; the persistent data disk (`/data`) is created from the kernel's template.
@@ -57,7 +56,7 @@ eng/fetch-unkernel.ps1
 The scripts download the version pinned in `upstream/manifest.json`, verify its SHA-256 and place it at `artifacts/unkernel.wasm`.
 Distro images are downloaded on first use from the matching upstream release and kept in a cache directory
 (`~/.cache/nunkernel`, `%LOCALAPPDATA%\Nunkernel\cache` on Windows, or `NUNKERNEL_CACHE_DIR`).
-Precompiled kernels go to the same cache. They are built with crossgen2 of the running runtime's version
+Precompiled kernels (`--precompile`) go to the same cache. They are built with crossgen2 of the running runtime's version
 (the `Microsoft.NETCore.App.Crossgen2.<rid>` package), taken from the NuGet packages folder or downloaded once from nuget.org
 (`NUNKERNEL_CROSSGEN2` points at another crossgen2 executable).
 
@@ -87,7 +86,7 @@ As upstream's CLI, it boots Alpine with networking by default. Started from a te
 | `--net-mtu N` | The MTU handed out by DHCP |
 | `--no-vsock` | Do not offer the vsock device (`--exec`, `--forward` and `--mount` need it) |
 | `--no-jit` | Interpret guest code only (by default kwemu's JIT tier compiles hot code) |
-| `--no-precompile` | Compile the kernel to CIL at start-up instead of running it precompiled to native code |
+| `--precompile` | Run the kernel precompiled to native code (ReadyToRun): guest code runs 2–4 times faster without the guest JIT and boots in a second. The first run builds the image (about 10 s) and downloads crossgen2 once; the image is cached per kernel |
 | `--input "TEXT"` | Text to type into the console. `\n` is Enter, `^C` is Ctrl-C, `{N}` waits N seconds |
 | `--timeout SECONDS` | Stop after SECONDS (exit code 124) |
 | `-v`, `--verbose` | Timings, statistics (the guest JIT's too) and host diagnostics |
@@ -145,8 +144,8 @@ Console.WriteLine((await machine.ExecuteAsync("ls", ["/work"])).StandardOutput);
 await machine.StopAsync();
 ```
 
-`StartAsync` runs the precompiled kernel and builds it first when it is not cached (`Precompile = false` turns that off;
-`KernelPrecompiler.PrecompileAsync` builds it ahead of time).
+With `Precompile = true`, `StartAsync` runs the precompiled kernel and builds it first when it is not cached
+(`KernelPrecompiler.PrecompileAsync` builds it ahead of time).
 Disks are `IBlockDevice`s: `FileBlockDevice`, `MemoryBlockDevice` (also a copy-on-write overlay over another device) or your own.
 The console API (`SendConsoleInput`, `WaitForConsoleOutputAsync`) automates the console expect-style.
 

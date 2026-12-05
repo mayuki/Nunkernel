@@ -5,8 +5,8 @@ using Nunkernel.Devices;
 using Nunkernel.Host;
 using Nunkernel.Networking;
 
-// Nunkernel CLI: runs the unkernel Linux kernel (Wasm) compiled to CIL (precompiled to native code by default),
-// boots it and attaches the console.
+// Nunkernel CLI: runs the unkernel Linux kernel (Wasm) compiled to CIL (or precompiled to native code with
+// --precompile), boots it and attaches the console.
 var opts = CliOptions.Parse(args, out int usageExit);
 if (opts is null) return usageExit;
 
@@ -124,7 +124,7 @@ await using var machine = LinuxMachine.Create(new LinuxMachineOptions
     },
     EnableVsock = !opts.NoVsock,
     EnableJit = !opts.NoJit,
-    Precompile = !opts.NoPrecompile,
+    Precompile = opts.Precompile,
     PrecompilerOptions = new KernelPrecompilerOptions { Progress = PrecompileProgress() },
     Network = network,
     ConsoleCaptureLimit = 0,
@@ -290,7 +290,7 @@ static Action<KernelPrecompileProgress> PrecompileProgress()
                 break;
             case "compile":
                 sw.Start();
-                Console.Error.WriteLine("[host] precompiling the kernel to native code (once per kernel and Nunkernel build; --no-precompile skips it)");
+                Console.Error.WriteLine("[host] precompiling the kernel to native code (once per kernel and Nunkernel build)");
                 break;
             case "done":
                 Console.Error.WriteLine($"[host] precompiled in {sw.Elapsed.TotalSeconds:F1} s");
@@ -330,7 +330,7 @@ internal sealed record CliOptions
     public bool NoVsock { get; init; }
     public bool NoNet { get; init; }
     public bool NoJit { get; init; }
-    public bool NoPrecompile { get; init; }
+    public bool Precompile { get; init; }
     public int? NetMtu { get; init; }
     public IReadOnlyList<string> Forwards { get; init; } = [];
     public IReadOnlyList<string> Mounts { get; init; } = [];
@@ -351,8 +351,9 @@ internal sealed record CliOptions
                              and exit with its status; the console is shown on stderr with -v
           --no-vsock         do not offer the vsock device
           --no-jit           interpret guest code only (by default kwemu's JIT tier compiles hot code)
-          --no-precompile    compile the kernel to CIL at start-up (by default it runs precompiled to native
-                             code by crossgen2, which is downloaded once; the image is cached per kernel)
+          --precompile       run the kernel precompiled to native code by crossgen2 (faster guest code and boot;
+                             the first run builds the image, about 10 s, and downloads crossgen2 once; the image
+                             is cached per kernel)
           --no-net           no network (by default a user-mode NAT of TCP and UDP over host sockets:
                              the guest is 10.0.2.15, the gateway 10.0.2.2 is the host's 127.0.0.1, DNS 10.0.2.3)
           --net-mtu N        the MTU handed out by DHCP
@@ -394,7 +395,7 @@ internal sealed record CliOptions
                     "--no-vsock" => o with { NoVsock = true },
                     "--no-net" => o with { NoNet = true },
                     "--no-jit" => o with { NoJit = true },
-                    "--no-precompile" => o with { NoPrecompile = true },
+                    "--precompile" => o with { Precompile = true },
                     "--net-mtu" => o with { NetMtu = int.Parse(Next()) },
                     "--forward" => o with { Forwards = [.. o.Forwards, Next()] },
                     "--mount" => o with { Mounts = [.. o.Mounts, Next()] },

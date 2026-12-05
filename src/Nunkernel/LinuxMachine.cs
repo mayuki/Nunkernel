@@ -73,12 +73,13 @@ public sealed record LinuxMachineOptions
     /// <summary>Offer kwemu's JIT tier (hot guest code translated to Wasm, then compiled to CIL); false interprets only.</summary>
     public bool EnableJit { get; init; } = true;
     /// <summary>
-    /// Run the kernel precompiled to native code (ReadyToRun, see <see cref="KernelPrecompiler"/>): kwemu's
-    /// interpreter runs two to four times faster, and the kernel starts without compiling. The image is cached; when
-    /// it is missing, <see cref="LinuxMachine.StartAsync"/> builds it first (about ten seconds, and crossgen2 is
-    /// downloaded the first time). If that fails, the kernel is compiled at start-up as with false.
+    /// Run the kernel precompiled to native code (ReadyToRun, see <see cref="KernelPrecompiler"/>) instead of compiling
+    /// it to CIL at start-up: kwemu's interpreter runs two to four times faster, and the kernel starts without
+    /// compiling. The image is cached; when it is missing, <see cref="LinuxMachine.StartAsync"/> builds it first (about
+    /// ten seconds, and crossgen2 is downloaded the first time). If that fails, the kernel is compiled at start-up.
+    /// Off by default, so that nothing is built or downloaded unasked.
     /// </summary>
-    public bool Precompile { get; init; } = true;
+    public bool Precompile { get; init; }
     /// <summary>Where precompiled kernels are kept, where crossgen2 comes from, progress.</summary>
     public KernelPrecompilerOptions? PrecompilerOptions { get; init; }
 }
@@ -214,8 +215,8 @@ public sealed class LinuxMachine : IAsyncDisposable
     public JitStatistics JitStatistics => _host.JitStatistics;
 
     /// <summary>
-    /// Starts the kernel: precompiled (<see cref="LinuxMachineOptions.Precompile"/>, building the image first when it
-    /// is not cached) or compiled to CIL. Completes once the kernel is running (it does not wait for a shell). Only
+    /// Starts the kernel: compiled to CIL, or precompiled (<see cref="LinuxMachineOptions.Precompile"/>, building the
+    /// image first when it is not cached). Completes once the kernel is running (it does not wait for a shell). Only
     /// building the precompiled image can be cancelled.
     /// </summary>
     public Task StartAsync(CancellationToken cancellationToken = default)
