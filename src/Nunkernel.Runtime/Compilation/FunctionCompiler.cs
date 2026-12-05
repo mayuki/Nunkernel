@@ -1229,24 +1229,34 @@ internal sealed partial class FunctionCompiler
         if (tail) EmitTailCallArguments(ft);
         else for (int i = ft.Params.Length - 1; i >= 0; i--) Pop(ft.Params[i]);
 
-        // Type check (uninitialized entries have type ID -1)
+        // The entry (FunctionTable): inside the table, whose length is a constant, and of the callee's type (an
+        // empty entry has a type ID that is no function's). Its address stays on the stack for the entry point.
+        var fail = _il.DefineLabel();
         var ok = _il.DefineLabel();
-        _il.Emit(OpCodes.Ldsfld, _ctx.TableTypesField);
+        _il.Emit(OpCodes.Ldsfld, _ctx.TableField);
         _il.Emit(OpCodes.Ldloc, idx);
-        _il.Emit(OpCodes.Ldelem_I4);
+        _il.Emit(OpCodes.Conv_U);
+        _il.Emit(OpCodes.Ldc_I4_4); // FunctionTable.EntryShift
+        _il.Emit(OpCodes.Shl);
+        _il.Emit(OpCodes.Add);
+        _il.Emit(OpCodes.Ldloc, idx);
+        _il.Emit(OpCodes.Ldc_I4, _ctx.TableSize);
+        _il.Emit(OpCodes.Bge_Un, fail);
+        _il.Emit(OpCodes.Dup);
+        _il.Emit(OpCodes.Ldc_I4_8); // FunctionTable.TypeIdOffset
+        _il.Emit(OpCodes.Add);
+        _il.Emit(OpCodes.Ldind_I4);
         _il.Emit(OpCodes.Ldc_I4, _ctx.CanonicalTypeIds[typeIndex]);
         _il.Emit(OpCodes.Beq, ok);
+        _il.MarkLabel(fail);
+        _il.Emit(OpCodes.Pop);
         _il.Emit(OpCodes.Ldloc, idx);
-        _il.Emit(OpCodes.Ldsfld, _ctx.TableTypesField);
-        _il.Emit(OpCodes.Ldloc, idx);
-        _il.Emit(OpCodes.Ldelem_I4);
-        _il.Emit(OpCodes.Call, CompilationContext.Op("IndirectCallMismatch"));
+        _il.Emit(OpCodes.Ldsfld, _ctx.TableField);
+        _il.Emit(OpCodes.Ldc_I4, _ctx.TableSize);
+        _il.Emit(OpCodes.Call, CompilationContext.Op("IndirectCallTrap"));
         _il.Emit(OpCodes.Throw);
         _il.MarkLabel(ok);
-
-        _il.Emit(OpCodes.Ldsfld, _ctx.TableFuncsField);
-        _il.Emit(OpCodes.Ldloc, idx);
-        _il.Emit(OpCodes.Ldelem_I);
+        _il.Emit(OpCodes.Ldind_I);
         if (tail) _il.Emit(OpCodes.Tailcall);
         _il.EmitCalli(OpCodes.Calli, CallingConventions.Standard,
             CompilationContext.ReturnType(ft), CompilationContext.ParamTypes(ft), null);

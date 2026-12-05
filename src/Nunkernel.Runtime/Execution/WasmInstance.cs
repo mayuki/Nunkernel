@@ -28,11 +28,11 @@ public sealed unsafe class WasmInstance
     private readonly CompiledModule _compiled;
     private readonly FieldInfo[] _globals;
 
-    private WasmInstance(CompiledModule compiled, LinearMemory memory, int tableSize)
+    private WasmInstance(CompiledModule compiled, LinearMemory memory)
     {
         _compiled = compiled;
         Memory = memory;
-        TableSize = tableSize;
+        Table = new FunctionTable(compiled.TableSize);
         _globals = new FieldInfo[compiled.Module.TotalGlobalCount];
         for (int i = 0; i < _globals.Length; i++) _globals[i] = compiled.StateField($"G{i}");
     }
@@ -42,13 +42,11 @@ public sealed unsafe class WasmInstance
     /// <summary>The compiled module (modules linked to this instance are compiled against it).</summary>
     public CompiledModule Compiled => _compiled;
 
-    /// <summary>The function table's entry points (call_indirect calls them with calli); entries may be replaced.</summary>
-    public nint[] TableFunctions => (nint[])_compiled.StateField("TableFuncs").GetValue(null)!;
+    /// <summary>The function table (call_indirect calls its entry points with calli); entries may be replaced.</summary>
+    public FunctionTable Table { get; }
 
-    /// <summary>The canonical type ID of each table entry (-1 for an empty one).</summary>
-    public int[] TableTypeIds => (int[])_compiled.StateField("TableTypes").GetValue(null)!;
     public LinearMemory Memory { get; }
-    public int TableSize { get; }
+    public int TableSize => Table.Length;
 
     public static WasmInstance Instantiate(CompiledModule compiled, WasmImports imports)
     {
@@ -114,7 +112,7 @@ public sealed unsafe class WasmInstance
         if (missing.Count > 0)
             throw new InvalidOperationException($"unresolved imports: {string.Join(", ", missing)}");
 
-        var instance = new WasmInstance(compiled, memory, module.Tables.Count > 0 ? (int)module.Tables[0].Limits.Min : 0);
+        var instance = new WasmInstance(compiled, memory);
 
         // Globals
         for (int g = module.ImportedGlobalCount; g < module.TotalGlobalCount; g++)
@@ -128,26 +126,23 @@ public sealed unsafe class WasmInstance
         compiled.StateType.GetMethod(WasmCompiler.FillMethodName)!.Invoke(null, [ptrs]);
         foreach (var c in compiled.FunctionClasses) c.GetMethod(WasmCompiler.FillMethodName)!.Invoke(null, [ptrs]);
 
-        var tableFuncs = new nint[instance.TableSize];
-        var tableTypes = new int[instance.TableSize];
-        Array.Fill(tableTypes, -1);
+        var table = instance.Table;
         foreach (var seg in module.Elements.Where(e => e.Mode == SegmentMode.Active))
         {
             if (seg.TableIndex != 0) throw new NotSupportedException("multiple tables are not supported");
             long offset = Convert.ToInt64(instance.EvaluateConst(seg.Offset, ValType.I32));
-            if (offset < 0 || offset + seg.Items.Length > tableFuncs.Length)
+            if (offset < 0 || offset + seg.Items.Length > table.Length)
                 throw new WasmTrapException("out of bounds table access (element segment)");
             for (int j = 0; j < seg.Items.Length; j++)
             {
                 var item = seg.Items[j];
                 if (item.Kind == ConstExprKind.RefNull) continue;
                 if (item.Kind != ConstExprKind.RefFunc) throw new NotSupportedException($"element expression {item}");
-                tableFuncs[offset + j] = ptrs[item.Index];
-                tableTypes[offset + j] = compiled.CanonicalTypeIds[module.GetFunctionTypeIndex(item.Index)];
+                table.Set((int)(offset + j), ptrs[item.Index], compiled.CanonicalTypeIds[module.GetFunctionTypeIndex(item.Index)]);
             }
         }
-        compiled.StateField("TableFuncs").SetValue(null, tableFuncs);
-        compiled.StateField("TableTypes").SetValue(null, tableTypes);
+        compiled.StateField(WasmCompiler.TableOwnerFieldName).SetValue(null, table);
+        compiled.StateField(WasmCompiler.TableFieldName).SetValue(null, table.Address);
 
         // Data segments
         var passive = new byte[]?[module.Data.Count];

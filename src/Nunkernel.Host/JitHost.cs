@@ -81,8 +81,7 @@ internal sealed class JitHost
     private readonly Channel<Request> _queue = Channel.CreateUnbounded<Request>();
     private Thread[]? _compilers;
     private CompiledModule? _kernel;
-    private nint[]? _table;
-    private int[]? _types;
+    private FunctionTable? _table;
     private bool _requested, _stopped;
     private long _nextGeneration, _compiled, _freed, _failed, _discarded, _bytes, _ilBytes, _splitRegions, _chained, _unloaded, _ticks, _maxTicks;
     private long _split, _recompiled, _unoptimized;
@@ -111,8 +110,7 @@ internal sealed class JitHost
     public void Attach(WasmInstance kernel)
     {
         _kernel = kernel.Compiled;
-        _table = kernel.TableFunctions;
-        _types = kernel.TableTypeIds;
+        _table = kernel.Table;
     }
 
     /// <summary>The kernel exited: stop compiling.</summary>
@@ -241,7 +239,7 @@ internal sealed class JitHost
         {
             linked = WasmCompiler.CompileLinked(WasmModule.Parse(request.Module), _kernel!, "f");
             // The slot's stub and f must have the same type: kwemu enters it with call_indirect
-            if (linked.CanonicalTypeId != _types![request.Slot]) throw new InvalidOperationException($"f has type {linked.Type}, not the slot's");
+            if (linked.CanonicalTypeId != _table!.TypeId(request.Slot)) throw new InvalidOperationException($"f has type {linked.Type}, not the slot's");
             linked.Prepare(); // compile the code here (the regions split off f too), not at the first call on a kernel thread
         }
         catch (Exception ex)

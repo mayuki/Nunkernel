@@ -56,8 +56,8 @@ public class LinkedModuleTests
 
         var linked = WasmCompiler.CompileLinked(JitModule(), host.Compiled, "f");
         linked.Prepare();
-        var table = host.TableFunctions;
-        Assert.Equal(host.TableTypeIds[1], linked.CanonicalTypeId); // same type, same ID: call_indirect accepts it
+        var table = host.Table;
+        Assert.Equal(host.Table.TypeId(1), linked.CanonicalTypeId); // same type, same ID: call_indirect accepts it
         nint stub = table[1];
         table[1] = linked.EntryPoint;
 
@@ -79,7 +79,7 @@ public class LinkedModuleTests
         // every entry. The entry point must be the answer from after Prepare (the code itself, where the runtime gives it).
         Assert.Equal(linked.Function.MethodHandle.GetFunctionPointer(), linked.EntryPoint);
 
-        host.TableFunctions[1] = linked.EntryPoint;
+        host.Table[1] = linked.EntryPoint;
         Assert.Equal(5 + 1000 + 1, host.GetFunction<Func<long, long, long>>("run")(1, 5));
     }
 
@@ -91,10 +91,36 @@ public class LinkedModuleTests
         nint early = linked.EntryPoint;
         linked.Prepare();
         var run = host.GetFunction<Func<long, long, long>>("run");
-        host.TableFunctions[1] = early;
+        host.Table[1] = early;
         Assert.Equal(5 + 1000 + 1, run(1, 5));
-        host.TableFunctions[1] = linked.EntryPoint;
+        host.Table[1] = linked.EntryPoint;
         Assert.Equal(5 + 1000 + 2, run(1, 5)); // the same code, the same global
+    }
+
+    [Theory]
+    [InlineData(false), InlineData(true)]
+    public void ALinkedModuleChecksTheHostsTable(bool tail)
+    {
+        var host = Host();
+        // f(slot, ...) calls the host's slot through the shared table
+        var b = new WasmModuleBuilder().ImportMemory("env", "memory", 0).ImportTable("env", "table", 0);
+        int type = b.Type(I64x4, I64);
+        b.Export("f", b.Function(I64x4, I64, c =>
+        {
+            c.I64(5).I64(0).I64(0).I64(0).Get(0).Op(Op.I32WrapI64);
+            if (tail) c.ReturnCallIndirect(type); else c.CallIndirect(type);
+        }));
+        var linked = WasmCompiler.CompileLinked(WasmModule.Parse(b.Build()), host.Compiled, "f");
+        var f = linked.Function.CreateDelegate<Func<long, long, long, long, long>>();
+
+        Assert.Equal(5 + 1000, f(2, 0, 0, 0));                                  // the helper
+        AssertTrap(() => f(3, 0, 0, 0), "uninitialized element 3");             // an empty entry
+        AssertTrap(() => f(4, 0, 0, 0), "undefined element");                   // the table has four
+        AssertTrap(() => f(-1, 0, 0, 0), "undefined element");
+        host.Table.Set(3, host.Table[2], host.Table.TypeId(2) + 1000);          // code of another type
+        AssertTrap(() => f(3, 0, 0, 0), "type mismatch (element 3)");
+        host.Table.Set(3, host.Table[2], host.Table.TypeId(2));
+        Assert.Equal(5 + 1000, f(3, 0, 0, 0));
     }
 
     [Fact]
@@ -104,10 +130,10 @@ public class LinkedModuleTests
         var a = WasmCompiler.CompileLinked(JitModule(), host.Compiled, "f");
         var b = WasmCompiler.CompileLinked(JitModule(), host.Compiled, "f");
         var run = host.GetFunction<Func<long, long, long>>("run");
-        host.TableFunctions[1] = a.EntryPoint;
+        host.Table[1] = a.EntryPoint;
         run(1, 0);
         run(1, 0);
-        host.TableFunctions[1] = b.EntryPoint;
+        host.Table[1] = b.EntryPoint;
         Assert.Equal(1000 + 1, run(1, 0)); // b's own global
         GC.KeepAlive(a);
     }
@@ -127,10 +153,10 @@ public class LinkedModuleTests
     private static WeakReference InstallAndRelease(WasmInstance host)
     {
         var linked = WasmCompiler.CompileLinked(JitModule(), host.Compiled, "f");
-        nint stub = host.TableFunctions[1];
-        host.TableFunctions[1] = linked.EntryPoint;
+        nint stub = host.Table[1];
+        host.Table[1] = linked.EntryPoint;
         Assert.Equal(1000 + 1, host.GetFunction<Func<long, long, long>>("run")(1, 0));
-        host.TableFunctions[1] = stub;
+        host.Table[1] = stub;
         return new WeakReference(linked.KeepAlive[1]);
     }
 

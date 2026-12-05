@@ -148,8 +148,8 @@ public class TailCallTests
         }
         var one = Module(1, 2);
         var two = Module(2, 1);
-        host.TableFunctions[1] = one.EntryPoint;
-        host.TableFunctions[2] = two.EntryPoint;
+        host.Table[1] = one.EntryPoint;
+        host.Table[2] = two.EntryPoint;
 
         var run = host.GetFunction<Func<long, long, long>>("run");
         Assert.Equal(1, run(1, 0));

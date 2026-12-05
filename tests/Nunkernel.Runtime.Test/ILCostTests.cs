@@ -360,7 +360,7 @@ public class LargeFunctionTests
         Assert.True(linked.SplitRegions > 0);
         Assert.Equal(1, linked.TailCalls);
         linked.Prepare();
-        host.TableFunctions[1] = linked.EntryPoint;
+        host.Table[1] = linked.EntryPoint;
         Fill(host, seed: 5);
         Run(linked, member: 200_000, passes: 3); // x counts the chained entries down
         GC.KeepAlive(linked);

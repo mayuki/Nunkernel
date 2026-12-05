@@ -59,7 +59,7 @@ WACS and the other existing compilers were not evaluated. They remain candidates
 ### Generated code
 
 - `Wasm.State`: static fields for the linear memory pointer (`byte*`), its size, the bounds (`MemLimit1/2/4/8` = size − access width),
-  the globals (`G{n}`), the function table (an `nint[]` of function pointers and an `int[]` of canonical type IDs), passive data and import delegates (`I{n}`).
+  the globals (`G{n}`), the function table (the address of its first entry, and the `FunctionTable` that owns the memory), passive data and import delegates (`I{n}`).
   Because the state is static, one generated assembly backs exactly one instance (each machine compiles the kernel again).
 - `Wasm.F{n}`: the Wasm functions as static methods, 2,048 per class. Method names come from the name section, so stack traces show kernel function names.
 - The Wasm operand stack maps onto the CIL evaluation stack. Values are spilled to temporary locals only when a branch must drop extra operands.
@@ -67,7 +67,13 @@ WACS and the other existing compilers were not evaluated. They remain candidates
   `ea = (ulong)(uint)addr + offset`, compare it with `MemLimitN` and trap when out of bounds; nothing wraps around.
 - Memory accesses on a guarded memory (below): `base + (nuint)(uint)addr + offset`, with no check. A method that
   accesses memory loads the base from `Wasm.State` into a local once, at its entry.
-- `call_indirect` compares the table entry's type ID and then calls the function pointer with `calli`. Structurally equal function types share an ID.
+- The function table (`FunctionTable`) is an array of 16-byte entries on the pinned object heap, aligned to their
+  size: a function's entry point and, beside it, its canonical type ID (structurally equal function types share an ID; an empty entry has
+  −1). `call_indirect` checks the index against the table's length, which is a constant in the code (the table does
+  not grow: the compiler has no `table.grow`), compares the type ID at `table + 16 × index + 8` and calls the pointer
+  at `table + 16 × index` with `calli`: three loads and one cache line of the table. The index outside the table,
+  an empty entry and a function of another type are told apart only after the fact, by the helper that makes the
+  trap.
 - Integer division and remainder use CIL `div`/`rem`; the CLR exceptions for division by zero and overflow are treated as traps
   (`rem_s` of INT_MIN by −1 is special-cased to return 0). Float min/max/nearest/trunc, u64-to-f32 conversion (without double rounding) and others
   are implemented in `WasmOps` to match Wasm semantics.
@@ -306,7 +312,8 @@ kernel's memory and table, and its own `call_indirect`s reach kwemu's helper fun
 no bounds either), and it takes its canonical
 type IDs from the kernel's `WasmTypeRegistry`, so type checks agree in both directions. Only its globals are its own.
 Each module goes into its own collectible assembly with its functions marked `AggressiveOptimization`; its entry
-point (`RuntimeMethodHandle.GetFunctionPointer`) replaces the slot's entry in the kernel's `TableFuncs` array.
+point (`RuntimeMethodHandle.GetFunctionPointer`) replaces the entry point of the slot's entry in the kernel's
+function table (a pointer-sized store; the entry's type stays, and the module's must be the same).
 
 The entry point is taken after the code is compiled (`LinkedModule.Prepare`, then `EntryPoint`). For a method that
 has no code yet the runtime answers with the address of a stub of its own, which jumps through a pointer to the code
@@ -475,7 +482,9 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
 
 - `tests/Nunkernel.Runtime.Test` builds Wasm modules in C# (`WasmModuleBuilder`) and checks integer and float semantics and traps, branches that drop extra operands,
   `br_table`, block parameters, unreachable code, memory bounds checks, bulk memory, data segments, `call_indirect` type checks, imports, globals,
-  the start function and instance isolation. State machines (a loop over a `br_table`): constant and computed transitions against a
+  the start function and instance isolation. The function table: its layout at a fixed address across collections, replacing an
+  entry point, and indirect calls (and tail calls) with an index outside the table, into an empty table, to an empty entry and to a
+  function of another type, from the module and from a module linked to it. State machines (a loop over a `br_table`): constant and computed transitions against a
   model, a constant outside the table, code at the loop's head that every pass must run, and that the IL has no branch back to the
   table from a constant transition. Compact IL: integer compares fused with `if` and `br_if` in every branch position and shifts
   by constants, against the plain forms. Functions of the shape and size of kwemu's largest regions (`KwemuLikeModule`): the planner's
@@ -549,6 +558,11 @@ between 11% faster and 20% slower than on V8. Before the changes described above
   sort 7%. Sampled in the shell loop, the stubs' jumps had 1.9% of the time and the first instruction of the
   modules, where a processor waits when it has mispredicted the jump to it, 9.0%; afterwards 0.1% and 1.3%.
 - Direct branches between the members of a region instead of the dispatch table: the shell loop 14%.
+- The function table as one array of entries behind an address instead of two arrays (entry points, type IDs): a
+  chained exit's lookup went from twelve instructions with six loads (two array references, two lengths, the type,
+  the entry point) to eight with three, and from 1.25 to 1.0 ns in a benchmark of nothing but chained exits. In the
+  workloads it is worth about 2%, less than the runs vary: four of them with three times the work took 28.5 s
+  together before and 27.9 s after (medians of five interleaved runs).
 
 Where the time goes was measured by stopping the kernel's thread with ptrace every 0.7 ms and attributing its
 instruction pointer to the JIT's listings (`DOTNET_JitDisasm` with code bytes, the perf map for the addresses). The
@@ -581,8 +595,7 @@ What remains, as far as it is understood:
   stores more than half of the guest registers to the frame as soon as they are loaded (14 of those 23) and often
   the temporaries of an expression too (kwemu's flag computations show it most; a shift count stored and reloaded
   on the next line). The soft TLB's compares (a `cmp` with memory and a `setcc` each, combined without
-  short-circuit as in the Wasm) take about 7%, and
-  the table lookup of a chained exit (two arrays, each with its bounds check, thirteen instructions) under 2%. None
+  short-circuit as in the Wasm) take about 7%. None
   of this is specific to this compiler except the spills; upstream's engine compiles the same loads, stores and
   compares.
 
@@ -605,8 +618,6 @@ Performance:
   dynamic assembly, type and entry point (a `DynamicMethod` would be cheaper to create but has no function pointer
   for `calli`), and the emitter itself (an IL writer of its own in place of `ILGenerator` might halve that, a few
   percent of a compile).
-- The table of an indirect call as one array of (type, entry point) pairs behind a pinned pointer: a chained exit and
-  a helper call read two arrays with a bounds check each today. A percent or two at most.
 - Entry points of the kernel's own functions in the table are the runtime's stubs (the functions are tiered:
   precompiled code first, recompiled when hot), so an indirect call into the kernel makes two jumps. It matters for
   kwemu's helpers and for the kernel's own indirect calls, not for the modules.

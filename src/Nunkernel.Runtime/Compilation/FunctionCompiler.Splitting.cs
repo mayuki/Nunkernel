@@ -321,9 +321,9 @@ internal sealed partial class FunctionCompiler
                 case 0x00: Add(6, 2, 1); break;                                         // call, throw
                 case 0x0F: Add(1, 1, 1); break;
                 case 0x10: Add(5, 1); break;
-                case 0x11: Add(49, 16, 2, 5); break;                                    // type check, calli
+                case 0x11: Add(64, 24, 3, 4); break;                                    // the table's entry, its checks, calli
                 case 0x12: Add(8, 3, 1); break;                                         // tail. call, ret
-                case 0x13: Add(52, 18, 3, 5); break;
+                case 0x13: Add(67, 26, 4, 4); break;
                 case 0x1A: Add(1, 1); break;
                 case 0x1B or 0x1C: Add(5, 1); break;
                 case 0x20 or 0x21: Add(2, 1, 0, 1); break;

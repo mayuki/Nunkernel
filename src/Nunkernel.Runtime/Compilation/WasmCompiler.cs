@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Security.Cryptography;
+using Nunkernel.Runtime.Execution;
 using Nunkernel.Runtime.Wasm;
 
 namespace Nunkernel.Runtime.Compilation;
@@ -46,6 +47,10 @@ public static class WasmCompiler
     public const string CompilationIdFieldName = "__compilation";
     /// <summary>The literal field of <see cref="StateTypeName"/> in a saved assembly that holds <see cref="WasmCompilerOptions.GuardedMemory"/>.</summary>
     public const string GuardedMemoryFieldName = "__guardedMemory";
+    /// <summary>The state class's field with the address of the function table's first entry.</summary>
+    public const string TableFieldName = "Table";
+    /// <summary>The state class's field with the <see cref="FunctionTable"/> itself.</summary>
+    public const string TableOwnerFieldName = "Functions";
 
     public static CompiledModule Compile(WasmModule module, WasmCompilerOptions? options = null)
     {
@@ -154,8 +159,10 @@ public static class WasmCompiler
             state.DefineField("MemLimit4", typeof(ulong), staticField),
             state.DefineField("MemLimit8", typeof(ulong), staticField),
         ];
-        var tableFuncs = state.DefineField("TableFuncs", typeof(nint[]), staticField);
-        var tableTypes = state.DefineField("TableTypes", typeof(int[]), staticField);
+        // The function table: its first entry's address for the code, and the table itself, which the field keeps
+        // from being collected while the code can run
+        var table = state.DefineField(TableFieldName, typeof(nint), staticField);
+        state.DefineField(TableOwnerFieldName, typeof(FunctionTable), staticField);
         var passiveData = state.DefineField("PassiveData", typeof(byte[][]), staticField);
 
         var globals = new FieldBuilder[module.TotalGlobalCount];
@@ -208,8 +215,8 @@ public static class WasmCompiler
             MemField = memField,
             MemSizeField = memSizeField,
             MemLimitFields = limits,
-            TableFuncsField = tableFuncs,
-            TableTypesField = tableTypes,
+            TableField = table,
+            TableSize = module.Tables.Count > 0 ? checked((int)module.Tables[0].Limits.Min) : 0,
             PassiveDataField = passiveData,
             GlobalFields = globals,
             Functions = functions,
@@ -324,8 +331,8 @@ public static class WasmCompiler
             MemField = host.StateField("Mem"),
             MemSizeField = host.StateField("MemSize"),
             MemLimitFields = [host.StateField("MemLimit1"), host.StateField("MemLimit2"), host.StateField("MemLimit4"), host.StateField("MemLimit8")],
-            TableFuncsField = host.StateField("TableFuncs"),
-            TableTypesField = host.StateField("TableTypes"),
+            TableField = host.StateField(TableFieldName),
+            TableSize = host.TableSize,
             PassiveDataField = passiveData,
             GlobalFields = globals,
             Functions = functions,

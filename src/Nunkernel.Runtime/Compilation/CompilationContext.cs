@@ -14,8 +14,10 @@ internal sealed class CompilationContext
     public required FieldInfo MemField { get; init; }
     public required FieldInfo MemSizeField { get; init; }
     public required FieldInfo[] MemLimitFields { get; init; } // index: log2(size)
-    public required FieldInfo TableFuncsField { get; init; }
-    public required FieldInfo TableTypesField { get; init; }
+    /// <summary>The address of the function table's first entry (<see cref="FunctionTable.Address"/>).</summary>
+    public required FieldInfo TableField { get; init; }
+    /// <summary>The table's length, which never changes: indirect calls check their index against the constant.</summary>
+    public required int TableSize { get; init; }
     public required FieldInfo PassiveDataField { get; init; }
     public required FieldInfo[] GlobalFields { get; init; }
     /// <summary>Methods for the function index space (including imports).</summary>

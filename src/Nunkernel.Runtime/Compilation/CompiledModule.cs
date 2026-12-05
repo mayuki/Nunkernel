@@ -45,6 +45,9 @@ public sealed class CompiledModule
     /// </summary>
     public bool GuardedMemory { get; init; }
 
+    /// <summary>The length of the module's function table (it does not grow), 0 without one.</summary>
+    public int TableSize => Module.Tables.Count > 0 ? checked((int)Module.Tables[0].Limits.Min) : 0;
+
     public FieldInfo StateField(string name)
         => StateType.GetField(name, StaticPublic) ?? throw new MissingFieldException(StateType.FullName, name);
 

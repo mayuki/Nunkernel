@@ -20,11 +20,20 @@ public static unsafe class WasmOps
     [MethodImpl(MethodImplOptions.NoInlining)]
     public static Exception Unreachable() => new WasmTrapException("unreachable executed");
 
+    /// <summary>
+    /// Why an indirect call found no callee: the index is outside the table, or the entry is empty or holds a
+    /// function of another type. <paramref name="table"/> is the address of the table's first entry
+    /// (<see cref="FunctionTable.Address"/>) and <paramref name="size"/> its length.
+    /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
-    public static Exception IndirectCallMismatch(int index, int actualType)
-        => actualType < 0
+    public static unsafe Exception IndirectCallTrap(int index, nint table, int size)
+    {
+        if ((uint)index >= (uint)size) return new WasmTrapException($"undefined element {index} (table index out of bounds)");
+        int actualType = *(int*)(table + (nint)index * FunctionTable.EntrySize + FunctionTable.TypeIdOffset);
+        return actualType == FunctionTable.NoType
             ? new WasmTrapException($"uninitialized element {index} (call_indirect)")
             : new WasmTrapException($"indirect call type mismatch (element {index})");
+    }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static Exception InvalidConversion(double value)
