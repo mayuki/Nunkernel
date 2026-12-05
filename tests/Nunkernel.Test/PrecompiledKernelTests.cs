@@ -37,7 +37,7 @@ public class PrecompiledKernelTests
 
     private static async Task<(string Output, BootTimings Timings)> RunAsync(bool precompile)
     {
-        await using var m = BootedMachine.CreateOrSkip(o => o with { Precompile = precompile, EnableJit = false });
+        await using var m = BootedMachine.CreateOrSkip(o => o with { Precompile = precompile, UseKernelAssembly = false, EnableJit = false });
         if (precompile) await PrecompileOrSkipAsync(WasmModule.Parse(File.ReadAllBytes(m.KernelPath)));
         await m.StartAsync(Token);
         var r = await m.ExecuteAsync("sh", ["-c", Workload], new GuestProcessOptions { Timeout = TimeSpan.FromMinutes(3) }, Token);

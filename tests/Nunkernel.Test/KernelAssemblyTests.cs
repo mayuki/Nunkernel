@@ -1,0 +1,91 @@
+using Nunkernel.Runtime.Compilation;
+using Nunkernel.Runtime.Execution;
+using Nunkernel.Runtime.Wasm;
+
+namespace Nunkernel.Test;
+
+/// <summary>The kernel compiled to CIL ahead of time (<see cref="KernelAssembly"/>) and the repository's kernel/.</summary>
+public class KernelAssemblyTests
+{
+    private static CancellationToken Token => TestContext.Current.CancellationToken;
+
+    private const string Workload = "seq 1 3000 | awk '{ s += $1 * $1 } END { print s }'; uname -m";
+
+    private static string KernelOrSkip()
+    {
+        string? kernel = LinuxMachine.FindKernel();
+        Assert.SkipWhen(kernel is null, "unkernel.wasm was not found (kernel/unkernel.wasm, or run eng/fetch-unkernel)");
+        return kernel;
+    }
+
+    [Fact]
+    public async Task ASavedAssemblyBootsInsteadOfCompiling()
+    {
+        Assert.SkipUnless(LinearMemory.IsGuardSupported, "address space cannot be reserved here");
+        string dir = Path.Combine(Path.GetTempPath(), $"nunkernel-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string kernelPath = Path.Combine(dir, "unkernel.wasm");
+            File.Copy(KernelOrSkip(), kernelPath);
+            var kernel = WasmModule.Parse(File.ReadAllBytes(kernelPath));
+            string assembly = KernelAssembly.GetPath(kernelPath);
+            Assert.Equal(KernelAssemblyStatus.Missing, KernelAssembly.Check(kernel, assembly));
+
+            await KernelAssembly.SaveAsync(kernel, assembly, cancellationToken: Token);
+
+            Assert.Equal(KernelAssemblyStatus.Current, KernelAssembly.Check(kernel, assembly));
+            Assert.Equal(assembly, KernelAssembly.Find(kernel, kernelPath));
+            Assert.Equal(KernelAssemblyStatus.OtherMemory, KernelAssembly.Check(kernel, assembly, guardedMemory: false));
+            var other = WasmModule.Parse(new byte[] { 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+            Assert.Equal(KernelAssemblyStatus.Stale, KernelAssembly.Check(other, assembly));
+
+            await using var m = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = kernelPath, MemoryMiB = 128, EnableJit = false });
+            await m.StartAsync(Token);
+            Assert.True(m.Timings!.Precompiled);
+            var r = await m.ExecuteAsync("sh", ["-c", Workload], new GuestProcessOptions { Timeout = TimeSpan.FromMinutes(3) }, Token);
+            Assert.Equal(0, r.ExitCode);
+            Assert.Equal("9004500500\naarch64\n", r.StandardOutput);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void AFileThatIsNotAnAssemblyIsInvalid()
+    {
+        var kernel = WasmModule.Parse(File.ReadAllBytes(KernelOrSkip()));
+        string bogus = Path.Combine(Path.GetTempPath(), $"nunkernel-test-{Guid.NewGuid():N}.cil.dll");
+        File.WriteAllText(bogus, "not an assembly");
+        try
+        {
+            Assert.Equal(KernelAssemblyStatus.Invalid, KernelAssembly.Check(kernel, bogus));
+        }
+        finally
+        {
+            File.Delete(bogus);
+        }
+    }
+
+    /// <summary>
+    /// The repository's kernel/unkernel.cil.dll goes stale with any change to Nunkernel.Runtime: then the kernel is
+    /// compiled at start-up, as without it, until eng/update-kernel saves it again. Reported as a skip, not a failure.
+    /// </summary>
+    [Fact]
+    public void TheRepositorysKernelAssemblyIsCurrent()
+    {
+        string? kernelPath = null;
+        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null && kernelPath is null; dir = dir.Parent)
+        {
+            string candidate = Path.Combine(dir.FullName, "kernel", "unkernel.wasm");
+            if (File.Exists(candidate)) kernelPath = candidate;
+        }
+        Assert.SkipWhen(kernelPath is null, "the repository's kernel/unkernel.wasm was not found");
+        var status = KernelAssembly.Check(WasmModule.Parse(File.ReadAllBytes(kernelPath)), KernelAssembly.GetPath(kernelPath));
+        Assert.SkipWhen(status == KernelAssemblyStatus.Stale,
+            $"kernel/unkernel.cil.dll is stale (Nunkernel.Runtime changed, compiler source {WasmCompiler.CompilerSourceHash[..12]}): run eng/update-kernel to save it again");
+        Assert.Equal(KernelAssemblyStatus.Current, status);
+    }
+}

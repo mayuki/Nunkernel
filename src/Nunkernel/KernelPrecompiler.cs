@@ -37,6 +37,12 @@ public sealed record KernelPrecompilerOptions
     /// <see cref="LinuxMachineOptions.GuardedMemory"/>.
     /// </summary>
     public bool GuardedMemory { get; init; } = true;
+    /// <summary>
+    /// A saved assembly of the kernel (<see cref="KernelAssembly"/>, such as the repository's
+    /// <c>kernel/unkernel.cil.dll</c>) to precompile instead of compiling the kernel again. Ignored unless it is
+    /// current (<see cref="KernelAssembly.Check"/>). <see cref="LinuxMachine"/> sets it to the kernel's own.
+    /// </summary>
+    public string? KernelAssemblyPath { get; init; }
     public Action<KernelPrecompileProgress>? Progress { get; init; }
     public HttpClient? HttpClient { get; init; }
 }
@@ -52,7 +58,8 @@ public sealed record KernelPrecompilerOptions
 /// code is optimized whatever the size, and the kernel needs no compilation at start-up.
 /// </para>
 /// <para>
-/// The kernel is saved as an assembly (<see cref="WasmCompiler.Save"/>) and compiled by crossgen2, the SDK's
+/// The kernel is saved as an assembly (<see cref="KernelAssembly"/>; the saved one of
+/// <see cref="KernelPrecompilerOptions.KernelAssemblyPath"/> when it is current) and compiled by crossgen2, the SDK's
 /// ReadyToRun compiler, of the running runtime's version, against the running runtime's own assemblies. The image
 /// is named after the kernel, this build of Nunkernel, the runtime version, the compiler options and whether it is
 /// for a guarded memory, so a change of any of them builds a new one. Images are about 28 MB (55 MB with bounds checks); nothing deletes old ones.
@@ -66,7 +73,8 @@ public static class KernelPrecompiler
     private static readonly string[] s_codegenOptions = ["JitMaxLocalsToTrack=16384"];
     // Bump when the way images are built changes
     // 2: the helpers of Nunkernel.Runtime are inlined (--opt-cross-module)
-    private const int Format = 2;
+    // 3: the compilation ID names the compiler's source, not its build: the build's MVID is in the key
+    private const int Format = 3;
     private const string DefaultPackageSource = "https://api.nuget.org/v3-flatcontainer/";
 
     private static readonly SemaphoreSlim s_lock = new(1, 1);
@@ -88,6 +96,8 @@ public static class KernelPrecompiler
         var key = new StringBuilder()
             .Append("format=").Append(Format).Append('\n')
             .Append("compilation=").Append(WasmCompiler.GetCompilationId(kernel)).Append('\n')
+            // The image inlines Nunkernel.Runtime's helpers (--opt-cross-module): it is for this very build of it
+            .Append("runtimeBuild=").Append(typeof(WasmCompiler).Module.ModuleVersionId.ToString("N")).Append('\n')
             .Append("runtime=").Append(RuntimeVersion).Append('\n')
             .Append("rid=").Append(RuntimeIdentifier).Append('\n')
             .Append("codegen=").AppendJoin(' ', s_codegenOptions).Append('\n')
@@ -129,12 +139,16 @@ public static class KernelPrecompiler
             string il = temp + ".il.dll", output = temp + ".tmp";
             try
             {
-                options?.Progress?.Invoke(new KernelPrecompileProgress("compile"));
-                await Task.Run(() =>
+                if (options?.KernelAssemblyPath is { } saved && KernelAssembly.Check(kernel, saved, Guarded(options)) == KernelAssemblyStatus.Current)
                 {
-                    using var file = File.Create(il);
-                    WasmCompiler.Save(kernel, file, new WasmCompilerOptions { AssemblyName = "Nunkernel.Kernel", GuardedMemory = Guarded(options) });
-                }, cancellationToken).ConfigureAwait(false);
+                    // The kernel is already compiled to CIL (the repository's kernel/unkernel.cil.dll)
+                    File.Copy(saved, il);
+                }
+                else
+                {
+                    options?.Progress?.Invoke(new KernelPrecompileProgress("compile"));
+                    await KernelAssembly.SaveAsync(kernel, il, Guarded(options), cancellationToken).ConfigureAwait(false);
+                }
 
                 options?.Progress?.Invoke(new KernelPrecompileProgress("crossgen2"));
                 string framework = Path.GetDirectoryName(typeof(object).Assembly.Location)!;
@@ -151,7 +165,7 @@ public static class KernelPrecompiler
                     // cell and the runtime's stub for the method, in code that is rarely recompiled: kwemu's
                     // interpreter stays in the image's code for good. The runtime checks the helpers' IL against
                     // what was inlined when it loads a method; the image is built for this build of Nunkernel.Runtime
-                    // anyway (GetCompilationId), which is loaded before it, as the option requires.
+                    // anyway (runtimeBuild in GetImagePath), which is loaded before it, as the option requires.
                     $"--opt-cross-module:{Path.GetFileNameWithoutExtension(runtimeAssembly)}",
                 ];
                 foreach (var option in s_codegenOptions) args.AddRange(["--codegenopt", option]);

@@ -1,0 +1,97 @@
+using Nunkernel.Runtime.Compilation;
+using Nunkernel.Runtime.Execution;
+using Nunkernel.Runtime.Wasm;
+
+namespace Nunkernel;
+
+/// <summary>Whether a kernel assembly can stand in for compiling the kernel (<see cref="KernelAssembly.Check"/>).</summary>
+public enum KernelAssemblyStatus
+{
+    /// <summary>It was saved from this kernel by this compiler, for the memory asked for.</summary>
+    Current,
+    /// <summary>There is no such file.</summary>
+    Missing,
+    /// <summary>The file is not an assembly saved by <see cref="WasmCompiler.Save"/>.</summary>
+    Invalid,
+    /// <summary>It was saved from another kernel, or by a compiler of another source: it needs to be saved again.</summary>
+    Stale,
+    /// <summary>It was saved for the other kind of memory (guarded or checked).</summary>
+    OtherMemory,
+}
+
+/// <summary>
+/// The kernel compiled to CIL and saved as an assembly, which spares the compilation at start-up (about two seconds).
+/// The repository carries one next to its kernel (<c>kernel/unkernel.wasm</c> and <c>kernel/unkernel.cil.dll</c>,
+/// rebuilt by <c>eng/update-kernel</c>); <see cref="LinuxMachine"/> runs it when it is current and compiles the kernel
+/// otherwise.
+/// </summary>
+/// <remarks>
+/// <para>
+/// The assembly is identified by <see cref="WasmCompiler.GetCompilationId"/>: the kernel and the source of
+/// Nunkernel.Runtime, the compiler and the helpers the generated code calls. Any change to that source makes the
+/// assembly stale until it is saved again; until then the kernel is compiled at start-up as without it.
+/// </para>
+/// <para>
+/// It is the CIL only, portable across operating systems, architectures and runtime versions; the native code of
+/// <see cref="KernelPrecompiler"/> is built from it on the machine that runs it. It is compiled for a guarded memory
+/// (the default, <see cref="LinuxMachineOptions.GuardedMemory"/>); with checked memory the kernel is compiled.
+/// </para>
+/// <para>
+/// The assembly is a translation of the kernel (Linux, kwemu, the base initramfs): it is under the kernel's license,
+/// GPL-2.0. See THIRD-PARTY.md.
+/// </para>
+/// </remarks>
+public static class KernelAssembly
+{
+    /// <summary>The name of saved kernel assemblies.</summary>
+    public const string AssemblyName = "Nunkernel.Kernel";
+
+    /// <summary>Where the assembly of a kernel file is kept: next to it, <c>unkernel.wasm</c> → <c>unkernel.cil.dll</c>.</summary>
+    public static string GetPath(string kernelPath) => Path.ChangeExtension(kernelPath, ".cil.dll");
+
+    /// <summary>Whether the assembly at <paramref name="assemblyPath"/> was saved from <paramref name="kernel"/> by this compiler for the memory asked for.</summary>
+    /// <param name="guardedMemory">For a guarded memory; false for checked memory. A process that cannot have a guarded memory has checked memory whatever is asked.</param>
+    public static KernelAssemblyStatus Check(WasmModule kernel, string assemblyPath, bool guardedMemory = true)
+    {
+        if (!File.Exists(assemblyPath)) return KernelAssemblyStatus.Missing;
+        var info = WasmCompiler.ReadSavedAssemblyInfo(assemblyPath);
+        if (info is null) return KernelAssemblyStatus.Invalid;
+        if (info.CompilationId != WasmCompiler.GetCompilationId(kernel)) return KernelAssemblyStatus.Stale;
+        return info.GuardedMemory == Guarded(guardedMemory) ? KernelAssemblyStatus.Current : KernelAssemblyStatus.OtherMemory;
+    }
+
+    /// <summary>The assembly next to <paramref name="kernelPath"/> (<see cref="GetPath"/>) when it is current, else null.</summary>
+    public static string? Find(WasmModule kernel, string kernelPath, bool guardedMemory = true)
+    {
+        string path = GetPath(kernelPath);
+        return Check(kernel, path, guardedMemory) == KernelAssemblyStatus.Current ? path : null;
+    }
+
+    /// <summary>
+    /// Compiles <paramref name="kernel"/> to CIL and saves it at <paramref name="assemblyPath"/> (replacing the file
+    /// only once it is complete).
+    /// </summary>
+    /// <param name="guardedMemory">For a guarded memory (the default), else with every memory access checked.</param>
+    public static async Task SaveAsync(WasmModule kernel, string assemblyPath, bool guardedMemory = true, CancellationToken cancellationToken = default)
+    {
+        string full = Path.GetFullPath(assemblyPath);
+        Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+        string temp = $"{full}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            await Task.Run(() =>
+            {
+                using var file = File.Create(temp);
+                WasmCompiler.Save(kernel, file, new WasmCompilerOptions { AssemblyName = AssemblyName, GuardedMemory = guardedMemory });
+            }, cancellationToken).ConfigureAwait(false);
+            File.Move(temp, full, overwrite: true);
+        }
+        finally
+        {
+            File.Delete(temp);
+        }
+    }
+
+    /// <summary>An assembly for a guarded memory is of no use where the process cannot have one.</summary>
+    internal static bool Guarded(bool guardedMemory) => guardedMemory && LinearMemory.IsGuardSupported;
+}

@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Security.Cryptography;
+using System.Text;
 using Nunkernel.Runtime.Execution;
 using Nunkernel.Runtime.Wasm;
 
@@ -39,7 +40,7 @@ public sealed record WasmCompilerOptions
 ///
 /// Because the state is static, one generated assembly backs exactly one instance.
 /// </summary>
-public static class WasmCompiler
+public static partial class WasmCompiler
 {
     public const string StateTypeName = "Wasm.State";
     public const string FillMethodName = "__fill";
@@ -123,16 +124,28 @@ public static class WasmCompiler
     }
 
     /// <summary>
-    /// Identifies what this compiler makes of a module: a SHA-256 of the module and of this build of the compiler.
-    /// <see cref="Save"/> stores it in the assembly and <see cref="Load"/> checks it; it also names caches of saved assemblies.
+    /// Identifies what this compiler makes of a module: a SHA-256 of the module and of the compiler's source
+    /// (<see cref="CompilerSourceHash"/>). <see cref="Save"/> stores it in the assembly and <see cref="Load"/> checks
+    /// it; it also names caches of saved assemblies. It does not depend on the machine or the build, so an assembly
+    /// saved by one build of the compiler loads in any other build of the same source.
     /// </summary>
     public static string GetCompilationId(WasmModule module)
     {
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        sha.AppendData(typeof(WasmCompiler).Module.ModuleVersionId.ToByteArray());
+        sha.AppendData(Encoding.UTF8.GetBytes(CompilerSourceHash));
         sha.AppendData(module.Bytes.Span);
         return Convert.ToHexStringLower(sha.GetHashAndReset());
     }
+
+    /// <summary>
+    /// A SHA-256 of the source of this assembly (Nunkernel.Runtime: the compiler and the helpers the generated code
+    /// calls), with line endings normalized, computed by the build. Without it (a build outside the project), the
+    /// assembly's MVID, which identifies this very build.
+    /// </summary>
+    public static string CompilerSourceHash { get; } =
+        typeof(WasmCompiler).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
+            .FirstOrDefault(a => a.Key == "Nunkernel.CompilerSourceHash" && !string.IsNullOrEmpty(a.Value))?.Value
+        ?? $"mvid:{typeof(WasmCompiler).Module.ModuleVersionId:N}";
 
     private sealed record Emitted(TypeBuilder State, TypeBuilder[] Classes, int[] TypeIds, Type[] ImportDelegateTypes, FunctionNames Names, WasmTypeRegistry Registry, int SplitRegions);
 
