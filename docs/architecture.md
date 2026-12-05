@@ -121,7 +121,7 @@ document, brought forward):
   `WasmCompiler.Load` binds a loaded assembly to its module and refuses one compiled from anything else.
 - `KernelPrecompiler` (in `Nunkernel`) runs crossgen2, the SDK's ReadyToRun compiler, on that assembly against the
   running runtime's own assemblies and `Nunkernel.Runtime`, and keeps the image in the cache directory
-  (`kernels/kernel-<hash>.dll`, about 55 MB), named after the compilation ID, the runtime version, the platform and the
+  (`kernels/kernel-<hash>.dll`, about 28 MB, or 55 MB with bounds checks), named after the compilation ID, the runtime version, the platform and the
   compiler options. It takes about 11 s on 4 cores (2 s to save, 9 s for crossgen2).
 - crossgen2 must be of the running runtime's version. It is the `Microsoft.NETCore.App.Crossgen2.<rid>` package: taken
   from the NuGet packages folder when restored there, else downloaded once from nuget.org (15 MB) into the cache
@@ -129,6 +129,14 @@ document, brought forward):
 - crossgen2 gets `--codegenopt JitMaxLocalsToTrack=16384`. The JIT tracks (enregisters, analyses) only 1,024 locals of a
   method by default, and once it has added its own temporaries the biggest kernel functions have more: with the default
   the precompiled `kw_run` keeps almost every value on the stack, and the interpreter runs at half the speed.
+- crossgen2 also gets `--opt-cross-module:Nunkernel.Runtime`. An image's code may normally inline only code of its own
+  assembly (its version bubble), so every use of a `WasmOps` helper (`select`, bit counts, rotations,
+  reinterpretations) was a call through an import cell of the image and then through the runtime's stub for the
+  helper, in code that is rarely recompiled: the interpreter stays in the image's code for good. With the option
+  the compiler inlines the helpers and records their IL, which the runtime checks against the loaded
+  `Nunkernel.Runtime` when it prepares a method. Of 23 helpers the image called, 4 are left (the two that make traps,
+  `memory.copy` and `memory.fill`); the interpreter's workloads below run 7% faster together, and the image is 1%
+  smaller.
 - `KernelHost.StartAsync(precompiledKernelPath)` loads the image into a new, non-collectible `AssemblyLoadContext`:
   the generated code keeps its state in static fields, so every instance needs its own copy, and the runtime ignores
   ReadyToRun code in collectible contexts (the whole kernel would be JIT-compiled again, slower than a dynamic
@@ -511,7 +519,8 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
   read-write and read-only; keeps a file on the data disk
   across boots; reaches a host server through the NAT; boots Alpine from its distro image; checks that a workload
   computes the same with and without the guest JIT (with modules split), and with the kernel precompiled and compiled
-  at start-up; that the guest JIT computes the same with bounds checks (`GuardedMemory` off) and without chaining; and that an unusable
+  at start-up; that the precompiled image calls none of the helpers marked for inlining (read from the image's import cells);
+  that the guest JIT computes the same with bounds checks (`GuardedMemory` off) and without chaining; and that an unusable
   precompiled image, or one for a guarded memory on a checked one, falls back to compiling. On Debian it runs the guest .NET programs:
   the CoreCLR runtime checks (with an HTTP request to the host), the Native AOT build when eng/build-guest-aot.sh has
   made it, Kestrel serving the host through a forwarded port, and (explicit) the SDK creating, building and running an
@@ -535,17 +544,17 @@ are medians of three runs, the others one run; this container's timings vary by 
 
 | Workload | `--precompile --no-jit` | `--precompile` | `--no-jit` | default | Upstream `--no-jit` | Upstream |
 |---|---|---|---|---|---|---|
-| A 20,000-iteration shell loop (`while [ $i -lt 20000 ]; do i=$((i+1)); done`) | 2.7 | 1.0 | 4.7 | 1.4 | 2.7 | 1.3 |
-| `seq 1 300000 \| awk '{s+=$1} END {print s}'` | 17.5 | 5.7 | 39.4 | 7.4 | 16.6 | 5.0 |
-| `seq 1 100000 \| sort -r \| tail -1` | 6.2 | 2.4 | 12.2 | 2.9 | 5.3 | 2.3 |
-| md5sum of 32 MB | 1.08 | 0.20 | 2.0 | 0.22 | 1.22 | 0.20 |
-| gzip of 1.3 MB of text | 1.9 | 1.14 | 3.6 | 1.65 | 1.6 | 1.12 |
+| A 20,000-iteration shell loop (`while [ $i -lt 20000 ]; do i=$((i+1)); done`) | 2.6 | 1.0 | 4.7 | 1.4 | 2.7 | 1.3 |
+| `seq 1 300000 \| awk '{s+=$1} END {print s}'` | 17.0 | 5.7 | 39.4 | 7.4 | 15.6 | 5.0 |
+| `seq 1 100000 \| sort -r \| tail -1` | 5.4 | 2.4 | 12.2 | 2.9 | 5.2 | 2.3 |
+| md5sum of 32 MB | 0.99 | 0.20 | 2.0 | 0.22 | 1.15 | 0.20 |
+| gzip of 1.3 MB of text | 1.6 | 1.14 | 3.6 | 1.65 | 1.7 | 1.12 |
 
 With the kernel precompiled, guest code with the guest JIT runs about as fast as upstream's: the shell loop 20%
 faster, md5sum and gzip the same, sort 6% and awk 12% slower. These short runs include the warm-up, which is longer
 here (see compile latency below); with three times as much work each, the shell loop takes 2.55 s against upstream's
 2.73, sort 6.0 against 6.3, gzip 2.66 against 2.75 and awk 15.1 against 13.9 (8% slower). kwemu's interpreter runs
-between 11% faster and 20% slower than on V8. Before the changes described above the guest JIT's runs took 2.6, 13.1,
+between 14% faster and 9% slower than on V8. Before the changes described above the guest JIT's runs took 2.6, 13.1,
 4.1, 0.25 and 1.8 s, two to nearly three times upstream's:
 
 - Guarded memory: 1.3–1.7 times as fast with the guest JIT, 10–30% interpreted. A bounds check cost far more than
@@ -599,10 +608,29 @@ What remains, as far as it is understood:
   of this is specific to this compiler except the spills; upstream's engine compiles the same loads, stores and
   compares.
 
+The runtime's stubs on the kernel's side. Where the kernel's own code runs (the interpreter; system calls, `fork`
+and `exec` with the guest JIT), samples in the runtime's stubs were 1.6–2.7% of the time, of three kinds:
+
+- Calls of `WasmOps` helpers from the precompiled image, up to 1.5% (one `select` in the interpreter's loop had
+  1.4%): gone, the helpers are inlined now (see the precompiled kernel above).
+- The stub that every method eligible for tiered compilation is called through (a jump through a pointer, so that
+  the runtime can replace the code): 0.9–1.8% in the kernel's functions, in direct calls and in the table's entry
+  points alike. Only turning tiered compilation off for the process removes it, and then nothing is recompiled:
+  measured (`DOTNET_TieredCompilation=0`), a loop of `fork` and `exec` and small reads and writes ran 6–11% faster,
+  directory listings and pipes 7% slower, the interpreter the same. It stays on.
+- The helper that returns the address of a class's static fields, which precompiled code calls once per method
+  that uses a static field (a global, the memory's base): up to 0.8%. Fields of another assembly are no way around
+  it (precompiled code calls a helper per field for those); passing the instance's base to every function would
+  be.
+
 Things that were tried and made no difference: a higher limit on the locals the JIT tracks for the guest JIT's
 modules, compiling the newest request first instead of the oldest, telling kwemu that compiles are costly (its
 compile threshold doubles), and a cheaper clock read (the sampling profiler attributes 5% to the kernel's clock
 function, but that is where a kernel thread is first stopped after a slice of guest code, not where it spends time).
+For the precompiled kernel: compiling it for the x86-64-v3 instruction set (crossgen2's `--instruction-set`), and
+the process without dynamic PGO (`DOTNET_TieredPGO=0`, which changes the code of the guest JIT's modules too, though
+they are never instrumented: some runs were up to 25% faster, but not when repeated in another order, and gzip was
+10% slower).
 For the JIT's time: keeping all but the most used locals out of registers (their address taken in a block that never
 runs: 15% less JIT time at best, within the noise, and no faster code), and routing the branches to a label with many
 of them through relay blocks of sixteen each, to shorten the phi lists (no difference). For the code: starting each
@@ -618,13 +646,8 @@ Performance:
   dynamic assembly, type and entry point (a `DynamicMethod` would be cheaper to create but has no function pointer
   for `calli`), and the emitter itself (an IL writer of its own in place of `ILGenerator` might halve that, a few
   percent of a compile).
-- Entry points of the kernel's own functions in the table are the runtime's stubs (the functions are tiered:
-  precompiled code first, recompiled when hot), so an indirect call into the kernel makes two jumps. It matters for
-  kwemu's helpers and for the kernel's own indirect calls, not for the modules.
 - SIMD (v128) in the compiler, so that the host can offer kwemu's SIMD capability: guest NEON and crypto code runs
   2–13 times slower without it by upstream's measurements (none of the workloads above uses any).
-- Precompiled code calls `WasmOps` helpers (rotations, bit counts, conversions) across the version bubble, so they are
-  not inlined: emit them as IL or call the runtime's intrinsics directly.
 - Split the huge kernel functions too, so that a kernel compiled at start-up (and a platform without crossgen2) is
   fast as well: `kw_run` and the decoder need regions chosen for LLVM's shape (sequences of the big switch arms rather
   than small loops).

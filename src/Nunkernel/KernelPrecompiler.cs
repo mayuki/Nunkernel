@@ -55,7 +55,7 @@ public sealed record KernelPrecompilerOptions
 /// The kernel is saved as an assembly (<see cref="WasmCompiler.Save"/>) and compiled by crossgen2, the SDK's
 /// ReadyToRun compiler, of the running runtime's version, against the running runtime's own assemblies. The image
 /// is named after the kernel, this build of Nunkernel, the runtime version, the compiler options and whether it is
-/// for a guarded memory, so a change of any of them builds a new one. Images are about 55 MB; nothing deletes old ones.
+/// for a guarded memory, so a change of any of them builds a new one. Images are about 28 MB (55 MB with bounds checks); nothing deletes old ones.
 /// </para>
 /// </remarks>
 public static class KernelPrecompiler
@@ -65,7 +65,8 @@ public static class KernelPrecompiler
     // live on the stack: kwemu's interpreter runs about twice as fast with a higher limit.
     private static readonly string[] s_codegenOptions = ["JitMaxLocalsToTrack=16384"];
     // Bump when the way images are built changes
-    private const int Format = 1;
+    // 2: the helpers of Nunkernel.Runtime are inlined (--opt-cross-module)
+    private const int Format = 2;
     private const string DefaultPackageSource = "https://api.nuget.org/v3-flatcontainer/";
 
     private static readonly SemaphoreSlim s_lock = new(1, 1);
@@ -145,6 +146,13 @@ public static class KernelPrecompiler
                     "-r", Path.Combine(framework, "*.dll"),
                     "-r", runtimeAssembly,
                     "--parallelism", Math.Max(1, options?.Parallelism ?? Environment.ProcessorCount).ToString(),
+                    // Let the compiler inline Nunkernel.Runtime's code (WasmOps: select, bit counts, rotations...),
+                    // which is outside the image's version bubble. Otherwise each use is a call through an import
+                    // cell and the runtime's stub for the method, in code that is rarely recompiled: kwemu's
+                    // interpreter stays in the image's code for good. The runtime checks the helpers' IL against
+                    // what was inlined when it loads a method; the image is built for this build of Nunkernel.Runtime
+                    // anyway (GetCompilationId), which is loaded before it, as the option requires.
+                    $"--opt-cross-module:{Path.GetFileNameWithoutExtension(runtimeAssembly)}",
                 ];
                 foreach (var option in s_codegenOptions) args.AddRange(["--codegenopt", option]);
                 await RunAsync(crossgen2, args, cancellationToken).ConfigureAwait(false);

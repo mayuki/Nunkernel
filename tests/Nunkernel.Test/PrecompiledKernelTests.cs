@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Text;
 using Nunkernel.Host;
 using Nunkernel.Runtime.Execution;
@@ -54,6 +55,25 @@ public class PrecompiledKernelTests
         Assert.True(precompiled.Timings.Precompiled);
         Assert.Equal("9004500500\naarch64\n485190\n", precompiled.Output);
         Assert.Equal(compiled.Output, precompiled.Output);
+    }
+
+    [Fact]
+    public async Task ThePrecompiledKernelHasTheRuntimesHelpersInlined()
+    {
+        string image = await PrecompileOrSkipAsync(WasmModule.Parse(File.ReadAllBytes(KernelOrSkip())));
+        var called = ReadyToRunImports.CalledMethods(image);
+        string ops = typeof(WasmOps).FullName!;
+
+        // The reader sees the calls into Nunkernel.Runtime: the helper that makes an indirect call's trap is one
+        Assert.Contains((ops, nameof(WasmOps.IndirectCallTrap)), called);
+
+        // The small helpers (select, bit counts, rotations, reinterpretations) are part of the kernel's code: a
+        // call would go through an import cell and the runtime's stub for the method, every time
+        var inlinable = typeof(WasmOps).GetMethods(BindingFlags.Public | BindingFlags.Static)
+            .Where(m => m.MethodImplementationFlags.HasFlag(MethodImplAttributes.AggressiveInlining))
+            .Select(m => m.Name).ToHashSet();
+        Assert.Contains(nameof(WasmOps.SelectI64), inlinable);
+        Assert.Empty(called.Where(c => c.Type == ops && inlinable.Contains(c.Method)).Select(c => c.Method).Order());
     }
 
     [Fact]
