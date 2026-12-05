@@ -1,0 +1,110 @@
+using System.Text;
+using Nunkernel.Host;
+using Nunkernel.Runtime.Wasm;
+
+namespace Nunkernel.Test;
+
+/// <summary>The kernel precompiled to native code (ReadyToRun) and the kernel compiled to CIL at start-up.</summary>
+public class PrecompiledKernelTests
+{
+    private static CancellationToken Token => TestContext.Current.CancellationToken;
+
+    // Interpreted by kwemu (the guest JIT is off): kw_run and the decoder are the functions precompiling changes most
+    private const string Workload = "seq 1 3000 | awk '{ s += $1 * $1 } END { print s }'; uname -m; echo $(( 123456789 * 987 % 1000003 ))";
+
+    /// <summary>The precompiled image, built when it is not cached; skips when crossgen2 cannot be had here.</summary>
+    private static async Task<string> PrecompileOrSkipAsync(WasmModule kernel, KernelPrecompilerOptions? options = null)
+    {
+        try
+        {
+            return await KernelPrecompiler.PrecompileAsync(kernel, options, Token);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or PlatformNotSupportedException or FileNotFoundException)
+        {
+            Assert.Skip($"the kernel cannot be precompiled here: {ex.Message}");
+            throw;
+        }
+    }
+
+    private static string KernelOrSkip()
+    {
+        string? kernel = LinuxMachine.FindKernel();
+        Assert.SkipWhen(kernel is null, "artifacts/unkernel.wasm was not found (run eng/fetch-unkernel.sh or eng/fetch-unkernel.ps1)");
+        return kernel;
+    }
+
+    private static async Task<(string Output, BootTimings Timings)> RunAsync(bool precompile)
+    {
+        await using var m = BootedMachine.CreateOrSkip(o => o with { Precompile = precompile, EnableJit = false });
+        if (precompile) await PrecompileOrSkipAsync(WasmModule.Parse(File.ReadAllBytes(m.KernelPath)));
+        await m.StartAsync(Token);
+        var r = await m.ExecuteAsync("sh", ["-c", Workload], new GuestProcessOptions { Timeout = TimeSpan.FromMinutes(3) }, Token);
+        Assert.Equal(0, r.ExitCode);
+        return (r.StandardOutput, m.Timings!);
+    }
+
+    [Fact]
+    public async Task PrecompiledKernelComputesWhatTheCompiledKernelComputes()
+    {
+        var compiled = await RunAsync(precompile: false);
+        Assert.False(compiled.Timings.Precompiled);
+
+        var precompiled = await RunAsync(precompile: true);
+        Assert.True(precompiled.Timings.Precompiled);
+        Assert.Equal("9004500500\naarch64\n485190\n", precompiled.Output);
+        Assert.Equal(compiled.Output, precompiled.Output);
+    }
+
+    [Fact]
+    public async Task ImagesAreCachedPerKernel()
+    {
+        var kernel = WasmModule.Parse(File.ReadAllBytes(KernelOrSkip()));
+        string image = await PrecompileOrSkipAsync(kernel);
+
+        Assert.Equal(image, KernelPrecompiler.GetImagePath(kernel));
+        Assert.Equal(image, KernelPrecompiler.FindCached(kernel));
+        Assert.Equal(image, await KernelPrecompiler.PrecompileAsync(kernel, cancellationToken: Token)); // cached: no rebuild
+        string empty = Path.Combine(Path.GetTempPath(), $"nunkernel-test-{Guid.NewGuid():N}");
+        Assert.Null(KernelPrecompiler.FindCached(kernel, new KernelPrecompilerOptions { CacheDirectory = empty }));
+        Assert.StartsWith(Path.Combine(empty, "kernels"), KernelPrecompiler.GetImagePath(kernel, new KernelPrecompilerOptions { CacheDirectory = empty }));
+    }
+
+    [Fact]
+    public async Task UnusableImageFallsBackToCompiling()
+    {
+        string kernel = KernelOrSkip();
+        string bogus = Path.Combine(Path.GetTempPath(), $"nunkernel-test-{Guid.NewGuid():N}.dll");
+        await File.WriteAllTextAsync(bogus, "not an assembly", Token);
+        var log = new List<string>();
+        var console = new StringBuilder();
+        try
+        {
+            using var host = KernelHost.Load(kernel, new KernelOptions
+            {
+                MemoryMiB = 128,
+                EnableVsock = false,
+                Log = m => { lock (log) log.Add(m); },
+                ConsoleOutput = data => { lock (console) console.Append(Encoding.UTF8.GetString(data)); },
+            });
+            var exited = host.StartAsync(bogus);
+
+            Assert.False(host.Timings!.Precompiled);
+            lock (log) Assert.Contains(log, m => m.Contains("cannot be used"));
+            // and the compiled kernel boots
+            var deadline = DateTime.UtcNow + BootedMachine.BootTimeout;
+            while (!Booted() && DateTime.UtcNow < deadline && !exited.IsCompleted) await Task.Delay(100, Token);
+            Assert.True(Booted(), "the kernel did not boot");
+            host.Stop();
+            await exited.WaitAsync(BootedMachine.BootTimeout, Token);
+        }
+        finally
+        {
+            File.Delete(bogus);
+        }
+
+        bool Booted()
+        {
+            lock (console) return console.ToString().Contains("Run /init as init process");
+        }
+    }
+}

@@ -27,7 +27,7 @@ public sealed record KernelOptions
     public Action<string>? Trace { get; init; }
     /// <summary>The stack size (reservation) of the CLR threads that run kernel tasks.</summary>
     public int TaskStackSize { get; init; } = 16 * 1024 * 1024;
-    /// <summary>CIL compiler options.</summary>
+    /// <summary>CIL compiler options (when the kernel is compiled at start-up).</summary>
     public WasmCompilerOptions? CompilerOptions { get; init; }
     /// <summary>kwblk disks: /dev/wda, /dev/wdb, ... in this order (at most 16).</summary>
     public IReadOnlyList<IBlockDevice> Disks { get; init; } = [];
@@ -40,7 +40,9 @@ public sealed record KernelOptions
 }
 
 /// <summary>The time spent in each start-up phase.</summary>
-public sealed record BootTimings(TimeSpan Parse, TimeSpan Compile, TimeSpan Instantiate);
+/// <param name="Compile">Compiling the kernel to CIL, or loading the precompiled kernel.</param>
+/// <param name="Precompiled">The kernel runs from a precompiled assembly.</param>
+public sealed record BootTimings(TimeSpan Parse, TimeSpan Compile, TimeSpan Instantiate, bool Precompiled = false);
 
 /// <summary>
 /// One Linux kernel instance (the counterpart of Kernel in upstream js/core/kernel.ts).
@@ -134,7 +136,15 @@ public sealed class KernelHost : IDisposable
     public WasmModule Module => _module;
 
     /// <summary>Compiles and instantiates the kernel and starts it. The task completes when the kernel exits.</summary>
-    public Task<ExitResult> StartAsync()
+    /// <param name="precompiledKernelPath">
+    /// An assembly of this kernel saved by <see cref="WasmCompiler.Save"/>, normally precompiled to native code
+    /// (ReadyToRun; see Nunkernel's KernelPrecompiler), to run instead of compiling the kernel to a dynamic assembly.
+    /// When it cannot be loaded (another kernel, another build of Nunkernel), the kernel is compiled after all.
+    /// The assembly goes into a load context of its own that is never unloaded (the runtime ignores precompiled code
+    /// in collectible contexts): each instance started this way stays loaded until the process exits, though its code
+    /// pages are mapped from the file and shared.
+    /// </param>
+    public Task<ExitResult> StartAsync(string? precompiledKernelPath = null)
     {
         var sw = Stopwatch.StartNew();
         var bundled = GetBundledBoot(_module);
@@ -152,7 +162,20 @@ public sealed class KernelHost : IDisposable
             throw new NotSupportedException("kernels on a shared memory are not supported yet");
 
         var parse = sw.Elapsed;
-        var compiled = WasmCompiler.Compile(_module, _options.CompilerOptions);
+        CompiledModule? compiled = null;
+        if (precompiledKernelPath is not null)
+        {
+            try
+            {
+                compiled = KernelLoadContext.Load(_module, precompiledKernelPath);
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or BadImageFormatException or UnauthorizedAccessException)
+            {
+                Log($"[host] the precompiled kernel {precompiledKernelPath} cannot be used ({ex.Message}); compiling the kernel instead");
+            }
+        }
+        bool precompiled = compiled is not null;
+        compiled ??= WasmCompiler.Compile(_module, _options.CompilerOptions);
         var compile = sw.Elapsed - parse;
 
         ulong pages = (ulong)_options.MemoryMiB * 1024 * 1024 / LinearMemory.PageSize;
@@ -186,7 +209,7 @@ public sealed class KernelHost : IDisposable
         var retFromFork = _instance.GetFunction<Action<long, long>>("ret_from_fork");
         _tasks = new TaskSwitcher(retFromFork, OnTrap, Fatal, _options.TaskStackSize);
         var start0 = _instance.GetFunction<Action>("_start");
-        Timings = new BootTimings(parse, compile, sw.Elapsed - parse - compile);
+        Timings = new BootTimings(parse, compile, sw.Elapsed - parse - compile, precompiled);
 
         var thread = new Thread(() =>
         {

@@ -1,6 +1,6 @@
 # Nunkernel architecture and design decisions
 
-This document describes the implementation of milestones M0–M6 of the design document
+This document describes the implementation of milestones M0–M6 (and the precompiled kernel of M8) of the design document
 "unkernel.NET — a pure .NET unkernel: design and implementation plan", focusing on where and why it departs from the plan.
 
 ## Overview
@@ -9,8 +9,9 @@ This document describes the implementation of milestones M0–M6 of the design d
 unkernel.wasm (dist/unkernel.wasm of the npm package)
   │  WasmModule.Parse              … sections, names, custom sections
   ▼
-WasmCompiler.Compile               … every function to CIL with Reflection.Emit (about 2.6 s)
-  │
+WasmCompiler.Compile               … every function to CIL with Reflection.Emit (about 2 s), or
+KernelPrecompiler                  … once per kernel: WasmCompiler.Save to an assembly, crossgen2 to native code (ReadyToRun),
+  │                                   cached; each start loads the image into a load context of its own (WasmCompiler.Load)
   ▼
 WasmInstance.Instantiate           … host-allocated memory, imports, table, data
   │
@@ -70,11 +71,45 @@ WACS and the other existing compilers were not evaluated. They remain candidates
 - Unreachable code (after `br` and similar) is not emitted; the polymorphic stack there is skipped rather than validated.
 - `memory.grow` succeeds only for 0 pages. The upstream host also gives the kernel a fixed-size memory.
 
-### Known problem: JIT of huge functions
+### Huge functions and the precompiled kernel
 
-CoreCLR compiles methods with too much IL, too many basic blocks or too many locals with MinOpts instead of optimizing them, and the release runtime
-offers no setting to change that. kwemu's instruction loop `kw_run` (107 KB of IL) and its decoder `.La64.decode.exec` (172 KB of IL) fall in this category
-and are the main bottleneck for guest code that the guest JIT has not compiled (yet).
+CoreCLR's JIT compiles methods with too much IL (over 60,000 bytes), too many basic blocks or too many locals with
+MinOpts instead of optimizing them, and the release runtime offers no setting to change that. kwemu's instruction loop
+`kw_run` (107 KB of IL) and its decoder `.La64.decode.exec` (172 KB of IL) fall in this category: with the kernel
+compiled at start-up they run as unoptimized code, and they are where guest code spends its time until the guest JIT
+has compiled it (and around the compiled blocks afterwards).
+
+The fix is to precompile the kernel ahead of time (ReadyToRun), which the size limits do not apply to (M8 of the design
+document, brought forward):
+
+- `WasmCompiler.Save` emits the same code into a `PersistedAssemblyBuilder` (.NET 9+) and writes an assembly file. A
+  literal field records `WasmCompiler.GetCompilationId` (a SHA-256 of the module and of the compiler's build);
+  `WasmCompiler.Load` binds a loaded assembly to its module and refuses one compiled from anything else.
+- `KernelPrecompiler` (in `Nunkernel`) runs crossgen2, the SDK's ReadyToRun compiler, on that assembly against the
+  running runtime's own assemblies and `Nunkernel.Runtime`, and keeps the image in the cache directory
+  (`kernels/kernel-<hash>.dll`, about 55 MB), named after the compilation ID, the runtime version, the platform and the
+  compiler options. It takes about 11 s on 4 cores (2 s to save, 9 s for crossgen2).
+- crossgen2 must be of the running runtime's version. It is the `Microsoft.NETCore.App.Crossgen2.<rid>` package: taken
+  from the NuGet packages folder when restored there, else downloaded once from nuget.org (15 MB) into the cache
+  (`KernelPrecompilerOptions`, `NUNKERNEL_CROSSGEN2` and `NUNKERNEL_NUGET_SOURCE` change where it comes from).
+- crossgen2 gets `--codegenopt JitMaxLocalsToTrack=16384`. The JIT tracks (enregisters, analyses) only 1,024 locals of a
+  method by default, and once it has added its own temporaries the biggest kernel functions have more: with the default
+  the precompiled `kw_run` keeps almost every value on the stack, and the interpreter runs at half the speed.
+- `KernelHost.StartAsync(precompiledKernelPath)` loads the image into a new, non-collectible `AssemblyLoadContext`:
+  the generated code keeps its state in static fields, so every instance needs its own copy, and the runtime ignores
+  ReadyToRun code in collectible contexts (the whole kernel would be JIT-compiled again, slower than a dynamic
+  assembly). Instances started this way stay loaded until the process exits (a kernel compiled at start-up is not
+  collectible either); the code pages are mapped from the image and shared. An image that cannot be loaded or bound is
+  reported, and the kernel is compiled at start-up instead.
+- `LinuxMachine` does all this by default (`LinuxMachineOptions.Precompile`, CLI `--no-precompile`): the first start of
+  a kernel builds the image, later ones load it in about 40 ms instead of compiling for 2 s. If the image cannot be
+  built (no network for crossgen2, a single-file app, an unsupported platform), the kernel is compiled at start-up.
+
+Tiered compilation stays on. Hot precompiled methods are recompiled at tier 1 like any others (better code for small
+methods: statics and calls without indirections); for `kw_run` and the decoder that recompilation switches to MinOpts,
+and the runtime then discards it and keeps the precompiled code (`TieredCompilationManager::CompileCodeVersion`). The
+measurements agree: `DOTNET_TieredCompilation=0` changes nothing for them, while an image without precompiled code for
+these two functions runs the interpreter three times slower.
 
 ## Task switching
 
@@ -266,7 +301,9 @@ in a long run most released modules are unloaded (238 freed, 216 unloaded in the
 
 `LinuxMachine` follows the lifecycle of section 9.1 of the design document (`Created → Starting → Running → Stopping → Stopped`, `Faulted` on failure).
 
-- `LinuxMachine.Create(options)` → `StartAsync()` (compiles and starts; completes once the kernel runs) → `Completion` (the exit result).
+- `LinuxMachine.Create(options)` → `StartAsync()` (loads the precompiled kernel, building it first when it is not cached, or compiles the
+  kernel; completes once the kernel runs) → `Completion` (the exit result).
+- `Precompile` (default true) and `PrecompilerOptions`; `KernelPrecompiler` for building images ahead (`PrecompileAsync`, `FindCached`).
 - Console: `SendConsoleInput`, `ConsoleText`, `WaitForConsoleOutputAsync(text, timeout)`, `SkipConsoleOutput`, `ResizeConsole`.
 - Devices: `DistroImage`, `Disks`, `DataDiskPath`, `EnableVsock`, `Network` options.
 - Guest programs: `SpawnAsync`, `ExecuteAsync` (the design document's `ExecuteAsync`), `ConnectGuestAsync`, `ForwardPort`.
@@ -286,49 +323,59 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
   errors); the vsock host against a scripted guest (credit, shutdown, reset, listeners); and the network stack fed with hand-built frames
   (ARP, DHCP, ICMP, DNS, TCP, UDP).
 - `tests/Nunkernel.Runtime.Test` also compiles modules linked to a host module: shared memory and table, `call_indirect`
-  in both directions, separate globals, and that a released module is unloaded.
+  in both directions, separate globals, and that a released module is unloaded. Every module the tests compile is also
+  saved as an assembly, loaded and JIT-compiled method by method; some run from the saved assembly, and `Load` must
+  refuse assemblies of other modules.
 - `tests/Nunkernel.Test` boots the kernel and runs `uname -a`, `cat /proc/meminfo`, `echo`, a pipe into awk, Ctrl-C (`$?` = 130) and `poweroff`
   on the console; runs guest programs (output, exit codes, stdin, signals, timeouts, streaming, guest ports); mounts host directories
   read-write and read-only; keeps a file on the data disk
-  across boots; reaches a host server through the NAT; boots Alpine from its distro image; and checks that a workload
-  computes the same with and without the guest JIT.
+  across boots; reaches a host server through the NAT; boots Alpine from its distro image; checks that a workload
+  computes the same with and without the guest JIT, and with the kernel precompiled and compiled at start-up; and that
+  an unusable precompiled image falls back to compiling.
   It is skipped when `artifacts/unkernel.wasm` is missing (the Alpine test also when the image cannot be downloaded).
 
 ## Performance
 
 Indicative numbers on a 4-core Linux x64 container, .NET 11 runtime, Release build.
 
-| | Nunkernel | Upstream (Node.js 24) |
-|---|---|---|
-| Compiling the kernel to CIL | about 2.6 s | — |
-| Kernel start to `/init` (kernel time) | about 0.65–0.8 s | about 0.05 s |
-| From `StartAsync` to the first `ExecuteAsync` result (Alpine, compile included) | about 4.5 s | — |
-| Downloading 8 MB from the host through the NAT (`wget` in the guest) | about 0.9 s | — |
+| | Nunkernel precompiled | Nunkernel `--no-precompile` | Upstream (Node.js 24) |
+|---|---|---|---|
+| Preparing the kernel | 40 ms to load the image (11 s to build it, once) | about 2 s to compile it to CIL | — |
+| Kernel start to `/init` (kernel time) | about 0.22 s | about 0.65–0.8 s | about 0.05 s |
+| CLI: `--exec 'uname -r'` on Alpine, process start to exit | about 1.2 s | about 5.5 s | — |
+
+Downloading 8 MB from the host through the NAT (`wget` in the guest) takes about 0.9 s (kernel compiled at start-up).
 
 Guest workloads in the base shell (seconds of guest time, one run each; this container's timings vary by ±20%):
 
-| Workload | Nunkernel `--no-jit` | Nunkernel | Upstream `--no-jit` | Upstream |
-|---|---|---|---|---|
-| A 20,000-iteration shell loop (`while [ $i -lt 20000 ]; do i=$((i+1)); done`) | 5.5 | 3.4 | 2.1 | 1.1 |
-| `seq 1 300000 \| awk '{s+=$1} END {print s}'` | 57.4 | 19.3 | 13.3 | 4.4 |
-| `seq 1 100000 \| sort -r` | 16.2 | 5.1 | 4.0 | 1.7 |
-| md5sum of 4 MB | 2.9 | 0.9 | 0.8 | 0.3 |
-| gzip of 1.3 MB of text | 16.7 | 8.2 | 2.9 | 1.5 |
+| Workload | precompiled `--no-jit` | precompiled | `--no-precompile --no-jit` | `--no-precompile` | Upstream `--no-jit` | Upstream |
+|---|---|---|---|---|---|---|
+| A 20,000-iteration shell loop (`while [ $i -lt 20000 ]; do i=$((i+1)); done`) | 2.7 | 2.1 | 5.8 | 3.1 | 2.1 | 1.1 |
+| `seq 1 300000 \| awk '{s+=$1} END {print s}'` | 18.1 | 14.9 | 61.6 | 23.0 | 13.3 | 4.4 |
+| `seq 1 100000 \| sort -r` | 5.7 | 4.6 | 16.7 | 6.9 | 4.0 | 1.7 |
+| md5sum of 4 MB | 1.5 | 0.7 | 3.3 | 1.4 | 0.8 | 0.3 |
+| gzip of 1.3 MB of text | 3.7 | 4.6 | 16.7 | 8.5 | 2.9 | 1.5 |
 
-The guest JIT makes guest code 1.6 to 3 times faster, about as fast as upstream without its JIT; upstream with its JIT
-is still about three times faster. A CPU profile of the awk run shows why: 30% of the time is kwemu's interpreter
-`kw_run` itself (blocks not compiled yet, and the dispatch around compiled ones), which CoreCLR runs as unoptimized
-MinOpts code (see above), about 40% is compiled guest code, and 10% kwemu's helpers for ops the JIT leaves generic.
+Precompiling makes kwemu's interpreter two to four and a half times faster; it takes 1.3 to 1.9 times as long as
+upstream's interpreter on V8. The guest JIT adds less on top of it than it did on the MinOpts interpreter, and gzip even runs slower with it:
+the big blocks kwemu translates hit the same JIT size limits (6 of the 80 modules of the gzip run, 68–84 KB of IL, are
+compiled with MinOpts), and the compiles compete with the guest for the CPU. Upstream with its JIT is still two to
+three and a half times faster.
 
 ## Next steps
 
 Performance:
 
-- Get kwemu's interpreter optimized: split its huge functions (for example one method per switch case) or shrink their
-  IL so that the JIT optimizes them, or save the compiled kernel as an assembly with `PersistedAssemblyBuilder` and
-  precompile it with crossgen2 (ReadyToRun), which is not subject to the JIT size limits and also removes the 2.6 s
-  compile at start-up (M8).
-- Smaller IL for the guest JIT's modules (cheaper bounds checks, fewer temporaries), so that they compile sooner.
+- Keep the guest JIT's big modules out of MinOpts: split them into several methods, or shrink their IL (cheaper bounds
+  checks, fewer temporaries), which also makes them compile sooner.
+- Cheaper memory accesses: the generated code reloads the memory base and bound (static fields) after every store,
+  since a store through the memory pointer could alias them; keeping them in locals between calls would remove two
+  loads per access.
+- Precompiled code calls `WasmOps` helpers (rotations, bit counts, conversions) across the version bubble, so they are
+  not inlined: emit them as IL or call the runtime's intrinsics directly.
+- Split the huge kernel functions anyway, so that a kernel compiled at start-up (and a platform without crossgen2) is
+  fast too.
+- Remove old precompiled images from the cache.
 - SIMD (v128) and tail calls in the compiler, so that the host can offer kwemu's SIMD and chaining capabilities.
 
 Features:

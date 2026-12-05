@@ -5,7 +5,8 @@ using Nunkernel.Devices;
 using Nunkernel.Host;
 using Nunkernel.Networking;
 
-// Nunkernel CLI: compiles the unkernel Linux kernel (Wasm) to CIL, boots it and attaches the console.
+// Nunkernel CLI: runs the unkernel Linux kernel (Wasm) compiled to CIL (precompiled to native code by default),
+// boots it and attaches the console.
 var opts = CliOptions.Parse(args, out int usageExit);
 if (opts is null) return usageExit;
 
@@ -123,6 +124,8 @@ await using var machine = LinuxMachine.Create(new LinuxMachineOptions
     },
     EnableVsock = !opts.NoVsock,
     EnableJit = !opts.NoJit,
+    Precompile = !opts.NoPrecompile,
+    PrecompilerOptions = new KernelPrecompilerOptions { Progress = PrecompileProgress() },
     Network = network,
     ConsoleCaptureLimit = 0,
     Log = msg => Console.Error.WriteLine(msg),
@@ -143,7 +146,7 @@ catch (Exception ex)
 if (opts.Verbose && machine.Timings is { } t)
 {
     Console.Error.WriteLine($"[host] {machine.Banner}");
-    Console.Error.WriteLine($"[host] parse {t.Parse.TotalMilliseconds:F0} ms, compile {t.Compile.TotalMilliseconds:F0} ms, instantiate {t.Instantiate.TotalMilliseconds:F0} ms");
+    Console.Error.WriteLine($"[host] parse {t.Parse.TotalMilliseconds:F0} ms, {(t.Precompiled ? "load the precompiled kernel" : "compile")} {t.Compile.TotalMilliseconds:F0} ms, instantiate {t.Instantiate.TotalMilliseconds:F0} ms");
 }
 
 var forwards = new List<PortForward>();
@@ -270,6 +273,32 @@ static void PrintStatistics(LinuxMachine machine, Stopwatch sw)
             $"{j.Live} live (max {j.MaxLive}), {j.Freed} freed, {j.Discarded} discarded, {j.Unloaded} unloaded, {j.Failed} failed");
 }
 
+static Action<KernelPrecompileProgress> PrecompileProgress()
+{
+    long lastPercent = -1;
+    var sw = new Stopwatch();
+    return p =>
+    {
+        switch (p.Stage)
+        {
+            case "download" when p.Total is > 0:
+                long percent = p.Loaded * 100 / p.Total.Value;
+                if (percent == lastPercent) return;
+                lastPercent = percent;
+                Console.Error.Write($"\r[host] downloading crossgen2: {percent}% of {p.Total.Value / 1048576.0:F1} MiB");
+                if (p.Loaded == p.Total) Console.Error.WriteLine();
+                break;
+            case "compile":
+                sw.Start();
+                Console.Error.WriteLine("[host] precompiling the kernel to native code (once per kernel and Nunkernel build; --no-precompile skips it)");
+                break;
+            case "done":
+                Console.Error.WriteLine($"[host] precompiled in {sw.Elapsed.TotalSeconds:F1} s");
+                break;
+        }
+    };
+}
+
 static Action<DistroFetchProgress> DownloadProgress()
 {
     long lastPercent = -1;
@@ -301,6 +330,7 @@ internal sealed record CliOptions
     public bool NoVsock { get; init; }
     public bool NoNet { get; init; }
     public bool NoJit { get; init; }
+    public bool NoPrecompile { get; init; }
     public int? NetMtu { get; init; }
     public IReadOnlyList<string> Forwards { get; init; } = [];
     public IReadOnlyList<string> Mounts { get; init; } = [];
@@ -321,6 +351,8 @@ internal sealed record CliOptions
                              and exit with its status; the console is shown on stderr with -v
           --no-vsock         do not offer the vsock device
           --no-jit           interpret guest code only (by default kwemu's JIT tier compiles hot code)
+          --no-precompile    compile the kernel to CIL at start-up (by default it runs precompiled to native
+                             code by crossgen2, which is downloaded once; the image is cached per kernel)
           --no-net           no network (by default a user-mode NAT of TCP and UDP over host sockets:
                              the guest is 10.0.2.15, the gateway 10.0.2.2 is the host's 127.0.0.1, DNS 10.0.2.3)
           --net-mtu N        the MTU handed out by DHCP
@@ -362,6 +394,7 @@ internal sealed record CliOptions
                     "--no-vsock" => o with { NoVsock = true },
                     "--no-net" => o with { NoNet = true },
                     "--no-jit" => o with { NoJit = true },
+                    "--no-precompile" => o with { NoPrecompile = true },
                     "--net-mtu" => o with { NetMtu = int.Parse(Next()) },
                     "--forward" => o with { Forwards = [.. o.Forwards, Next()] },
                     "--mount" => o with { Mounts = [.. o.Mounts, Next()] },

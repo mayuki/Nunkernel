@@ -14,7 +14,7 @@ public enum LinuxMachineState
 {
     /// <summary>Created but not started.</summary>
     Created,
-    /// <summary>Compiling the kernel to CIL and starting it.</summary>
+    /// <summary>Precompiling or compiling the kernel and starting it.</summary>
     Starting,
     /// <summary>The kernel is running.</summary>
     Running,
@@ -72,6 +72,15 @@ public sealed record LinuxMachineOptions
     public INetworkDevice? Network { get; init; }
     /// <summary>Offer kwemu's JIT tier (hot guest code translated to Wasm, then compiled to CIL); false interprets only.</summary>
     public bool EnableJit { get; init; } = true;
+    /// <summary>
+    /// Run the kernel precompiled to native code (ReadyToRun, see <see cref="KernelPrecompiler"/>): kwemu's
+    /// interpreter runs two to four times faster, and the kernel starts without compiling. The image is cached; when
+    /// it is missing, <see cref="LinuxMachine.StartAsync"/> builds it first (about ten seconds, and crossgen2 is
+    /// downloaded the first time). If that fails, the kernel is compiled at start-up as with false.
+    /// </summary>
+    public bool Precompile { get; init; } = true;
+    /// <summary>Where precompiled kernels are kept, where crossgen2 comes from, progress.</summary>
+    public KernelPrecompilerOptions? PrecompilerOptions { get; init; }
 }
 
 /// <summary>Statistics of the running kernel.</summary>
@@ -84,6 +93,7 @@ public sealed record LinuxMachineStatistics(long TaskSwitches, int TaskThreads, 
 public sealed class LinuxMachine : IAsyncDisposable
 {
     private readonly LinuxMachineOptions _options;
+    private readonly WasmModule _module;
     private readonly KernelHost _host;
     private readonly TaskCompletionSource<ExitResult> _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Lock _lock = new();
@@ -104,7 +114,7 @@ public sealed class LinuxMachine : IAsyncDisposable
     {
         _options = options;
         KernelPath = kernelPath;
-        var module = WasmModule.Parse(File.ReadAllBytes(kernelPath));
+        var module = _module = WasmModule.Parse(File.ReadAllBytes(kernelPath));
         var disks = new List<IBlockDevice>();
         try
         {
@@ -204,8 +214,9 @@ public sealed class LinuxMachine : IAsyncDisposable
     public JitStatistics JitStatistics => _host.JitStatistics;
 
     /// <summary>
-    /// Compiles the kernel to CIL and starts it. Completes once the kernel is running (it does not wait for a shell).
-    /// The compilation itself cannot be cancelled.
+    /// Starts the kernel: precompiled (<see cref="LinuxMachineOptions.Precompile"/>, building the image first when it
+    /// is not cached) or compiled to CIL. Completes once the kernel is running (it does not wait for a shell). Only
+    /// building the precompiled image can be cancelled.
     /// </summary>
     public Task StartAsync(CancellationToken cancellationToken = default)
     {
@@ -223,8 +234,20 @@ public sealed class LinuxMachine : IAsyncDisposable
         Task<ExitResult> exited;
         try
         {
+            string? precompiled = null;
+            if (_options.Precompile)
+            {
+                try
+                {
+                    precompiled = await KernelPrecompiler.PrecompileAsync(_module, _options.PrecompilerOptions, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _options.Log?.Invoke($"[host] the kernel cannot be precompiled ({ex.Message}); compiling it at start-up");
+                }
+            }
             // Task.Run would unwrap and wait for the inner task (the kernel's exit); StartNew waits only for compile and start
-            exited = await Task.Factory.StartNew(_host.StartAsync, cancellationToken,
+            exited = await Task.Factory.StartNew(() => _host.StartAsync(precompiled), cancellationToken,
                 TaskCreationOptions.DenyChildAttach, TaskScheduler.Default).ConfigureAwait(false);
         }
         catch (Exception ex)

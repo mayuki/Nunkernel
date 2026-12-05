@@ -20,9 +20,12 @@ emulator linked into the kernel.
 
 ## Status
 
-Milestones M0–M6 of the design document work:
+Milestones M0–M6 of the design document work, and the precompiled kernel of M8:
 
-- The whole kernel (15,328 functions, 7 MB of code) is compiled to CIL at start-up (about 2.6 s) and runs on CoreCLR.
+- The whole kernel (15,328 functions, 7 MB of code) is compiled to CIL and runs on CoreCLR. By default it is
+  precompiled to native code once (ReadyToRun, with crossgen2; about 11 s, then cached), so that it starts in a second
+  and kwemu's huge interpreter functions are optimized, which the JIT does not do; without that it is compiled at
+  start-up (about 2 s).
 - **Console**: interactive (terminal keys go to the guest tty), scripted or piped input.
 - **Block devices** (kwblk): disk image files, in-memory and copy-on-write disks; upstream's distro images (Alpine, Debian)
   boot read-only under an overlay root; the persistent data disk (`/data`) is created from the kernel's template.
@@ -32,7 +35,7 @@ Milestones M0–M6 of the design document work:
 - **Network** (kwnet): a user-mode NAT of TCP and UDP over host sockets, with DHCP, DNS and ping to the gateway.
 - **Host directories** in the guest: a 9P2000.L server over vsock, read-write or read-only.
 - **Guest JIT**: kwemu translates hot guest code into Wasm modules, which the host compiles to CIL in the background and
-  installs in the kernel's function table; released code is unloaded. Guest code runs 1.6 to 3 times faster.
+  installs in the kernel's function table; released code is unloaded.
 - A public API, `LinuxMachine`.
 
 Not supported yet: host commands run by the guest, pty sessions over vsock, the GPU, sound and the other devices,
@@ -54,6 +57,9 @@ eng/fetch-unkernel.ps1
 The scripts download the version pinned in `upstream/manifest.json`, verify its SHA-256 and place it at `artifacts/unkernel.wasm`.
 Distro images are downloaded on first use from the matching upstream release and kept in a cache directory
 (`~/.cache/nunkernel`, `%LOCALAPPDATA%\Nunkernel\cache` on Windows, or `NUNKERNEL_CACHE_DIR`).
+Precompiled kernels go to the same cache. They are built with crossgen2 of the running runtime's version
+(the `Microsoft.NETCore.App.Crossgen2.<rid>` package), taken from the NuGet packages folder or downloaded once from nuget.org
+(`NUNKERNEL_CROSSGEN2` points at another crossgen2 executable).
 
 ## Usage
 
@@ -81,6 +87,7 @@ As upstream's CLI, it boots Alpine with networking by default. Started from a te
 | `--net-mtu N` | The MTU handed out by DHCP |
 | `--no-vsock` | Do not offer the vsock device (`--exec`, `--forward` and `--mount` need it) |
 | `--no-jit` | Interpret guest code only (by default kwemu's JIT tier compiles hot code) |
+| `--no-precompile` | Compile the kernel to CIL at start-up instead of running it precompiled to native code |
 | `--input "TEXT"` | Text to type into the console. `\n` is Enter, `^C` is Ctrl-C, `{N}` waits N seconds |
 | `--timeout SECONDS` | Stop after SECONDS (exit code 124) |
 | `-v`, `--verbose` | Timings, statistics (the guest JIT's too) and host diagnostics |
@@ -138,6 +145,8 @@ Console.WriteLine((await machine.ExecuteAsync("ls", ["/work"])).StandardOutput);
 await machine.StopAsync();
 ```
 
+`StartAsync` runs the precompiled kernel and builds it first when it is not cached (`Precompile = false` turns that off;
+`KernelPrecompiler.PrecompileAsync` builds it ahead of time).
 Disks are `IBlockDevice`s: `FileBlockDevice`, `MemoryBlockDevice` (also a copy-on-write overlay over another device) or your own.
 The console API (`SendConsoleInput`, `WaitForConsoleOutputAsync`) automates the console expect-style.
 
@@ -145,9 +154,9 @@ The console API (`SendConsoleInput`, `WaitForConsoleOutputAsync`) automates the 
 
 | Project | Contents |
 |---|---|
-| `src/Nunkernel.Runtime` | Wasm parser, Wasm-to-CIL compiler (Reflection.Emit), linear memory, instantiation |
+| `src/Nunkernel.Runtime` | Wasm parser, Wasm-to-CIL compiler (Reflection.Emit, dynamic or saved assemblies), linear memory, instantiation |
 | `src/Nunkernel.Host` | The kernel host: WASI, unkernel imports, task switching, IRQs, console, devices (block, vsock, 9p, network) |
-| `src/Nunkernel` | The public API: `LinuxMachine`, guest programs, port forwarding, mounts, distro images |
+| `src/Nunkernel` | The public API: `LinuxMachine`, guest programs, port forwarding, mounts, distro images, the kernel precompiler |
 | `src/Nunkernel.Cli` | The console CLI |
 | `src/Nunkernel.Tools.Inspect` | Prints the imports, exports and instruction statistics of a Wasm module as JSON |
 | `tests/Nunkernel.Runtime.Test` | Compiler unit tests (Wasm modules built in C#) |
@@ -169,5 +178,6 @@ The Alpine integration test downloads the Alpine image on first run and is skipp
 
 Upstream unkernel, including the Linux kernel, is GPL-2.0, and its distro images contain GPL software.
 Translating Wasm to CIL mechanically does not make the result independent of that license.
-This repository contains neither the kernel binary, the images nor compiled output; the kernel the user fetched is compiled at run time.
-Distributing a compiled kernel needs a separate review of the license obligations first.
+This repository contains neither the kernel binary, the images nor compiled output; the kernel the user fetched is compiled
+on the user's machine (precompiled images stay in the local cache). Distributing a compiled kernel needs a separate review of
+the license obligations first.

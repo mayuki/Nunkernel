@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Security.Cryptography;
 using Nunkernel.Runtime.Wasm;
 
 namespace Nunkernel.Runtime.Compilation;
@@ -18,7 +19,8 @@ public sealed record WasmCompilerOptions
 }
 
 /// <summary>
-/// Compiles a Wasm module to CIL (a dynamic assembly).
+/// Compiles a Wasm module to CIL: a dynamic assembly (<see cref="Compile"/>), or an assembly file
+/// (<see cref="Save"/>, loaded back with <see cref="Load"/>) that can be precompiled to native code.
 ///
 /// The generated code:
 /// - <c>Wasm.State</c>: static fields for the linear memory, globals, the function table and import delegates,
@@ -32,15 +34,87 @@ public static class WasmCompiler
 {
     public const string StateTypeName = "Wasm.State";
     public const string FillMethodName = "__fill";
+    /// <summary>The literal field of <see cref="StateTypeName"/> in a saved assembly that holds <see cref="GetCompilationId"/>.</summary>
+    public const string CompilationIdFieldName = "__compilation";
 
     public static CompiledModule Compile(WasmModule module, WasmCompilerOptions? options = null)
     {
         options ??= new WasmCompilerOptions();
         var sw = Stopwatch.StartNew();
-
-        var asmName = new AssemblyName(options.AssemblyName);
-        var ab = AssemblyBuilder.DefineDynamicAssembly(asmName,
+        var ab = AssemblyBuilder.DefineDynamicAssembly(new AssemblyName(options.AssemblyName),
             options.Collectible ? AssemblyBuilderAccess.RunAndCollect : AssemblyBuilderAccess.Run);
+        var emitted = Emit(module, ab, options);
+
+        var emitTime = sw.Elapsed;
+        var stateType = emitted.State.CreateType();
+        var classTypes = emitted.Classes.Select(c => c.CreateType()).ToArray();
+
+        return new CompiledModule(module, stateType, classTypes, emitted.TypeIds, emitted.ImportDelegateTypes, emitted.Names, emitted.Registry)
+        {
+            EmitTime = emitTime,
+            CreateTypeTime = sw.Elapsed - emitTime,
+        };
+    }
+
+    /// <summary>
+    /// Compiles a module to an assembly file instead of a dynamic assembly (<see cref="PersistedAssemblyBuilder"/>).
+    /// Load the file with <see cref="Load"/>. Unlike a dynamic assembly, the file can be precompiled to native code
+    /// ahead of time (ReadyToRun, by crossgen2): the runtime then neither JIT-compiles the functions nor falls back to
+    /// unoptimized code for the huge ones.
+    /// </summary>
+    /// <remarks>The assembly references this assembly (<c>Nunkernel.Runtime</c>) and the running runtime's System.Private.CoreLib.</remarks>
+    public static void Save(WasmModule module, Stream output, WasmCompilerOptions? options = null)
+    {
+        options ??= new WasmCompilerOptions();
+        var ab = new PersistedAssemblyBuilder(new AssemblyName(options.AssemblyName), typeof(object).Assembly);
+        var emitted = Emit(module, ab, options);
+        var id = emitted.State.DefineField(CompilationIdFieldName, typeof(string),
+            FieldAttributes.Public | FieldAttributes.Static | FieldAttributes.Literal | FieldAttributes.HasDefault);
+        id.SetConstant(GetCompilationId(module));
+        emitted.State.CreateType();
+        foreach (var c in emitted.Classes) c.CreateType();
+        ab.Save(output);
+    }
+
+    /// <summary>Binds an assembly written by <see cref="Save"/> (and loaded by the caller) to the module it was compiled from.</summary>
+    /// <exception cref="InvalidDataException">The assembly was not compiled from this module by this build of the compiler.</exception>
+    public static CompiledModule Load(WasmModule module, Assembly assembly)
+    {
+        string name = assembly.GetName().Name ?? "the assembly";
+        var stateType = assembly.GetType(StateTypeName) ?? throw new InvalidDataException($"{name} has no {StateTypeName}");
+        if (stateType.GetField(CompilationIdFieldName)?.GetRawConstantValue() as string != GetCompilationId(module))
+            throw new InvalidDataException($"{name} was not compiled from this module by this build of the compiler");
+        var classes = new List<Type>();
+        for (int n = 0; assembly.GetType($"Wasm.F{n}") is { } c; n++) classes.Add(c);
+
+        var registry = new WasmTypeRegistry();
+        var typeIds = module.Types.Select(registry.GetId).ToArray();
+        var importDelegateTypes = module.FunctionImports.Select(imp => CompilationContext.DelegateType(module.Types[imp.TypeIndex])).ToArray();
+        var compiled = new CompiledModule(module, stateType, [.. classes], typeIds, importDelegateTypes, new FunctionNames(module), registry);
+        for (int i = 0; i < module.TotalFunctionCount; i++)
+        {
+            try { compiled.GetFunctionMethod(i); }
+            catch (MissingMethodException) { throw new InvalidDataException($"{name} lacks function {i}"); }
+        }
+        return compiled;
+    }
+
+    /// <summary>
+    /// Identifies what this compiler makes of a module: a SHA-256 of the module and of this build of the compiler.
+    /// <see cref="Save"/> stores it in the assembly and <see cref="Load"/> checks it; it also names caches of saved assemblies.
+    /// </summary>
+    public static string GetCompilationId(WasmModule module)
+    {
+        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        sha.AppendData(typeof(WasmCompiler).Module.ModuleVersionId.ToByteArray());
+        sha.AppendData(module.Bytes.Span);
+        return Convert.ToHexStringLower(sha.GetHashAndReset());
+    }
+
+    private sealed record Emitted(TypeBuilder State, TypeBuilder[] Classes, int[] TypeIds, Type[] ImportDelegateTypes, FunctionNames Names, WasmTypeRegistry Registry);
+
+    private static Emitted Emit(WasmModule module, AssemblyBuilder ab, WasmCompilerOptions options)
+    {
         var mb = ab.DefineDynamicModule(options.AssemblyName);
 
         // Canonical type IDs (structurally equal function types share an ID)
@@ -134,16 +208,7 @@ public static class WasmCompiler
         options.Progress?.Invoke(defined, defined);
 
         foreach (var (tb, start, end) in classes) EmitFill(tb, functions, start, end);
-
-        var emitTime = sw.Elapsed;
-        var stateType = state.CreateType();
-        var classTypes = classes.Select(c => c.Type.CreateType()).ToArray();
-
-        return new CompiledModule(module, stateType, classTypes, typeIds, importDelegateTypes, names, registry)
-        {
-            EmitTime = emitTime,
-            CreateTypeTime = sw.Elapsed - emitTime,
-        };
+        return new Emitted(state, [.. classes.Select(c => c.Type)], typeIds, importDelegateTypes, names, registry);
     }
 
     /// <summary>
