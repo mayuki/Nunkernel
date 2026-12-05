@@ -93,11 +93,13 @@ internal sealed partial class FunctionCompiler
     {
         _ctrl.Add(new Ctrl { Kind = CtrlKind.Function, Height = 0, Results = _type.Results });
         _regions = PlanSplit();
+        PlanHomes();
         var code = _body.Code.Span;
         var reader = new InstructionReader(code);
         while (reader.Read(out var ins))
         {
             if (ins.Offset <= _skipUntil) continue; // inside a region compiled into a method of its own
+            if (IsOmitted(ins.Offset)) continue;    // a load or store of a local that stays in memory
             _nextOpcode = reader.EndOfCode ? -1 : code[reader.Position];
             _nextOffset = reader.Position;
             try
@@ -474,6 +476,10 @@ internal sealed partial class FunctionCompiler
                 default: _il.Emit(OpCodes.Ldarg, (short)index); break;
             }
         }
+        else if (IsInMemory(index, out int parameter, out int offset))
+        {
+            EmitLoadHome(parameter, offset);
+        }
         else
         {
             _il.Emit(OpCodes.Ldloc, Local(index));
@@ -490,6 +496,10 @@ internal sealed partial class FunctionCompiler
         {
             if (index <= 255) _il.Emit(OpCodes.Starg_S, (byte)index);
             else _il.Emit(OpCodes.Starg, (short)index);
+        }
+        else if (IsInMemory(index, out int parameter, out int offset))
+        {
+            EmitStoreHome(parameter, offset);
         }
         else
         {

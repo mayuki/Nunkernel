@@ -85,6 +85,12 @@ public sealed record LinuxMachineOptions
     /// </summary>
     public bool EnableJitChaining { get; init; } = true;
     /// <summary>
+    /// With the JIT: compiled guest code works on kwemu's register file directly instead of copying the guest's
+    /// registers into locals when a module is entered and back when it is left, which is what kwemu emits and is
+    /// slower here: see <see cref="KernelOptions.EnableJitRegisterHomes"/>. On by default.
+    /// </summary>
+    public bool EnableJitRegisterHomes { get; init; } = true;
+    /// <summary>
     /// The threads that compile the guest JIT's modules in the background (guest code runs interpreted until its
     /// module is compiled). 0, the default: the machine's processors less one for the kernel, four at most.
     /// </summary>
@@ -201,6 +207,7 @@ public sealed class LinuxMachine : IAsyncDisposable
             Network = options.Network,
             EnableJit = options.EnableJit,
             EnableJitChaining = options.EnableJitChaining,
+            EnableJitRegisterHomes = options.EnableJitRegisterHomes,
             JitCompilerThreads = options.JitCompilerThreads,
             PlaceTasks = options.PlaceTasks,
             GuardedMemory = options.GuardedMemory,

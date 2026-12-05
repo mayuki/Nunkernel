@@ -267,10 +267,22 @@ public static partial class WasmCompiler
     /// huge functions are split into several methods (<paramref name="split"/>; default <see cref="FunctionSplitOptions.Default"/>).
     /// The planner works from an estimate of the IL. The IL that results is measured, and if a method is past a limit
     /// after all, the module is compiled again with a stricter plan (<see cref="LinkedModule.Attempts"/>).
+    /// <para>
+    /// <paramref name="registerHomes"/> is for modules that keep copies of memory in locals the way kwemu keeps the
+    /// guest's registers: a local is loaded from an address that is a parameter plus a constant (its home), written
+    /// back there before the function calls or leaves, and loaded again after a call. Such a local is compiled as
+    /// that memory itself: nothing is loaded when the function starts or stored when it leaves, and each use is a
+    /// load or a store (a local that one stretch of the code uses very often stays a local). The compiler checks, for
+    /// every local it treats so, that the function's own code would have the local and its home agree wherever that
+    /// matters (a call, a return, a use after a call). What it cannot check is the caller's part, and with this option
+    /// the caller promises it: while the function runs, a home is read and written only by loads and stores of that
+    /// form in the function, and by the functions it calls. The option changes nothing without a guarded memory or
+    /// in a function that is split.
+    /// </para>
     /// </remarks>
     /// <exception cref="NotSupportedException">The module imports anything but a memory and a table, or has its own memory, table, segments or start function.</exception>
     public static LinkedModule CompileLinked(WasmModule module, CompiledModule host, string export, string? assemblyName = null, bool optimize = true,
-        FunctionSplitOptions? split = null)
+        FunctionSplitOptions? split = null, bool registerHomes = false)
     {
         foreach (var imp in module.Imports)
         {
@@ -292,7 +304,7 @@ public static partial class WasmCompiler
         var options = split ?? FunctionSplitOptions.Default;
         for (int attempt = 1; ; attempt++)
         {
-            var linked = CompileLinkedOnce(module, host, exp, assemblyName, optimize, options, attempt);
+            var linked = CompileLinkedOnce(module, host, exp, assemblyName, optimize, options, registerHomes, attempt);
             if (linked.Measured.Load <= 1 || attempt == maxAttempts || double.IsPositiveInfinity(options.Threshold)) return linked;
 
             // The estimate was too low somewhere. Plan again as if the limits were that much lower: the function is
@@ -310,7 +322,7 @@ public static partial class WasmCompiler
     }
 
     private static LinkedModule CompileLinkedOnce(WasmModule module, CompiledModule host, Export exp, string? assemblyName, bool optimize,
-        FunctionSplitOptions split, int attempt)
+        FunctionSplitOptions split, bool registerHomes, int attempt)
     {
         string name = assemblyName ?? $"Nunkernel.Linked.{Guid.NewGuid():N}";
         var ab = AssemblyBuilder.DefineDynamicAssembly(new AssemblyName(name), AssemblyBuilderAccess.RunAndCollect);
@@ -353,8 +365,9 @@ public static partial class WasmCompiler
             Split = split,
             GuardedMemory = host.GuardedMemory,
             HoistAddresses = true,
+            RegisterHomes = registerHomes,
         };
-        int ilSize = 0, regions = 0, tailCalls = 0;
+        int ilSize = 0, regions = 0, tailCalls = 0, inMemory = 0;
         var estimated = default(ILCost);
         for (int i = 0; i < module.FunctionTypeIndices.Count; i++)
         {
@@ -364,6 +377,7 @@ public static partial class WasmCompiler
             ilSize += functions[i].GetILGenerator().ILOffset + fc.SplitILSize;
             regions += fc.SplitRegions;
             tailCalls += fc.TailCalls;
+            inMemory += fc.RegistersInMemory;
             if (fc.Estimated.Load > estimated.Load) estimated = fc.Estimated;
         }
 
@@ -403,6 +417,7 @@ public static partial class WasmCompiler
             FunctionCount = module.FunctionTypeIndices.Count,
             SplitRegions = regions,
             TailCalls = tailCalls,
+            RegistersInMemory = inMemory,
             Estimated = estimated,
             Measured = measured,
             Attempts = attempt,
@@ -458,6 +473,9 @@ public sealed class LinkedModule(MethodInfo function, int canonicalTypeId, FuncT
 
     /// <summary>The tail calls in the code (return_call and return_call_indirect): how kwemu's modules enter one another.</summary>
     public int TailCalls { get; init; }
+
+    /// <summary>The locals compiled as the memory they mirror (kwemu's guest registers; registerHomes of <see cref="WasmCompiler.CompileLinked"/>).</summary>
+    public int RegistersInMemory { get; init; }
 
     /// <summary>The split planner's estimate of the largest function's IL, whole.</summary>
     public ILCost Estimated { get; init; }

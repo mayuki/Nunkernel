@@ -57,6 +57,14 @@ public sealed record KernelOptions
     /// </summary>
     public bool EnableJitChaining { get; init; } = true;
     /// <summary>
+    /// With the JIT: a compiled module reads and writes the guest's registers in kwemu's register file instead of
+    /// loading them into locals when it is entered and storing them when it is left, as kwemu emits it (registerHomes
+    /// of <see cref="Nunkernel.Runtime.Compilation.WasmCompiler.CompileLinked"/>; a register that one block uses very
+    /// often keeps its local). It relies on kwemu's modules being the only code that accesses the register file
+    /// while one of them runs, the helpers they call aside.
+    /// </summary>
+    public bool EnableJitRegisterHomes { get; init; } = true;
+    /// <summary>
     /// The threads that compile the guest JIT's modules in the background (code runs interpreted until its module is
     /// compiled). 0: the machine's processors less one for the kernel, four at most.
     /// </summary>
@@ -121,7 +129,7 @@ public sealed class KernelHost : IDisposable
         _vsockDevice = new VsockDevice(options.EnableVsock, () => Memory, RaiseIrq);
         _net = new NetDevice(options.Network, () => Memory, RaiseIrq);
         _shm = new ShmDevice(options.EnableShm, () => Memory, RaiseIrq);
-        _jit = new JitHost(options.EnableJit, options.EnableJitChaining, options.JitCompilerThreads, Log);
+        _jit = new JitHost(options.EnableJit, options.EnableJitChaining, options.EnableJitRegisterHomes, options.JitCompilerThreads, Log);
         if (options.EnableVsock)
         {
             Vsock = new VsockHost(_vsockDevice.Deliver, Log);

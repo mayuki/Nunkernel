@@ -33,6 +33,11 @@ internal sealed class CompilationContext
     /// addressed through (kwemu's modules; see FunctionCompiler.Scan).
     /// </summary>
     public bool HoistAddresses { get; init; }
+    /// <summary>
+    /// With <see cref="HoistAddresses"/>: locals that mirror memory at such a parameter's address are compiled as
+    /// that memory (see FunctionCompiler.PlanHomes).
+    /// </summary>
+    public bool RegisterHomes { get; init; }
 
     public static Type ClrType(ValType t) => WasmClrTypes.ClrType(t);
     public static Type ReturnType(FuncType type) => WasmClrTypes.ReturnType(type);

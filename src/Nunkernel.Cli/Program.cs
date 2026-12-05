@@ -136,6 +136,7 @@ await using var machine = LinuxMachine.Create(new LinuxMachineOptions
     EnableShm = opts.Shm,
     EnableJit = !opts.NoJit,
     JitCompilerThreads = opts.JitThreads,
+    EnableJitRegisterHomes = !opts.JitLocalRegisters,
     Precompile = opts.Precompile,
     PrecompilerOptions = new KernelPrecompilerOptions { Progress = PrecompileProgress() },
     GuardedMemory = !opts.CheckedMemory,
@@ -282,7 +283,7 @@ static void PrintStatistics(LinuxMachine machine, Stopwatch sw)
     Console.Error.WriteLine($"[host] {sw.Elapsed.TotalSeconds:F2} s, {st.TaskSwitches} task switches, {st.TasksStarted} tasks on {st.TaskThreads} threads, {st.Idles} idles");
     var j = machine.JitStatistics;
     if (j.Requested)
-        Console.Error.WriteLine($"[host] jit: {j.Compiled} compiled ({j.Bytes / 1024} KiB of Wasm, {j.ILBytes / 1024} KiB of IL, {j.Split} split into {j.SplitRegions} regions, {j.Recompiled} recompiled, {j.Unoptimized} unoptimized, {j.Chained} chained, {j.CompileMilliseconds:F0} ms in the background, max {j.MaxCompileMilliseconds:F1} ms), " +
+        Console.Error.WriteLine($"[host] jit: {j.Compiled} compiled ({j.Bytes / 1024} KiB of Wasm, {j.ILBytes / 1024} KiB of IL, {j.Split} split into {j.SplitRegions} regions, {j.Recompiled} recompiled, {j.Unoptimized} unoptimized, {j.Chained} chained, {j.RegistersInMemory} registers in memory, {j.CompileMilliseconds:F0} ms in the background, max {j.MaxCompileMilliseconds:F1} ms), " +
             $"{j.Live} live (max {j.MaxLive}), {j.Freed} freed, {j.Discarded} discarded, {j.Unloaded} unloaded, {j.Failed} failed");
 }
 
@@ -346,6 +347,7 @@ internal sealed record CliOptions
     public bool NoNet { get; init; }
     public bool NoJit { get; init; }
     public int JitThreads { get; init; }
+    public bool JitLocalRegisters { get; init; }
     public bool Precompile { get; init; }
     public bool CheckedMemory { get; init; }
     public int? NetMtu { get; init; }
@@ -374,6 +376,10 @@ internal sealed record CliOptions
           --no-jit           interpret guest code only (by default kwemu's JIT tier compiles hot code)
           --jit-threads N    background threads compiling the guest JIT's code (default: the processors less one,
                              four at most)
+          --jit-local-registers
+                             compiled guest code copies the guest's registers into locals when it is entered and
+                             back when it is left, as kwemu emits it (slower; by default it works on kwemu's
+                             register file directly)
           --precompile       run the kernel precompiled to native code by crossgen2 (faster guest code and boot;
                              the first run builds the image, about 10 s, and downloads crossgen2 once; the image
                              is cached per kernel)
@@ -428,6 +434,7 @@ internal sealed record CliOptions
                     "--no-net" => o with { NoNet = true },
                     "--no-jit" => o with { NoJit = true },
                     "--jit-threads" => o with { JitThreads = int.Parse(Next()) },
+                    "--jit-local-registers" => o with { JitLocalRegisters = true },
                     "--precompile" => o with { Precompile = true },
                     "--checked-memory" => o with { CheckedMemory = true },
                     "--net-mtu" => o with { NetMtu = int.Parse(Next()) },
