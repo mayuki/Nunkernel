@@ -22,9 +22,13 @@ namespace Nunkernel.Host;
 /// <param name="Unloaded">Released modules whose code the runtime has unloaded.</param>
 /// <param name="SplitRegions">Blocks, loops and sequences of huge functions compiled into methods of their own (<see cref="FunctionSplitOptions"/>).</param>
 /// <param name="Chained">Modules compiled that enter other modules themselves, by a tail call (chaining).</param>
+/// <param name="Split">Modules with a function too large for the JIT to optimize whole, which was split.</param>
+/// <param name="Recompiled">Modules compiled again because a method came out past the JIT's limits (<see cref="LinkedModule.Attempts"/>).</param>
+/// <param name="Unoptimized">Modules that still have a method past the JIT's limits, which runs unoptimized.</param>
 public sealed record JitStatistics(
     bool Enabled, bool Requested, long Compiled, int Live, int MaxLive, long Freed, long Failed, long Discarded,
-    double CompileMilliseconds, double MaxCompileMilliseconds, long Bytes, long ILBytes, long Unloaded, long SplitRegions = 0, long Chained = 0);
+    double CompileMilliseconds, double MaxCompileMilliseconds, long Bytes, long ILBytes, long Unloaded, long SplitRegions = 0, long Chained = 0,
+    long Split = 0, long Recompiled = 0, long Unoptimized = 0);
 
 /// <summary>
 /// The host side of kwemu's JIT tier (upstream js/core/jit.ts; contract in src/emu/jitcore.zig). kwemu translates hot
@@ -34,9 +38,9 @@ public sealed record JitStatistics(
 /// </summary>
 /// <remarks>
 /// Each module is compiled to CIL against the kernel's compiled module (<see cref="WasmCompiler.CompileLinked"/>): the
-/// code uses the kernel's memory and table directly, and its entry point replaces the slot's stub in the table. kwemu's
-/// largest modules (a region of up to 16 blocks in one function, a loop over a br_table) are past the JIT's size
-/// limits, so their functions are split into several methods (<see cref="FunctionSplitOptions"/>).
+/// code uses the kernel's memory and table directly, and its entry point replaces the slot's stub in the table. The
+/// largest of kwemu's modules (a region of up to 16 blocks in one function, a loop over a br_table) are past the
+/// JIT's size limits, so their functions are split into several methods (<see cref="FunctionSplitOptions"/>).
 /// <para>
 /// CoreCLR's JIT compiles about twenty times slower than a browser's baseline Wasm compiler, so compiling inside
 /// kw_host_jit_compile would stall the guest. Instead the import copies the module, answers "installed" at once and
@@ -80,6 +84,7 @@ internal sealed class JitHost
     private int[]? _types;
     private bool _requested, _stopped;
     private long _nextGeneration, _compiled, _freed, _failed, _discarded, _bytes, _ilBytes, _splitRegions, _chained, _unloaded, _ticks, _maxTicks;
+    private long _split, _recompiled, _unoptimized;
     private int _maxLive, _logged;
 
     /// <param name="chaining">Offer tail calls and chaining: compiled modules enter one another without returning to kwemu's run loop.</param>
@@ -113,7 +118,8 @@ internal sealed class JitHost
             {
                 SweepReleased();
                 return new(_enabled, _requested, _compiled, _installed.Count, _maxLive, _freed, _failed, _discarded,
-                    _ticks * 1000.0 / Stopwatch.Frequency, _maxTicks * 1000.0 / Stopwatch.Frequency, _bytes, _ilBytes, _unloaded, _splitRegions, _chained);
+                    _ticks * 1000.0 / Stopwatch.Frequency, _maxTicks * 1000.0 / Stopwatch.Frequency, _bytes, _ilBytes, _unloaded, _splitRegions, _chained,
+                    _split, _recompiled, _unoptimized);
             }
         }
     }
@@ -225,7 +231,7 @@ internal sealed class JitHost
             linked = WasmCompiler.CompileLinked(WasmModule.Parse(request.Module), _kernel!, "f");
             // The slot's stub and f must have the same type: kwemu enters it with call_indirect
             if (linked.CanonicalTypeId != _types![request.Slot]) throw new InvalidOperationException($"f has type {linked.Type}, not the slot's");
-            linked.Prepare(); // compile the code here, not at the first call on a kernel thread
+            linked.Prepare(); // compile the code here (the regions split off f too), not at the first call on a kernel thread
         }
         catch (Exception ex)
         {
@@ -243,6 +249,9 @@ internal sealed class JitHost
             _ilBytes += linked.ILSize;
             _splitRegions += linked.SplitRegions;
             if (linked.TailCalls > 0) _chained++;
+            if (linked.SplitRegions > 0) _split++;
+            if (linked.Attempts > 1) _recompiled++;
+            if (linked.Measured.Load > 1) _unoptimized++;
             if (_stopped || !_generation.TryGetValue(request.Slot, out long current) || current != request.Generation)
             {
                 _discarded++;

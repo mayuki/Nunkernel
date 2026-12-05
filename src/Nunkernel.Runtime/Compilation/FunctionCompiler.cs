@@ -41,6 +41,15 @@ internal sealed partial class FunctionCompiler
     private LocalBuilder? _memBase; // of a guarded memory, loaded at the method's entry
     private bool _unreachable;
     private int _skipDepth;
+    // Smaller IL for an instruction whose only consumer follows it. The opcode byte after the instruction being
+    // compiled (-1: none), an integer compare left to the if or br_if after it (which branches on it directly), and
+    // a constant left to the shift after it (which then needs no mask)
+    private int _nextOpcode = -1;
+    private Cond _cond;
+    private int _shiftAmount = -1;
+
+    /// <summary>The integer compares, for a branch that tests one directly.</summary>
+    private enum Cond { None, Eqz, Eq, Ne, LtS, LtU, GtS, GtU, LeS, LeU, GeS, GeU }
 
     /// <summary>The tail calls compiled (return_call and return_call_indirect).</summary>
     public int TailCalls { get; private set; }
@@ -64,10 +73,12 @@ internal sealed partial class FunctionCompiler
     {
         _ctrl.Add(new Ctrl { Kind = CtrlKind.Function, Height = 0, Results = _type.Results });
         _regions = PlanSplit();
-        var reader = new InstructionReader(_body.Code.Span);
+        var code = _body.Code.Span;
+        var reader = new InstructionReader(code);
         while (reader.Read(out var ins))
         {
             if (ins.Offset <= _skipUntil) continue; // inside a region compiled into a method of its own
+            _nextOpcode = reader.EndOfCode ? -1 : code[reader.Position];
             try
             {
                 // A region compiled into a method of its own (a sequence only where the planned stack height holds)
@@ -283,7 +294,7 @@ internal sealed partial class FunctionCompiler
         if (IsExit(depth, out _) || _ctrl[^(depth + 1)].Kind == CtrlKind.Function)
         {
             var skip = _il.DefineLabel();
-            _il.Emit(OpCodes.Brfalse, skip);
+            _il.Emit(BranchOn(taken: false), skip);
             EmitBranch(depth);
             _il.MarkLabel(skip);
             return;
@@ -293,12 +304,12 @@ internal sealed partial class FunctionCompiler
         int extras = _stack.Count - c.Height - keep.Length;
         if (extras == 0)
         {
-            _il.Emit(OpCodes.Brtrue, c.Label);
+            _il.Emit(BranchOn(taken: true), c.Label);
         }
         else
         {
             var skip = _il.DefineLabel();
-            _il.Emit(OpCodes.Brfalse, skip);
+            _il.Emit(BranchOn(taken: false), skip);
             EmitStackAdjust(c.Height, keep);
             _il.Emit(OpCodes.Br, c.Label);
             _il.MarkLabel(skip);
@@ -537,9 +548,96 @@ internal sealed partial class FunctionCompiler
         Push(ValType.I32);
     }
 
+    /// <summary>
+    /// An integer compare. When an if or a br_if follows, nothing is emitted here: that instruction branches on the
+    /// operands itself (<see cref="BranchOn"/>), one IL instruction instead of up to four.
+    /// </summary>
+    private void IntCompare(ValType t, Cond cond)
+    {
+        Pop(t);
+        if (cond != Cond.Eqz) Pop(t);
+        Push(ValType.I32);
+        if (_nextOpcode is 0x04 or 0x0D)
+        {
+            _cond = cond;
+            return;
+        }
+        switch (cond)
+        {
+            case Cond.Eqz:
+                if (t == ValType.I64) _il.Emit(OpCodes.Ldc_I8, 0L);
+                else _il.Emit(OpCodes.Ldc_I4_0);
+                _il.Emit(OpCodes.Ceq);
+                return;
+            case Cond.Eq: _il.Emit(OpCodes.Ceq); return;
+            case Cond.LtS: _il.Emit(OpCodes.Clt); return;
+            case Cond.LtU: _il.Emit(OpCodes.Clt_Un); return;
+            case Cond.GtS: _il.Emit(OpCodes.Cgt); return;
+            case Cond.GtU: _il.Emit(OpCodes.Cgt_Un); return;
+            // The others are the negations of these
+            case Cond.Ne: _il.Emit(OpCodes.Ceq); break;
+            case Cond.LeS: _il.Emit(OpCodes.Cgt); break;
+            case Cond.LeU: _il.Emit(OpCodes.Cgt_Un); break;
+            case Cond.GeS: _il.Emit(OpCodes.Clt); break;
+            case Cond.GeU: _il.Emit(OpCodes.Clt_Un); break;
+        }
+        _il.Emit(OpCodes.Ldc_I4_0);
+        _il.Emit(OpCodes.Ceq);
+    }
+
+    /// <summary>
+    /// The branch of an if or a br_if: on the i32 condition on the stack (<paramref name="taken"/>: when it is
+    /// non-zero), or, after a compare that was left to it, on the compare's operands.
+    /// </summary>
+    private OpCode BranchOn(bool taken)
+    {
+        var cond = _cond;
+        _cond = Cond.None;
+        return cond switch
+        {
+            Cond.None => taken ? OpCodes.Brtrue : OpCodes.Brfalse,
+            Cond.Eqz => taken ? OpCodes.Brfalse : OpCodes.Brtrue,
+            Cond.Eq => taken ? OpCodes.Beq : OpCodes.Bne_Un,
+            Cond.Ne => taken ? OpCodes.Bne_Un : OpCodes.Beq,
+            Cond.LtS => taken ? OpCodes.Blt : OpCodes.Bge,
+            Cond.LtU => taken ? OpCodes.Blt_Un : OpCodes.Bge_Un,
+            Cond.GtS => taken ? OpCodes.Bgt : OpCodes.Ble,
+            Cond.GtU => taken ? OpCodes.Bgt_Un : OpCodes.Ble_Un,
+            Cond.LeS => taken ? OpCodes.Ble : OpCodes.Bgt,
+            Cond.LeU => taken ? OpCodes.Ble_Un : OpCodes.Bgt_Un,
+            Cond.GeS => taken ? OpCodes.Bge : OpCodes.Blt,
+            Cond.GeU => taken ? OpCodes.Bge_Un : OpCodes.Blt_Un,
+            _ => throw new InvalidOperationException(),
+        };
+    }
+
+    /// <summary>
+    /// An integer constant. When a shift follows, nothing is emitted here: the shift takes the amount as an i32
+    /// constant, already reduced to the operand's width, instead of masking it at run time.
+    /// </summary>
+    private void IntConst(ValType t, long value)
+    {
+        Push(t);
+        if (t == ValType.I32 ? _nextOpcode is >= 0x74 and <= 0x76 : _nextOpcode is >= 0x86 and <= 0x88)
+        {
+            _shiftAmount = (int)(value & (t == ValType.I32 ? 31 : 63));
+            return;
+        }
+        if (t == ValType.I32) EmitI32Const((int)value);
+        else _il.Emit(OpCodes.Ldc_I8, value);
+    }
+
     private void Shift(ValType t, OpCode op)
     {
         Pop(t); Pop(t);
+        if (_shiftAmount >= 0)
+        {
+            EmitI32Const(_shiftAmount);
+            _shiftAmount = -1;
+            _il.Emit(op);
+            Push(t);
+            return;
+        }
         if (t == ValType.I64)
         {
             _il.Emit(OpCodes.Conv_I4);
@@ -619,7 +717,7 @@ internal sealed partial class FunctionCompiler
                     var c = PushCtrl(CtrlKind.If, ins.BlockType);
                     c.Label = _il.DefineLabel();
                     c.ElseLabel = _il.DefineLabel();
-                    _il.Emit(OpCodes.Brfalse, c.ElseLabel);
+                    _il.Emit(BranchOn(taken: false), c.ElseLabel);
                     break;
                 }
             case 0x05: // else
@@ -741,36 +839,36 @@ internal sealed partial class FunctionCompiler
                 Push(I32);
                 break;
 
-            case 0x41: _il.Emit(OpCodes.Ldc_I4, (int)ins.Imm); Push(I32); break;
-            case 0x42: _il.Emit(OpCodes.Ldc_I8, ins.Imm); Push(I64); break;
+            case 0x41: IntConst(I32, ins.Imm); break;
+            case 0x42: IntConst(I64, ins.Imm); break;
             case 0x43: _il.Emit(OpCodes.Ldc_R4, BitConverter.Int32BitsToSingle((int)ins.Imm)); Push(F32); break;
             case 0x44: _il.Emit(OpCodes.Ldc_R8, BitConverter.Int64BitsToDouble(ins.Imm)); Push(F64); break;
 
             // i32 comparisons
-            case 0x45: Pop(I32); _il.Emit(OpCodes.Ldc_I4_0); _il.Emit(OpCodes.Ceq); Push(I32); break;
-            case 0x46: Compare(I32, OpCodes.Ceq, false); break;
-            case 0x47: Compare(I32, OpCodes.Ceq, true); break;
-            case 0x48: Compare(I32, OpCodes.Clt, false); break;
-            case 0x49: Compare(I32, OpCodes.Clt_Un, false); break;
-            case 0x4A: Compare(I32, OpCodes.Cgt, false); break;
-            case 0x4B: Compare(I32, OpCodes.Cgt_Un, false); break;
-            case 0x4C: Compare(I32, OpCodes.Cgt, true); break;
-            case 0x4D: Compare(I32, OpCodes.Cgt_Un, true); break;
-            case 0x4E: Compare(I32, OpCodes.Clt, true); break;
-            case 0x4F: Compare(I32, OpCodes.Clt_Un, true); break;
+            case 0x45: IntCompare(I32, Cond.Eqz); break;
+            case 0x46: IntCompare(I32, Cond.Eq); break;
+            case 0x47: IntCompare(I32, Cond.Ne); break;
+            case 0x48: IntCompare(I32, Cond.LtS); break;
+            case 0x49: IntCompare(I32, Cond.LtU); break;
+            case 0x4A: IntCompare(I32, Cond.GtS); break;
+            case 0x4B: IntCompare(I32, Cond.GtU); break;
+            case 0x4C: IntCompare(I32, Cond.LeS); break;
+            case 0x4D: IntCompare(I32, Cond.LeU); break;
+            case 0x4E: IntCompare(I32, Cond.GeS); break;
+            case 0x4F: IntCompare(I32, Cond.GeU); break;
 
             // i64 comparisons
-            case 0x50: Pop(I64); _il.Emit(OpCodes.Ldc_I4_0); _il.Emit(OpCodes.Conv_I8); _il.Emit(OpCodes.Ceq); Push(I32); break;
-            case 0x51: Compare(I64, OpCodes.Ceq, false); break;
-            case 0x52: Compare(I64, OpCodes.Ceq, true); break;
-            case 0x53: Compare(I64, OpCodes.Clt, false); break;
-            case 0x54: Compare(I64, OpCodes.Clt_Un, false); break;
-            case 0x55: Compare(I64, OpCodes.Cgt, false); break;
-            case 0x56: Compare(I64, OpCodes.Cgt_Un, false); break;
-            case 0x57: Compare(I64, OpCodes.Cgt, true); break;
-            case 0x58: Compare(I64, OpCodes.Cgt_Un, true); break;
-            case 0x59: Compare(I64, OpCodes.Clt, true); break;
-            case 0x5A: Compare(I64, OpCodes.Clt_Un, true); break;
+            case 0x50: IntCompare(I64, Cond.Eqz); break;
+            case 0x51: IntCompare(I64, Cond.Eq); break;
+            case 0x52: IntCompare(I64, Cond.Ne); break;
+            case 0x53: IntCompare(I64, Cond.LtS); break;
+            case 0x54: IntCompare(I64, Cond.LtU); break;
+            case 0x55: IntCompare(I64, Cond.GtS); break;
+            case 0x56: IntCompare(I64, Cond.GtU); break;
+            case 0x57: IntCompare(I64, Cond.LeS); break;
+            case 0x58: IntCompare(I64, Cond.LeU); break;
+            case 0x59: IntCompare(I64, Cond.GeS); break;
+            case 0x5A: IntCompare(I64, Cond.GeU); break;
 
             // f32 / f64 comparisons (le/ge negate the .un forms so that unordered compares false)
             case 0x5B: Compare(F32, OpCodes.Ceq, false); break;

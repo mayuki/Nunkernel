@@ -300,7 +300,7 @@ internal static class Op
     public const byte I32And = 0x71, I32Or = 0x72, I32Xor = 0x73, I32Shl = 0x74, I32ShrS = 0x75, I32ShrU = 0x76, I32Rotl = 0x77, I32Rotr = 0x78;
     public const byte I64Clz = 0x79, I64Ctz = 0x7A, I64Popcnt = 0x7B;
     public const byte I64Add = 0x7C, I64Sub = 0x7D, I64Mul = 0x7E, I64DivS = 0x7F, I64DivU = 0x80, I64RemS = 0x81, I64RemU = 0x82;
-    public const byte I64Shl = 0x86, I64ShrS = 0x87, I64ShrU = 0x88, I64Rotl = 0x89, I64Rotr = 0x8A;
+    public const byte I64And = 0x83, I64Or = 0x84, I64Xor = 0x85, I64Shl = 0x86, I64ShrS = 0x87, I64ShrU = 0x88, I64Rotl = 0x89, I64Rotr = 0x8A;
     public const byte F32Nearest = 0x90, F32Min = 0x96, F32Max = 0x97;
     public const byte F32Mul = 0x94, F64Nearest = 0x9E, F64Add = 0xA0, F64Min = 0xA4, F64Max = 0xA5, F64Copysign = 0xA6;
     public const byte F32DemoteF64 = 0xB6, F64PromoteF32 = 0xBB;

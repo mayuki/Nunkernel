@@ -238,11 +238,16 @@ public static class WasmCompiler
     /// Compiles a small module that runs on another module's memory and table (kwemu's JIT modules: they import
     /// env.memory and env.table from the kernel). The generated code reads <paramref name="host"/>'s memory and table
     /// fields directly (without bounds checks when the host was compiled for a guarded memory), uses its type IDs
-    /// (call_indirect checks agree in both directions) and keeps only its globals of its own. It goes into a collectible assembly with every function marked for full optimization: once nothing
+    /// (call_indirect checks agree in both directions) and keeps only its globals of its own. It goes into a
+    /// collectible assembly with every function marked for full optimization: once nothing
     /// references the result's <see cref="LinkedModule.KeepAlive"/> and no thread runs its code, it is unloaded.
-    /// Huge functions are split into several methods (<paramref name="split"/>; default <see cref="FunctionSplitOptions.Default"/>),
-    /// since the JIT does not optimize methods past its size limits, AggressiveOptimization or not.
     /// </summary>
+    /// <remarks>
+    /// The JIT does not optimize methods past its size limits (<see cref="ILCost"/>), AggressiveOptimization or not, so
+    /// huge functions are split into several methods (<paramref name="split"/>; default <see cref="FunctionSplitOptions.Default"/>).
+    /// The planner works from an estimate of the IL. The IL that results is measured, and if a method is past a limit
+    /// after all, the module is compiled again with a stricter plan (<see cref="LinkedModule.Attempts"/>).
+    /// </remarks>
     /// <exception cref="NotSupportedException">The module imports anything but a memory and a table, or has its own memory, table, segments or start function.</exception>
     public static LinkedModule CompileLinked(WasmModule module, CompiledModule host, string export, string? assemblyName = null, bool optimize = true,
         FunctionSplitOptions? split = null)
@@ -263,6 +268,30 @@ public static class WasmCompiler
         var exp = module.Exports.FirstOrDefault(e => e.Name == export && e.Kind == ExternalKind.Function)
             ?? throw new NotSupportedException($"the module exports no function {export}");
 
+        const int maxAttempts = 3;
+        var options = split ?? FunctionSplitOptions.Default;
+        for (int attempt = 1; ; attempt++)
+        {
+            var linked = CompileLinkedOnce(module, host, exp, assemblyName, optimize, options, attempt);
+            if (linked.Measured.Load <= 1 || attempt == maxAttempts || double.IsPositiveInfinity(options.Threshold)) return linked;
+
+            // The estimate was too low somewhere. Plan again as if the limits were that much lower: the function is
+            // split now if it was not, and what stays, and each region, is smaller by the factor it was off (and a
+            // margin)
+            double factor = 0.9 / linked.Measured.Load;
+            double whole = Math.Max(linked.Estimated.Load, double.Epsilon);
+            options = options with
+            {
+                Threshold = Math.Min(options.Threshold, whole) * factor,
+                Target = Math.Min(options.Target, whole) * factor,
+                MaxRegion = linked.SplitRegions > 0 ? options.MaxRegion * factor : options.MaxRegion,
+            };
+        }
+    }
+
+    private static LinkedModule CompileLinkedOnce(WasmModule module, CompiledModule host, Export exp, string? assemblyName, bool optimize,
+        FunctionSplitOptions split, int attempt)
+    {
         string name = assemblyName ?? $"Nunkernel.Linked.{Guid.NewGuid():N}";
         var ab = AssemblyBuilder.DefineDynamicAssembly(new AssemblyName(name), AssemblyBuilderAccess.RunAndCollect);
         var mb = ab.DefineDynamicModule(name);
@@ -301,10 +330,11 @@ public static class WasmCompiler
             GlobalFields = globals,
             Functions = functions,
             CanonicalTypeIds = typeIds,
-            Split = split ?? FunctionSplitOptions.Default,
+            Split = split,
             GuardedMemory = host.GuardedMemory,
         };
         int ilSize = 0, regions = 0, tailCalls = 0;
+        var estimated = default(ILCost);
         for (int i = 0; i < module.FunctionTypeIndices.Count; i++)
         {
             var ft = module.Types[module.FunctionTypeIndices[i]];
@@ -313,6 +343,7 @@ public static class WasmCompiler
             ilSize += functions[i].GetILGenerator().ILOffset + fc.SplitILSize;
             regions += fc.SplitRegions;
             tailCalls += fc.TailCalls;
+            if (fc.Estimated.Load > estimated.Load) estimated = fc.Estimated;
         }
 
         var stateType = state.CreateType();
@@ -331,13 +362,25 @@ public static class WasmCompiler
             };
             stateType.GetField($"G{g}")!.SetValue(null, value);
         }
+
+        // Every method of the module (the functions and the regions split off them), and the largest against the limits
+        var methods = codeType.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.DeclaredOnly);
+        var measured = default(ILCost);
+        foreach (var m in methods)
+        {
+            var cost = ILCost.Measure(m);
+            if (cost.Load > measured.Load) measured = cost;
+        }
         var method = codeType.GetMethod(names[(int)exp.Index], BindingFlags.Public | BindingFlags.Static)!;
-        return new LinkedModule(method, typeIds[module.GetFunctionTypeIndex((int)exp.Index)], module.GetFunctionType((int)exp.Index), [stateType, codeType])
+        return new LinkedModule(method, typeIds[module.GetFunctionTypeIndex((int)exp.Index)], module.GetFunctionType((int)exp.Index), [stateType, codeType], methods)
         {
             ILSize = ilSize,
             FunctionCount = module.FunctionTypeIndices.Count,
             SplitRegions = regions,
             TailCalls = tailCalls,
+            Estimated = estimated,
+            Measured = measured,
+            Attempts = attempt,
         };
     }
 
@@ -361,7 +404,7 @@ public static class WasmCompiler
 /// A module compiled by <see cref="WasmCompiler.CompileLinked"/>: the exported function, its canonical type ID in the
 /// host's registry, and what keeps the collectible assembly loaded.
 /// </summary>
-public sealed class LinkedModule(MethodInfo function, int canonicalTypeId, FuncType type, object[] keepAlive)
+public sealed class LinkedModule(MethodInfo function, int canonicalTypeId, FuncType type, object[] keepAlive, MethodInfo[] methods)
 {
     public MethodInfo Function { get; } = function;
 
@@ -386,8 +429,23 @@ public sealed class LinkedModule(MethodInfo function, int canonicalTypeId, FuncT
     /// <summary>The tail calls in the code (return_call and return_call_indirect): how kwemu's modules enter one another.</summary>
     public int TailCalls { get; init; }
 
-    /// <summary>Compiles the function now (it is compiled at its first call otherwise).</summary>
-    public void Prepare() => System.Runtime.CompilerServices.RuntimeHelpers.PrepareMethod(Function.MethodHandle);
+    /// <summary>The split planner's estimate of the largest function's IL, whole.</summary>
+    public ILCost Estimated { get; init; }
+
+    /// <summary>
+    /// The IL of the module's largest method (a function, or a region split off one), measured: with a
+    /// <see cref="ILCost.Load"/> above 1 the JIT compiles that method without optimizing it.
+    /// </summary>
+    public ILCost Measured { get; init; }
+
+    /// <summary>How many times the module was compiled: more than once when a method came out past the JIT's limits and the split was planned again.</summary>
+    public int Attempts { get; init; } = 1;
+
+    /// <summary>Compiles the code now, the regions split off the functions too (a method is compiled at its first call otherwise).</summary>
+    public void Prepare()
+    {
+        foreach (var method in methods) System.Runtime.CompilerServices.RuntimeHelpers.PrepareMethod(method.MethodHandle);
+    }
 }
 
 /// <summary>Assigns unique method names to function indices (based on the name section, avoiding duplicates).</summary>

@@ -57,6 +57,9 @@ internal sealed partial class FunctionCompiler
     /// <summary>The IL of the region methods split off this function (bytes).</summary>
     public int SplitILSize { get; private set; }
 
+    /// <summary>What the planner takes the function's IL to be, whole (only with <see cref="CompilationContext.Split"/>).</summary>
+    public ILCost Estimated { get; private set; }
+
     /// <summary>A compiler for one region of <paramref name="parent"/>'s function, emitting into <paramref name="method"/>.</summary>
     private FunctionCompiler(FunctionCompiler parent, MethodBuilder method, Outline outline, int[] referenced, Region region)
     {
@@ -83,7 +86,9 @@ internal sealed partial class FunctionCompiler
         public int Bytes, Instructions, Blocks, LocalRefs;
 
         /// <summary>The largest share of a limit (1 = at the limit).</summary>
-        public readonly double Load => Math.Max(Math.Max(Bytes / 60000.0, Instructions / 20000.0), Math.Max(Blocks / 2000.0, LocalRefs / 8000.0));
+        public readonly double Load => Math.Max(
+            Math.Max((double)Bytes / ILCost.MaxBytes, (double)Instructions / ILCost.MaxInstructions),
+            Math.Max((double)Blocks / ILCost.MaxBasicBlocks, (double)LocalRefs / ILCost.MaxLocalReferences));
 
         public void Add(int bytes, int instructions, int blocks = 0, int localRefs = 0)
         {
@@ -97,42 +102,81 @@ internal sealed partial class FunctionCompiler
         public static Cost operator -(Cost a, Cost b) => new() { Bytes = a.Bytes - b.Bytes, Instructions = a.Instructions - b.Instructions, Blocks = a.Blocks - b.Blocks, LocalRefs = a.LocalRefs - b.LocalRefs };
 
         /// <summary>
-        /// Adds what <see cref="Emit"/> emits for <paramref name="ins"/> (roughly: stack adjustments are left out).
-        /// <paramref name="guarded"/>: memory accesses carry no bounds check (<see cref="CompilationContext.GuardedMemory"/>).
+        /// Adds what <see cref="Emit"/> emits for <paramref name="ins"/>: the same IL instruction for instruction, but
+        /// for the operands a branch drops (stack adjustments) and with every label taken for the start of a block.
         /// </summary>
-        public void Add(in Instruction ins, bool guarded)
+        /// <param name="guarded">Memory accesses carry no bounds check (<see cref="CompilationContext.GuardedMemory"/>).</param>
+        /// <param name="next">The opcode byte after the instruction (-1: none): an integer compare before an if or a br_if, and a constant before a shift, leave their IL to that instruction.</param>
+        /// <param name="constantShift">The instruction is a shift whose amount is the constant before it.</param>
+        public void Add(in Instruction ins, bool guarded, int next, bool constantShift)
         {
             switch (ins.Opcode)
             {
-                case 0x02 or 0x0B: Add(0, 0, 1); break;                                // a label may start a block
-                case 0x03: Add(0, 0, 1); break;
-                case 0x04 or 0x05 or 0x0C or 0x0D: Add(5, 1, 1); break;                 // brfalse / br / brtrue
-                case 0x0E: Add(10 + 4 * ins.Targets.Count, 2, ins.Targets.Count); break; // switch + br
-                case 0x00: Add(6, 2, 1); break;                                         // call + throw
+                case 0x01 or 0x02: break;
+                case 0x03 or 0x0B: Add(0, 0, 1); break;                                 // a label that may start a block
+                case 0x04 or 0x05 or 0x0C or 0x0D: Add(5, 1, 1); break;                 // one branch
+                case 0x0E: Add(10 + 4 * (ins.Targets.Count - 1), 2, 2); break;          // switch, br
+                case 0x00: Add(6, 2, 1); break;                                         // call, throw
                 case 0x0F: Add(1, 1, 1); break;
                 case 0x10: Add(5, 1); break;
-                case 0x11: Add(49, 16, 2, 4); break;                                    // type check, calli
+                case 0x11: Add(49, 16, 2, 5); break;                                    // type check, calli
                 case 0x12: Add(8, 3, 1); break;                                         // tail. call, ret
-                case 0x13: Add(52, 18, 3, 4); break;
+                case 0x13: Add(52, 18, 3, 5); break;
                 case 0x1A: Add(1, 1); break;
                 case 0x1B or 0x1C: Add(5, 1); break;
                 case 0x20 or 0x21: Add(2, 1, 0, 1); break;
                 case 0x22: Add(3, 2, 0, 1); break;
                 case 0x23 or 0x24: Add(5, 1); break;
-                // base + address (+ offset), the access; a store keeps its value in a temporary meanwhile
-                case >= 0x28 and <= 0x35 when guarded: Add(6 + (ins.Imm != 0 ? 6 : 0), 5 + (ins.Imm != 0 ? 2 : 0), 0, 1); break;
-                case >= 0x36 and <= 0x3E when guarded: Add(11 + (ins.Imm != 0 ? 6 : 0), 7 + (ins.Imm != 0 ? 2 : 0), 0, 3); break;
-                case >= 0x28 and <= 0x35: Add(33 + (ins.Imm != 0 ? 10 : 0), 14 + (ins.Imm != 0 ? 2 : 0), 2, 4); break; // bounds check
-                case >= 0x36 and <= 0x3E: Add(38 + (ins.Imm != 0 ? 10 : 0), 17 + (ins.Imm != 0 ? 2 : 0), 2, 6); break;
-                case 0x3F or 0x40: Add(10, 4); break;
-                case 0x41 or 0x43: Add(5, 1); break;
-                case 0x42 or 0x44: Add(9, 1); break;
-                case >= 0x45 and <= 0x66: Add(3, 2); break;                             // compares
-                case (>= 0x74 and <= 0x76) or (>= 0x86 and <= 0x88): Add(5, 4); break;  // masked shifts
-                case >= 0xFC08 and <= 0xFC0B: Add(17, 4); break;
-                default: Add(2, 1); break;                                              // arithmetic, conversions, helper calls
+                // On a guarded memory: base + address (+ offset) and the access; a store keeps its value in a temporary meanwhile
+                case >= 0x28 and <= 0x35 when guarded:
+                    Add(4 + OffsetBytes(ins.Imm) + (ins.Opcode >= 0x30 ? 1 : 0), 4 + (ins.Imm != 0 ? 2 : 0) + (ins.Opcode >= 0x30 ? 1 : 0), 0, 1);
+                    break;
+                case >= 0x36 and <= 0x3E when guarded:
+                    Add(8 + OffsetBytes(ins.Imm) + (ins.Opcode >= 0x3C ? 1 : 0), 6 + (ins.Imm != 0 ? 2 : 0) + (ins.Opcode >= 0x3C ? 1 : 0), 0, 3);
+                    break;
+                // Checked: the effective address in a temporary, the compare with the bound, the trap
+                case >= 0x28 and <= 0x35: Add(33 + (ins.Imm != 0 ? 10 : 0) + (ins.Opcode >= 0x30 ? 1 : 0), 13 + (ins.Imm != 0 ? 2 : 0) + (ins.Opcode >= 0x30 ? 1 : 0), 2, 4); break;
+                case >= 0x36 and <= 0x3E: Add(37 + (ins.Imm != 0 ? 10 : 0) + (ins.Opcode >= 0x3C ? 1 : 0), 15 + (ins.Imm != 0 ? 2 : 0) + (ins.Opcode >= 0x3C ? 1 : 0), 2, 6); break;
+                case 0x3F: Add(9, 4); break;
+                case 0x40: Add(10, 2); break;
+                case 0x41:
+                    if (next is >= 0x74 and <= 0x76) Add(I32ConstBytes((int)ins.Imm & 31), 1);
+                    else Add(I32ConstBytes((int)ins.Imm), 1);
+                    break;
+                case 0x42:
+                    if (next is >= 0x86 and <= 0x88) Add(I32ConstBytes((int)(ins.Imm & 63)), 1);
+                    else Add(9, 1);
+                    break;
+                case 0x43: Add(5, 1); break;
+                case 0x44: Add(9, 1); break;
+                // Integer compares: nothing when a branch follows (it tests the operands itself)
+                case >= 0x45 and <= 0x5A when next is 0x04 or 0x0D: break;
+                case 0x45: Add(3, 2); break;                                            // ldc.i4.0, ceq
+                case 0x50: Add(11, 2); break;                                           // ldc.i8 0, ceq
+                case 0x46 or 0x48 or 0x49 or 0x4A or 0x4B or 0x51 or 0x53 or 0x54 or 0x55 or 0x56: Add(2, 1); break;
+                case >= 0x45 and <= 0x5A: Add(5, 3); break;                             // negated: ldc.i4.0, ceq after it
+                case 0x5B or 0x5D or 0x5E or 0x61 or 0x63 or 0x64: Add(2, 1); break;
+                case >= 0x5B and <= 0x66: Add(5, 3); break;
+                case (>= 0x74 and <= 0x76) or (>= 0x86 and <= 0x88) when constantShift: Add(1, 1); break;
+                case >= 0x74 and <= 0x76: Add(4, 3); break;                             // the amount masked
+                case >= 0x86 and <= 0x88: Add(5, 4); break;
+                // Calls of helpers
+                case (>= 0x67 and <= 0x69) or 0x6F or 0x77 or 0x78 or (>= 0x79 and <= 0x7B) or 0x81 or 0x89 or 0x8A
+                    or 0x8B or (>= 0x8D and <= 0x91) or (>= 0x96 and <= 0x99) or (>= 0x9B and <= 0x9F) or (>= 0xA4 and <= 0xA6)
+                    or (>= 0xA8 and <= 0xAB) or (>= 0xAE and <= 0xB1) or 0xB3 or 0xB5 or 0xB8 or 0xBA or (>= 0xBC and <= 0xBF)
+                    or (>= 0xFC00 and <= 0xFC07):
+                    Add(5, 1);
+                    break;
+                case >= 0xC2 and <= 0xC4: Add(2, 2); break;
+                case >= 0xFC08 and <= 0xFC0B: Add(26, 6); break;
+                default: Add(1, 1); break;                                              // arithmetic and conversions: one opcode
             }
         }
+
+        private static int I32ConstBytes(int value) => value is >= -1 and <= 8 ? 1 : value is >= sbyte.MinValue and <= sbyte.MaxValue ? 2 : 5;
+
+        /// <summary>The IL that adds a memory access's offset: the constant and the add.</summary>
+        private static int OffsetBytes(long offset) => offset == 0 ? 0 : offset <= int.MaxValue ? I32ConstBytes((int)offset) + 1 : 11;
     }
 
     private sealed class Node
@@ -174,13 +218,17 @@ internal sealed partial class FunctionCompiler
         bool unreachable = false, cuts = true;
         // Tail calls stay in the function itself: a region method could only call and return, keeping two frames
         var tailCalls = new List<int>();
-        var reader = new InstructionReader(_body.Code.Span);
+        var code = _body.Code.Span;
+        var reader = new InstructionReader(code);
+        bool constantShift = false;
         while (reader.Read(out var ins))
         {
             var cur = open.Peek();
             if (!unreachable && height == cur.Base && ins.Opcode is not (0x05 or 0x0B)) cur.Cuts[^1].Add((ins.Offset, cur.Cost));
+            int next = reader.EndOfCode ? -1 : code[reader.Position];
             var cost = default(Cost);
-            cost.Add(in ins, _ctx.GuardedMemory);
+            cost.Add(in ins, _ctx.GuardedMemory, next, constantShift);
+            constantShift = (ins.Opcode == 0x41 && next is >= 0x74 and <= 0x76) || (ins.Opcode == 0x42 && next is >= 0x86 and <= 0x88);
             foreach (var n in open) n.Cost += cost;
             switch (ins.Opcode)
             {
@@ -225,7 +273,9 @@ internal sealed partial class FunctionCompiler
                     break;
             }
         }
-        if (root.Cost.Load <= options.Threshold) return null;
+        // The whole function: with the memory's base loaded at its entry and the ret at its end
+        Estimated = new ILCost(root.Cost.Bytes + 7, root.Cost.Instructions + 3, root.Cost.Blocks + 1, root.Cost.LocalRefs + 1, _localTypes.Length);
+        if (Estimated.Load <= options.Threshold) return null;
 
         var candidates = new List<Candidate>();
         foreach (var n in nodes)
@@ -469,9 +519,11 @@ internal sealed partial class FunctionCompiler
         }
 
         _ctrl.Add(new Ctrl { Kind = CtrlKind.Outline, Height = 0 });
-        var reader = new InstructionReader(_body.Code.Span[region.Start..region.Stop]);
+        var code = _body.Code.Span[region.Start..region.Stop];
+        var reader = new InstructionReader(code);
         while (reader.Read(out var ins))
         {
+            _nextOpcode = reader.EndOfCode ? -1 : code[reader.Position];
             try
             {
                 if (_unreachable) SkipUnreachable(in ins);
@@ -555,22 +607,27 @@ internal sealed partial class FunctionCompiler
 
 /// <summary>
 /// How huge functions are split into several methods, so that CoreCLR's JIT optimizes them: it compiles a method past
-/// 60,000 bytes of IL, 20,000 IL instructions, 2,000 basic blocks or 8,000 local references with MinOpts. Sizes are
-/// shares of these limits (1 = the first of them reached), estimated from the Wasm code.
+/// 60,000 bytes of IL, 20,000 IL instructions, 2,000 basic blocks or 8,000 local references with MinOpts
+/// (<see cref="ILCost"/>). Sizes are shares of these limits (1 = the first of them reached), estimated from the Wasm
+/// code; the estimate follows the emitted IL closely and errs above it.
 /// </summary>
 public sealed record FunctionSplitOptions
 {
-    /// <summary>The defaults: functions past 80% of a limit are cut down to 60%, with regions of 1% to 50%.</summary>
+    /// <summary>
+    /// The defaults: a function past 95% of a limit is cut down to 85%, with regions of 1% to 50%. A function that
+    /// fits is left whole, and one that does not gives up no more than needed: a region costs a call and copies of
+    /// locals at every entry, and a function's locals that a region shares stay in memory.
+    /// </summary>
     public static FunctionSplitOptions Default { get; } = new();
 
     /// <summary>No function is split.</summary>
     public static FunctionSplitOptions Never { get; } = new() { Threshold = double.PositiveInfinity };
 
     /// <summary>Functions larger than this are split.</summary>
-    public double Threshold { get; init; } = 0.8;
+    public double Threshold { get; init; } = 0.95;
 
     /// <summary>What may remain of a split function: regions move out until it is down to this.</summary>
-    public double Target { get; init; } = 0.6;
+    public double Target { get; init; } = 0.85;
 
     /// <summary>The largest block or loop that moves into a method of its own.</summary>
     public double MaxRegion { get; init; } = 0.5;

@@ -335,13 +335,24 @@ Departures from upstream's host:
   task parked in `wasm_switch_to` in the middle of a compiled block (it may have called into the kernel through a
   helper): a method on any thread's stack keeps its collectible assembly loaded, as JSPI's suspended stacks keep a
   Wasm instance alive upstream.
-- **Splitting big modules.** A region is one function: its members' code in a `loop` over a `br_table`, each member a
-  `loop` of its own, the guest registers in locals. Big regions (up to 32 KB of Wasm, 15,000 instructions) give up to
-  120 KB of IL, past the JIT's MinOpts limits (60,000 bytes of IL, 20,000 IL instructions, 2,000 basic blocks, 8,000
-  local references), and `AggressiveOptimization` does not lift those: about one module in thirteen ran unoptimized.
-  `CompileLinked` therefore splits such functions (`FunctionSplitOptions`, below). kwemu's own module format v2 (one
-  function per strongly connected group of members, `cap_v2`) would not help much: a loop over several members stays
-  one function, and the largest members are big alone.
+- **Fitting big modules into the JIT's limits.** A region is one function: its members' code in a `loop` over a
+  `br_table`, each member a `loop` of its own, the guest registers in locals. The JIT does not optimize a method past
+  60,000 bytes of IL, 20,000 IL instructions, 2,000 basic blocks or 8,000 local references (`ILCost`), and
+  `AggressiveOptimization` does not lift that; kwemu's regions go up to 32 KB of Wasm, 17,000 instructions. Compiled
+  naively that is up to 120 KB of IL and 25,000 instructions, and such functions had to be split
+  (`FunctionSplitOptions`, below), which costs most where it hurts most: the big regions are the hot ones (in a shell
+  loop, 40 split modules of 186 took 68% of the time spent in compiled code, 164 ns per entry against 47 ns for
+  small ones). So the compiler keeps the IL small first, for the shapes kwemu emits most:
+  - no bounds checks on a guarded memory (above): 4–6 instructions per access instead of 13–15, no basic blocks;
+  - an integer compare followed by `if` or `br_if` becomes that branch (`blt.un` instead of `clt.un`, `brtrue`; up
+    to four instructions become one);
+  - a constant followed by a shift (a fifth of kwemu's instructions are constants, a third of those shift amounts)
+    becomes the shift's `ldc.i4` operand, already reduced to the operand's width: two instructions instead of five.
+
+  A region then takes about 1.2 IL instructions per Wasm instruction, and only the very largest still need
+  splitting: 10 modules of 590 in the benchmark below (15 regions), where it was 40 of 186. kwemu's own module
+  format v2 (one function per strongly connected group of members, `cap_v2`) would not help: a loop over several
+  members stays one function, and upstream measured it slower.
 
 ### Splitting huge functions
 
@@ -355,19 +366,21 @@ Departures from upstream's host:
 - It returns 0 when the region ends, or k when it leaves by a branch to a label outside it (or a return); the caller
   `switch`es on that to take the branch. The values that leave with it, and the region's results, go through
   references to locals of the caller.
-- The planner estimates the IL of every Wasm instruction in the units of the JIT's four limits (it mirrors what the
-  compiler emits: a checked memory access is about 40 bytes of IL, 15 instructions, two basic blocks and five local
-  references; on a guarded memory about 10 bytes, 6 instructions and one local reference). A function past 80% of a limit (`Threshold`) gives up regions until 60% remains (`Target`). Regions
-  that contain no other candidate go first, the largest first: kwemu's members are such loops, while the blocks
-  around them hold the dispatch, which must stay in the caller so that branches between the members that stay remain
-  jumps. Each region costs a call and copies of locals per entry, so only as much moves out as needed: splitting
-  every module past 4,000 instructions instead made the shell loop twice as slow.
+- The planner estimates the IL of every Wasm instruction in the units of the JIT's limits. The estimate mirrors the
+  emitter instruction for instruction (a test compiles kwemu-shaped functions and holds it to within 10% above the
+  measured IL, never below). A function past 95% of a limit (`Threshold`) gives up regions until 85% remains
+  (`Target`). Regions that contain no other candidate go first, the largest first: kwemu's members are such loops,
+  while the blocks around them hold the dispatch, which must stay in the caller so that branches between the members
+  that stay remain jumps. Each region costs a call and copies of locals per entry, and the locals it shares stay in
+  memory in the caller, so a function that fits is left whole and one that does not gives up as little as it can.
 - A block that contains a tail call is never a region: its method would have a frame of its own, and the tail call
   would replace that one, not the function's.
+- `CompileLinked` then measures the IL it produced (`ILCost.Measure`, which counts what the JIT's first pass counts)
+  and, should a method be past a limit after all, compiles the module again with the limits lowered by the factor
+  the estimate was off (`LinkedModule.Attempts`; `JitStatistics.Recompiled` and `Unoptimized` count such modules:
+  none in the benchmark).
+- `LinkedModule.Prepare` compiles the region methods too, on the background thread.
 
-In the benchmark's modules the largest function left is 40 KB of IL, and no method is compiled with MinOpts any more
-(six of 80 in a gzip run before, with up to 109 KB of IL). The IL grows by about 15% (the copies of locals), and the
-total compile time stays about the same.
 The kernel is not split (`WasmCompilerOptions.SplitFunctions` is off): LLVM's huge functions have a different shape,
 and with these heuristics `kw_run` keeps 83 KB of IL while small hot loops move out, which helps awk and slows the
 shell loop.
@@ -434,7 +447,9 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
 
 - `tests/Nunkernel.Runtime.Test` builds Wasm modules in C# (`WasmModuleBuilder`) and checks integer and float semantics and traps, branches that drop extra operands,
   `br_table`, block parameters, unreachable code, memory bounds checks, bulk memory, data segments, `call_indirect` type checks, imports, globals,
-  the start function and instance isolation. Tail calls: five million in a row in constant stack space (direct, indirect, between linked
+  the start function and instance isolation. Compact IL: integer compares fused with `if` and `br_if` in every branch position and shifts
+  by constants, against the plain forms. Functions of the shape and size of kwemu's largest regions (`KwemuLikeModule`): the planner's
+  estimate against the measured IL, splitting at the limits and compiling again when the estimate was too low. Tail calls: five million in a row in constant stack space (direct, indirect, between linked
   modules through the host's table, and in a function that is split), the table's type check, operands left below the arguments. Guarded memories: the reservation's layout (from `/proc/self/maps` on Linux), accesses up to the
   last byte and above 2 GiB, saved and linked modules, and split regions; `NUNKERNEL_TEST_GUARDED=1` runs the whole suite on code compiled
   without bounds checks (and `NUNKERNEL_TEST_SPLIT=1` or `seq` with every function split).

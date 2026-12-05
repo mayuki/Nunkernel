@@ -34,7 +34,7 @@ public class JitTests
         var compiled = await RunAsync(jit: true);
         Assert.True(compiled.Jit.Requested);
         Assert.True(compiled.Jit.Compiled > 0, "no block was compiled");
-        Assert.True(compiled.Jit.SplitRegions > 0, "no module was large enough to be split");
+        Assert.Equal(0, compiled.Jit.Unoptimized); // every method within the JIT's limits, split or whole
         Assert.True(compiled.Jit.Chained > 0, "no module enters another one itself");
         Assert.Equal(0, compiled.Jit.Failed);
         Assert.Equal(interpreted.Output, compiled.Output);
