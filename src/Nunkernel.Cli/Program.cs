@@ -210,7 +210,7 @@ if (opts.Exec is not null)
 {
     // --exec: run the command in the guest through kwtty, relay stdio, exit with its status
     await Task.WhenAll(mounts);
-    int status = await ExecCommand.RunAsync(machine, opts.Exec, opts.TimeoutSeconds, stdout, stderr);
+    int status = await ExecCommand.RunAsync(machine, opts.Exec, opts.User, opts.TimeoutSeconds, stdout, stderr);
     await machine.StopAsync();
     if (opts.Verbose) PrintStatistics(machine, sw);
     return status;
@@ -327,6 +327,7 @@ internal sealed record CliOptions
     public string? DataDisk { get; init; }
     public bool Snapshot { get; init; }
     public string? Exec { get; init; }
+    public string? User { get; init; }
     public bool NoVsock { get; init; }
     public bool NoNet { get; init; }
     public bool NoJit { get; init; }
@@ -349,6 +350,7 @@ internal sealed record CliOptions
           --data FILE        attach the persistent data disk (/data), created from the kernel's template if missing
           --exec "COMMAND"   run COMMAND with sh -c in the guest (over vsock), relay stdin, stdout and stderr,
                              and exit with its status; the console is shown on stderr with -v
+          --user NAME        the guest user --exec runs as (default: the distro's, root in the base shell)
           --no-vsock         do not offer the vsock device
           --no-jit           interpret guest code only (by default kwemu's JIT tier compiles hot code)
           --precompile       run the kernel precompiled to native code by crossgen2 (faster guest code and boot;
@@ -392,6 +394,7 @@ internal sealed record CliOptions
                     "--data" => o with { DataDisk = Next() },
                     "--snapshot" => o with { Snapshot = true },
                     "--exec" => o with { Exec = Next() },
+                    "--user" => o with { User = Next() },
                     "--no-vsock" => o with { NoVsock = true },
                     "--no-net" => o with { NoNet = true },
                     "--no-jit" => o with { NoJit = true },
@@ -464,12 +467,12 @@ internal static class ScriptInput
 /// <summary>--exec: runs a command in the guest and relays its stdio.</summary>
 internal static class ExecCommand
 {
-    public static async Task<int> RunAsync(LinuxMachine machine, string command, double timeoutSeconds, Stream stdout, Stream stderr)
+    public static async Task<int> RunAsync(LinuxMachine machine, string command, string? user, double timeoutSeconds, Stream stdout, Stream stderr)
     {
         using var cts = timeoutSeconds > 0 ? new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds)) : new CancellationTokenSource();
         try
         {
-            await using var process = await machine.SpawnAsync("sh", ["-c", command], cancellationToken: cts.Token);
+            await using var process = await machine.SpawnAsync("sh", ["-c", command], new GuestProcessOptions { User = user }, cts.Token);
             var output = Task.WhenAll(
                 CopyAsync(process.StandardOutput, stdout, cts.Token),
                 CopyAsync(process.StandardError, stderr, cts.Token));

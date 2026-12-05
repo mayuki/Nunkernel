@@ -11,4 +11,8 @@
     <Project Path="tests/Nunkernel.Runtime.Test/Nunkernel.Runtime.Test.csproj" />
     <Project Path="tests/Nunkernel.Test/Nunkernel.Test.csproj" />
   </Folder>
+  <Folder Name="/tests/guest/">
+    <Project Path="tests/guest/Nunkernel.GuestApp/Nunkernel.GuestApp.csproj" />
+    <Project Path="tests/guest/Nunkernel.GuestWeb/Nunkernel.GuestWeb.csproj" />
+  </Folder>
 </Solution>

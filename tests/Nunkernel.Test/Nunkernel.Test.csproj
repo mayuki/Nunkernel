@@ -18,4 +18,10 @@
     <ProjectReference Include="..\..\src\Nunkernel\Nunkernel.csproj" />
   </ItemGroup>
 
+  <!-- Programs for the guest (linux-arm64, self-contained into artifacts/guest): built first, not referenced -->
+  <ItemGroup>
+    <ProjectReference Include="..\guest\Nunkernel.GuestApp\Nunkernel.GuestApp.csproj" ReferenceOutputAssembly="false" SkipGetTargetFrameworkProperties="true" GlobalPropertiesToRemove="RuntimeIdentifier;SelfContained" />
+    <ProjectReference Include="..\guest\Nunkernel.GuestWeb\Nunkernel.GuestWeb.csproj" ReferenceOutputAssembly="false" SkipGetTargetFrameworkProperties="true" GlobalPropertiesToRemove="RuntimeIdentifier;SelfContained" />
+  </ItemGroup>
+
 </Project>

@@ -20,7 +20,7 @@ emulator linked into the kernel.
 
 ## Status
 
-Milestones M0–M6 of the design document work, and the precompiled kernel of M8:
+Milestones M0–M7 of the design document work, and the precompiled kernel of M8:
 
 - The whole kernel (15,328 functions, 7 MB of code) is compiled to CIL at start-up (about 2 s) and runs on CoreCLR.
   Optionally (`--precompile`) it is precompiled to native code once (ReadyToRun, with crossgen2; about 11 s, then
@@ -36,6 +36,9 @@ Milestones M0–M6 of the design document work, and the precompiled kernel of M8
 - **Guest JIT**: kwemu translates hot guest code into Wasm modules, which the host compiles to CIL in the background and
   installs in the kernel's function table; functions too big for the JIT to optimize are split into several methods;
   released code is unloaded.
+- **.NET in the guest**: CoreCLR apps (threads, GC, P/Invoke, sockets, `Process.Start`, ...), Native AOT apps,
+  ASP.NET Core (Kestrel, reached from the host through a forwarded port) and even the .NET SDK (`dotnet new`,
+  `dotnet build`, `dotnet run`) run on the Debian image as linux-arm64 programs.
 - A public API, `LinuxMachine`.
 
 Not supported yet: host commands run by the guest, pty sessions over vsock, the GPU, sound and the other devices,
@@ -81,6 +84,7 @@ As upstream's CLI, it boots Alpine with networking by default. Started from a te
 | `--snapshot` | Keep writes to `--disk` images in memory |
 | `--data FILE` | Attach the persistent data disk (mounted at `/data`), created from the kernel's template if missing |
 | `--exec "COMMAND"` | Run `sh -c COMMAND` in the guest, relay stdin, stdout and stderr, exit with its status |
+| `--user NAME` | The guest user `--exec` runs as (default: the distro's own, e.g. `user` on Alpine; `root` for `apk add`) |
 | `--forward HOSTPORT:GUESTPORT` | Forward the host's 127.0.0.1:HOSTPORT to the guest's 127.0.0.1:GUESTPORT (repeatable) |
 | `--mount HOSTDIR:GUESTPATH[:ro]` | Mount a host directory in the guest (9p over vsock; repeatable) |
 | `--no-net` | No network. By default the guest is 10.0.2.15, the gateway 10.0.2.2 is the host's 127.0.0.1, DNS is 10.0.2.3 |
@@ -106,6 +110,21 @@ dotnet run --project src/Nunkernel.Cli -c Release -- --mount .:/work --exec 'ls 
 
 The exit codes match the upstream CLI: 0 power off, 1 halt, 2 restart, 124 timeout, 253 panic, 254 trap, 255 host error.
 With `--exec` the exit code is the command's.
+
+### .NET in the guest
+
+The guest is Linux on arm64, so .NET programs for it are built for `linux-arm64` (`linux-musl-arm64` for Alpine, which
+also needs `apk add libstdc++`). The Debian image has everything CoreCLR needs; publish self-contained with invariant
+globalization (the images have no ICU) and mount the output:
+
+```bash
+dotnet publish MyApp -c Release -r linux-arm64 --self-contained -p:InvariantGlobalization=true -o out
+dotnet run --project src/Nunkernel.Cli -c Release -- --distro debian --mem 1024 --mount out:/app:ro --exec /app/MyApp
+```
+
+`--precompile` makes such programs start several times faster. `eng/build-guest-aot.sh` shows a Native AOT cross build
+(clang, lld and a Debian arm64 sysroot it assembles), and `eng/fetch-guest-sdk.sh` fetches the linux-arm64 SDK for
+`--mount artifacts/guest-sdk:/sdk:ro`. See [docs/architecture.md](docs/architecture.md) for what was tested.
 
 ### As a library
 
@@ -162,8 +181,9 @@ The console API (`SendConsoleInput`, `WaitForConsoleOutputAsync`) automates the 
 | `tests/Nunkernel.Runtime.Test` | Compiler unit tests (Wasm modules built in C#) |
 | `tests/Nunkernel.Host.Test` | Task switcher, block device, vsock, 9p backend and network stack unit tests |
 | `tests/Nunkernel.Test` | Integration tests that boot the kernel (skipped without the kernel) |
+| `tests/guest` | .NET programs for the guest (runtime checks, an ASP.NET Core app), built into `artifacts/guest` |
 | `upstream/manifest.json` | Version and hashes of the upstream artifacts |
-| `eng/` | Scripts that fetch the upstream artifacts |
+| `eng/` | Scripts that fetch the upstream artifacts, build the Native AOT guest program and fetch the guest SDK |
 
 ## Tests
 
@@ -172,7 +192,9 @@ dotnet test
 ```
 
 The tests run on Microsoft.Testing.Platform (xUnit v3), selected in `global.json`.
-The Alpine integration test downloads the Alpine image on first run and is skipped when it cannot.
+The Alpine and Debian integration tests download their images on first run and are skipped when they cannot.
+The guest .NET tests run the programs the solution builds into `artifacts/guest`; the Native AOT one needs
+`eng/build-guest-aot.sh` first, and the SDK one (minutes long) needs `eng/fetch-guest-sdk.sh` and `dotnet test -- --explicit on`.
 
 ## License
 

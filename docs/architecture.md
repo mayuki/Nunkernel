@@ -1,6 +1,6 @@
 # Nunkernel architecture and design decisions
 
-This document describes the implementation of milestones M0–M6 (and the precompiled kernel of M8) of the design document
+This document describes the implementation of milestones M0–M7 (and the precompiled kernel of M8) of the design document
 "unkernel.NET — a pure .NET unkernel: design and implementation plan", focusing on where and why it departs from the plan.
 
 ## Overview
@@ -332,6 +332,41 @@ The JIT is on by default, as upstream's (`EnableJit`, CLI `--no-jit`); `-v` prin
 interpreter's (tests compare the output of floating-point, integer and string workloads with and without the JIT), and
 in a long run most released modules are unloaded (238 freed, 216 unloaded in the benchmark below).
 
+## .NET in the guest (M7)
+
+The runtime tests of section 12 of the design document all pass. Nothing in the host had to change for them: the
+guest's Linux and kwemu (upstream) run CoreCLR as they are, and the host's devices (9p for the programs, the NAT,
+vsock for running them and for port forwarding) carry the rest.
+
+The test programs are in `tests/guest` and the solution builds them self-contained for linux-arm64 into
+`artifacts/guest` (`Nunkernel.GuestApp`, runtime checks; `Nunkernel.GuestWeb`, an ASP.NET Core app). They run on the
+**Debian** distro image, which has what .NET needs (glibc, libstdc++, libgcc_s, OpenSSL); neither image has ICU, so the
+programs use invariant globalization. Alpine's base image lacks libstdc++, which the .NET host and CoreCLR link:
+linux-musl-arm64 builds run there after `apk add libstdc++` (as root, `--user root`), which the tests do not depend on.
+
+| Test (section 12) | What runs | Result (precompiled kernel, guest JIT on) |
+|---|---|---|
+| C / BusyBox programs | the base shell, Alpine, Debian | since M4/M5 |
+| Native AOT app | `Nunkernel.GuestApp` built with Native AOT (eng/build-guest-aot.sh), 7 MB | every check passes, all of them in about 1 s |
+| CoreCLR Hello World | self-contained linux-arm64 app from the 9p mount | 2.2 s in the guest, 3.3 s from the host's command line |
+| `Task`, `Thread`, GC, P/Invoke | threads, Monitor, thread-local storage, tasks, channels, collections, finalizers, the large object heap, libc calls with a managed callback, exceptions from faults (null dereference), Reflection.Emit and compiled expressions, Vector128 (AdvSIMD), OpenSSL, memory-mapped files, `Process.Start` | every check passes, all of them in about 9 s |
+| `Socket` / async I/O | TCP and UDP over loopback (epoll); `HttpClient` to a server on the host through the NAT | passes |
+| ASP.NET Core / Kestrel | a minimal API app; the host requests it through a forwarded port | listening 2.2 s after start, about 12 ms per request once warm; shuts down cleanly |
+| .NET SDK | the linux-arm64 SDK from a 9p mount (eng/fetch-guest-sdk.sh): `dotnet new console`, `dotnet build`, `dotnet run` | `--info` 9 s, `new` with restore 1.5 min, `build` 4.5 min, `run` 34 s |
+
+Notes:
+
+- Native AOT needs a cross linker on the host: clang and lld with a sysroot of the target. eng/build-guest-aot.sh builds
+  one from Debian's arm64 packages (glibc, libgcc and libcrypt only: .NET brings its own C++ support), resolving the
+  current versions from the release's package index and checking each package's SHA-256.
+- The SDK run (`dotnet build` compiles with Roslyn in several MSBuild processes) is the heaviest guest workload so far:
+  the guest JIT compiled 6,824 modules and split 11,409 regions off huge functions, with no failures. The SDK test is
+  explicit (`dotnet test -- --explicit on`) because it takes about seven minutes.
+- The SDK test uses 2 GiB of guest memory; the other tests 1 GiB. Large virtual reservations (the GC reserves 256 GiB)
+  fit in kwemu's 48-bit user address space.
+- In this sandbox, HTTPS from the guest fails certificate checks (the sandbox's proxy re-signs connections); plain HTTP
+  through the NAT works.
+
 ## Public API
 
 `LinuxMachine` follows the lifecycle of section 9.1 of the design document (`Created → Starting → Running → Stopping → Stopped`, `Faulted` on failure).
@@ -343,6 +378,7 @@ in a long run most released modules are unloaded (238 freed, 216 unloaded in the
 - Devices: `DistroImage`, `Disks`, `DataDiskPath`, `EnableVsock`, `Network` options.
 - Guest programs: `SpawnAsync`, `ExecuteAsync` (the design document's `ExecuteAsync`), `ConnectGuestAsync`, `ForwardPort`.
 - Host directories: `MountAsync` (a `GuestMount` to unmount).
+- `GuestProcessOptions.User` runs a guest program as another user (CLI `--user`).
 - A stopped machine cannot be restarted; create a new instance.
 
 Departure from the plan: `StartAsync` completes when the kernel starts, not when the guest is ready. The guest programs
@@ -369,7 +405,10 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
   read-write and read-only; keeps a file on the data disk
   across boots; reaches a host server through the NAT; boots Alpine from its distro image; checks that a workload
   computes the same with and without the guest JIT (with modules split), and with the kernel precompiled and compiled
-  at start-up; and that an unusable precompiled image falls back to compiling.
+  at start-up; and that an unusable precompiled image falls back to compiling. On Debian it runs the guest .NET programs:
+  the CoreCLR runtime checks (with an HTTP request to the host), the Native AOT build when eng/build-guest-aot.sh has
+  made it, Kestrel serving the host through a forwarded port, and (explicit) the SDK creating, building and running an
+  app.
   It is skipped when `artifacts/unkernel.wasm` is missing (the Alpine test also when the image cannot be downloaded).
 
 ## Performance
