@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using Nunkernel.Runtime.Compilation;
+using Nunkernel.Runtime.Execution;
 using Nunkernel.Runtime.Wasm;
 
 namespace Nunkernel;
@@ -30,6 +31,12 @@ public sealed record KernelPrecompilerOptions
     public string? PackageSource { get; init; }
     /// <summary>crossgen2's compiler threads.</summary>
     public int Parallelism { get; init; } = Environment.ProcessorCount;
+    /// <summary>
+    /// Build the image for a guarded memory (no bounds checks, see <see cref="Host.KernelOptions.GuardedMemory"/>), where
+    /// this process can have one; false builds one that checks every access. <see cref="LinuxMachine"/> sets it from
+    /// <see cref="LinuxMachineOptions.GuardedMemory"/>.
+    /// </summary>
+    public bool GuardedMemory { get; init; } = true;
     public Action<KernelPrecompileProgress>? Progress { get; init; }
     public HttpClient? HttpClient { get; init; }
 }
@@ -47,8 +54,8 @@ public sealed record KernelPrecompilerOptions
 /// <para>
 /// The kernel is saved as an assembly (<see cref="WasmCompiler.Save"/>) and compiled by crossgen2, the SDK's
 /// ReadyToRun compiler, of the running runtime's version, against the running runtime's own assemblies. The image
-/// is named after the kernel, this build of Nunkernel, the runtime version and the compiler options, so a change of
-/// any of them builds a new one. Images are about 55 MB; nothing deletes old ones.
+/// is named after the kernel, this build of Nunkernel, the runtime version, the compiler options and whether it is
+/// for a guarded memory, so a change of any of them builds a new one. Images are about 55 MB; nothing deletes old ones.
 /// </para>
 /// </remarks>
 public static class KernelPrecompiler
@@ -82,7 +89,8 @@ public static class KernelPrecompiler
             .Append("compilation=").Append(WasmCompiler.GetCompilationId(kernel)).Append('\n')
             .Append("runtime=").Append(RuntimeVersion).Append('\n')
             .Append("rid=").Append(RuntimeIdentifier).Append('\n')
-            .Append("codegen=").AppendJoin(' ', s_codegenOptions).Append('\n');
+            .Append("codegen=").AppendJoin(' ', s_codegenOptions).Append('\n')
+            .Append("memory=").Append(Guarded(options) ? "guarded" : "checked").Append('\n');
         string id = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(key.ToString())))[..32];
         return Path.Combine(CacheRoot(options), "kernels", $"kernel-{id}.dll");
     }
@@ -124,7 +132,7 @@ public static class KernelPrecompiler
                 await Task.Run(() =>
                 {
                     using var file = File.Create(il);
-                    WasmCompiler.Save(kernel, file, new WasmCompilerOptions { AssemblyName = "Nunkernel.Kernel" });
+                    WasmCompiler.Save(kernel, file, new WasmCompilerOptions { AssemblyName = "Nunkernel.Kernel", GuardedMemory = Guarded(options) });
                 }, cancellationToken).ConfigureAwait(false);
 
                 options?.Progress?.Invoke(new KernelPrecompileProgress("crossgen2"));
@@ -278,6 +286,9 @@ public static class KernelPrecompiler
         if (process.ExitCode != 0)
             throw new InvalidOperationException($"crossgen2 failed with exit code {process.ExitCode}: {(output.Length > 2000 ? output[^2000..] : output)}");
     }
+
+    /// <summary>An image for a guarded memory is of no use where the process cannot have one.</summary>
+    private static bool Guarded(KernelPrecompilerOptions? options) => (options?.GuardedMemory ?? true) && LinearMemory.IsGuardSupported;
 
     private static string CacheRoot(KernelPrecompilerOptions? options) => options?.CacheDirectory ?? DistroImages.DefaultCacheDirectory;
 

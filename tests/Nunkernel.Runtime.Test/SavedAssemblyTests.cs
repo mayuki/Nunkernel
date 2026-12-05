@@ -38,7 +38,7 @@ public class SavedAssemblyTests
         AssertTrap(() => f(2, 5));
         Assert.Equal(42, instance.GetFunction<Func<long>>("bump")());
         Assert.Equal(44, instance.GetFunction<Func<long>>("bump")());
-        AssertTrap(() => instance.GetFunction<Func<int, int>>("load")(65535), "out of bounds");
+        if (!Guarded) AssertTrap(() => instance.GetFunction<Func<int, int>>("load")(65535), "out of bounds");
     }
 
     [Fact]

@@ -82,6 +82,14 @@ public sealed record LinuxMachineOptions
     public bool Precompile { get; init; }
     /// <summary>Where precompiled kernels are kept, where crossgen2 comes from, progress.</summary>
     public KernelPrecompilerOptions? PrecompilerOptions { get; init; }
+    /// <summary>
+    /// Run the guest on a guarded memory: address space is reserved behind it (8 GiB, inaccessible), and the kernel and
+    /// the guest JIT's code access memory without bounds checks, which makes guest code markedly faster. An access out
+    /// of bounds (a bug in the kernel or in generated code) then stops the whole process with an access violation,
+    /// where a checked access ends the machine with a trap (<see cref="ExitKind.Trap"/>). False checks every access;
+    /// so does a process that cannot reserve the address space.
+    /// </summary>
+    public bool GuardedMemory { get; init; } = true;
 }
 
 /// <summary>Statistics of the running kernel.</summary>
@@ -158,6 +166,7 @@ public sealed class LinuxMachine : IAsyncDisposable
             EnableVsock = options.EnableVsock,
             Network = options.Network,
             EnableJit = options.EnableJit,
+            GuardedMemory = options.GuardedMemory,
         });
     }
 
@@ -214,6 +223,9 @@ public sealed class LinuxMachine : IAsyncDisposable
     /// <summary>Counters of the guest JIT.</summary>
     public JitStatistics JitStatistics => _host.JitStatistics;
 
+    /// <summary>Whether the started machine runs on a guarded memory, without bounds checks (<see cref="LinuxMachineOptions.GuardedMemory"/>).</summary>
+    public bool GuardedMemory => _host.GuardedMemory;
+
     /// <summary>
     /// Starts the kernel: compiled to CIL, or precompiled (<see cref="LinuxMachineOptions.Precompile"/>, building the
     /// image first when it is not cached). Completes once the kernel is running (it does not wait for a shell). Only
@@ -240,7 +252,8 @@ public sealed class LinuxMachine : IAsyncDisposable
             {
                 try
                 {
-                    precompiled = await KernelPrecompiler.PrecompileAsync(_module, _options.PrecompilerOptions, cancellationToken).ConfigureAwait(false);
+                    var precompilerOptions = (_options.PrecompilerOptions ?? new KernelPrecompilerOptions()) with { GuardedMemory = _options.GuardedMemory };
+                    precompiled = await KernelPrecompiler.PrecompileAsync(_module, precompilerOptions, cancellationToken).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {

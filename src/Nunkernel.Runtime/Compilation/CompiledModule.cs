@@ -39,6 +39,11 @@ public sealed class CompiledModule
     public TimeSpan CreateTypeTime { get; init; }
     /// <summary>Blocks, loops and sequences of huge functions compiled into methods of their own (<see cref="WasmCompilerOptions.SplitFunctions"/>).</summary>
     public int SplitRegions { get; init; }
+    /// <summary>
+    /// The code does not check its memory accesses (<see cref="WasmCompilerOptions.GuardedMemory"/>): it runs only on a
+    /// guarded memory, and so do the modules linked to it.
+    /// </summary>
+    public bool GuardedMemory { get; init; }
 
     public FieldInfo StateField(string name)
         => StateType.GetField(name, StaticPublic) ?? throw new MissingFieldException(StateType.FullName, name);

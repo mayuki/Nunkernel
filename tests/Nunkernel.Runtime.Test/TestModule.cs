@@ -36,11 +36,25 @@ internal static class TestModule
     };
 
     /// <summary>
+    /// NUNKERNEL_TEST_GUARDED=1 compiles every test module for a guarded memory (no bounds checks in the generated
+    /// code), to check that emitter on all tests; the tests of the checks themselves are skipped then.
+    /// </summary>
+    public static bool Guarded { get; } = Environment.GetEnvironmentVariable("NUNKERNEL_TEST_GUARDED") == "1" && LinearMemory.IsGuardSupported;
+
+    /// <summary>A memory for a test module to import: guarded when the test modules are compiled for that.</summary>
+    public static LinearMemory AllocateMemory(ulong pages)
+        => Guarded ? LinearMemory.TryAllocateGuarded(pages) ?? throw new InvalidOperationException("cannot allocate a guarded memory") : LinearMemory.Allocate(pages);
+
+    /// <summary>Skips a test that makes generated code access memory out of bounds when that would stop the process.</summary>
+    public static void RequireBoundsChecks() => Assert.SkipWhen(Guarded, "NUNKERNEL_TEST_GUARDED: generated code does not check bounds");
+
+    /// <summary>
     /// Compiles and instantiates a module (a new generated assembly every time). The module is also compiled to an
     /// assembly file (<see cref="WasmCompiler.Save"/>), which is loaded and has every method JIT-compiled: the code of
     /// both paths comes from the same emitter, so this checks that the saved one is valid.
     /// </summary>
-    public static WasmInstance Instantiate(WasmModuleBuilder builder, WasmImports? imports = null)
+    /// <param name="guarded">Compile for a guarded memory or with bounds checks; null: as NUNKERNEL_TEST_GUARDED says.</param>
+    public static WasmInstance Instantiate(WasmModuleBuilder builder, WasmImports? imports = null, bool? guarded = null)
     {
         var module = WasmModule.Parse(builder.Build());
         var compiled = WasmCompiler.Compile(module, new WasmCompilerOptions
@@ -48,17 +62,18 @@ internal static class TestModule
             AssemblyName = $"Nunkernel.Test.Generated{Interlocked.Increment(ref s_counter)}",
             Collectible = true,
             SplitFunctions = s_split,
+            GuardedMemory = guarded ?? Guarded,
         });
-        VerifySaved(module);
+        VerifySaved(module, guarded ?? Guarded);
         return WasmInstance.Instantiate(compiled, imports ?? new WasmImports());
     }
 
     /// <summary>Compiles a module with <see cref="WasmCompiler.Save"/> and loads the assembly into a collectible context.</summary>
-    public static CompiledModule CompileSaved(WasmModule module, out AssemblyLoadContext context)
+    public static CompiledModule CompileSaved(WasmModule module, out AssemblyLoadContext context, bool? guarded = null)
     {
         string name = $"Nunkernel.Test.Saved{Interlocked.Increment(ref s_counter)}";
         using var stream = new MemoryStream();
-        WasmCompiler.Save(module, stream, new WasmCompilerOptions { AssemblyName = name, SplitFunctions = s_split });
+        WasmCompiler.Save(module, stream, new WasmCompilerOptions { AssemblyName = name, SplitFunctions = s_split, GuardedMemory = guarded ?? Guarded });
         stream.Position = 0;
         context = new AssemblyLoadContext(name, isCollectible: true);
         return WasmCompiler.Load(module, context.LoadFromStream(stream));
@@ -68,9 +83,9 @@ internal static class TestModule
     public static WasmInstance InstantiateSaved(WasmModuleBuilder builder, WasmImports? imports = null)
         => WasmInstance.Instantiate(CompileSaved(WasmModule.Parse(builder.Build()), out _), imports ?? new WasmImports());
 
-    private static void VerifySaved(WasmModule module)
+    private static void VerifySaved(WasmModule module, bool guarded)
     {
-        var compiled = CompileSaved(module, out var context);
+        var compiled = CompileSaved(module, out var context, guarded);
         const BindingFlags flags = BindingFlags.Public | BindingFlags.Static | BindingFlags.DeclaredOnly;
         foreach (var type in compiled.FunctionClasses.Prepend(compiled.StateType))
             foreach (var method in type.GetMethods(flags))

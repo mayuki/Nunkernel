@@ -24,6 +24,8 @@ internal sealed class CompilationContext
     public required int[] CanonicalTypeIds { get; init; }
     /// <summary>How huge functions are split into several methods; null: never.</summary>
     public FunctionSplitOptions? Split { get; init; }
+    /// <summary>The memory has guard pages behind it: accesses are not bounds-checked.</summary>
+    public bool GuardedMemory { get; init; }
 
     public static Type ClrType(ValType t) => WasmClrTypes.ClrType(t);
     public static Type ReturnType(FuncType type) => WasmClrTypes.ReturnType(type);

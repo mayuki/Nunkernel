@@ -48,6 +48,7 @@ public class MemoryTests
     [Fact]
     public void AccessesAreBoundsChecked()
     {
+        RequireBoundsChecks();
         var m = Accessors();
         var load32 = m.GetFunction<Func<int, int>>("load32");
         var load32Off4 = m.GetFunction<Func<int, int>>("load32_off4");
@@ -108,7 +109,7 @@ public class MemoryTests
     [Fact]
     public void ImportedMemoryIsShared()
     {
-        using var memory = LinearMemory.Allocate(2);
+        using var memory = AllocateMemory(2);
         memory.WriteU32(0x10000, 0xCAFEBABE);
         var b = new WasmModuleBuilder().ImportMemory("env", "memory", 2, 2);
         b.Export("load32", b.Function(I32, I32, c => c.Get(0).Load(Op.I32Load)));
@@ -118,13 +119,13 @@ public class MemoryTests
         Assert.Equal(unchecked((int)0xCAFEBABE), m.GetFunction<Func<int, int>>("load32")(0x10000));
         m.GetFunction<Action<int, int>>("store32")(4, 42);
         Assert.Equal(42u, memory.ReadU32(4));
-        AssertTrap(() => m.GetFunction<Func<int, int>>("load32")(0x20000));
+        if (!Guarded) AssertTrap(() => m.GetFunction<Func<int, int>>("load32")(0x20000));
     }
 
     [Fact]
     public void ImportedMemoryMustMatchLimits()
     {
-        using var memory = LinearMemory.Allocate(1);
+        using var memory = AllocateMemory(1);
         var b = new WasmModuleBuilder().ImportMemory("env", "memory", 2);
         Assert.Throws<InvalidOperationException>(() => Instantiate(b, new WasmImports { Memory = memory }));
     }

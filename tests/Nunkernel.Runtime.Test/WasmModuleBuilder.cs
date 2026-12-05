@@ -290,7 +290,7 @@ internal sealed class Code : Bytes
 /// <summary>Frequently used opcodes.</summary>
 internal static class Op
 {
-    public const byte I32Eqz = 0x45, I32Eq = 0x46, I32LtS = 0x48, I32LtU = 0x49, I32GtS = 0x4A, I32GtU = 0x4B, I32LeS = 0x4C;
+    public const byte I32Eqz = 0x45, I32Eq = 0x46, I32LtS = 0x48, I32LtU = 0x49, I32GtS = 0x4A, I32GtU = 0x4B, I32LeS = 0x4C, I32GeU = 0x4F;
     public const byte I64Eqz = 0x50, I64LtU = 0x54;
     public const byte F32Lt = 0x5D, F64Lt = 0x63, F64Ge = 0x66;
     public const byte I32Clz = 0x67, I32Ctz = 0x68, I32Popcnt = 0x69;

@@ -126,6 +126,7 @@ await using var machine = LinuxMachine.Create(new LinuxMachineOptions
     EnableJit = !opts.NoJit,
     Precompile = opts.Precompile,
     PrecompilerOptions = new KernelPrecompilerOptions { Progress = PrecompileProgress() },
+    GuardedMemory = !opts.CheckedMemory,
     Network = network,
     ConsoleCaptureLimit = 0,
     Log = msg => Console.Error.WriteLine(msg),
@@ -332,6 +333,7 @@ internal sealed record CliOptions
     public bool NoNet { get; init; }
     public bool NoJit { get; init; }
     public bool Precompile { get; init; }
+    public bool CheckedMemory { get; init; }
     public int? NetMtu { get; init; }
     public IReadOnlyList<string> Forwards { get; init; } = [];
     public IReadOnlyList<string> Mounts { get; init; } = [];
@@ -356,6 +358,10 @@ internal sealed record CliOptions
           --precompile       run the kernel precompiled to native code by crossgen2 (faster guest code and boot;
                              the first run builds the image, about 10 s, and downloads crossgen2 once; the image
                              is cached per kernel)
+          --checked-memory   check every guest memory access against the bounds (slower). By default 8 GiB of
+                             address space is reserved behind the guest memory and accesses are unchecked: one out
+                             of bounds (a kernel or JIT bug) then ends the process with an access violation
+                             instead of the "trap" exit
           --no-net           no network (by default a user-mode NAT of TCP and UDP over host sockets:
                              the guest is 10.0.2.15, the gateway 10.0.2.2 is the host's 127.0.0.1, DNS 10.0.2.3)
           --net-mtu N        the MTU handed out by DHCP
@@ -399,6 +405,7 @@ internal sealed record CliOptions
                     "--no-net" => o with { NoNet = true },
                     "--no-jit" => o with { NoJit = true },
                     "--precompile" => o with { Precompile = true },
+                    "--checked-memory" => o with { CheckedMemory = true },
                     "--net-mtu" => o with { NetMtu = int.Parse(Next()) },
                     "--forward" => o with { Forwards = [.. o.Forwards, Next()] },
                     "--mount" => o with { Mounts = [.. o.Mounts, Next()] },

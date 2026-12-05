@@ -58,7 +58,7 @@ internal sealed partial class FunctionCompiler
     public int SplitILSize { get; private set; }
 
     /// <summary>A compiler for one region of <paramref name="parent"/>'s function, emitting into <paramref name="method"/>.</summary>
-    private FunctionCompiler(FunctionCompiler parent, MethodBuilder method, Outline outline, int[] referenced)
+    private FunctionCompiler(FunctionCompiler parent, MethodBuilder method, Outline outline, int[] referenced, Region region)
     {
         _ctx = parent._ctx;
         _method = method;
@@ -70,6 +70,7 @@ internal sealed partial class FunctionCompiler
         _locals = [];
         _outline = outline;
         _il = method.GetILGenerator();
+        EmitMemoryBase(_body.Code.Span[region.Start..region.Stop]);
         _localMap = new LocalBuilder?[_localTypes.Length];
         foreach (int l in referenced) _localMap[l] = _il.DeclareLocal(CompilationContext.ClrType(_localTypes[l]));
     }
@@ -95,8 +96,11 @@ internal sealed partial class FunctionCompiler
         public static Cost operator +(Cost a, Cost b) => new() { Bytes = a.Bytes + b.Bytes, Instructions = a.Instructions + b.Instructions, Blocks = a.Blocks + b.Blocks, LocalRefs = a.LocalRefs + b.LocalRefs };
         public static Cost operator -(Cost a, Cost b) => new() { Bytes = a.Bytes - b.Bytes, Instructions = a.Instructions - b.Instructions, Blocks = a.Blocks - b.Blocks, LocalRefs = a.LocalRefs - b.LocalRefs };
 
-        /// <summary>Adds what <see cref="Emit"/> emits for <paramref name="ins"/> (roughly: stack adjustments are left out).</summary>
-        public void Add(in Instruction ins)
+        /// <summary>
+        /// Adds what <see cref="Emit"/> emits for <paramref name="ins"/> (roughly: stack adjustments are left out).
+        /// <paramref name="guarded"/>: memory accesses carry no bounds check (<see cref="CompilationContext.GuardedMemory"/>).
+        /// </summary>
+        public void Add(in Instruction ins, bool guarded)
         {
             switch (ins.Opcode)
             {
@@ -113,6 +117,9 @@ internal sealed partial class FunctionCompiler
                 case 0x20 or 0x21: Add(2, 1, 0, 1); break;
                 case 0x22: Add(3, 2, 0, 1); break;
                 case 0x23 or 0x24: Add(5, 1); break;
+                // base + address (+ offset), the access; a store keeps its value in a temporary meanwhile
+                case >= 0x28 and <= 0x35 when guarded: Add(6 + (ins.Imm != 0 ? 6 : 0), 5 + (ins.Imm != 0 ? 2 : 0), 0, 1); break;
+                case >= 0x36 and <= 0x3E when guarded: Add(11 + (ins.Imm != 0 ? 6 : 0), 7 + (ins.Imm != 0 ? 2 : 0), 0, 3); break;
                 case >= 0x28 and <= 0x35: Add(33 + (ins.Imm != 0 ? 10 : 0), 14 + (ins.Imm != 0 ? 2 : 0), 2, 4); break; // bounds check
                 case >= 0x36 and <= 0x3E: Add(38 + (ins.Imm != 0 ? 10 : 0), 17 + (ins.Imm != 0 ? 2 : 0), 2, 6); break;
                 case 0x3F or 0x40: Add(10, 4); break;
@@ -169,7 +176,7 @@ internal sealed partial class FunctionCompiler
             var cur = open.Peek();
             if (!unreachable && height == cur.Base && ins.Opcode is not (0x05 or 0x0B)) cur.Cuts[^1].Add((ins.Offset, cur.Cost));
             var cost = default(Cost);
-            cost.Add(in ins);
+            cost.Add(in ins, _ctx.GuardedMemory);
             foreach (var n in open) n.Cost += cost;
             switch (ins.Opcode)
             {
@@ -360,7 +367,7 @@ internal sealed partial class FunctionCompiler
             typeof(int), [.. paramTypes]);
         method.SetImplementationFlags(_method.MethodImplementationFlags);
         var outline = new Outline { Outer = outer, LocalParam = localParam, Written = [.. written], ValueParams = valueParams };
-        var child = new FunctionCompiler(this, method, outline, [.. referenced]);
+        var child = new FunctionCompiler(this, method, outline, [.. referenced], region);
         child.CompileRegion(region);
         SplitRegions++;
         SplitILSize += method.GetILGenerator().ILOffset;

@@ -38,6 +38,7 @@ internal sealed partial class FunctionCompiler
     private readonly List<Ctrl> _ctrl = new(64);
     private readonly Dictionary<(ValType, int), LocalBuilder> _temps = [];
     private LocalBuilder? _ea;
+    private LocalBuilder? _memBase; // of a guarded memory, loaded at the method's entry
     private bool _unreachable;
     private int _skipDepth;
 
@@ -49,6 +50,7 @@ internal sealed partial class FunctionCompiler
         _type = type;
         _body = body;
         _name = name;
+        EmitMemoryBase(body.Code.Span);
         _paramCount = type.Params.Length;
         _localTypes = [.. type.Params, .. body.Locals];
         _locals = new LocalBuilder[body.Locals.Length];
@@ -399,11 +401,54 @@ internal sealed partial class FunctionCompiler
 
     // ---- Memory ----
 
+    /// <summary>
+    /// For a guarded memory: keeps the memory's base in a local of the method (the first one declared, for the
+    /// shortest IL), if <paramref name="code"/> accesses memory at all. The memory never moves, and a local is what
+    /// the JIT keeps in a register: a static field it would load again after every store.
+    /// </summary>
+    private void EmitMemoryBase(ReadOnlySpan<byte> code)
+    {
+        if (!_ctx.GuardedMemory) return;
+        var reader = new InstructionReader(code);
+        while (reader.Read(out var ins))
+        {
+            if (ins.Opcode is < 0x28 or > 0x3E) continue;
+            _memBase = _il.DeclareLocal(typeof(nint));
+            _il.Emit(OpCodes.Ldsfld, _ctx.MemField);
+            _il.Emit(OpCodes.Stloc, _memBase);
+            return;
+        }
+    }
+
     private static int SizeLog2(int size) => size switch { 1 => 0, 2 => 1, 4 => 2, 8 => 3, _ => throw new ArgumentOutOfRangeException(nameof(size)) };
 
-    /// <summary>Computes the effective address from the i32 address on the stack, checks it against the bounds and pushes the native pointer.</summary>
+    /// <summary>
+    /// Computes the effective address from the i32 address on the stack and pushes the native pointer: checked against
+    /// the bounds first, or, for a guarded memory, unchecked (base + address + offset lies in the memory's reservation
+    /// whatever the address is, and faults there when it is out of bounds).
+    /// </summary>
     private void EmitAddress(long offset, int size)
     {
+        if (_ctx.GuardedMemory)
+        {
+            _il.Emit(OpCodes.Conv_U); // zero-extends
+            _il.Emit(OpCodes.Ldloc, _memBase!);
+            _il.Emit(OpCodes.Add);
+            if (offset != 0)
+            {
+                if (offset <= int.MaxValue)
+                {
+                    EmitI32Const((int)offset);
+                }
+                else
+                {
+                    _il.Emit(OpCodes.Ldc_I8, offset);
+                    _il.Emit(OpCodes.Conv_U);
+                }
+                _il.Emit(OpCodes.Add);
+            }
+            return;
+        }
         var ea = EaTemp;
         _il.Emit(OpCodes.Conv_U8);
         if (offset != 0)
@@ -511,6 +556,26 @@ internal sealed partial class FunctionCompiler
         Pop(from);
         foreach (var op in ops) _il.Emit(op);
         Push(to);
+    }
+
+    /// <summary>Pushes an i32 constant in the shortest form.</summary>
+    private void EmitI32Const(int value)
+    {
+        switch (value)
+        {
+            case -1: _il.Emit(OpCodes.Ldc_I4_M1); break;
+            case 0: _il.Emit(OpCodes.Ldc_I4_0); break;
+            case 1: _il.Emit(OpCodes.Ldc_I4_1); break;
+            case 2: _il.Emit(OpCodes.Ldc_I4_2); break;
+            case 3: _il.Emit(OpCodes.Ldc_I4_3); break;
+            case 4: _il.Emit(OpCodes.Ldc_I4_4); break;
+            case 5: _il.Emit(OpCodes.Ldc_I4_5); break;
+            case 6: _il.Emit(OpCodes.Ldc_I4_6); break;
+            case 7: _il.Emit(OpCodes.Ldc_I4_7); break;
+            case 8: _il.Emit(OpCodes.Ldc_I4_8); break;
+            case >= sbyte.MinValue and <= sbyte.MaxValue: _il.Emit(OpCodes.Ldc_I4_S, (sbyte)value); break;
+            default: _il.Emit(OpCodes.Ldc_I4, value); break;
+        }
     }
 
     private void EmitTrap(string helper)

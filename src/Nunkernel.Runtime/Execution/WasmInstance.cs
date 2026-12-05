@@ -64,14 +64,16 @@ public sealed unsafe class WasmInstance
             var lim = memImport.Memory!.Limits;
             if (memory.Pages < lim.Min || (lim.Max is { } max && memory.Pages > max))
                 throw new InvalidOperationException($"memory of {memory.Pages} pages does not match the import limits ({lim.Min}..{lim.Max})");
-        }
-        else if (module.Memories.Count > 0)
-        {
-            memory = LinearMemory.Allocate(module.Memories[0].Limits.Min);
+            if (compiled.GuardedMemory && !memory.IsGuarded)
+                throw new InvalidOperationException("the module was compiled for a guarded memory (its accesses are not bounds-checked), but the memory provided is not guarded");
         }
         else
         {
-            memory = LinearMemory.Allocate(0);
+            ulong pages = module.Memories.Count > 0 ? module.Memories[0].Limits.Min : 0;
+            memory = !compiled.GuardedMemory
+                ? LinearMemory.Allocate(pages)
+                : LinearMemory.TryAllocateGuarded(pages)
+                    ?? throw new PlatformNotSupportedException("the module was compiled for a guarded memory, but the address space for one cannot be reserved");
         }
 
         compiled.StateField("Mem").SetValue(null, Pointer.Box(memory.Pointer, typeof(byte*)));

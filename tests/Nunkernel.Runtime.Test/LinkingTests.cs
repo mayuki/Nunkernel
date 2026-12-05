@@ -103,6 +103,7 @@ public class LinkingTests
     [Fact]
     public void TrapsDoNotCorruptLaterCalls()
     {
+        RequireBoundsChecks();
         var b = new WasmModuleBuilder().Memory(1);
         b.Export("f", b.Function(I32, I32, c => c
             .Get(0).I32(1).Op(Op.I32Add)

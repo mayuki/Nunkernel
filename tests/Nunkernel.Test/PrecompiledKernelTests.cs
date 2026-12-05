@@ -1,5 +1,6 @@
 using System.Text;
 using Nunkernel.Host;
+using Nunkernel.Runtime.Execution;
 using Nunkernel.Runtime.Wasm;
 
 namespace Nunkernel.Test;
@@ -67,6 +68,32 @@ public class PrecompiledKernelTests
         string empty = Path.Combine(Path.GetTempPath(), $"nunkernel-test-{Guid.NewGuid():N}");
         Assert.Null(KernelPrecompiler.FindCached(kernel, new KernelPrecompilerOptions { CacheDirectory = empty }));
         Assert.StartsWith(Path.Combine(empty, "kernels"), KernelPrecompiler.GetImagePath(kernel, new KernelPrecompilerOptions { CacheDirectory = empty }));
+        // An image that checks memory accesses is another one than an image for a guarded memory
+        if (LinearMemory.IsGuardSupported)
+            Assert.NotEqual(image, KernelPrecompiler.GetImagePath(kernel, new KernelPrecompilerOptions { GuardedMemory = false }));
+    }
+
+    [Fact]
+    public async Task AnImageForAGuardedMemoryIsNotUsedOnACheckedOne()
+    {
+        Assert.SkipUnless(LinearMemory.IsGuardSupported, "address space cannot be reserved here");
+        string kernel = KernelOrSkip();
+        string image = await PrecompileOrSkipAsync(WasmModule.Parse(File.ReadAllBytes(kernel)));
+        var log = new List<string>();
+        using var host = KernelHost.Load(kernel, new KernelOptions
+        {
+            MemoryMiB = 128,
+            EnableVsock = false,
+            GuardedMemory = false,
+            Log = m => { lock (log) log.Add(m); },
+        });
+        var exited = host.StartAsync(image);
+
+        Assert.False(host.GuardedMemory);
+        Assert.False(host.Timings!.Precompiled);
+        lock (log) Assert.Contains(log, m => m.Contains("needs a guarded memory"));
+        host.Stop();
+        await exited.WaitAsync(BootedMachine.BootTimeout, Token);
     }
 
     [Fact]

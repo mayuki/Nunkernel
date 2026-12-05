@@ -37,6 +37,13 @@ public sealed record KernelOptions
     public INetworkDevice? Network { get; init; }
     /// <summary>Offer kwemu's JIT tier: hot guest code is translated to Wasm and compiled to CIL. False: interpret only.</summary>
     public bool EnableJit { get; init; } = true;
+    /// <summary>
+    /// Give the guest a guarded memory (<see cref="LinearMemory.TryAllocateGuarded"/>): the kernel and the guest JIT's
+    /// code then access it without bounds checks, which is markedly faster. An access out of bounds (a bug in the
+    /// kernel or in generated code) then stops the process with an access violation instead of a trap this host
+    /// reports. False, or where the address space cannot be reserved: every access is checked.
+    /// </summary>
+    public bool GuardedMemory { get; init; } = true;
 }
 
 /// <summary>The time spent in each start-up phase.</summary>
@@ -108,6 +115,8 @@ public sealed class KernelHost : IDisposable
         => new(WasmModule.Parse(File.ReadAllBytes(path)), options);
 
     public LinearMemory Memory => _memory ?? throw new InvalidOperationException("the kernel has not been instantiated");
+    /// <summary>Whether the started kernel runs on a guarded memory, without bounds checks (<see cref="KernelOptions.GuardedMemory"/>).</summary>
+    public bool GuardedMemory => _memory?.IsGuarded ?? false;
     public Task<ExitResult> Exited => _exited.Task;
     public ExitResult? Result => Volatile.Read(ref _result);
     public BootTimings? Timings { get; private set; }
@@ -161,6 +170,15 @@ public sealed class KernelHost : IDisposable
         if (memImport.Memory.Limits.Shared)
             throw new NotSupportedException("kernels on a shared memory are not supported yet");
 
+        // The memory first: whether it is guarded decides how the kernel is compiled
+        ulong pages = (ulong)_options.MemoryMiB * 1024 * 1024 / LinearMemory.PageSize;
+        if (_options.GuardedMemory)
+        {
+            _memory = LinearMemory.TryAllocateGuarded(pages);
+            if (_memory is null) Trace("[host] no address space for a guarded memory: memory accesses are bounds-checked");
+        }
+        _memory ??= LinearMemory.Allocate(pages);
+
         var parse = sw.Elapsed;
         CompiledModule? compiled = null;
         if (precompiledKernelPath is not null)
@@ -168,6 +186,11 @@ public sealed class KernelHost : IDisposable
             try
             {
                 compiled = KernelLoadContext.Load(_module, precompiledKernelPath);
+                if (compiled.GuardedMemory && !_memory.IsGuarded)
+                {
+                    compiled = null;
+                    Log($"[host] the precompiled kernel {precompiledKernelPath} needs a guarded memory; compiling the kernel instead");
+                }
             }
             catch (Exception ex) when (ex is IOException or InvalidDataException or BadImageFormatException or UnauthorizedAccessException)
             {
@@ -175,11 +198,8 @@ public sealed class KernelHost : IDisposable
             }
         }
         bool precompiled = compiled is not null;
-        compiled ??= WasmCompiler.Compile(_module, _options.CompilerOptions);
+        compiled ??= WasmCompiler.Compile(_module, (_options.CompilerOptions ?? new WasmCompilerOptions()) with { GuardedMemory = _memory.IsGuarded });
         var compile = sw.Elapsed - parse;
-
-        ulong pages = (ulong)_options.MemoryMiB * 1024 * 1024 / LinearMemory.PageSize;
-        _memory = LinearMemory.Allocate(pages);
 
         var args = string.IsNullOrEmpty(cmdline) ? new[] { "vmlinux" } : ["vmlinux", cmdline];
         var files = new Dictionary<string, byte[]>();

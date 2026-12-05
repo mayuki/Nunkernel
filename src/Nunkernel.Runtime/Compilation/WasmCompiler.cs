@@ -18,6 +18,12 @@ public sealed record WasmCompilerOptions
     public Action<int, int>? Progress { get; init; }
     /// <summary>Split huge functions into several methods so that the JIT optimizes them (null: never).</summary>
     public FunctionSplitOptions? SplitFunctions { get; init; }
+    /// <summary>
+    /// Compile for a guarded memory (<see cref="Execution.LinearMemory.TryAllocateGuarded"/>): memory accesses are not
+    /// bounds-checked, and one out of bounds stops the process instead of trapping. The module can only be
+    /// instantiated on a guarded memory. False (the default): every access is checked and traps out of bounds.
+    /// </summary>
+    public bool GuardedMemory { get; init; }
 }
 
 /// <summary>
@@ -38,6 +44,8 @@ public static class WasmCompiler
     public const string FillMethodName = "__fill";
     /// <summary>The literal field of <see cref="StateTypeName"/> in a saved assembly that holds <see cref="GetCompilationId"/>.</summary>
     public const string CompilationIdFieldName = "__compilation";
+    /// <summary>The literal field of <see cref="StateTypeName"/> in a saved assembly that holds <see cref="WasmCompilerOptions.GuardedMemory"/>.</summary>
+    public const string GuardedMemoryFieldName = "__guardedMemory";
 
     public static CompiledModule Compile(WasmModule module, WasmCompilerOptions? options = null)
     {
@@ -56,6 +64,7 @@ public static class WasmCompiler
             EmitTime = emitTime,
             CreateTypeTime = sw.Elapsed - emitTime,
             SplitRegions = emitted.SplitRegions,
+            GuardedMemory = options.GuardedMemory,
         };
     }
 
@@ -74,6 +83,9 @@ public static class WasmCompiler
         var id = emitted.State.DefineField(CompilationIdFieldName, typeof(string),
             FieldAttributes.Public | FieldAttributes.Static | FieldAttributes.Literal | FieldAttributes.HasDefault);
         id.SetConstant(GetCompilationId(module));
+        var guarded = emitted.State.DefineField(GuardedMemoryFieldName, typeof(bool),
+            FieldAttributes.Public | FieldAttributes.Static | FieldAttributes.Literal | FieldAttributes.HasDefault);
+        guarded.SetConstant(options.GuardedMemory);
         emitted.State.CreateType();
         foreach (var c in emitted.Classes) c.CreateType();
         ab.Save(output);
@@ -93,7 +105,10 @@ public static class WasmCompiler
         var registry = new WasmTypeRegistry();
         var typeIds = module.Types.Select(registry.GetId).ToArray();
         var importDelegateTypes = module.FunctionImports.Select(imp => CompilationContext.DelegateType(module.Types[imp.TypeIndex])).ToArray();
-        var compiled = new CompiledModule(module, stateType, [.. classes], typeIds, importDelegateTypes, new FunctionNames(module), registry);
+        var compiled = new CompiledModule(module, stateType, [.. classes], typeIds, importDelegateTypes, new FunctionNames(module), registry)
+        {
+            GuardedMemory = stateType.GetField(GuardedMemoryFieldName)?.GetRawConstantValue() is true,
+        };
         for (int i = 0; i < module.TotalFunctionCount; i++)
         {
             try { compiled.GetFunctionMethod(i); }
@@ -200,6 +215,7 @@ public static class WasmCompiler
             Functions = functions,
             CanonicalTypeIds = typeIds,
             Split = options.SplitFunctions,
+            GuardedMemory = options.GuardedMemory,
         };
 
         int regions = 0;
@@ -221,8 +237,8 @@ public static class WasmCompiler
     /// <summary>
     /// Compiles a small module that runs on another module's memory and table (kwemu's JIT modules: they import
     /// env.memory and env.table from the kernel). The generated code reads <paramref name="host"/>'s memory and table
-    /// fields directly, uses its type IDs (call_indirect checks agree in both directions) and keeps only its globals of
-    /// its own. It goes into a collectible assembly with every function marked for full optimization: once nothing
+    /// fields directly (without bounds checks when the host was compiled for a guarded memory), uses its type IDs
+    /// (call_indirect checks agree in both directions) and keeps only its globals of its own. It goes into a collectible assembly with every function marked for full optimization: once nothing
     /// references the result's <see cref="LinkedModule.KeepAlive"/> and no thread runs its code, it is unloaded.
     /// Huge functions are split into several methods (<paramref name="split"/>; default <see cref="FunctionSplitOptions.Default"/>),
     /// since the JIT does not optimize methods past its size limits, AggressiveOptimization or not.
@@ -286,6 +302,7 @@ public static class WasmCompiler
             Functions = functions,
             CanonicalTypeIds = typeIds,
             Split = split ?? FunctionSplitOptions.Default,
+            GuardedMemory = host.GuardedMemory,
         };
         int ilSize = 0, regions = 0;
         for (int i = 0; i < module.FunctionTypeIndices.Count; i++)

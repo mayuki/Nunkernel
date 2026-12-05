@@ -63,13 +63,41 @@ WACS and the other existing compilers were not evaluated. They remain candidates
   Because the state is static, one generated assembly backs exactly one instance (each machine compiles the kernel again).
 - `Wasm.F{n}`: the Wasm functions as static methods, 2,048 per class. Method names come from the name section, so stack traces show kernel function names.
 - The Wasm operand stack maps onto the CIL evaluation stack. Values are spilled to temporary locals only when a branch must drop extra operands.
-- Memory accesses compute `ea = (ulong)(uint)addr + offset`, compare it with `MemLimitN` and trap when out of bounds; nothing wraps around.
+- Memory accesses, checked (`WasmCompilerOptions.GuardedMemory` off, the compiler's default): they compute
+  `ea = (ulong)(uint)addr + offset`, compare it with `MemLimitN` and trap when out of bounds; nothing wraps around.
+- Memory accesses on a guarded memory (below): `base + (nuint)(uint)addr + offset`, with no check. A method that
+  accesses memory loads the base from `Wasm.State` into a local once, at its entry.
 - `call_indirect` compares the table entry's type ID and then calls the function pointer with `calli`. Structurally equal function types share an ID.
 - Integer division and remainder use CIL `div`/`rem`; the CLR exceptions for division by zero and overflow are treated as traps
   (`rem_s` of INT_MIN by −1 is special-cased to return 0). Float min/max/nearest/trunc, u64-to-f32 conversion (without double rounding) and others
   are implemented in `WasmOps` to match Wasm semantics.
 - Unreachable code (after `br` and similar) is not emitted; the polymorphic stack there is skipped rather than validated.
 - `memory.grow` succeeds only for 0 pages. The upstream host also gives the kernel a fixed-size memory.
+
+### Guarded memory
+
+A bounds check costs more than its compare and branch: the generated code loads the bound and the memory's base from
+static fields, and loads them again after every store (a store through the memory pointer could alias them, as far as
+the JIT knows), and each check is two more basic blocks of IL (see the size limits below). A browser engine has no
+such checks either: it reserves the address space a 32-bit access can reach and lets the hardware fault.
+
+`LinearMemory.TryAllocateGuarded` does the same: it reserves 8 GiB plus a page of address space with no access
+(`mmap` with `PROT_NONE`, `VirtualAlloc` with `MEM_RESERVE`) and makes only the memory's size readable and writable.
+A 32-bit index plus a 32-bit offset plus the bytes accessed stays inside the reservation, so an unchecked access can
+never touch anything else: out of bounds, it faults. A module compiled with `WasmCompilerOptions.GuardedMemory` forms
+its addresses that way and can only be instantiated on such a memory (a saved assembly records the mode in a literal
+field of `Wasm.State`; `WasmInstance.Instantiate` refuses a memory without guards); modules linked to it
+(`CompileLinked`) follow it.
+
+The price is how a bug shows: a fault in generated code is an access violation, which the runtime does not let
+managed code catch, so the process ends there ("Fatal error. System.AccessViolationException", with the stack) instead
+of the machine ending with a trap. `KernelOptions.GuardedMemory` (on by default; `LinuxMachineOptions.GuardedMemory`,
+CLI `--checked-memory` to turn it off) chooses; where the address space cannot be reserved (a 32-bit process, a limit
+on the address space) the host falls back to checked accesses by itself. Host functions always go through
+`LinearMemory`'s checked accessors, and bulk memory instructions through `WasmOps`, which checks.
+
+With the precompiled kernel the interpreter-only workloads of the table below run 13–23% faster on a guarded memory
+(the kernel is the interpreter), and the guest JIT's modules gain more, since their IL shrinks by a third.
 
 ### Huge functions and the precompiled kernel
 
@@ -274,7 +302,8 @@ it then enters the block through `call_indirect` instead of interpreting it. The
 
 `WasmCompiler.CompileLinked` compiles a module against the kernel's compiled module: the generated code reads the
 kernel's static fields for the memory pointer, its bounds and the function table directly (so the module shares the
-kernel's memory and table, and its own `call_indirect`s reach kwemu's helper functions), and it takes its canonical
+kernel's memory and table, and its own `call_indirect`s reach kwemu's helper functions; on a guarded memory it checks
+no bounds either), and it takes its canonical
 type IDs from the kernel's `WasmTypeRegistry`, so type checks agree in both directions. Only its globals are its own.
 Each module goes into its own collectible assembly with its functions marked `AggressiveOptimization`; its entry
 point (`RuntimeMethodHandle.GetFunctionPointer`) replaces the slot's entry in the kernel's `TableFuncs` array.
@@ -314,8 +343,8 @@ Two departures from upstream's host:
   `switch`es on that to take the branch. The values that leave with it, and the region's results, go through
   references to locals of the caller.
 - The planner estimates the IL of every Wasm instruction in the units of the JIT's four limits (it mirrors what the
-  compiler emits: a memory access is about 40 bytes of IL, 15 instructions, two basic blocks and five local
-  references). A function past 80% of a limit (`Threshold`) gives up regions until 60% remains (`Target`). Regions
+  compiler emits: a checked memory access is about 40 bytes of IL, 15 instructions, two basic blocks and five local
+  references; on a guarded memory about 10 bytes, 6 instructions and one local reference). A function past 80% of a limit (`Threshold`) gives up regions until 60% remains (`Target`). Regions
   that contain no other candidate go first, the largest first: kwemu's members are such loops, while the blocks
   around them hold the dispatch, which must stay in the caller so that branches between the members that stay remain
   jumps. Each region costs a call and copies of locals per entry, so only as much moves out as needed: splitting
@@ -374,6 +403,7 @@ Notes:
 - `LinuxMachine.Create(options)` → `StartAsync()` (compiles the kernel, or loads the precompiled kernel, building it first when it is
   not cached; completes once the kernel runs) → `Completion` (the exit result).
 - `Precompile` (default false) and `PrecompilerOptions`; `KernelPrecompiler` for building images ahead (`PrecompileAsync`, `FindCached`).
+- `GuardedMemory` (default true; the `GuardedMemory` property tells what the started machine got): see Guarded memory.
 - Console: `SendConsoleInput`, `ConsoleText`, `WaitForConsoleOutputAsync(text, timeout)`, `SkipConsoleOutput`, `ResizeConsole`.
 - Devices: `DistroImage`, `Disks`, `DataDiskPath`, `EnableVsock`, `Network` options.
 - Guest programs: `SpawnAsync`, `ExecuteAsync` (the design document's `ExecuteAsync`), `ConnectGuestAsync`, `ForwardPort`.
@@ -388,7 +418,9 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
 
 - `tests/Nunkernel.Runtime.Test` builds Wasm modules in C# (`WasmModuleBuilder`) and checks integer and float semantics and traps, branches that drop extra operands,
   `br_table`, block parameters, unreachable code, memory bounds checks, bulk memory, data segments, `call_indirect` type checks, imports, globals,
-  the start function and instance isolation.
+  the start function and instance isolation. Guarded memories: the reservation's layout (from `/proc/self/maps` on Linux), accesses up to the
+  last byte and above 2 GiB, saved and linked modules, and split regions; `NUNKERNEL_TEST_GUARDED=1` runs the whole suite on code compiled
+  without bounds checks (and `NUNKERNEL_TEST_SPLIT=1` or `seq` with every function split).
 - `tests/Nunkernel.Host.Test` checks that a round robin of tasks never runs two tasks at once, that stopped and re-forked tasks unwind their
   stacks, and fatal errors; the block devices and kwsparse images; the 9p host directory backend (including that symlinks are never followed); the kwblk request protocol (synchronous and asynchronous completion,
   errors); the vsock host against a scripted guest (credit, shutdown, reset, listeners); and the network stack fed with hand-built frames
@@ -405,7 +437,8 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
   read-write and read-only; keeps a file on the data disk
   across boots; reaches a host server through the NAT; boots Alpine from its distro image; checks that a workload
   computes the same with and without the guest JIT (with modules split), and with the kernel precompiled and compiled
-  at start-up; and that an unusable precompiled image falls back to compiling. On Debian it runs the guest .NET programs:
+  at start-up; that the guest JIT computes the same with bounds checks (`GuardedMemory` off); and that an unusable
+  precompiled image, or one for a guarded memory on a checked one, falls back to compiling. On Debian it runs the guest .NET programs:
   the CoreCLR runtime checks (with an HTTP request to the host), the Native AOT build when eng/build-guest-aot.sh has
   made it, Kestrel serving the host through a forwarded port, and (explicit) the SDK creating, building and running an
   app.
