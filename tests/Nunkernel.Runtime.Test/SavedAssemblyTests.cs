@@ -42,6 +42,38 @@ public class SavedAssemblyTests
     }
 
     [Fact]
+    public void SavedAssemblyInfoIsReadWithoutLoadingTheAssembly()
+    {
+        var b = new WasmModuleBuilder();
+        b.Export("f", b.Function(None, I32, c => c.I32(1)));
+        var module = WasmModule.Parse(b.Build());
+        string path = Path.Combine(Path.GetTempPath(), $"nunkernel-test-{Guid.NewGuid():N}.dll");
+        try
+        {
+            foreach (bool guarded in (bool[])[false, true])
+            {
+                using (var file = File.Create(path))
+                    WasmCompiler.Save(module, file, new WasmCompilerOptions { AssemblyName = "Nunkernel.Test.Info", GuardedMemory = guarded });
+                Assert.Equal(new SavedAssemblyInfo(WasmCompiler.GetCompilationId(module), guarded), WasmCompiler.ReadSavedAssemblyInfo(path));
+            }
+            File.WriteAllText(path, "not an assembly");
+            Assert.Null(WasmCompiler.ReadSavedAssemblyInfo(path));
+            Assert.Null(WasmCompiler.ReadSavedAssemblyInfo(typeof(SavedAssemblyTests).Assembly.Location));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void TheCompilerSourceHashComesFromTheBuild()
+    {
+        // Set by the build from the source of Nunkernel.Runtime, so that it is the same on every machine
+        Assert.Matches("^[0-9a-f]{64}$", WasmCompiler.CompilerSourceHash);
+    }
+
+    [Fact]
     public void LoadRejectsAnAssemblyOfAnotherModule()
     {
         var one = new WasmModuleBuilder();

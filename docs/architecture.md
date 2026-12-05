@@ -27,6 +27,8 @@ LinuxMachine / Nunkernel.Cli       … lifecycle, console, guest programs (kwtty
 ## Upstream artifacts
 
 `upstream/manifest.json` pins the npm package `unkernel@0.3.0-261202-b033dc7` (upstream commit `b033dc7`) and its SHA-256.
+The repository carries that `dist/unkernel.wasm` as `kernel/unkernel.wasm`, with its CIL (see
+[The saved kernel assembly](#the-saved-kernel-assembly)); `kernel/SOURCE.md` says where their GPL source is.
 Nunkernel uses `dist/unkernel.wasm`: the UP `vmlinux32.wasm` (32-bit memory and table, i64 pointers in the code) with these custom sections:
 
 | Custom section | Contents |
@@ -117,12 +119,13 @@ The fix is to precompile the kernel ahead of time (ReadyToRun), which the size l
 document, brought forward):
 
 - `WasmCompiler.Save` emits the same code into a `PersistedAssemblyBuilder` (.NET 9+) and writes an assembly file. A
-  literal field records `WasmCompiler.GetCompilationId` (a SHA-256 of the module and of the compiler's build);
-  `WasmCompiler.Load` binds a loaded assembly to its module and refuses one compiled from anything else.
+  literal field records `WasmCompiler.GetCompilationId` (a SHA-256 of the module and of the compiler's source, see
+  below); `WasmCompiler.Load` binds a loaded assembly to its module and refuses one compiled from anything else.
 - `KernelPrecompiler` (in `Nunkernel`) runs crossgen2, the SDK's ReadyToRun compiler, on that assembly against the
   running runtime's own assemblies and `Nunkernel.Runtime`, and keeps the image in the cache directory
-  (`kernels/kernel-<hash>.dll`, about 28 MB, or 55 MB with bounds checks), named after the compilation ID, the runtime version, the platform and the
-  compiler options. It takes about 11 s on 4 cores (2 s to save, 9 s for crossgen2).
+  (`kernels/kernel-<hash>.dll`, about 28 MB, or 55 MB with bounds checks), named after the compilation ID, the build
+  of `Nunkernel.Runtime` (its MVID: the image inlines its helpers), the runtime version, the platform and the
+  compiler options. When the saved kernel assembly below is current, it is the input and the save step is skipped. It takes about 11 s on 4 cores (2 s to save, 9 s for crossgen2).
 - crossgen2 must be of the running runtime's version. It is the `Microsoft.NETCore.App.Crossgen2.<rid>` package: taken
   from the NuGet packages folder when restored there, else downloaded once from nuget.org (15 MB) into the cache
   (`KernelPrecompilerOptions`, `NUNKERNEL_CROSSGEN2` and `NUNKERNEL_NUGET_SOURCE` change where it comes from).
@@ -147,6 +150,27 @@ document, brought forward):
   a kernel builds the image, later ones load it in about 40 ms instead of compiling for 2 s. If the image cannot be
   built (no network for crossgen2, a single-file app, an unsupported platform), the kernel is compiled at start-up.
   It is off by default: the one-time build and download would make the first start slow and depend on nuget.org.
+
+### The saved kernel assembly
+
+The CIL `WasmCompiler.Save` writes depends only on the kernel and on the source of `Nunkernel.Runtime`, not on the
+machine, so the repository carries it: `kernel/unkernel.cil.dll`, saved by `eng/update-kernel` (CLI
+`--save-assembly`) for a guarded memory. `LinuxMachine` loads it like a precompiled image (`KernelAssembly`) and the
+runtime JIT-compiles its methods as it would a dynamic assembly's, without the 2 s of compilation at start-up.
+
+- The compilation ID hashes `WasmCompiler.CompilerSourceHash`, a SHA-256 of `Nunkernel.Runtime`'s C# sources and
+  project file computed by its build (an inline MSBuild task, line endings normalized), rather than the assembly's
+  MVID, which changes with the Roslyn version, the paths and the line endings of a checkout. Any change to the
+  runtime's source therefore makes the saved assembly stale, and the kernel is compiled at start-up as without it;
+  nothing can load generated code that calls helpers which have changed.
+- `KernelAssembly.Check` reads the ID and the memory kind from the file's metadata (`WasmCompiler.ReadSavedAssemblyInfo`)
+  without loading it. With checked memory (`--checked-memory`, or where address space cannot be reserved) the
+  guarded assembly does not fit, and the kernel is compiled.
+- Only the CIL is carried: native images depend on the runtime version and the platform and stay in the local cache.
+- It is saved again for releases and kernel updates, not for every change to the runtime: each version is about the
+  size of the kernel, and stays in the history. The integration test `TheRepositorysKernelAssemblyIsCurrent` reports a
+  stale one as skipped.
+- It is the kernel translated, GPL-2.0 like `unkernel.wasm` (THIRD-PARTY.md).
 
 Tiered compilation stays on. Hot precompiled methods are recompiled at tier 1 like any others (better code for small
 methods: statics and calls without indirections); for `kw_run` and the decoder that recompilation switches to MinOpts,
@@ -544,7 +568,7 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
   the CoreCLR runtime checks (with an HTTP request to the host), the Native AOT build when eng/build-guest-aot.sh has
   made it, Kestrel serving the host through a forwarded port, and (explicit) the SDK creating, building and running an
   app.
-  It is skipped when `artifacts/unkernel.wasm` is missing (the Alpine test also when the image cannot be downloaded).
+  It is skipped when the kernel (`kernel/unkernel.wasm`) is missing (the Alpine test also when the image cannot be downloaded).
 
 ## Performance
 
