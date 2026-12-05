@@ -63,8 +63,9 @@ internal sealed partial class FunctionCompiler
     // What Scan found, shared with the region methods' compilers
     private bool _usesMemory;
     // Per offset of the function's code: 0, the mark of a local.get or i32.wrap_i64 that emits nothing (its value is
-    // only the address of a load or store relative to a parameter's address base), or 1 + that parameter at the load
-    // or store. Null when no parameter has an address base
+    // only the address of a load or store relative to a parameter's address base), 1 + that parameter at the load
+    // or store, or the mark of an instruction left out with a local that stays in memory (PlanHomes). Null when no
+    // parameter has an address base
     private byte[]? _marks;
     private bool[]? _hoisted;              // per parameter: base + parameter is kept in a local
     private LocalBuilder?[]? _addressBases; // those locals, of this method
@@ -199,9 +200,11 @@ internal sealed partial class FunctionCompiler
             }
         }
         _scanned = total;
-        // The whole function: with the memory's base loaded at its entry and the ret at its end
-        if (estimate) Estimated = new ILCost(total.Bytes + 7, total.Instructions + 3, total.Blocks + 1, total.LocalRefs + 1, _localTypes.Length);
+        if (estimate) Estimated = WholeFunction(total);
     }
+
+    /// <summary>The whole function for <paramref name="code"/>'s IL: with the memory's base loaded at its entry and the ret at its end.</summary>
+    private ILCost WholeFunction(Cost code) => new(code.Bytes + 7, code.Instructions + 3, code.Blocks + 1, code.LocalRefs + 1, _localTypes.Length);
 
     /// <summary>
     /// Whether the value a local.get pushes (after an i32.wrap_i64 at <paramref name="position"/> when
@@ -293,6 +296,7 @@ internal sealed partial class FunctionCompiler
 
         public static Cost operator +(Cost a, Cost b) => new() { Bytes = a.Bytes + b.Bytes, Instructions = a.Instructions + b.Instructions, Blocks = a.Blocks + b.Blocks, LocalRefs = a.LocalRefs + b.LocalRefs };
         public static Cost operator -(Cost a, Cost b) => new() { Bytes = a.Bytes - b.Bytes, Instructions = a.Instructions - b.Instructions, Blocks = a.Blocks - b.Blocks, LocalRefs = a.LocalRefs - b.LocalRefs };
+        public static Cost operator *(Cost a, int n) => new() { Bytes = a.Bytes * n, Instructions = a.Instructions * n, Blocks = a.Blocks * n, LocalRefs = a.LocalRefs * n };
 
         /// <summary>
         /// Adds what <see cref="Emit"/> emits for <paramref name="ins"/>: the same IL instruction for instruction, but

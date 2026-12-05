@@ -25,10 +25,11 @@ namespace Nunkernel.Host;
 /// <param name="Split">Modules with a function too large for the JIT to optimize whole, which was split.</param>
 /// <param name="Recompiled">Modules compiled again because a method came out past the JIT's limits (<see cref="LinkedModule.Attempts"/>).</param>
 /// <param name="Unoptimized">Modules that still have a method past the JIT's limits, which runs unoptimized.</param>
+/// <param name="RegistersInMemory">Guest registers that the compiled modules use in the register file instead of loading them into a local (<see cref="LinkedModule.RegistersInMemory"/>).</param>
 public sealed record JitStatistics(
     bool Enabled, bool Requested, long Compiled, int Live, int MaxLive, long Freed, long Failed, long Discarded,
     double CompileMilliseconds, double MaxCompileMilliseconds, long Bytes, long ILBytes, long Unloaded, long SplitRegions = 0, long Chained = 0,
-    long Split = 0, long Recompiled = 0, long Unoptimized = 0);
+    long Split = 0, long Recompiled = 0, long Unoptimized = 0, long RegistersInMemory = 0);
 
 /// <summary>
 /// The host side of kwemu's JIT tier (upstream js/core/jit.ts; contract in src/emu/jitcore.zig). kwemu translates hot
@@ -68,7 +69,7 @@ internal sealed class JitHost
 
     private sealed record Request(int Slot, long Generation, byte[] Module);
 
-    private readonly bool _enabled, _chaining;
+    private readonly bool _enabled, _chaining, _registerHomes;
     private readonly int _compilerThreads;
     private readonly Action<string> _log;
     private readonly Lock _lock = new();
@@ -84,15 +85,17 @@ internal sealed class JitHost
     private FunctionTable? _table;
     private bool _requested, _stopped;
     private long _nextGeneration, _compiled, _freed, _failed, _discarded, _bytes, _ilBytes, _splitRegions, _chained, _unloaded, _ticks, _maxTicks;
-    private long _split, _recompiled, _unoptimized;
+    private long _split, _recompiled, _unoptimized, _registersInMemory;
     private int _maxLive, _logged;
 
     /// <param name="chaining">Offer tail calls and chaining: compiled modules enter one another without returning to kwemu's run loop.</param>
+    /// <param name="registerHomes">Compile the guest registers a module holds in locals as the register file's memory (registerHomes of <see cref="WasmCompiler.CompileLinked"/>).</param>
     /// <param name="compilerThreads">The background compiler threads; 0: as many as the machine suggests (<see cref="CompilerThreads"/>).</param>
-    public JitHost(bool enabled, bool chaining, int compilerThreads, Action<string> log)
+    public JitHost(bool enabled, bool chaining, bool registerHomes, int compilerThreads, Action<string> log)
     {
         _enabled = enabled;
         _chaining = chaining;
+        _registerHomes = registerHomes;
         _compilerThreads = CompilerThreads(compilerThreads, Environment.ProcessorCount);
         _log = log;
     }
@@ -129,7 +132,7 @@ internal sealed class JitHost
                 SweepReleased();
                 return new(_enabled, _requested, _compiled, _installed.Count, _maxLive, _freed, _failed, _discarded,
                     _ticks * 1000.0 / Stopwatch.Frequency, _maxTicks * 1000.0 / Stopwatch.Frequency, _bytes, _ilBytes, _unloaded, _splitRegions, _chained,
-                    _split, _recompiled, _unoptimized);
+                    _split, _recompiled, _unoptimized, _registersInMemory);
             }
         }
     }
@@ -237,7 +240,7 @@ internal sealed class JitHost
         LinkedModule linked;
         try
         {
-            linked = WasmCompiler.CompileLinked(WasmModule.Parse(request.Module), _kernel!, "f");
+            linked = WasmCompiler.CompileLinked(WasmModule.Parse(request.Module), _kernel!, "f", registerHomes: _registerHomes);
             // The slot's stub and f must have the same type: kwemu enters it with call_indirect
             if (linked.CanonicalTypeId != _table!.TypeId(request.Slot)) throw new InvalidOperationException($"f has type {linked.Type}, not the slot's");
             linked.Prepare(); // compile the code here (the regions split off f too), not at the first call on a kernel thread
@@ -261,6 +264,7 @@ internal sealed class JitHost
             if (linked.SplitRegions > 0) _split++;
             if (linked.Attempts > 1) _recompiled++;
             if (linked.Measured.Load > 1) _unoptimized++;
+            _registersInMemory += linked.RegistersInMemory;
             if (_stopped || !_generation.TryGetValue(request.Slot, out long current) || current != request.Generation)
             {
                 _discarded++;
