@@ -742,6 +742,7 @@ internal sealed partial class FunctionCompiler
         while (reader.Read(out var ins))
         {
             _nextOpcode = reader.EndOfCode ? -1 : code[reader.Position];
+            _nextOffset = reader.Position;
             try
             {
                 if (_unreachable) SkipUnreachable(in ins);

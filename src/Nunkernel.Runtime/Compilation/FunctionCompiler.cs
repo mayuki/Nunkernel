@@ -24,6 +24,11 @@ internal sealed partial class FunctionCompiler
         public ValType[] Results = [];
         public bool Branched;    // whether any branch targets the end label
         public bool HasElse;
+        // A loop whose body starts with a br_table on a local (EmitBranchTable): the local, the labels of the
+        // table's targets and of its default (null: not a plain label)
+        public int DispatchLocal = -1;
+        public Label[]? DispatchTargets;
+        public Label? DispatchDefault;
     }
 
     private readonly CompilationContext _ctx;
@@ -47,6 +52,15 @@ internal sealed partial class FunctionCompiler
     private int _nextOpcode = -1;
     private Cond _cond;
     private int _shiftAmount = -1;
+    // State machines (see EmitBranchTable). The offset after the instruction being compiled; the loop whose body
+    // has been nothing but blocks so far, then the local.get of its table's index and its wrap (_head*); and the
+    // last constant, and the last local assigned one, with the offsets after them (_const*, _assigned*)
+    private int _nextOffset;
+    private Ctrl? _headLoop;
+    private int _headNext, _headLocal = -1;
+    private long _constValue;
+    private int _constNext = -1, _assignedLocal, _assignedNext = -1;
+    private long _assignedValue;
 
     /// <summary>The integer compares, for a branch that tests one directly.</summary>
     private enum Cond { None, Eqz, Eq, Ne, LtS, LtU, GtS, GtU, LeS, LeU, GeS, GeU }
@@ -85,6 +99,7 @@ internal sealed partial class FunctionCompiler
         {
             if (ins.Offset <= _skipUntil) continue; // inside a region compiled into a method of its own
             _nextOpcode = reader.EndOfCode ? -1 : code[reader.Position];
+            _nextOffset = reader.Position;
             try
             {
                 // A region compiled into a method of its own (a sequence only where the planned stack height holds)
@@ -294,6 +309,27 @@ internal sealed partial class FunctionCompiler
         if (c.Kind != CtrlKind.Loop) c.Branched = true;
     }
 
+    /// <summary>
+    /// A br to a dispatch loop right after a constant was assigned to the loop's index local: the branch goes to
+    /// the table's target for that constant, not to the loop's head (which would only load the local and jump
+    /// through the table: an indirect jump, where this is a direct one). False: not such a branch, nothing emitted.
+    /// </summary>
+    private bool EmitDispatchedBranch(int depth)
+    {
+        if (IsExit(depth, out _)) return false;
+        var c = _ctrl[^(depth + 1)];
+        if (c.Kind != CtrlKind.Loop || c.DispatchTargets is null || c.DispatchLocal != _assignedLocal) return false;
+        // The table's operand is the i32 (the low half of an i64 local), unsigned
+        uint index = (uint)_assignedValue;
+        Label target;
+        if (index < (uint)c.DispatchTargets.Length) target = c.DispatchTargets[index];
+        else if (c.DispatchDefault is { } other) target = other;
+        else return false;
+        EmitStackAdjust(c.Height, c.Params);
+        _il.Emit(OpCodes.Br, target);
+        return true;
+    }
+
     private void EmitBranchIf(int depth)
     {
         Pop(ValType.I32);
@@ -323,7 +359,40 @@ internal sealed partial class FunctionCompiler
         if (c.Kind != CtrlKind.Loop) c.Branched = true;
     }
 
-    private void EmitBranchTable(ArraySegment<uint> targets)
+    /// <summary>
+    /// Whether <paramref name="ins"/>, the next instruction of a loop's body, keeps the loop a candidate for a
+    /// dispatch loop: blocks without results, then the local.get of the table's index, the wrap of an i64 index,
+    /// and the br_table itself.
+    /// </summary>
+    private bool ContinuesHead(in Instruction ins)
+    {
+        switch (ins.Opcode)
+        {
+            case 0x02 when _headLocal < 0 && ins.BlockType == -64:
+                break;
+            case 0x20 when _headLocal < 0 && !IsSkipped(ins.Offset):
+                _headLocal = (int)ins.Imm;
+                break;
+            case 0xA7 when _headLocal >= 0 && _localTypes[_headLocal] == ValType.I64 && _nextOpcode == 0x0E:
+                break;
+            case 0x0E when _headLocal >= 0:
+                return true; // the chain ends here
+            default:
+                return false;
+        }
+        // An i32 index is the table's operand as it is; an i64 one needs its wrap
+        if (ins.Opcode == 0x20 && _nextOpcode != (_localTypes[_headLocal] == ValType.I64 ? 0xA7 : 0x0E)) return false;
+        _headNext = _nextOffset;
+        return true;
+    }
+
+    /// <summary>
+    /// br_table. <paramref name="dispatchLoop"/>: the table is the first thing the body of that loop does, on a local:
+    /// a state machine (kwemu's regions, with a target per member). The loop keeps the labels of the table's
+    /// targets, so that a branch to the loop right after a constant is assigned to the local can go to the target
+    /// itself (<see cref="EmitDispatchedBranch"/>).
+    /// </summary>
+    private void EmitBranchTable(ArraySegment<uint> targets, Ctrl? dispatchLoop = null)
     {
         Pop(ValType.I32);
         int n = targets.Count - 1;
@@ -348,6 +417,15 @@ internal sealed partial class FunctionCompiler
             }
             if (n > 0) _il.Emit(OpCodes.Switch, labels);
             else _il.Emit(OpCodes.Pop);
+            if (dispatchLoop is not null && _ctrl.Contains(dispatchLoop))
+            {
+                dispatchLoop.DispatchLocal = _headLocal;
+                dispatchLoop.DispatchTargets = labels;
+                // The default too, if it is a label of this method that takes no values
+                if (!IsExit((int)targets[n], out _) && _ctrl[^((int)targets[n] + 1)] is { Kind: not CtrlKind.Function } d
+                    && _stack.Count - d.Height - (d.Kind == CtrlKind.Loop ? d.Params : d.Results).Length == 0)
+                    dispatchLoop.DispatchDefault = d.Label;
+            }
             EmitBranch((int)targets[n]);
         }
         else
@@ -670,6 +748,8 @@ internal sealed partial class FunctionCompiler
     private void IntConst(ValType t, long value)
     {
         Push(t);
+        _constValue = value;
+        _constNext = _nextOffset;
         if (t == ValType.I32 ? _nextOpcode is >= 0x74 and <= 0x76 : _nextOpcode is >= 0x86 and <= 0x88)
         {
             _shiftAmount = (int)(value & (t == ValType.I32 ? 31 : 63));
@@ -742,6 +822,8 @@ internal sealed partial class FunctionCompiler
     private void Emit(in Instruction ins)
     {
         const ValType I32 = ValType.I32, I64 = ValType.I64, F32 = ValType.F32, F64 = ValType.F64;
+        // The head of a loop stays a candidate for a dispatch loop while it is blocks, the index's local.get and its wrap
+        if (_headLoop is not null && !(ins.Offset == _headNext && ContinuesHead(in ins))) _headLoop = null;
         switch (ins.Opcode)
         {
             case 0x00: // unreachable
@@ -761,6 +843,12 @@ internal sealed partial class FunctionCompiler
                     var c = PushCtrl(CtrlKind.Loop, ins.BlockType);
                     c.Label = _il.DefineLabel();
                     _il.MarkLabel(c.Label);
+                    if (c.Params.Length == 0)
+                    {
+                        _headLoop = c;
+                        _headNext = _nextOffset;
+                        _headLocal = -1;
+                    }
                     break;
                 }
             case 0x04: // if
@@ -779,14 +867,14 @@ internal sealed partial class FunctionCompiler
                 HandleEnd();
                 break;
             case 0x0C: // br
-                EmitBranch((int)ins.Imm);
+                if (!(_assignedNext == ins.Offset && EmitDispatchedBranch((int)ins.Imm))) EmitBranch((int)ins.Imm);
                 _unreachable = true;
                 break;
             case 0x0D: // br_if
                 EmitBranchIf((int)ins.Imm);
                 break;
             case 0x0E: // br_table
-                EmitBranchTable(ins.Targets);
+                EmitBranchTable(ins.Targets, _headLoop is not null && _headLocal >= 0 ? _headLoop : null);
                 break;
             case 0x0F: // return
                 EmitReturn();
@@ -835,6 +923,13 @@ internal sealed partial class FunctionCompiler
             case 0x21: // local.set
                 Pop(_localTypes[ins.Imm]);
                 EmitStoreLocal((int)ins.Imm);
+                if (_constNext == ins.Offset)
+                {
+                    // A constant assigned: if a branch to a dispatch loop on this local follows, it knows the target
+                    _assignedLocal = (int)ins.Imm;
+                    _assignedValue = _constValue;
+                    _assignedNext = _nextOffset;
+                }
                 break;
             case 0x22: // local.tee
                 Pop(_localTypes[ins.Imm]);

@@ -321,6 +321,16 @@ interpreter exactly as it does when the run loop enters it. `EnableJitChaining` 
 `JitStatistics.Chained` counts the modules compiled with a chained exit. In the benchmark below it takes another
 10–20% off the transfer-heavy workloads.
 
+**Transfers inside a module.** A region is a state machine: its loop starts with a `br_table` on a local, with a
+target per member, and a member that goes on to another one assigns the local a constant and branches to the loop.
+Compiled as written, every such hop loads the local and jumps through the table, an indirect jump that the
+processor predicts badly (the next member depends on where the guest's code went). `FunctionCompiler` recognizes a
+loop whose body is nothing but blocks, the index's `local.get` and the table (`EmitBranchTable`), keeps the labels
+of the table's targets with the loop, and compiles a `br` to the loop that follows a constant assigned to the
+index local into a branch to that constant's target (`EmitDispatchedBranch`). Only the first dispatch of an entry,
+whose member comes from kwemu's state, still uses the table. The shell loop of the benchmark runs 14% faster with
+it; the other workloads change within the noise.
+
 Departures from upstream's host:
 
 - **Background compilation.** Compiling these modules takes about 1.3 ms per KiB of Wasm with the three compiler
@@ -456,7 +466,9 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
 
 - `tests/Nunkernel.Runtime.Test` builds Wasm modules in C# (`WasmModuleBuilder`) and checks integer and float semantics and traps, branches that drop extra operands,
   `br_table`, block parameters, unreachable code, memory bounds checks, bulk memory, data segments, `call_indirect` type checks, imports, globals,
-  the start function and instance isolation. Compact IL: integer compares fused with `if` and `br_if` in every branch position and shifts
+  the start function and instance isolation. State machines (a loop over a `br_table`): constant and computed transitions against a
+  model, a constant outside the table, code at the loop's head that every pass must run, and that the IL has no branch back to the
+  table from a constant transition. Compact IL: integer compares fused with `if` and `br_if` in every branch position and shifts
   by constants, against the plain forms. Functions of the shape and size of kwemu's largest regions (`KwemuLikeModule`): the planner's
   estimate against the measured IL, splitting at the limits and compiling again when the estimate was too low; locals declared at first
   use and addresses relative to a parameter (in stores with any straight-line value, in regions, above 2 GiB, not for a parameter
