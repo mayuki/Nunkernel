@@ -16,6 +16,8 @@ public sealed record WasmCompilerOptions
     public bool Collectible { get; init; }
     /// <summary>Progress callback (functions compiled, total).</summary>
     public Action<int, int>? Progress { get; init; }
+    /// <summary>Split huge functions into several methods so that the JIT optimizes them (null: never).</summary>
+    public FunctionSplitOptions? SplitFunctions { get; init; }
 }
 
 /// <summary>
@@ -53,6 +55,7 @@ public static class WasmCompiler
         {
             EmitTime = emitTime,
             CreateTypeTime = sw.Elapsed - emitTime,
+            SplitRegions = emitted.SplitRegions,
         };
     }
 
@@ -111,7 +114,7 @@ public static class WasmCompiler
         return Convert.ToHexStringLower(sha.GetHashAndReset());
     }
 
-    private sealed record Emitted(TypeBuilder State, TypeBuilder[] Classes, int[] TypeIds, Type[] ImportDelegateTypes, FunctionNames Names, WasmTypeRegistry Registry);
+    private sealed record Emitted(TypeBuilder State, TypeBuilder[] Classes, int[] TypeIds, Type[] ImportDelegateTypes, FunctionNames Names, WasmTypeRegistry Registry, int SplitRegions);
 
     private static Emitted Emit(WasmModule module, AssemblyBuilder ab, WasmCompilerOptions options)
     {
@@ -196,19 +199,23 @@ public static class WasmCompiler
             GlobalFields = globals,
             Functions = functions,
             CanonicalTypeIds = typeIds,
+            Split = options.SplitFunctions,
         };
 
+        int regions = 0;
         for (int i = 0; i < defined; i++)
         {
             int index = module.ImportedFunctionCount + i;
             var ft = module.Types[module.FunctionTypeIndices[i]];
-            new FunctionCompiler(ctx, functions[index], ft, module.Bodies[i], module.GetFunctionName(index)).Compile();
+            var fc = new FunctionCompiler(ctx, functions[index], ft, module.Bodies[i], module.GetFunctionName(index));
+            fc.Compile();
+            regions += fc.SplitRegions;
             if ((i & 1023) == 0) options.Progress?.Invoke(i, defined);
         }
         options.Progress?.Invoke(defined, defined);
 
         foreach (var (tb, start, end) in classes) EmitFill(tb, functions, start, end);
-        return new Emitted(state, [.. classes.Select(c => c.Type)], typeIds, importDelegateTypes, names, registry);
+        return new Emitted(state, [.. classes.Select(c => c.Type)], typeIds, importDelegateTypes, names, registry, regions);
     }
 
     /// <summary>
@@ -217,9 +224,12 @@ public static class WasmCompiler
     /// fields directly, uses its type IDs (call_indirect checks agree in both directions) and keeps only its globals of
     /// its own. It goes into a collectible assembly with every function marked for full optimization: once nothing
     /// references the result's <see cref="LinkedModule.KeepAlive"/> and no thread runs its code, it is unloaded.
+    /// Huge functions are split into several methods (<paramref name="split"/>; default <see cref="FunctionSplitOptions.Default"/>),
+    /// since the JIT does not optimize methods past its size limits, AggressiveOptimization or not.
     /// </summary>
     /// <exception cref="NotSupportedException">The module imports anything but a memory and a table, or has its own memory, table, segments or start function.</exception>
-    public static LinkedModule CompileLinked(WasmModule module, CompiledModule host, string export, string? assemblyName = null, bool optimize = true)
+    public static LinkedModule CompileLinked(WasmModule module, CompiledModule host, string export, string? assemblyName = null, bool optimize = true,
+        FunctionSplitOptions? split = null)
     {
         foreach (var imp in module.Imports)
         {
@@ -275,13 +285,16 @@ public static class WasmCompiler
             GlobalFields = globals,
             Functions = functions,
             CanonicalTypeIds = typeIds,
+            Split = split ?? FunctionSplitOptions.Default,
         };
-        int ilSize = 0;
+        int ilSize = 0, regions = 0;
         for (int i = 0; i < module.FunctionTypeIndices.Count; i++)
         {
             var ft = module.Types[module.FunctionTypeIndices[i]];
-            new FunctionCompiler(ctx, functions[i], ft, module.Bodies[i], names[i]).Compile();
-            ilSize += functions[i].GetILGenerator().ILOffset;
+            var fc = new FunctionCompiler(ctx, functions[i], ft, module.Bodies[i], names[i]);
+            fc.Compile();
+            ilSize += functions[i].GetILGenerator().ILOffset + fc.SplitILSize;
+            regions += fc.SplitRegions;
         }
 
         var stateType = state.CreateType();
@@ -305,6 +318,7 @@ public static class WasmCompiler
         {
             ILSize = ilSize,
             FunctionCount = module.FunctionTypeIndices.Count,
+            SplitRegions = regions,
         };
     }
 
@@ -346,6 +360,9 @@ public sealed class LinkedModule(MethodInfo function, int canonicalTypeId, FuncT
     public int ILSize { get; init; }
 
     public int FunctionCount { get; init; }
+
+    /// <summary>Blocks and loops of huge functions compiled into methods of their own (<see cref="FunctionSplitOptions"/>).</summary>
+    public int SplitRegions { get; init; }
 
     /// <summary>Compiles the function now (it is compiled at its first call otherwise).</summary>
     public void Prepare() => System.Runtime.CompilerServices.RuntimeHelpers.PrepareMethod(Function.MethodHandle);

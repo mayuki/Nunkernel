@@ -37,6 +37,8 @@ public sealed class CompiledModule
     public WasmTypeRegistry TypeRegistry { get; }
     public TimeSpan EmitTime { get; init; }
     public TimeSpan CreateTypeTime { get; init; }
+    /// <summary>Blocks, loops and sequences of huge functions compiled into methods of their own (<see cref="WasmCompilerOptions.SplitFunctions"/>).</summary>
+    public int SplitRegions { get; init; }
 
     public FieldInfo StateField(string name)
         => StateType.GetField(name, StaticPublic) ?? throw new MissingFieldException(StateType.FullName, name);

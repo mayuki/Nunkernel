@@ -290,7 +290,7 @@ internal sealed class Code : Bytes
 /// <summary>Frequently used opcodes.</summary>
 internal static class Op
 {
-    public const byte I32Eqz = 0x45, I32Eq = 0x46, I32LtS = 0x48, I32LtU = 0x49, I32GtS = 0x4A, I32LeS = 0x4C;
+    public const byte I32Eqz = 0x45, I32Eq = 0x46, I32LtS = 0x48, I32LtU = 0x49, I32GtS = 0x4A, I32GtU = 0x4B, I32LeS = 0x4C;
     public const byte I64Eqz = 0x50, I64LtU = 0x54;
     public const byte F32Lt = 0x5D, F64Lt = 0x63, F64Ge = 0x66;
     public const byte I32Clz = 0x67, I32Ctz = 0x68, I32Popcnt = 0x69;
@@ -300,7 +300,8 @@ internal static class Op
     public const byte I64Add = 0x7C, I64Sub = 0x7D, I64Mul = 0x7E, I64DivS = 0x7F, I64DivU = 0x80, I64RemS = 0x81, I64RemU = 0x82;
     public const byte I64Shl = 0x86, I64ShrS = 0x87, I64ShrU = 0x88, I64Rotl = 0x89, I64Rotr = 0x8A;
     public const byte F32Nearest = 0x90, F32Min = 0x96, F32Max = 0x97;
-    public const byte F64Nearest = 0x9E, F64Add = 0xA0, F64Min = 0xA4, F64Max = 0xA5, F64Copysign = 0xA6;
+    public const byte F32Mul = 0x94, F64Nearest = 0x9E, F64Add = 0xA0, F64Min = 0xA4, F64Max = 0xA5, F64Copysign = 0xA6;
+    public const byte F32DemoteF64 = 0xB6, F64PromoteF32 = 0xBB;
     public const byte I32WrapI64 = 0xA7, I32TruncF32S = 0xA8, I32TruncF64S = 0xAA, I32TruncF64U = 0xAB;
     public const byte I64ExtendI32S = 0xAC, I64ExtendI32U = 0xAD, I64TruncF64S = 0xB0, I64TruncF64U = 0xB1;
     public const byte F32ConvertI64U = 0xB5, F64ConvertI32U = 0xB8, F64ConvertI64U = 0xBA;

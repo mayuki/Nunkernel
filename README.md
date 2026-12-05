@@ -34,7 +34,8 @@ Milestones M0–M6 of the design document work, and the precompiled kernel of M8
 - **Network** (kwnet): a user-mode NAT of TCP and UDP over host sockets, with DHCP, DNS and ping to the gateway.
 - **Host directories** in the guest: a 9P2000.L server over vsock, read-write or read-only.
 - **Guest JIT**: kwemu translates hot guest code into Wasm modules, which the host compiles to CIL in the background and
-  installs in the kernel's function table; released code is unloaded.
+  installs in the kernel's function table; functions too big for the JIT to optimize are split into several methods;
+  released code is unloaded.
 - A public API, `LinuxMachine`.
 
 Not supported yet: host commands run by the guest, pty sessions over vsock, the GPU, sound and the other devices,

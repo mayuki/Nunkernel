@@ -31,6 +31,7 @@ public class JitTests
         var compiled = await RunAsync(jit: true);
         Assert.True(compiled.Jit.Requested);
         Assert.True(compiled.Jit.Compiled > 0, "no block was compiled");
+        Assert.True(compiled.Jit.SplitRegions > 0, "no module was large enough to be split");
         Assert.Equal(0, compiled.Jit.Failed);
         Assert.Equal(interpreted.Output, compiled.Output);
         Assert.StartsWith("421.208834342082 1.782438e+05\n", compiled.Output);

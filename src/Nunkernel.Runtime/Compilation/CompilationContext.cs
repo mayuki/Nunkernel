@@ -22,6 +22,8 @@ internal sealed class CompilationContext
     public required MethodInfo[] Functions { get; init; }
     /// <summary>Maps type indices to canonical type IDs.</summary>
     public required int[] CanonicalTypeIds { get; init; }
+    /// <summary>How huge functions are split into several methods; null: never.</summary>
+    public FunctionSplitOptions? Split { get; init; }
 
     public static Type ClrType(ValType t) => WasmClrTypes.ClrType(t);
     public static Type ReturnType(FuncType type) => WasmClrTypes.ReturnType(type);

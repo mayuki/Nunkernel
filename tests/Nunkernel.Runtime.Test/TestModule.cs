@@ -21,6 +21,20 @@ internal static class TestModule
     public static readonly ValType[] F32F32 = [ValType.F32, ValType.F32];
     public static readonly ValType[] F64F64 = [ValType.F64, ValType.F64];
 
+    /// <summary>Splits every block, loop and sequence that can move into a method of its own, whatever the size.</summary>
+    public static readonly FunctionSplitOptions Forced = new() { Threshold = 0, Target = 0, MinRegion = 0, MaxRegion = double.PositiveInfinity };
+
+    /// <summary>
+    /// NUNKERNEL_TEST_SPLIT=1 compiles every test module with <see cref="Forced"/> splitting, =seq into sequences of a
+    /// few instructions (to check the splitter on all tests).
+    /// </summary>
+    private static readonly FunctionSplitOptions? s_split = Environment.GetEnvironmentVariable("NUNKERNEL_TEST_SPLIT") switch
+    {
+        "1" => Forced,
+        "seq" => new() { Threshold = 0, Target = 0, MinRegion = 0, MaxRegion = 0.0004 },
+        _ => null,
+    };
+
     /// <summary>
     /// Compiles and instantiates a module (a new generated assembly every time). The module is also compiled to an
     /// assembly file (<see cref="WasmCompiler.Save"/>), which is loaded and has every method JIT-compiled: the code of
@@ -33,6 +47,7 @@ internal static class TestModule
         {
             AssemblyName = $"Nunkernel.Test.Generated{Interlocked.Increment(ref s_counter)}",
             Collectible = true,
+            SplitFunctions = s_split,
         });
         VerifySaved(module);
         return WasmInstance.Instantiate(compiled, imports ?? new WasmImports());
@@ -43,7 +58,7 @@ internal static class TestModule
     {
         string name = $"Nunkernel.Test.Saved{Interlocked.Increment(ref s_counter)}";
         using var stream = new MemoryStream();
-        WasmCompiler.Save(module, stream, new WasmCompilerOptions { AssemblyName = name });
+        WasmCompiler.Save(module, stream, new WasmCompilerOptions { AssemblyName = name, SplitFunctions = s_split });
         stream.Position = 0;
         context = new AssemblyLoadContext(name, isCollectible: true);
         return WasmCompiler.Load(module, context.LoadFromStream(stream));

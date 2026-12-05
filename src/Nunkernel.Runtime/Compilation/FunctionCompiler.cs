@@ -9,9 +9,10 @@ namespace Nunkernel.Runtime.Compilation;
 /// The Wasm operand stack maps directly onto the CIL evaluation stack; values are spilled to temporary locals only
 /// when a branch has to drop extra operands. Unreachable code is not emitted (to satisfy CIL's stack rules at branch targets).
 /// </summary>
-internal sealed class FunctionCompiler
+internal sealed partial class FunctionCompiler
 {
-    private enum CtrlKind { Function, Block, Loop, If }
+    // Outline: the root of a function split off a bigger one (see FunctionCompiler.Splitting.cs)
+    private enum CtrlKind { Function, Block, Loop, If, Outline }
 
     private sealed class Ctrl
     {
@@ -43,6 +44,7 @@ internal sealed class FunctionCompiler
     public FunctionCompiler(CompilationContext ctx, MethodBuilder method, FuncType type, FunctionBody body, string name)
     {
         _ctx = ctx;
+        _method = method;
         _il = method.GetILGenerator(Math.Max(64, body.Code.Length * 3));
         _type = type;
         _body = body;
@@ -56,12 +58,20 @@ internal sealed class FunctionCompiler
     public void Compile()
     {
         _ctrl.Add(new Ctrl { Kind = CtrlKind.Function, Height = 0, Results = _type.Results });
+        _regions = PlanSplit();
         var reader = new InstructionReader(_body.Code.Span);
         while (reader.Read(out var ins))
         {
+            if (ins.Offset <= _skipUntil) continue; // inside a region compiled into a method of its own
             try
             {
-                if (_unreachable)
+                // A region compiled into a method of its own (a sequence only where the planned stack height holds)
+                if (!_unreachable && _regions is not null && _regions.TryGetValue(ins.Offset, out var region)
+                    && (!region.Sequence || _stack.Count == _ctrl[^1].Height))
+                {
+                    EmitSplitRegion(region);
+                }
+                else if (_unreachable)
                 {
                     SkipUnreachable(in ins);
                 }
@@ -233,6 +243,11 @@ internal sealed class FunctionCompiler
 
     private void EmitReturn()
     {
+        if (_outline is not null)
+        {
+            EmitExit(_outline.Outer.Count - 1);
+            return;
+        }
         EmitStackAdjust(0, _type.Results);
         _il.Emit(OpCodes.Ret);
     }
@@ -240,6 +255,11 @@ internal sealed class FunctionCompiler
     /// <summary>An unconditional branch (br, and each br_table target).</summary>
     private void EmitBranch(int depth)
     {
+        if (IsExit(depth, out int outer))
+        {
+            EmitExit(outer);
+            return;
+        }
         var c = _ctrl[^(depth + 1)];
         if (c.Kind == CtrlKind.Function)
         {
@@ -255,15 +275,15 @@ internal sealed class FunctionCompiler
     private void EmitBranchIf(int depth)
     {
         Pop(ValType.I32);
-        var c = _ctrl[^(depth + 1)];
-        if (c.Kind == CtrlKind.Function)
+        if (IsExit(depth, out _) || _ctrl[^(depth + 1)].Kind == CtrlKind.Function)
         {
             var skip = _il.DefineLabel();
             _il.Emit(OpCodes.Brfalse, skip);
-            EmitReturn();
+            EmitBranch(depth);
             _il.MarkLabel(skip);
             return;
         }
+        var c = _ctrl[^(depth + 1)];
         var keep = c.Kind == CtrlKind.Loop ? c.Params : c.Results;
         int extras = _stack.Count - c.Height - keep.Length;
         if (extras == 0)
@@ -288,6 +308,7 @@ internal sealed class FunctionCompiler
         bool direct = true;
         for (int i = 0; i < targets.Count && direct; i++)
         {
+            if (IsExit((int)targets[i], out _)) { direct = false; break; }
             var c = _ctrl[^((int)targets[i] + 1)];
             if (c.Kind == CtrlKind.Function) { direct = false; break; }
             var keep = c.Kind == CtrlKind.Loop ? c.Params : c.Results;
@@ -337,7 +358,11 @@ internal sealed class FunctionCompiler
 
     private void EmitLoadLocal(int index)
     {
-        if (index < _paramCount)
+        if (_localMap is not null)
+        {
+            _il.Emit(OpCodes.Ldloc, _localMap[index]!);
+        }
+        else if (index < _paramCount)
         {
             switch (index)
             {
@@ -357,7 +382,11 @@ internal sealed class FunctionCompiler
 
     private void EmitStoreLocal(int index)
     {
-        if (index < _paramCount)
+        if (_localMap is not null)
+        {
+            _il.Emit(OpCodes.Stloc, _localMap[index]!);
+        }
+        else if (index < _paramCount)
         {
             if (index <= 255) _il.Emit(OpCodes.Starg_S, (byte)index);
             else _il.Emit(OpCodes.Starg, (short)index);

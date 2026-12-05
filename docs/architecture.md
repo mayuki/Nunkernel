@@ -268,7 +268,7 @@ it then enters the block through `call_indirect` instead of interpreting it. The
 
 | Import | Implementation |
 |---|---|
-| `kw_host_jit_caps` | Available, 32-bit memory, the kernel's table offered as `env.table` (no SIMD, no tail calls: the compiler has neither) |
+| `kw_host_jit_caps` | Available, 32-bit memory, the kernel's table offered as `env.table` (no SIMD, no tail calls: the compiler has neither; module format v1) |
 | `kw_host_jit_compile(ptr, len, slot, flags)` | Copies the module, answers "installed" and queues it for a background compiler thread |
 | `kw_host_jit_free(slot)` | Puts the slot's stub back and drops the module (discarding a compile still in progress) |
 
@@ -293,6 +293,40 @@ Two departures from upstream's host:
   task parked in `wasm_switch_to` in the middle of a compiled block (it may have called into the kernel through a
   helper): a method on any thread's stack keeps its collectible assembly loaded, as JSPI's suspended stacks keep a
   Wasm instance alive upstream.
+- **Splitting big modules.** A region is one function: its members' code in a `loop` over a `br_table`, each member a
+  `loop` of its own, the guest registers in locals. Big regions (up to 32 KB of Wasm, 15,000 instructions) give up to
+  120 KB of IL, past the JIT's MinOpts limits (60,000 bytes of IL, 20,000 IL instructions, 2,000 basic blocks, 8,000
+  local references), and `AggressiveOptimization` does not lift those: about one module in thirteen ran unoptimized.
+  `CompileLinked` therefore splits such functions (`FunctionSplitOptions`, below). kwemu's own module format v2 (one
+  function per strongly connected group of members, `cap_v2`) would not help much: a loop over several members stays
+  one function, and the largest members are big alone.
+
+### Splitting huge functions
+
+`FunctionCompiler` can compile parts of a function into methods of their own ("regions"):
+
+- A region is a block or loop without parameters, or a sequence of instructions of a body between two points where
+  the body's part of the operand stack is empty (statement boundaries, found by tracking the stack height).
+- The region method takes the Wasm locals it uses by reference, copies them into locals of its own at entry (so the
+  JIT keeps them in registers) and stores those it assigns back when it leaves; values on the operand stack below the
+  region stay on the caller's evaluation stack.
+- It returns 0 when the region ends, or k when it leaves by a branch to a label outside it (or a return); the caller
+  `switch`es on that to take the branch. The values that leave with it, and the region's results, go through
+  references to locals of the caller.
+- The planner estimates the IL of every Wasm instruction in the units of the JIT's four limits (it mirrors what the
+  compiler emits: a memory access is about 40 bytes of IL, 15 instructions, two basic blocks and five local
+  references). A function past 80% of a limit (`Threshold`) gives up regions until 60% remains (`Target`). Regions
+  that contain no other candidate go first, the largest first: kwemu's members are such loops, while the blocks
+  around them hold the dispatch, which must stay in the caller so that branches between the members that stay remain
+  jumps. Each region costs a call and copies of locals per entry, so only as much moves out as needed: splitting
+  every module past 4,000 instructions instead made the shell loop twice as slow.
+
+In the benchmark's modules the largest function left is 40 KB of IL, and no method is compiled with MinOpts any more
+(six of 80 in a gzip run before, with up to 109 KB of IL). The IL grows by about 15% (the copies of locals), and the
+total compile time stays about the same.
+The kernel is not split (`WasmCompilerOptions.SplitFunctions` is off): LLVM's huge functions have a different shape,
+and with these heuristics `kw_run` keeps 83 KB of IL while small hot loops move out, which helps awk and slows the
+shell loop.
 
 The JIT is on by default, as upstream's (`EnableJit`, CLI `--no-jit`); `-v` prints its counters. Results match the
 interpreter's (tests compare the output of floating-point, integer and string workloads with and without the JIT), and
@@ -326,13 +360,16 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
 - `tests/Nunkernel.Runtime.Test` also compiles modules linked to a host module: shared memory and table, `call_indirect`
   in both directions, separate globals, and that a released module is unloaded. Every module the tests compile is also
   saved as an assembly, loaded and JIT-compiled method by method; some run from the saved assembly, and `Load` must
-  refuse assemblies of other modules.
+  refuse assemblies of other modules. Splitting is checked by compiling modules whole and split and comparing results
+  and traps (branches out of regions with values, `br_table` and `return` from inside, values below a region, float
+  values, sequences, both arms of an `if`, calls, a function past the limits split by default); the whole suite also
+  passes with every block and loop, or every few instructions, split off (`NUNKERNEL_TEST_SPLIT=1` or `seq`).
 - `tests/Nunkernel.Test` boots the kernel and runs `uname -a`, `cat /proc/meminfo`, `echo`, a pipe into awk, Ctrl-C (`$?` = 130) and `poweroff`
   on the console; runs guest programs (output, exit codes, stdin, signals, timeouts, streaming, guest ports); mounts host directories
   read-write and read-only; keeps a file on the data disk
   across boots; reaches a host server through the NAT; boots Alpine from its distro image; checks that a workload
-  computes the same with and without the guest JIT, and with the kernel precompiled and compiled at start-up; and that
-  an unusable precompiled image falls back to compiling.
+  computes the same with and without the guest JIT (with modules split), and with the kernel precompiled and compiled
+  at start-up; and that an unusable precompiled image falls back to compiling.
   It is skipped when `artifacts/unkernel.wasm` is missing (the Alpine test also when the image cannot be downloaded).
 
 ## Performance
@@ -351,31 +388,34 @@ Guest workloads in the base shell (seconds of guest time, one run each; this con
 
 | Workload | `--precompile --no-jit` | `--precompile` | `--no-jit` | default | Upstream `--no-jit` | Upstream |
 |---|---|---|---|---|---|---|
-| A 20,000-iteration shell loop (`while [ $i -lt 20000 ]; do i=$((i+1)); done`) | 2.7 | 2.1 | 5.8 | 3.1 | 2.1 | 1.1 |
-| `seq 1 300000 \| awk '{s+=$1} END {print s}'` | 18.1 | 14.9 | 61.6 | 23.0 | 13.3 | 4.4 |
-| `seq 1 100000 \| sort -r` | 5.7 | 4.6 | 16.7 | 6.9 | 4.0 | 1.7 |
-| md5sum of 4 MB | 1.5 | 0.7 | 3.3 | 1.4 | 0.8 | 0.3 |
-| gzip of 1.3 MB of text | 3.7 | 4.6 | 16.7 | 8.5 | 2.9 | 1.5 |
+| A 20,000-iteration shell loop (`while [ $i -lt 20000 ]; do i=$((i+1)); done`) | 2.7 | 2.4 | 5.8 | 3.5 | 2.1 | 1.1 |
+| `seq 1 300000 \| awk '{s+=$1} END {print s}'` | 18.1 | 13.5 | 61.6 | 21.1 | 13.3 | 4.4 |
+| `seq 1 100000 \| sort -r` | 5.7 | 3.4 | 16.7 | 5.7 | 4.0 | 1.7 |
+| md5sum of 4 MB | 1.5 | 0.6 | 3.3 | 1.2 | 0.8 | 0.3 |
+| gzip of 1.3 MB of text | 3.7 | 3.7 | 16.7 | 6.6 | 2.9 | 1.5 |
 
 Precompiling makes kwemu's interpreter two to four and a half times faster; it takes 1.3 to 1.9 times as long as
-upstream's interpreter on V8. The guest JIT adds less on top of it than it did on the MinOpts interpreter, and gzip even runs slower with it:
-the big blocks kwemu translates hit the same JIT size limits (6 of the 80 modules of the gzip run, 68–84 KB of IL, are
-compiled with MinOpts), and the compiles compete with the guest for the CPU. Upstream with its JIT is still two to
-three and a half times faster.
+upstream's interpreter on V8. Splitting the guest JIT's big modules took sort, gzip and md5 down by 15–25% and awk by
+about 10% (before it, with the kernel precompiled: 4.6, 4.6, 0.7 and 14.9 s; compiled at start-up: 6.9, 8.5, 1.4
+and 23.0 s). The guest JIT still adds little to the precompiled interpreter for gzip: in its profile kwemu's
+interpreter loop takes 43% of the time with the JIT on, so the remaining cost lies in how much code runs compiled,
+not in how it is compiled. Upstream with its JIT is still two to three times faster.
 
 ## Next steps
 
 Performance:
 
-- Keep the guest JIT's big modules out of MinOpts: split them into several methods, or shrink their IL (cheaper bounds
-  checks, fewer temporaries), which also makes them compile sooner.
+- Find out why kwemu's interpreter loop still takes 43% of a gzip run with the guest JIT on (hand-backs, blocks that
+  are never compiled, transfers between modules) and what upstream's host does differently.
+- Smaller IL for the guest JIT's modules (cheaper bounds checks, fewer temporaries), so that they compile sooner.
 - Cheaper memory accesses: the generated code reloads the memory base and bound (static fields) after every store,
   since a store through the memory pointer could alias them; keeping them in locals between calls would remove two
   loads per access.
 - Precompiled code calls `WasmOps` helpers (rotations, bit counts, conversions) across the version bubble, so they are
   not inlined: emit them as IL or call the runtime's intrinsics directly.
-- Split the huge kernel functions anyway, so that a kernel compiled at start-up (and a platform without crossgen2) is
-  fast too.
+- Split the huge kernel functions too, so that a kernel compiled at start-up (and a platform without crossgen2) is
+  fast as well: `kw_run` and the decoder need regions chosen for LLVM's shape (sequences of the big switch arms rather
+  than small loops).
 - Remove old precompiled images from the cache.
 - SIMD (v128) and tail calls in the compiler, so that the host can offer kwemu's SIMD and chaining capabilities.
 
