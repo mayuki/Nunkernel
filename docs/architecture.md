@@ -648,7 +648,8 @@ per CPU on one shared memory (upstream `.agents/kernel/smp.md`, `js/core/cpu.ts`
   system compares and sleeps as one step, and timeouts have the resolution of its timers, which matters because the
   kernel waits for a lock's holder 100 µs at a time. Elsewhere, and for `wait64`, waiters queue in a table by address
   (a lock per bucket; a notifier looks there only while somebody is counted as waiting, and a waiter is counted
-  before it reads the value), and a timeout below a millisecond is spent yielding. A wait on a memory that is not
+  before it reads the value); there a timeout is rounded up to milliseconds, as CPU 0's idle is on the UP kernel,
+  and one below a millisecond is spent yielding. A wait on a memory that is not
   shared traps.
 - **An instance per CPU.** The kernel's globals (`current`, the stack pointer, the interrupt flag) are per instance,
   which is how they are per CPU. Generated code keeps globals in static fields, so every CPU has a copy of the
@@ -782,8 +783,8 @@ transfers through the relay's pipes). A protocol error ends the app's connection
 - *Frames.* Frame callbacks fire when the host's app ticks the compositor (the Windows app ticks with WPF's rendering,
   once per frame while an app waits for one).
 
-**The Windows desktop app** (`Nunkernel.Desktop.Windows`, WPF) boots Debian with the relay, kwshm and the network,
-listens on vsock port 1023 and shows what the compositor maps:
+**The Windows desktop app** (`Nunkernel.Desktop.Windows`, WPF) boots Debian with the relay, kwshm and the network
+(`--cpus N` on the SMP kernel: see Several CPUs), listens on vsock port 1023 and shows what the compositor maps:
 
 - A toplevel gets a window. An app that lets the host decorate it (xdg-decoration server side: foot, weston's clients)
   gets a normal Windows frame; the others (GTK) draw their own and get a borderless window (WindowChrome) showing their
@@ -1148,7 +1149,8 @@ Performance:
   CPUs). Sharing compiled code between CPUs is kwemu's to do: the host sees different modules. What the host could
   still do: a saved assembly of the SMP kernel (it is compiled at every start now, once per CPU, unless
   precompiled), ending the threads of CPUs that wait in the kernel when the session ends (they stay parked until
-  the process exits), and waits on Windows by address (`WaitOnAddress`) in place of the table.
+  the process exits), and waits on Windows by address (`WaitOnAddress`) in place of the table
+  (`NUNKERNEL_PORTABLE_WAITS=1` runs the table's waits on Linux too, which is how that path is tested).
 
 Features:
 

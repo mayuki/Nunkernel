@@ -14,6 +14,11 @@ internal sealed record SessionOptions
     /// <summary>The persistent data disk (installed packages survive restarts); created when missing.</summary>
     public string DataDisk { get; init; } = Path.Combine(DistroImages.DefaultCacheDirectory, "..", "desktop", "debian-data.img");
     public bool Precompile { get; init; } = true;
+    /// <summary>
+    /// The guest's CPUs (<see cref="LinuxMachineOptions.Cpus"/>): more than one run the SMP kernel, and apps that
+    /// compute at the same time do so on as many of the host's processors.
+    /// </summary>
+    public int Cpus { get; init; } = 1;
 }
 
 /// <summary>
@@ -53,6 +58,7 @@ internal sealed class GuestSession(CompositorHost host) : IAsyncDisposable
         _machine = LinuxMachine.Create(new LinuxMachineOptions
         {
             MemoryMiB = options.MemoryMiB,
+            Cpus = options.Cpus,
             DistroImage = distro,
             DataDiskPath = dataDisk,
             ExtraCommandLine = "kw.wayland=1",
@@ -71,7 +77,8 @@ internal sealed class GuestSession(CompositorHost host) : IAsyncDisposable
             Exited?.Invoke(why);
         }, TaskScheduler.Default);
 
-        Log?.Invoke($"[host] booting ({options.MemoryMiB} MiB, data disk {dataDisk})");
+        // A kernel file without an SMP kernel has one CPU whatever was asked for
+        Log?.Invoke($"[host] booting ({options.MemoryMiB} MiB, {_machine.Cpus} CPU{(_machine.Cpus == 1 ? "" : "s")}, data disk {dataDisk})");
         await _machine.StartAsync(cancellationToken).ConfigureAwait(false);
         Log?.Invoke($"[host] {_machine.Banner}");
 

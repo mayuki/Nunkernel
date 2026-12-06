@@ -124,7 +124,7 @@ internal sealed class MainWindow : Window
     }
 
     /// <summary>
-    /// --distro NAME, --mem MIB, --data FILE, --no-precompile; --run CMD and --run-root CMD run commands once the guest
+    /// --distro NAME, --mem MIB, --cpus N, --data FILE, --no-precompile; --run CMD and --run-root CMD run commands once the guest
     /// is up (in order, each after the last one ended; a Wayland app's command ends when the app does, so put it last).
     /// </summary>
     private SessionOptions ParseOptions(string[] args)
@@ -136,6 +136,7 @@ internal sealed class MainWindow : Window
             {
                 case "--distro" when i + 1 < args.Length: o = o with { Distro = args[++i] }; break;
                 case "--mem" when i + 1 < args.Length && int.TryParse(args[i + 1], out int mem): o = o with { MemoryMiB = mem }; i++; break;
+                case "--cpus" when i + 1 < args.Length && int.TryParse(args[i + 1], out int cpus): o = o with { Cpus = Math.Clamp(cpus, 1, Nunkernel.Host.KernelHost.MaxCpus) }; i++; break;
                 case "--data" when i + 1 < args.Length: o = o with { DataDisk = args[++i] }; break;
                 case "--no-precompile": o = o with { Precompile = false }; break;
                 case "--run" when i + 1 < args.Length: _startup.Add((args[++i], false)); break;

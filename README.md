@@ -161,6 +161,7 @@ next to it (`desktop.log`).
 | `--run-root "COMMAND"` | The same, as root |
 | `--distro NAME\|FILE` | The distro image (default `debian`) |
 | `--mem MiB` | Guest memory (default 2048) |
+| `--cpus N` | The guest's CPUs (default 1, at most 16; more than one run the SMP kernel, as the CLI's `--cpus`) |
 | `--data FILE` | The data disk (default above) |
 | `--no-precompile` | Run the kernel compiled at start-up instead of the precompiled one |
 | `--verbose` | Log the compositor's protocol traces (window, pointer and state changes) |
