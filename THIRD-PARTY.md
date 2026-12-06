@@ -8,9 +8,10 @@ downloads, and under which license each is.
 |---|---|---|
 | `src/`, `tests/`, `eng/`, `docs/`, the build files | Nunkernel's own code, except as below | MIT ([LICENSE](LICENSE)) |
 | `src/Nunkernel.Host`, `src/Nunkernel` (the parts listed [below](#ports-of-unkernels-javascript-sdk)) | Ports of upstream unkernel's JavaScript SDK to C# | MIT: Nunkernel's and unkernel's notices ([below](#ports-of-unkernels-javascript-sdk)) |
-| `kernel/unkernel.wasm` | The upstream unkernel kernel, unmodified | GPL-2.0-only as a whole ([kernel/COPYING](kernel/COPYING)) |
+| `kernel/unkernel.wasm` | The upstream unkernel kernel, built from source with Nunkernel's patches to kwemu | GPL-2.0-only as a whole ([kernel/COPYING](kernel/COPYING)) |
 | `kernel/unkernel.cil.dll` | `kernel/unkernel.wasm` compiled to CIL by Nunkernel's compiler | GPL-2.0-only, as the kernel it is translated from |
-| `upstream/manifest.json` | Version and hashes of the upstream kernel | Facts about upstream; MIT as the rest |
+| `kernel/patches/` | Nunkernel's changes to unkernel's kwemu, as patches | GPL-2.0-or-later, as the files of unkernel they change |
+| `upstream/manifest.json` | The upstream commit and release the kernel is built from, and hashes | Facts about upstream; MIT as the rest |
 
 ## Ports of unkernel's JavaScript SDK
 
@@ -65,13 +66,17 @@ Pooya Parsa) and the Wayland protocols, and copies no code of wland's compositor
 
 ## The kernel (`kernel/`)
 
-`kernel/unkernel.wasm` is `dist/unkernel.wasm` of the npm package
-[`unkernel`](https://www.npmjs.com/package/unkernel), at the version and SHA-256 pinned in
-[upstream/manifest.json](upstream/manifest.json), unmodified. It holds, as upstream's own THIRD-PARTY.md lists:
+`kernel/unkernel.wasm` is upstream unkernel's kernel, built by `eng/build-kernel.sh` from unkernel's source at the
+commit pinned in [upstream/manifest.json](upstream/manifest.json) with the patches in `kernel/patches/` applied
+(Nunkernel's changes to kwemu: a larger nursery and block table, and a later compile threshold), and bundled with
+the base initramfs, the command line and the data disk template of the upstream release pinned there (taken as they
+are from `dist/unkernel.wasm` of the npm package [`unkernel`](https://www.npmjs.com/package/unkernel)). It holds, as
+upstream's own THIRD-PARTY.md lists for its kernel:
 
 - **Linux** 7.3.4, GPL-2.0-only, with unkernel's patches (`kernel/patches/linux`, GPL-2.0-only; `arch/wasm` grew
   from [linux-wasm](https://github.com/joelseverin/linux-wasm) by Joel Severin)
-- **kwemu**, unkernel's aarch64 user-mode emulator and its JIT, linked into the kernel, GPL-2.0-or-later
+- **kwemu**, unkernel's aarch64 user-mode emulator and its JIT, linked into the kernel, GPL-2.0-or-later, with
+  Nunkernel's patches (`kernel/patches/`, GPL-2.0-or-later)
 - the base initramfs: **BusyBox** 1.37.0 (Alpine Linux's `busybox-static`), GPL-2.0, and unkernel's own guest tools,
   GPL-2.0-or-later
 - the kernel command line and the data disk template

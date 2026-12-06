@@ -2,36 +2,80 @@
 
 | File | What | License |
 |---|---|---|
-| `unkernel.wasm` | The upstream unkernel kernel: `dist/unkernel.wasm` of the npm package `unkernel` (version and SHA-256 in [../upstream/manifest.json](../upstream/manifest.json)), unmodified | GPL-2.0-only as a whole |
+| `unkernel.wasm` | The kernel Nunkernel runs: upstream unkernel's kernel, built from source with Nunkernel's changes to kwemu (`patches/`), with the base initramfs, the command line and the data disk template of an upstream release. The commits, the release and the SHA-256 are in [../upstream/manifest.json](../upstream/manifest.json) | GPL-2.0-only as a whole |
 | `unkernel.cil.dll` | `unkernel.wasm` compiled to CIL by Nunkernel's compiler (`KernelAssembly.SaveAsync`, for a guarded memory) | GPL-2.0-only |
+| `patches/` | Nunkernel's changes to unkernel's sources, as patches to the pinned commit | GPL-2.0-or-later, as the files of unkernel they change |
 | `COPYING` | The text of the GNU General Public License, version 2 | |
 
 Both binaries are covered by the GNU General Public License, version 2 ([COPYING](COPYING)). See
 [../THIRD-PARTY.md](../THIRD-PARTY.md) for what they contain.
 
+## What is changed, and why
+
+The kernel is upstream's except for kwemu, the aarch64 emulator linked into it, which `patches/` changes in two
+ways (each patch says what it does and what was measured):
+
+- `0001`: the nursery of decoded blocks and the block table are four times larger (`KW_CPU_SIZE` grows from 9 to
+  32 MiB of the kernel's static memory, so the guest has 23 MiB less), and the JIT core's member lists are 32 bits
+  wide, which a table of that size needs.
+- `0002`: a block is compiled after 2^18 instructions instead of 2^17 by default. Nunkernel's host asks kwemu to
+  double that, so its guests compile at 2^19.
+
+Both are for workloads that run a large amount of code a few times, the .NET SDK above all, on a host where each of
+kwemu's compiles is a RyuJIT compile: a boot that creates and builds a .NET project is a tenth shorter than with the
+release's kernel ([../docs/dotnet-guest-performance.md](../docs/dotnet-guest-performance.md), The repository's own
+kernel). Linux, the base initramfs and everything else are as upstream has them. Upstream's own kernel runs too:
+`eng/fetch-unkernel.sh` fetches the release's and `--kernel` takes it.
+
 ## Corresponding source
 
 The complete corresponding source of `unkernel.wasm` is:
 
-- **unkernel** at the commit pinned in [../upstream/manifest.json](../upstream/manifest.json) (`upstreamCommit`):
+- **unkernel** at the commit `kernel.commit` of [../upstream/manifest.json](../upstream/manifest.json):
   <https://github.com/pithings/unkernel>. It holds unkernel's patches to Linux (`kernel/patches/linux`), kwemu
-  (`src/emu`), the guest tools and the base initramfs (`guest/`), the patched toolchain (`kernel/patches/llvm`,
-  `kernel/tools`) and the scripts that build the kernel file (`setup.sh`).
-- **Linux** 7.3.4, the stable release from <https://www.kernel.org/>, to which those patches apply.
-- **BusyBox** 1.37.0 as packaged by Alpine Linux (`busybox-static`, pinned in unkernel's `guest/base/pins.sh`):
+  (`src/`), the patched toolchain (`kernel/patches/llvm`, `kernel/tools`) and the scripts that build the kernel
+  (`kernel/build.sh`).
+- **Nunkernel's patches** to that commit, [patches/](patches/), applied in the order of their names, and the script
+  that builds the file from all of this, [../eng/build-kernel.sh](../eng/build-kernel.sh).
+- **Linux** 7.3.4, the stable release from <https://www.kernel.org/>, to which unkernel's patches apply.
+- For the base initramfs, the command line and the data disk template, which are taken as they are from
+  `dist/unkernel.wasm` of the upstream release `release` of the manifest (the npm package `unkernel`): **unkernel** at
+  that release's commit (`release.commit`; the guest tools and the base initramfs are in `guest/`), and **BusyBox**
+  1.37.0 as packaged by Alpine Linux (`busybox-static`, pinned in unkernel's `guest/base/pins.sh`):
   <https://busybox.net/> and Alpine's [aports](https://gitlab.alpinelinux.org/alpine/aports/-/tree/master/main/busybox).
 
 The corresponding source of `unkernel.cil.dll` is the source of `unkernel.wasm` above together with this repository at
 the same commit: `unkernel.cil.dll` is built from `unkernel.wasm` by `src/Nunkernel.Runtime` with
 `eng/update-kernel.sh` (or `eng/update-kernel.ps1`).
 
+## Building
+
+`eng/build-kernel.sh` (Linux) builds `unkernel.wasm` from the above: it fetches unkernel at `kernel.commit`, applies
+`patches/*.patch`, runs unkernel's own `kernel/build.sh kernel` (the UP kernel with kwemu, lowered to a 32-bit memory
+and table), appends the release bundle's `unkernel.initrd`, `unkernel.cmdline` and `unkernel.datadisk` custom sections,
+and records the file's SHA-256 and the kernel's banner in the manifest. It needs what unkernel's `./setup.sh --check`
+lists for a kernel build (Zig 0.16, clang 21 or later with lld and the LLVM tools, cmake, ninja, gcc, make, flex,
+bison, bc, m4, perl, python3). The first run builds unkernel's patched wasm-ld, about 45 minutes on 4 cores; a run
+after that takes a few minutes.
+
+unkernel's kernels are reproducible: the same sources built with the same toolchain give the same file. The
+toolchain names itself in the kernel's banner (`kernel.linuxBanner`: the compiler and the linker with their
+revisions, the linker's being a commit of the locally patched LLVM tree), so a build with another clang, or with
+another build of the patched wasm-ld, differs from the committed file in that string and in what follows from its
+length. The committed kernel was built with clang 22.1.8 from LLVM's release binaries, Zig 0.16.0 and Binaryen 133.
+The banner's build number is unkernel's hash of the kernel tree, the kwemu sources, the toolchain patches and the Zig
+version: it names the patched sources, and is the same in every build of them.
+
 ## Updating
 
-1. Bump `upstream/manifest.json` to the new upstream release (npm version, commit, hashes) and update the versions
-   above and in [../THIRD-PARTY.md](../THIRD-PARTY.md).
-2. Run `eng/update-kernel.sh` (or `eng/update-kernel.ps1`): it fetches and verifies `unkernel.wasm` and saves
+1. For a newer kwemu or Linux: set `kernel.commit` in `upstream/manifest.json`. When a patch no longer applies, apply
+   it by hand in a checkout of that commit and export it again (`git format-patch`).
+2. For a newer upstream release (the base initramfs and the distro images that go with it): set `release` in the
+   manifest (npm version, commit, hashes) and `DistroImages.DefaultReleaseUrl`, and update the versions above and in
+   [../THIRD-PARTY.md](../THIRD-PARTY.md).
+3. Run `eng/build-kernel.sh`, then `eng/update-kernel.sh` (or `eng/update-kernel.ps1`), which saves
    `unkernel.cil.dll` again.
-3. Commit `kernel/`.
+4. Commit `kernel/` and `upstream/manifest.json`.
 
 `unkernel.cil.dll` is tied to the source of `src/Nunkernel.Runtime`: after any change to it, the file is stale and
 Nunkernel compiles the kernel at start-up as it would without it (the integration test

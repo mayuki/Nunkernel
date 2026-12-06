@@ -215,14 +215,17 @@ internal sealed class JitHost
     /// <summary>
     /// What kw_host_jit_compile returns for a module it takes: 2, or NUNKERNEL_JIT_COST. A result N &gt; 0 tells kwemu
     /// that this host's compiles are costly: blocks decoded from then on run 2^(N-1) times kwemu's built-in threshold
-    /// of instructions before they are compiled, up to a factor kwemu bounds (2 in unkernel 0.3.0, so 2 and above make
-    /// the threshold 262,144 instructions instead of 131,072). 0 has no opinion and leaves kwemu's threshold as it is;
-    /// a kwemu from before the result had this meaning takes any result but a negative one as "installed".
+    /// of instructions before they are compiled, up to a factor kwemu bounds (2 in unkernel 0.3.0, so 2 and above
+    /// double it: to 524,288 instructions with the repository's kernel, whose kwemu is built with 262,144
+    /// (kernel/patches), and to 262,144 with upstream's own, built with 131,072). 0 has no opinion and leaves kwemu's
+    /// threshold as it is; a kwemu from before the result had this meaning takes any result but a negative one as
+    /// "installed".
     /// </summary>
     /// <remarks>
     /// CoreCLR's JIT takes 12 ms of a compiler thread for a module, and the modules the lower threshold adds are the
-    /// ones that run least: with 2 the .NET SDK benchmark's boot is 4% shorter on unkernel 0.3.0's kernel
-    /// (docs/dotnet-guest-performance.md, "Calibrating the cache").
+    /// ones that run least: with 2 the .NET SDK benchmark's boot is 6% shorter on unkernel 0.3.0's kernel, and the
+    /// repository's kernel, with its larger nursery and block table, does best at 2^19
+    /// (docs/dotnet-guest-performance.md, "Calibrating the cache" and "The repository's own kernel").
     /// </remarks>
     private static readonly int s_compileResult = CompileResult(Environment.GetEnvironmentVariable("NUNKERNEL_JIT_COST"));
 

@@ -56,14 +56,16 @@ See [docs/architecture.md](docs/architecture.md).
 
 - .NET 10 SDK or later
 
-The kernel is in the repository: `kernel/unkernel.wasm`, upstream unkernel's kernel at the version pinned in
-`upstream/manifest.json`, and `kernel/unkernel.cil.dll`, that kernel compiled to CIL. Both are GPL-2.0 (see
-[License](#license)).
+The kernel is in the repository: `kernel/unkernel.wasm`, upstream unkernel's kernel built from the source pinned in
+`upstream/manifest.json` with Nunkernel's patches to its emulator (`kernel/patches/`: a larger cache of decoded
+blocks and a later compile threshold, which make .NET in the guest faster for 23 MiB of its memory), and
+`kernel/unkernel.cil.dll`, that kernel compiled to CIL. Both are GPL-2.0 (see [License](#license)).
+`eng/build-kernel.sh` builds the kernel from source (Linux; see [kernel/SOURCE.md](kernel/SOURCE.md)). Upstream's own
+kernel runs too: `eng/fetch-unkernel.sh` (or `.ps1`) downloads the release's to `artifacts/upstream/unkernel.wasm`,
+for `--kernel`.
 
 The saved CIL is tied to the source of `src/Nunkernel.Runtime`. After that changes, the kernel is compiled at
-start-up as before, until `eng/update-kernel.sh` (or `eng/update-kernel.ps1`) saves it again. The same script updates
-the kernel after a bump of `upstream/manifest.json`: it downloads the pinned version, verifies its SHA-256 and saves
-its CIL. See [kernel/SOURCE.md](kernel/SOURCE.md).
+start-up as before, until `eng/update-kernel.sh` (or `eng/update-kernel.ps1`) saves it again.
 Distro images are downloaded on first use from the matching upstream release and kept in a cache directory
 (`~/.cache/nunkernel`, `%LOCALAPPDATA%\Nunkernel\cache` on Windows, or `NUNKERNEL_CACHE_DIR`).
 Precompiled kernels (`--precompile`) go to the same cache. They are built with crossgen2 of the running runtime's version
@@ -224,9 +226,9 @@ The console API (`SendConsoleInput`, `WaitForConsoleOutputAsync`) automates the 
 | `tests/Nunkernel.Test` | Integration tests that boot the kernel (skipped without the kernel) |
 | `tests/Nunkernel.Wayland.Test` | Compositor unit tests against a scripted relay (no guest) |
 | `tests/guest` | .NET programs for the guest (runtime checks, an ASP.NET Core app), built into `artifacts/guest` |
-| `kernel/` | The upstream kernel (`unkernel.wasm`) and its CIL (`unkernel.cil.dll`), GPL-2.0, with where their source is (`SOURCE.md`) |
-| `upstream/manifest.json` | Version and hashes of the upstream artifacts |
-| `eng/` | Scripts that update the kernel, build the Native AOT guest program and fetch the guest SDK |
+| `kernel/` | The kernel (`unkernel.wasm`: upstream's, built with the patches in `patches/`) and its CIL (`unkernel.cil.dll`), GPL-2.0, with where their source is (`SOURCE.md`) |
+| `upstream/manifest.json` | The upstream commit and release the kernel is built from, and hashes |
+| `eng/` | Scripts that build and update the kernel, build the Native AOT guest program and fetch the guest SDK |
 
 ## Tests
 

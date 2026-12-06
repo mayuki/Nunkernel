@@ -6,7 +6,7 @@ This document describes the implementation of milestones M0–M7 (and the precom
 ## Overview
 
 ```text
-unkernel.wasm (dist/unkernel.wasm of the npm package)
+unkernel.wasm (kernel/unkernel.wasm: upstream's kernel, built with kernel/patches)
   │  WasmModule.Parse              … sections, names, custom sections
   ▼
 WasmCompiler.Compile               … every function to CIL with Reflection.Emit (about 2 s), or
@@ -26,23 +26,33 @@ LinuxMachine / Nunkernel.Cli       … lifecycle, console, guest programs (kwtty
 
 ## Upstream artifacts
 
-`upstream/manifest.json` pins the npm package `unkernel@0.3.0-261202-b033dc7` (upstream commit `b033dc7`) and its SHA-256.
-The repository carries that `dist/unkernel.wasm` as `kernel/unkernel.wasm`, with its CIL (see
-[The saved kernel assembly](#the-saved-kernel-assembly)); `kernel/SOURCE.md` says where their GPL source is.
-Nunkernel uses `dist/unkernel.wasm`: the UP `vmlinux32.wasm` (32-bit memory and table, i64 pointers in the code) with these custom sections:
+`upstream/manifest.json` pins two things, with their SHA-256: the upstream commit the kernel is built from
+(`kernel.commit`, `a406e9d`), and the upstream release whose base initramfs, command line and data disk template the
+kernel file carries and whose distro images go with them (`release`: the npm package
+`unkernel@0.3.0-261202-b033dc7`, upstream commit `b033dc7`).
+The repository carries the kernel as `kernel/unkernel.wasm`, with its CIL (see
+[The saved kernel assembly](#the-saved-kernel-assembly)). `eng/build-kernel.sh` builds it with upstream's own
+`kernel/build.sh` from that commit and the patches in `kernel/patches/`: kwemu's nursery of decoded blocks and its
+block table four times larger, and its compile threshold 2^18 instructions instead of 2^17 (why:
+[dotnet-guest-performance.md](dotnet-guest-performance.md)). `kernel/SOURCE.md` says where the GPL source is and how
+the file is built. It has the layout of upstream's `dist/unkernel.wasm`: the UP `vmlinux32.wasm` (32-bit memory and
+table, i64 pointers in the code) with these custom sections:
 
 | Custom section | Contents |
 |---|---|
-| `unkernel.initrd` | The base initramfs (BusyBox) |
-| `unkernel.cmdline` | The kernel command line |
-| `unkernel.datadisk` | The data disk template (a gzipped kwsparse image) |
-| `unkernel.kernel.smp.kwpatch` | The patch to the SMP kernel (unused) |
+| `unkernel.initrd` | The base initramfs (BusyBox), the release's |
+| `unkernel.cmdline` | The kernel command line, the release's |
+| `unkernel.datadisk` | The data disk template (a gzipped kwsparse image), the release's |
+
+Upstream's bundle has a fourth, `unkernel.kernel.smp.kwpatch`, the patch to its SMP kernel. Nunkernel does not use
+it, and the repository's kernel does not carry it (it fits only the kernel it was made from). Upstream's own bundle
+runs as well (`--kernel`; `eng/fetch-unkernel` downloads the release's).
 
 `Nunkernel.Tools.Inspect` reports 15,328 defined functions, 83 imported functions plus the memory, 368 types, a table of 8,615 elements and 7.0 MB of code.
 The code uses the MVP instructions, sign extension, non-trapping float-to-int conversions and bulk memory (`memory.copy` / `memory.fill`).
 It uses no SIMD, no atomics, no multi-value functions and no block types given by type index (`target_features` declares multivalue and
-reference-types, but the code does not use them). The largest functions belong to kwemu: `.La64.jit.emit.emitOp` (116 KB),
-`.La64.decode.exec` (61 KB) and `kw_run` (35 KB).
+reference-types, but the code does not use them). The largest functions belong to kwemu: `.La64.jit.emit.emitOp` (123 KB),
+`.La64.decode.exec` (61 KB) and `kw_run` (36 KB).
 
 ## Wasm-to-CIL compiler (a departure from the plan)
 
@@ -365,7 +375,7 @@ it then enters the block through `call_indirect` instead of interpreting it. The
 | Import | Implementation |
 |---|---|
 | `kw_host_jit_caps` | Available, 32-bit memory, the kernel's table offered as `env.table`, tail calls and chaining (no SIMD: the compiler has no v128; module format v1) |
-| `kw_host_jit_compile(ptr, len, slot, flags)` | Copies the module, queues it for a background compiler thread and answers 2: "installed, and compiles are costly here", for which kwemu doubles its compile threshold (`NUNKERNEL_JIT_COST` sets another answer, 0 for none) |
+| `kw_host_jit_compile(ptr, len, slot, flags)` | Copies the module, queues it for a background compiler thread and answers 2: "installed, and compiles are costly here", for which kwemu doubles its compile threshold (to 2^19 instructions with the repository's kernel, built with 2^18, and to 2^18 with upstream's own; `NUNKERNEL_JIT_COST` sets another answer, 0 for none) |
 | `kw_host_jit_free(slot)` | Puts the slot's stub back and drops the module (discarding a compile still in progress) |
 
 `WasmCompiler.CompileLinked` compiles a module against the kernel's compiled module: the generated code reads the

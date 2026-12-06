@@ -42,7 +42,10 @@ public sealed record DistroFetchOptions
 /// </summary>
 public static class DistroImages
 {
-    /// <summary>The upstream release of the kernel pinned in upstream/manifest.json.</summary>
+    /// <summary>
+    /// The upstream release pinned in upstream/manifest.json (release): the one whose base initramfs the repository's
+    /// kernel carries, which is what the images go with.
+    /// </summary>
     public const string DefaultReleaseUrl = "https://github.com/pithings/unkernel/releases/download/v0.3.0-261202-b033dc7/";
 
     /// <summary>NUNKERNEL_CACHE_DIR, else the user's cache directory (XDG_CACHE_HOME or ~/.cache, %LOCALAPPDATA% on Windows).</summary>

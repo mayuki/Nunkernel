@@ -31,7 +31,7 @@ public class PrecompiledKernelTests
     private static string KernelOrSkip()
     {
         string? kernel = LinuxMachine.FindKernel();
-        Assert.SkipWhen(kernel is null, "artifacts/unkernel.wasm was not found (run eng/fetch-unkernel.sh or eng/fetch-unkernel.ps1)");
+        Assert.SkipWhen(kernel is null, "unkernel.wasm was not found (the repository's kernel/unkernel.wasm)");
         return kernel;
     }
 
