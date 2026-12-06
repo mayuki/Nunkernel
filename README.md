@@ -165,7 +165,7 @@ next to it (`desktop.log`).
 | `--data FILE` | The data disk (default above) |
 | `--no-precompile` | Run the kernel compiled at start-up instead of the precompiled one |
 | `--verbose` | Log the compositor's protocol traces (window, pointer and state changes) |
-| `--control` | Listen on the named pipe `nunkernel-desktop` for commands from scripts: `run`, `windows`, `screenshot DIR`, `stats`, `type TEXT`, `key NAME`, `click X Y` |
+| `--control` | Listen on the named pipe `nunkernel-desktop` for commands from scripts: `run`, `exec CMD`, `windows`, `screenshot DIR`, `stats`, `counters`, `type TEXT`, `key NAME`, `click X Y`, `wheel X Y VALUE120 [COUNT [INTERVAL]]` |
 
 ### As a library
 

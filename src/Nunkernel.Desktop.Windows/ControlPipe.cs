@@ -15,12 +15,15 @@ namespace Nunkernel.Desktop.Windows;
 /// <item><c>run CMD</c>, <c>run-root CMD</c>: runs a command in the guest (returns at once).</item>
 /// <item><c>windows</c>: the windows shown, their titles, sizes, states and layouts.</item>
 /// <item><c>screenshot DIR</c>: saves what each window shows as PNG files.</item>
+/// <item><c>exec CMD</c>: runs a command in the guest and answers with its output, once it ended.</item>
 /// <item><c>stats</c>: the compositor's counters.</item>
+/// <item><c>counters</c>: the compositor's, the host's and the machine's counters as name=value pairs, to compare two readings.</item>
 /// <item><c>type TEXT</c>, <c>key [ctrl+|shift+|alt+]NAME</c>: keys to the active app window, as window messages.</item>
 /// <item><c>click [popup|@N] X Y [right|move]</c>: a click or a move in a window, through its pointer handling.</item>
+/// <item><c>wheel [@N] X Y VALUE120 [COUNT [INTERVAL]]</c>: wheel turns over a point of a window, COUNT of them INTERVAL ms apart.</item>
 /// </list>
 /// </summary>
-internal sealed class ControlPipe(Dispatcher dispatcher, CompositorHost host, Func<string, bool, Task> run)
+internal sealed class ControlPipe(Dispatcher dispatcher, CompositorHost host, Func<string, bool, Task> run, Func<string, Task<string>> exec, Func<string> machineCounters)
 {
     public const string Name = "nunkernel-desktop";
 
@@ -66,8 +69,14 @@ internal sealed class ControlPipe(Dispatcher dispatcher, CompositorHost host, Fu
                 return await dispatcher.InvokeAsync(Windows);
             case "screenshot":
                 return await dispatcher.InvokeAsync(() => Screenshot(arg));
+            case "exec":
+                return await exec(arg).ConfigureAwait(false);
             case "stats":
                 return await dispatcher.InvokeAsync(() => host.Compositor.Statistics);
+            case "counters":
+                return await dispatcher.InvokeAsync(() => $"{host.Counters()} {machineCounters()}");
+            case "wheel":
+                return await WheelAsync(arg).ConfigureAwait(false);
             case "type":
                 return await dispatcher.InvokeAsync(() => TypeText(arg));
             case "key":
@@ -209,6 +218,40 @@ internal sealed class ControlPipe(Dispatcher dispatcher, CompositorHost host, Fu
         if (w is null) return "no window";
         w.InjectPointer(new Point(x, y), mode switch { "right" => 0x111u, "move" => 0u, _ => 0x110u });
         return $"{mode} at {x},{y} in \"{w.Title}\"";
+    }
+
+    /// <summary>
+    /// wheel [@N] X Y VALUE120 [COUNT [INTERVAL]]: COUNT wheel turns (default 1) of VALUE120 120ths of a detent
+    /// (positive: down) over (X, Y) of a window's content, INTERVAL ms apart (default 16), as a hand turns a wheel.
+    /// Answers when the last one was sent.
+    /// </summary>
+    private async Task<string> WheelAsync(string arg)
+    {
+        var parts = arg.Split(' ', StringSplitOptions.RemoveEmptyEntries).ToList();
+        int index = -1;
+        if (parts.Count > 0 && parts[0].StartsWith('@') && int.TryParse(parts[0][1..], out index)) parts.RemoveAt(0);
+        if (parts.Count < 3 || !double.TryParse(parts[0], out double x) || !double.TryParse(parts[1], out double y) || !int.TryParse(parts[2], out int value))
+            return "wheel [@N] X Y VALUE120 [COUNT [INTERVAL]]";
+        int count = parts.Count > 3 && int.TryParse(parts[3], out int c) ? Math.Clamp(c, 1, 10_000) : 1;
+        int interval = parts.Count > 4 && int.TryParse(parts[4], out int ms) ? Math.Clamp(ms, 1, 10_000) : 16;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        int sent = 0;
+        for (int i = 0; i < count; i++)
+        {
+            // Paced by the clock, not by how long the window takes to handle a turn
+            int wait = (int)(i * (long)interval - sw.ElapsedMilliseconds);
+            if (wait > 0) await Task.Delay(wait).ConfigureAwait(false);
+            bool ok = await dispatcher.InvokeAsync(() =>
+            {
+                SurfaceWindow? w = index >= 0 ? Application.Current.Windows.OfType<ToplevelWindow>().ElementAtOrDefault(index) : Target();
+                if (w is null) return false;
+                w.InjectWheel(new Point(x, y), value);
+                return true;
+            });
+            if (!ok) return sent == 0 ? "no window" : $"{sent} wheel turns, then the window went away";
+            sent++;
+        }
+        return $"{sent} wheel turns of {value} at {x},{y} in {sw.ElapsedMilliseconds} ms";
     }
 
     private static string Screenshot(string dir)

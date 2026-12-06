@@ -108,7 +108,7 @@ internal sealed class MainWindow : Window
             _logFile.WriteLine($"Nunkernel Desktop {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
         }
         catch (IOException) { }
-        if (_control) new ControlPipe(Dispatcher, _host, RunAsync).Start(_closing.Token);
+        if (_control) new ControlPipe(Dispatcher, _host, RunAsync, ExecAsync, MachineCounters).Start(_closing.Token);
         Loaded += async (_, _) => await StartAsync(options);
         Closing += async (_, e) =>
         {
@@ -193,6 +193,34 @@ internal sealed class MainWindow : Window
         {
             Append($"[host] {command}: {ex.Message}");
         }
+    }
+
+    /// <summary>Runs a command in the guest (no Wayland session) and returns its output and exit code, for the control pipe.</summary>
+    private async Task<string> ExecAsync(string command)
+    {
+        if (_session.Machine is null) return "the guest is not running";
+        var output = new StringBuilder();
+        try
+        {
+            int code = await _session.RunAsync(command, line =>
+            {
+                lock (output) output.Append(line).Append('\n');
+            }, wayland: false);
+            return $"{output}[exit {code}]";
+        }
+        catch (Exception ex)
+        {
+            return $"{output}[failed: {ex.Message}]";
+        }
+    }
+
+    /// <summary>The machine's counters as name=value pairs, for the control pipe.</summary>
+    private string MachineCounters()
+    {
+        if (_session.Machine is not { } machine) return "";
+        var s = machine.Statistics;
+        var j = machine.JitStatistics;
+        return FormattableString.Invariant($"cpus={machine.Cpus} taskSwitches={s.TaskSwitches} idles={s.Idles} jitCompiled={j.Compiled} jitCompileMs={j.CompileMilliseconds:F0} jitLive={j.Live} jitFreed={j.Freed}");
     }
 
     private void SetStatus(string state)

@@ -37,6 +37,7 @@ public sealed class WaylandCompositor : ILinkFrameHandler
     private OutputInfo _output = new();
     private string _keymapLayout = "us";
     private long _commits, _bytesCopied, _protocolErrors;
+    private long _messages, _messageTicks, _copyTicks, _ticks, _frameCallbacks, _frameWaitTicks;
 
     public WaylandCompositor()
     {
@@ -131,6 +132,11 @@ public sealed class WaylandCompositor : ILinkFrameHandler
 
     public string Statistics => $"{_clients.Count} clients, {_handles.Count} handles, {_commits} commits, {_bytesCopied / (1024 * 1024)} MiB copied, {_protocolErrors} protocol errors";
 
+    /// <summary>Where the compositor's time goes, since it was made: for telling a slow app from a slow compositor.</summary>
+    public CompositorCounters Counters => new(_messages, System.Diagnostics.Stopwatch.GetElapsedTime(0, _messageTicks).TotalMilliseconds,
+        _commits, _bytesCopied, System.Diagnostics.Stopwatch.GetElapsedTime(0, _copyTicks).TotalMilliseconds,
+        _ticks, _frameCallbacks, System.Diagnostics.Stopwatch.GetElapsedTime(0, _frameWaitTicks).TotalMilliseconds);
+
     // ---- The link ----
 
     /// <summary>Starts serving a link (a relay connected); a link that was there is detached first.</summary>
@@ -163,6 +169,7 @@ public sealed class WaylandCompositor : ILinkFrameHandler
     public void HandleMessage(byte[] message)
     {
         if (_link is null) return;
+        long start = System.Diagnostics.Stopwatch.GetTimestamp();
         using (Batch())
         {
             try
@@ -174,6 +181,8 @@ public sealed class WaylandCompositor : ILinkFrameHandler
                 Log($"link: bad message ({message.Length} bytes): {ex.Message}");
             }
         }
+        _messages++;
+        _messageTicks += System.Diagnostics.Stopwatch.GetTimestamp() - start;
     }
 
     void ILinkFrameHandler.OnConnOpen(uint conn)
@@ -289,6 +298,7 @@ public sealed class WaylandCompositor : ILinkFrameHandler
                 surface.Content = content;
             }
             content.Opaque = format == WlShm.FormatXrgb8888;
+            long copyStart = System.Diagnostics.Stopwatch.GetTimestamp();
             try
             {
                 if (full) CopyRect(handle, offset, stride, content, new RectI(0, 0, width, height));
@@ -305,6 +315,7 @@ public sealed class WaylandCompositor : ILinkFrameHandler
                 _forceFull.Add(surface);
                 return;
             }
+            _copyTicks += System.Diagnostics.Stopwatch.GetTimestamp() - copyStart;
             content.Version++;
             OnContentChanged(surface);
         }
@@ -589,7 +600,10 @@ public sealed class WaylandCompositor : ILinkFrameHandler
         return _serial;
     }
 
-    internal void ScheduleFrame(WlSurface surface) => _frameSurfaces.Add(surface);
+    internal void ScheduleFrame(WlSurface surface)
+    {
+        if (_frameSurfaces.Add(surface)) surface.FrameRequestedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+    }
 
     /// <summary>Whether a surface waits for a frame callback (the embedder ticks <see cref="Tick"/> while so).</summary>
     public bool NeedsTick => _frameSurfaces.Count > 0;
@@ -599,6 +613,8 @@ public sealed class WaylandCompositor : ILinkFrameHandler
     {
         if (_frameSurfaces.Count == 0) return;
         uint time = (uint)Environment.TickCount64;
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        _ticks++;
         using (Batch())
         {
             var surfaces = _frameSurfaces.ToArray();
@@ -609,6 +625,8 @@ public sealed class WaylandCompositor : ILinkFrameHandler
                 var callbacks = s.FrameCallbacks.ToArray();
                 s.FrameCallbacks.Clear();
                 foreach (var cb in callbacks) cb.Done(time);
+                _frameCallbacks += callbacks.Length;
+                _frameWaitTicks += now - s.FrameRequestedAt;
             }
         }
     }
