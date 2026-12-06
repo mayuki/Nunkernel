@@ -653,8 +653,11 @@ per CPU on one shared memory (upstream `.agents/kernel/smp.md`, `js/core/cpu.ts`
   shared traps.
 - **An instance per CPU.** The kernel's globals (`current`, the stack pointer, the interrupt flag) are per instance,
   which is how they are per CPU. Generated code keeps globals in static fields, so every CPU has a copy of the
-  compiled kernel: another load of the precompiled image in a load context of its own (the code pages are shared),
-  or another compile, made while CPU 0 boots. `wasm_cpu_start(cpu, idle)` starts the CPU's first thread
+  compiled kernel: a load of a copy of the precompiled image in a load context of its own, or another compile, made
+  while CPU 0 boots. A copy of the file (`kernel-….2.dll`, kept in the cache), because the runtime gives an image's
+  precompiled code to one module only: a second load of the same file is compiled by the JIT again, the
+  interpreter's huge functions unoptimized (three times the code), and Chromium's compositor ran 3–4 times slower
+  on such a CPU than on CPU 0. `wasm_cpu_start(cpu, idle)` starts the CPU's first thread
   (`SecondaryCpu`), which checks that the word behind `wasm_init_flag` reads 2 (the start function of an instance
   initialises the data segments unless it does), instantiates the copy on the same memory and enters
   `kw_secondary_entry(idle)`.
