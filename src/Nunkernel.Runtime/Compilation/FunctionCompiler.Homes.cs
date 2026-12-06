@@ -42,7 +42,10 @@ internal sealed partial class FunctionCompiler
 
     private int[]? _homes; // per Wasm local: -1 (a local of the method), or parameter << 16 | offset of its home
     // Per Wasm local in memory: the temporary that its stores take the value from, and the stretch of code of the last
-    // one. Stretches are numbered: a new one starts where paths join (a loop's start, an else, an end) and after a call
+    // one. Stretches are numbered: a new one starts where paths join (a loop's start, an else, an end) and after a call.
+    // Not in a function that uses SIMD: the JIT's inlined vector code gives its method more locals than the JIT
+    // tracks (the SHA-512 instructions' most), and past that number a temporary per register makes the code worse
+    // (1-3% more instructions with the limit lowered to try it). There the stores share one temporary
     private LocalBuilder?[]? _stored;
     private int[]? _storedIn;
     private int _stretch = 1;
@@ -444,7 +447,7 @@ internal sealed partial class FunctionCompiler
                         }
                         else if (ins.Imm < homeOf.Length && homeOf[ins.Imm] is >= 0 and var h)
                         {
-                            if ((assigned >> h & 1) == 0) homes[h].Gets++;
+                            if (_usesSimd || (assigned >> h & 1) == 0) homes[h].Gets++;
                             failed |= ~local & (1UL << h);
                         }
                         break;
@@ -516,11 +519,11 @@ internal sealed partial class FunctionCompiler
     /// <summary>local.set of a local that stays in memory: a store to its home, through a temporary of the local's own.</summary>
     private void EmitStoreHome(int local, int parameter, int offset)
     {
-        var value = _stored![local] ??= _il.DeclareLocal(typeof(long));
+        var value = _usesSimd ? Temp(ValType.I64, 0) : _stored![local] ??= _il.DeclareLocal(typeof(long));
         _il.Emit(OpCodes.Stloc, value);
         EmitBasedAddress(parameter, offset);
         _il.Emit(OpCodes.Ldloc, value);
         _il.Emit(OpCodes.Stind_I8);
-        _storedIn![local] = _stretch;
+        if (!_usesSimd) _storedIn![local] = _stretch;
     }
 }

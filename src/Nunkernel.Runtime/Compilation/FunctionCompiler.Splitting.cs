@@ -62,6 +62,7 @@ internal sealed partial class FunctionCompiler
 
     // What Scan found, shared with the region methods' compilers
     private bool _usesMemory;
+    private bool _usesSimd; // a SIMD instruction anywhere (known when Scan estimates the IL or looks for address bases)
     // Per offset of the function's code: 0, the mark of a local.get or i32.wrap_i64 that emits nothing (its value is
     // only the address of a load or store relative to a parameter's address base), 1 + that parameter at the load
     // or store, or the mark of an instruction left out with a local that stays in memory (PlanHomes). Null when no
@@ -132,6 +133,7 @@ internal sealed partial class FunctionCompiler
         {
             int next = reader.EndOfCode ? -1 : code[reader.Position];
             if (ins.Opcode is >= 0x28 and <= 0x3E || IsSimdAccess(in ins)) _usesMemory |= _ctx.GuardedMemory;
+            _usesSimd |= ins.IsSimd;
             if (!unreachable || ins.Opcode is 0x05 or 0x0B) total.Add(in ins, _ctx.GuardedMemory, next, constantShift, mark: 0);
             constantShift = (ins.Opcode == 0x41 && next is >= 0x74 and <= 0x76) || (ins.Opcode == 0x42 && next is >= 0x86 and <= 0x88);
             switch (ins.Opcode)

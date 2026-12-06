@@ -163,6 +163,33 @@ public class RegisterHomeTests
     }
 
     [Fact]
+    public void InAFunctionThatUsesSimdARegisterIsLoadedAgain()
+    {
+        // The same function with a vector constant made and dropped. The JIT's inlined vector code gives a method
+        // more locals than it tracks, and a temporary per register would add to them: the stores share one
+        static Action<Code, int> Body(bool join) => (c, _) =>
+        {
+            LoadRegister(c, 0);
+            LoadRegister(c, 1);
+            c.Simd(0x0C /* v128.const */).Data(new byte[16]).Drop();
+            c.Get(4).Get(3).Op(Op.I64Add).Set(5);
+            StoreRegister(c, 1);
+            if (join) c.Block().End();
+            c.Get(5).I64(3).Op(Op.I64Mul).Get(5).Op(Op.I64Add);
+        };
+        Assert.Equal(2, Agree(Body(join: false), 0, 5));
+
+        var host = Host();
+        var straight = WasmCompiler.CompileLinked(Module(Body(join: false)), host.Compiled, "f", split: FunctionSplitOptions.Never, registerHomes: true);
+        var joined = WasmCompiler.CompileLinked(Module(Body(join: true)), host.Compiled, "f", split: FunctionSplitOptions.Never, registerHomes: true);
+        Assert.Equal(joined.Measured.Instructions, straight.Measured.Instructions);
+        Assert.Equal(joined.Measured.Locals, straight.Measured.Locals);
+        // And the planner counts the loads
+        Assert.Equal(joined.Estimated.Instructions, straight.Estimated.Instructions);
+        Assert.True(straight.Estimated.Instructions >= straight.Measured.Instructions);
+    }
+
+    [Fact]
     public void AReadWherePathsJoinLoadsTheRegister()
     {
         // An if without an else that may assign r1 again

@@ -479,7 +479,10 @@ the loads and stores between the local and the register file, the prologue's and
   register that follows in the same straight stretch of code reads the temporary: no load, and no wait for a store
   that has only just been issued (kwemu's code often increments a register and uses it as an address at once). A
   stretch ends where other code can come in (a loop's start, an `else`, an `end`) and at a call, which may write
-  the register file. It costs no IL (a `ldloc` for a load).
+  the register file. It costs no IL (a `ldloc` for a load). A function that uses SIMD keeps one temporary for all
+  its stores and loads as before: the JIT's inlined vector code gives its method more locals than the JIT tracks
+  (SHA-512's most), and past that number a temporary per register makes the code worse (1–3% more instructions
+  with the limit lowered to try it; the crypto workloads themselves were not measured with it).
 
 Of the 2,977 register locals in the 157 modules of a run, 2,350 stay in the register file (in 143 modules), and the
 methods have a third fewer locals. `EnableJitRegisterHomes` (on by default; CLI `--jit-local-registers`) turns it
