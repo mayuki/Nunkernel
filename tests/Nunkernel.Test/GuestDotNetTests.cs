@@ -254,11 +254,11 @@ public class GuestSdkTests
         });
         await machine.StartAsync(token);
         await using var mount = await machine.MountAsync(sdk!, "/sdk", readOnly: true, token);
-        var r = await machine.ExecuteAsync("sh", ["-c", """
+        var r = await machine.ExecuteAsync("sh", ["-c", BootedMachine.Script("""
             export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 PATH=/sdk:$PATH
             cd /tmp && dotnet new console -o hello >/dev/null 2>&1 && cd hello &&
             dotnet build --disable-build-servers -v:q -nologo && dotnet run --no-build
-            """], new GuestProcessOptions { Timeout = TimeSpan.FromMinutes(40), ConnectTimeout = TimeSpan.FromMinutes(3) }, token);
+            """)], new GuestProcessOptions { Timeout = TimeSpan.FromMinutes(40), ConnectTimeout = TimeSpan.FromMinutes(3) }, token);
 
         Assert.True(r.ExitCode == 0, $"exit code {r.ExitCode}:\n{r.StandardOutput}{r.StandardError}");
         Assert.EndsWith("Hello, World!\n", r.StandardOutput);

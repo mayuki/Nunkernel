@@ -24,8 +24,7 @@ public class KernelAssemblyTests
     public async Task ASavedAssemblyBootsInsteadOfCompiling()
     {
         Assert.SkipUnless(LinearMemory.IsGuardSupported, "address space cannot be reserved here");
-        string dir = Path.Combine(Path.GetTempPath(), $"nunkernel-test-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(dir);
+        string dir = CreateDirectory();
         try
         {
             string kernelPath = Path.Combine(dir, "unkernel.wasm");
@@ -64,11 +63,16 @@ public class KernelAssemblyTests
                 Assert.False(whole.Timings!.Precompiled);
             }
 
-            // Saved whole, the assembly serves that too
-            await KernelAssembly.SaveAsync(kernel, assembly, splitFunctions: false, cancellationToken: Token);
-            Assert.Equal(KernelAssemblyStatus.Current, KernelAssembly.Check(kernel, assembly));
-            Assert.False(KernelAssembly.IsSplit(assembly));
-            await using (var whole = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = kernelPath, MemoryMiB = 128, EnableJit = false, SplitKernelFunctions = false }))
+            // Saved again with its functions whole, the assembly serves that too. On a copy of the two files: the
+            // process has loaded the first assembly by now, and Windows does not replace the file of one
+            string wholeKernelPath = Path.Combine(Directory.CreateDirectory(Path.Combine(dir, "whole")).FullName, "unkernel.wasm");
+            string wholeAssembly = KernelAssembly.GetPath(wholeKernelPath);
+            File.Copy(kernelPath, wholeKernelPath);
+            File.Copy(assembly, wholeAssembly);
+            await KernelAssembly.SaveAsync(kernel, wholeAssembly, splitFunctions: false, cancellationToken: Token);
+            Assert.Equal(KernelAssemblyStatus.Current, KernelAssembly.Check(kernel, wholeAssembly));
+            Assert.False(KernelAssembly.IsSplit(wholeAssembly));
+            await using (var whole = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = wholeKernelPath, MemoryMiB = 128, EnableJit = false, SplitKernelFunctions = false }))
             {
                 await whole.StartAsync(Token);
                 Assert.True(whole.Timings!.Precompiled);
@@ -76,7 +80,34 @@ public class KernelAssemblyTests
         }
         finally
         {
+            DeleteDirectory(dir);
+        }
+    }
+
+    private const string DirectoryPrefix = "nunkernel-test-assembly-";
+
+    /// <summary>
+    /// A directory for a kernel and the assembly saved next to it. Windows does not delete the file of an assembly
+    /// that a process has loaded, and a kernel's load context lasts as long as the process: there a run leaves its
+    /// assemblies behind, and a later run removes them.
+    /// </summary>
+    private static string CreateDirectory()
+    {
+        // Left an hour ago: not by a run that is still going on
+        foreach (string left in Directory.GetDirectories(Path.GetTempPath(), DirectoryPrefix + "*"))
+            if (Directory.GetCreationTimeUtc(left) < DateTime.UtcNow.AddHours(-1)) DeleteDirectory(left);
+        return Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), DirectoryPrefix + Guid.NewGuid().ToString("N"))).FullName;
+    }
+
+    /// <summary>Removes the directory, or on Windows what of it the system lets go.</summary>
+    private static void DeleteDirectory(string dir)
+    {
+        try
+        {
             Directory.Delete(dir, recursive: true);
+        }
+        catch (Exception ex) when (OperatingSystem.IsWindows() && ex is IOException or UnauthorizedAccessException)
+        {
         }
     }
 
