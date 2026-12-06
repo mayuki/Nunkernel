@@ -96,6 +96,14 @@ public sealed record LinuxMachineOptions
     /// </summary>
     public bool EnableJitSimd { get; init; } = true;
     /// <summary>
+    /// The kernel's functions that are too large for CoreCLR's JIT to optimize are compiled in several methods,
+    /// kwemu's interpreter among them: see <see cref="KernelOptions.SplitKernelFunctions"/>. On by default. False
+    /// runs the kernel with every function whole (to compare): a saved assembly (<see cref="UseKernelAssembly"/>) is
+    /// only used then if it was saved so. A precompiled kernel (<see cref="Precompile"/>) has whole functions
+    /// either way: crossgen2 optimizes them whatever their size.
+    /// </summary>
+    public bool SplitKernelFunctions { get; init; } = true;
+    /// <summary>
     /// The threads that compile the guest JIT's modules in the background (guest code runs interpreted until its
     /// module is compiled). 0, the default: the machine's processors less one for the kernel, four at most.
     /// </summary>
@@ -107,7 +115,7 @@ public sealed record LinuxMachineOptions
     public bool PlaceTasks { get; init; } = true;
     /// <summary>
     /// Run the kernel precompiled to native code (ReadyToRun, see <see cref="KernelPrecompiler"/>) instead of compiling
-    /// it to CIL at start-up: kwemu's interpreter runs about twice as fast, and the kernel starts without
+    /// it to CIL at start-up: guest code runs a few percent faster (a tenth right after the start), and the kernel starts without
     /// compiling. The image is cached; when it is missing, <see cref="LinuxMachine.StartAsync"/> builds it first (about
     /// ten seconds, and crossgen2 is downloaded the first time). If that fails, the kernel is compiled at start-up.
     /// Off by default, so that nothing is built or downloaded unasked.
@@ -214,6 +222,7 @@ public sealed class LinuxMachine : IAsyncDisposable
             EnableJitChaining = options.EnableJitChaining,
             EnableJitRegisterHomes = options.EnableJitRegisterHomes,
             EnableJitSimd = options.EnableJitSimd,
+            SplitKernelFunctions = options.SplitKernelFunctions,
             JitCompilerThreads = options.JitCompilerThreads,
             PlaceTasks = options.PlaceTasks,
             GuardedMemory = options.GuardedMemory,
@@ -304,7 +313,9 @@ public sealed class LinuxMachine : IAsyncDisposable
             // The kernel compiled to CIL ahead of time (the repository's kernel/unkernel.cil.dll), when it is current
             string assemblyPath = KernelAssembly.GetPath(KernelPath);
             var assemblyStatus = _options.UseKernelAssembly ? KernelAssembly.Check(_module, assemblyPath, _options.GuardedMemory) : KernelAssemblyStatus.Missing;
-            string? precompiled = assemblyStatus == KernelAssemblyStatus.Current ? assemblyPath : null;
+            string? saved = assemblyStatus == KernelAssemblyStatus.Current ? assemblyPath : null;
+            // It runs as it was saved: with the kernel's huge functions split, normally (SplitKernelFunctions)
+            string? precompiled = saved is not null && (_options.SplitKernelFunctions || !KernelAssembly.IsSplit(saved)) ? saved : null;
             if (assemblyStatus is KernelAssemblyStatus.Stale or KernelAssemblyStatus.Invalid)
                 _options.Trace?.Invoke($"[host] {assemblyPath} is not of this kernel and compiler (eng/update-kernel saves it again); compiling the kernel");
             if (_options.Precompile)
@@ -314,7 +325,7 @@ public sealed class LinuxMachine : IAsyncDisposable
                     var precompilerOptions = (_options.PrecompilerOptions ?? new KernelPrecompilerOptions()) with
                     {
                         GuardedMemory = _options.GuardedMemory,
-                        KernelAssemblyPath = _options.PrecompilerOptions?.KernelAssemblyPath ?? precompiled,
+                        KernelAssemblyPath = _options.PrecompilerOptions?.KernelAssemblyPath ?? saved,
                     };
                     precompiled = await KernelPrecompiler.PrecompileAsync(_module, precompilerOptions, cancellationToken).ConfigureAwait(false);
                 }

@@ -3,7 +3,7 @@
 | File | What | License |
 |---|---|---|
 | `unkernel.wasm` | The upstream unkernel kernel: `dist/unkernel.wasm` of the npm package `unkernel` (version and SHA-256 in [../upstream/manifest.json](../upstream/manifest.json)), unmodified | GPL-2.0-only as a whole |
-| `unkernel.cil.dll` | `unkernel.wasm` compiled to CIL by Nunkernel's compiler (`KernelAssembly.SaveAsync`, for a guarded memory) | GPL-2.0-only |
+| `unkernel.cil.dll` | `unkernel.wasm` compiled to CIL by Nunkernel's compiler (`KernelAssembly.SaveAsync`, for a guarded memory, the functions too large for the JIT split) | GPL-2.0-only |
 | `COPYING` | The text of the GNU General Public License, version 2 | |
 
 Both binaries are covered by the GNU General Public License, version 2 ([COPYING](COPYING)). See

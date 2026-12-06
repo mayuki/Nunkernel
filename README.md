@@ -25,8 +25,10 @@ Milestones M0–M7 of the design document work, and the precompiled kernel of M8
 - The whole kernel (15,328 functions, 7 MB of code) is compiled to CIL and runs on CoreCLR. The repository carries it
   compiled (`kernel/unkernel.cil.dll`), so it starts without compiling; when that is stale, it is compiled at start-up
   (about 2 s).
-  Optionally (`--precompile`) it is precompiled to native code once (ReadyToRun, with crossgen2; about 11 s, then
-  cached), so that it starts in a second and kwemu's huge interpreter functions are optimized, which the JIT does not do.
+  Nine of its functions are too large for CoreCLR's JIT to optimize, kwemu's interpreter among them: those are
+  compiled in several methods each, which makes interpreted guest code nearly twice as fast.
+  Optionally (`--precompile`) the kernel is precompiled to native code once (ReadyToRun, with crossgen2; about 11 s,
+  then cached), so that it starts in a second and runs faster still: its functions whole, and optimized from the start.
 - **Console**: interactive (terminal keys go to the guest tty), scripted or piped input.
 - **Block devices** (kwblk): disk image files, in-memory and copy-on-write disks; upstream's distro images (Alpine, Debian)
   boot read-only under an overlay root; the persistent data disk (`/data`) is created from the kernel's template.
@@ -102,12 +104,13 @@ As upstream's CLI, it boots Alpine with networking by default. Started from a te
 | `--jit-threads N` | Background threads compiling the guest JIT's code (default: the processors less one, four at most) |
 | `--jit-local-registers` | Compiled guest code copies the guest's registers into locals when it is entered and back when it is left, as kwemu emits it (slower; by default it works on kwemu's register file directly) |
 | `--no-jit-simd` | The guest's vector and crypto instructions (AdvSIMD, AES, SHA) run through kwemu's interpreter, as without SIMD in the host (by default they are compiled too) |
-| `--precompile` | Run the kernel precompiled to native code (ReadyToRun): guest code runs about twice as fast without the guest JIT, a third faster with it, and the kernel boots in a second. The first run builds the image (about 10 s) and downloads crossgen2 once; the image is cached per kernel |
+| `--no-kernel-split` | Compile every function of the kernel in one method: the JIT then leaves the largest unoptimized, kwemu's interpreter among them (by default they are split; a precompiled kernel has them whole either way, crossgen2 optimizes them whatever their size) |
+| `--precompile` | Run the kernel precompiled to native code (ReadyToRun): guest code runs about 5% faster without the guest JIT and, with it, a tenth faster right after the start and 3% once warm, and the kernel boots in a second. The first run builds the image (about 10 s) and downloads crossgen2 once; the image is cached per kernel |
 | `--checked-memory` | Check every guest memory access against the bounds. By default 8 GiB of address space is reserved behind the guest memory and accesses are unchecked, which is markedly faster; an access out of bounds (a kernel or JIT bug) then ends the process with an access violation instead of the "trap" exit |
 | `--input "TEXT"` | Text to type into the console. `\n` is Enter, `^C` is Ctrl-C, `{N}` waits N seconds |
 | `--timeout SECONDS` | Stop after SECONDS (exit code 124) |
 | `-v`, `--verbose` | Timings, statistics (the guest JIT's too) and host diagnostics |
-| `--save-assembly PATH` | Compile the kernel to CIL, save it as an assembly and exit (what `eng/update-kernel` does for `kernel/unkernel.cil.dll`) |
+| `--save-assembly PATH` | Compile the kernel to CIL, save it as an assembly and exit (what `eng/update-kernel` does for `kernel/unkernel.cil.dll`); with `--no-kernel-split`, with every function whole |
 
 ```bash
 dotnet run --project src/Nunkernel.Cli -c Release -- --exec 'cat /etc/os-release; id'

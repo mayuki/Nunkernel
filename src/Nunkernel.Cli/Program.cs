@@ -22,7 +22,7 @@ if (opts.SaveAssembly is not null)
 {
     var saveTime = Stopwatch.StartNew();
     var kernel = Nunkernel.Runtime.Wasm.WasmModule.Parse(File.ReadAllBytes(kernelPath));
-    await KernelAssembly.SaveAsync(kernel, opts.SaveAssembly, guardedMemory: !opts.CheckedMemory);
+    await KernelAssembly.SaveAsync(kernel, opts.SaveAssembly, guardedMemory: !opts.CheckedMemory, splitFunctions: !opts.NoKernelSplit);
     Console.Error.WriteLine($"[host] saved {opts.SaveAssembly} ({new FileInfo(opts.SaveAssembly).Length / 1048576.0:F1} MiB, {saveTime.Elapsed.TotalSeconds:F1} s)");
     return 0;
 }
@@ -138,6 +138,7 @@ await using var machine = LinuxMachine.Create(new LinuxMachineOptions
     JitCompilerThreads = opts.JitThreads,
     EnableJitRegisterHomes = !opts.JitLocalRegisters,
     EnableJitSimd = !opts.NoJitSimd,
+    SplitKernelFunctions = !opts.NoKernelSplit,
     Precompile = opts.Precompile,
     PrecompilerOptions = new KernelPrecompilerOptions { Progress = PrecompileProgress() },
     GuardedMemory = !opts.CheckedMemory,
@@ -350,6 +351,7 @@ internal sealed record CliOptions
     public int JitThreads { get; init; }
     public bool JitLocalRegisters { get; init; }
     public bool NoJitSimd { get; init; }
+    public bool NoKernelSplit { get; init; }
     public bool Precompile { get; init; }
     public bool CheckedMemory { get; init; }
     public int? NetMtu { get; init; }
@@ -384,6 +386,9 @@ internal sealed record CliOptions
                              register file directly)
           --no-jit-simd      the guest's vector and crypto instructions (AdvSIMD, AES, SHA) run through kwemu's
                              interpreter, as without SIMD in the host (by default they are compiled too)
+          --no-kernel-split  compile every function of the kernel in one method: the JIT then leaves the largest
+                             unoptimized, kwemu's interpreter among them (by default they are split; a precompiled
+                             kernel has them whole either way, crossgen2 optimizes them whatever their size)
           --precompile       run the kernel precompiled to native code by crossgen2 (faster guest code and boot;
                              the first run builds the image, about 10 s, and downloads crossgen2 once; the image
                              is cached per kernel)
@@ -404,7 +409,8 @@ internal sealed record CliOptions
           -v, --verbose      timings and statistics
           --save-assembly PATH
                              compile the kernel to CIL, save it as an assembly and exit (kernel/unkernel.cil.dll:
-                             eng/update-kernel does it); with --checked-memory, for checked memory
+                             eng/update-kernel does it); with --checked-memory, for checked memory; with
+                             --no-kernel-split, with every function whole
         Interactive when stdin is a terminal; Ctrl-] quits.
         Exit codes: 0 power off, 1 halt, 2 restart, 124 timeout, 253 panic, 254 trap, 255 fatal.
         """;
@@ -440,6 +446,7 @@ internal sealed record CliOptions
                     "--jit-threads" => o with { JitThreads = int.Parse(Next()) },
                     "--jit-local-registers" => o with { JitLocalRegisters = true },
                     "--no-jit-simd" => o with { NoJitSimd = true },
+                    "--no-kernel-split" => o with { NoKernelSplit = true },
                     "--precompile" => o with { Precompile = true },
                     "--checked-memory" => o with { CheckedMemory = true },
                     "--net-mtu" => o with { NetMtu = int.Parse(Next()) },

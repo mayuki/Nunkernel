@@ -60,6 +60,12 @@ public static class KernelAssembly
         return info.GuardedMemory == Guarded(guardedMemory) ? KernelAssemblyStatus.Current : KernelAssemblyStatus.OtherMemory;
     }
 
+    /// <summary>
+    /// Whether the saved assembly at <paramref name="assemblyPath"/> holds the kernel with its huge functions split
+    /// (<see cref="SaveAsync"/>): what the JIT needs, and not what crossgen2 compiles best.
+    /// </summary>
+    public static bool IsSplit(string assemblyPath) => WasmCompiler.ReadSavedAssemblyInfo(assemblyPath)?.SplitFunctions ?? false;
+
     /// <summary>The assembly next to <paramref name="kernelPath"/> (<see cref="GetPath"/>) when it is current, else null.</summary>
     public static string? Find(WasmModule kernel, string kernelPath, bool guardedMemory = true)
     {
@@ -72,7 +78,14 @@ public static class KernelAssembly
     /// only once it is complete).
     /// </summary>
     /// <param name="guardedMemory">For a guarded memory (the default), else with every memory access checked.</param>
-    public static async Task SaveAsync(WasmModule kernel, string assemblyPath, bool guardedMemory = true, CancellationToken cancellationToken = default)
+    /// <param name="splitFunctions">
+    /// The kernel's functions that are too large for CoreCLR's JIT to optimize are compiled in several methods, as in
+    /// a kernel compiled at start-up (<see cref="KernelOptions.SplitKernelFunctions"/>): the JIT compiles this
+    /// assembly's methods. False keeps every function whole, which is what <see cref="KernelPrecompiler"/> hands to
+    /// crossgen2: that has no such limits, and whole functions are faster then.
+    /// </param>
+    public static async Task SaveAsync(WasmModule kernel, string assemblyPath, bool guardedMemory = true, bool splitFunctions = true,
+        CancellationToken cancellationToken = default)
     {
         string full = Path.GetFullPath(assemblyPath);
         Directory.CreateDirectory(Path.GetDirectoryName(full)!);
@@ -82,7 +95,12 @@ public static class KernelAssembly
             await Task.Run(() =>
             {
                 using var file = File.Create(temp);
-                WasmCompiler.Save(kernel, file, new WasmCompilerOptions { AssemblyName = AssemblyName, GuardedMemory = guardedMemory });
+                WasmCompiler.Save(kernel, file, new WasmCompilerOptions
+                {
+                    AssemblyName = AssemblyName,
+                    GuardedMemory = guardedMemory,
+                    SplitFunctions = splitFunctions ? FunctionSplitOptions.OutsideLoops : null,
+                });
             }, cancellationToken).ConfigureAwait(false);
             File.Move(temp, full, overwrite: true);
         }

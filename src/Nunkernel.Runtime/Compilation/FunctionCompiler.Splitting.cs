@@ -10,11 +10,13 @@ namespace Nunkernel.Runtime.Compilation;
 /// setting to change that). The IL of every Wasm instruction is estimated against these limits (<see cref="Cost"/>):
 /// a function past <see cref="FunctionSplitOptions.Threshold"/> of them has some of its blocks, loops and sequences of
 /// instructions compiled into methods of their own ("regions", chosen by <see cref="PlanSplit"/>) until what remains is
-/// down to <see cref="FunctionSplitOptions.Target"/>. Entering and leaving a region costs a call and copies of locals,
-/// so only as much moves out as needed: branches between the code that stays remain jumps.
+/// down to <see cref="FunctionSplitOptions.Target"/>. Entering and leaving a region costs a call with the live locals
+/// as arguments, so only as much moves out as needed: branches between the code that stays remain jumps.
 /// <list type="bullet">
-/// <item>A region method takes the Wasm locals the region uses by reference. It copies them into locals of its own at
-/// entry (so that the JIT keeps them in registers) and stores those it assigns back at every exit.</item>
+/// <item>A region method has locals of its own for the Wasm locals the region uses. It takes the values of those that
+/// are live where it starts (<see cref="FindLiveness"/>), and gives back those it assigns that are live where it
+/// leaves for, through references to copies the caller makes for the call: the caller's own locals stay what the JIT
+/// keeps in registers, their addresses are never taken. What the region uses for itself is not passed at all.</item>
 /// <item>It returns 0 when the region ends normally, or k when it leaves by a branch to a label outside it (or a
 /// return): the caller then takes that branch. Values that leave with it, and the region's results, go through
 /// further references to locals of the caller.</item>
@@ -34,14 +36,15 @@ internal sealed partial class FunctionCompiler
     {
         /// <summary>The caller's control frames around the region, innermost last (the label arities matter).</summary>
         public required List<(CtrlKind Kind, ValType[] Arity)> Outer { get; init; }
-        /// <summary>Per Wasm local: the region method's parameter holding a reference to it, or -1.</summary>
-        public required int[] LocalParam { get; init; }
-        /// <summary>The Wasm locals the region assigns (stored back at every exit).</summary>
-        public required int[] Written { get; init; }
+        /// <summary>The Wasm locals the region gives back, each with the parameter that refers to the caller's copy.</summary>
+        public required (int Local, int Parameter)[] Returned { get; init; }
         /// <summary>(type, n): the parameter that refers to the caller's n-th value slot of that type.</summary>
         public required Dictionary<(ValType, int), int> ValueParams { get; init; }
         /// <summary>The exits, in code order (code = index + 1): the caller's label depth (relative to the region).</summary>
         public List<int> Exits { get; } = [];
+        /// <summary>With locals to give back, every exit goes through one block that stores them: its label and the code to return.</summary>
+        public Label Leave;
+        public LocalBuilder? ExitCode;
     }
 
     private readonly MethodBuilder _method;
@@ -74,6 +77,10 @@ internal sealed partial class FunctionCompiler
     private Cost _scanned;
     private const byte SkipMark = 0xFF;
     private const int MaxHoistedParameters = 64, AccessWindow = 64;
+    // What a byte of Wasm code comes to at most, as a share of the JIT's limits (ILCost). The densest instruction
+    // is an indirect tail call: three bytes for four basic blocks of 2,000 (and 26 IL instructions of 20,000, 67
+    // bytes of IL of 60,000); a checked store is three bytes and six local references of 8,000
+    private const double MaxLoadPerByte = 1.0 / 1500;
 
     /// <summary>A compiler for one region of <paramref name="parent"/>'s function, emitting into <paramref name="method"/>.</summary>
     private FunctionCompiler(FunctionCompiler parent, MethodBuilder method, Outline outline, int[] referenced, Region region)
@@ -102,7 +109,8 @@ internal sealed partial class FunctionCompiler
     /// One pass over the function before any IL is emitted. It finds out whether the function accesses memory, and for
     /// a function that may be split (<see cref="CompilationContext.Split"/>) what its IL will come to
     /// (<see cref="Estimated"/>): the planner, which builds a tree of the function's blocks, only runs past the
-    /// threshold. With <see cref="CompilationContext.HoistAddresses"/> it also finds the parameters to keep an address
+    /// threshold. A function too small to get there is not estimated either (<see cref="MaxLoadPerByte"/>), unless
+    /// <see cref="CompilationContext.EstimateAll"/> asks for it. With <see cref="CompilationContext.HoistAddresses"/> it also finds the parameters to keep an address
     /// base for: those that are never assigned and whose value is the address of at least two loads or stores
     /// (local.get, i32.wrap_i64 for an i64, then the load, or the store after its value). kwemu's functions address
     /// most of what they access that way, through cpu and the pointer to the registers.
@@ -110,7 +118,7 @@ internal sealed partial class FunctionCompiler
     private void Scan()
     {
         var code = _body.Code.Span;
-        bool estimate = _ctx.Split is not null;
+        bool estimate = _ctx.Split is { } split && (_ctx.EstimateAll || code.Length * MaxLoadPerByte > split.Threshold);
         bool hoist = _ctx.HoistAddresses && _ctx.GuardedMemory && _paramCount > 0;
         if (!estimate && !hoist)
         {
@@ -401,6 +409,7 @@ internal sealed partial class FunctionCompiler
         public long BlockType;
         public int Base;                 // operand stack height at the start of its body (below its parameters)
         public int Results;
+        public int Loops;                // the loops around it
         public bool EnteredUnreachable;
         // Positions at its own level where its part of the operand stack is empty, with its cost so far; a new list
         // starts at else (a sequence must not cross into the other arm)
@@ -408,15 +417,14 @@ internal sealed partial class FunctionCompiler
         public List<Node> Children { get; } = [];
     }
 
-    /// <summary>A candidate region: a block or loop, or a sequence of instructions of a body.</summary>
-    private sealed record Candidate(int Start, int Stop, Cost Cost, bool Loop, bool Sequence);
+    /// <summary>A candidate region: a block or loop, or a sequence of instructions of a body, inside that many loops.</summary>
+    private sealed record Candidate(int Start, int Stop, Cost Cost, int Loops, bool Sequence);
 
     /// <summary>
     /// Chooses the regions of a function above the threshold (none for smaller ones). Candidates are blocks and loops
     /// without parameters that fit (an if consumes its condition and has two arms), and, in bodies too large for that,
-    /// sequences of instructions between points where the body's part of the operand stack is empty. The candidates
-    /// that contain no other go first (kwemu's region members are loops, and the blocks around them hold its dispatch),
-    /// the largest first, until what remains fits.
+    /// sequences of instructions between points where the body's part of the operand stack is empty. They move out
+    /// in the order of <see cref="FunctionSplitOptions.Order"/> until what remains fits.
     /// </summary>
     private Dictionary<int, Region>? PlanSplit()
     {
@@ -445,7 +453,8 @@ internal sealed partial class FunctionCompiler
             // Unreachable code is not emitted, but for the labels at its ends
             if (!unreachable || ins.Opcode is 0x05 or 0x0B) cost.Add(in ins, _ctx.GuardedMemory, next, constantShift, _marks is null ? (byte)0 : _marks[ins.Offset]);
             constantShift = (ins.Opcode == 0x41 && next is >= 0x74 and <= 0x76) || (ins.Opcode == 0x42 && next is >= 0x86 and <= 0x88);
-            foreach (var n in open) n.Cost += cost;
+            // A block's, loop's or if's own instruction opens its node; the node's cost joins its parent's at its end
+            if (ins.Opcode is not (0x02 or 0x03 or 0x04)) cur.Cost += cost;
             switch (ins.Opcode)
             {
                 case 0x02 or 0x03 or 0x04:
@@ -456,6 +465,7 @@ internal sealed partial class FunctionCompiler
                         {
                             Start = ins.Offset, Opcode = ins.Opcode, BlockType = ins.BlockType, Cost = cost,
                             Base = height - ps.Length, Results = rs.Length, EnteredUnreachable = unreachable,
+                            Loops = cur.Loops + (cur.Opcode == 0x03 ? 1 : 0),
                         };
                         cur.Children.Add(node);
                         nodes.Add(node);
@@ -471,6 +481,7 @@ internal sealed partial class FunctionCompiler
                 case 0x0B when open.Count > 1:
                     if (!unreachable && height == cur.Base) cur.Cuts[^1].Add((ins.Offset, cur.Cost));
                     open.Pop().End = ins.Offset;
+                    open.Peek().Cost += cur.Cost;
                     height = cur.Base + cur.Results;
                     unreachable = cur.EnteredUnreachable;
                     break;
@@ -497,20 +508,20 @@ internal sealed partial class FunctionCompiler
         {
             if (n.End < 0 || n.Cost.Load < options.MinRegion) continue;
             if (n.Opcode != 0x04 && n.Cost.Load <= options.MaxRegion && BlockSignature(n.BlockType).Params.Length == 0)
-                candidates.Add(new Candidate(n.Start, n.End + 1, n.Cost, n.Opcode == 0x03, Sequence: false));
+                candidates.Add(new Candidate(n.Start, n.End + 1, n.Cost, n.Loops, Sequence: false));
         }
         if (cuts)
         {
             foreach (var n in nodes.Prepend(root))
             {
                 if (n.Cost.Load <= options.MaxRegion) continue;
-                foreach (var list in n.Cuts) Chunk(list);
+                foreach (var list in n.Cuts) Chunk(list, n.Loops + (n.Opcode == 0x03 ? 1 : 0));
             }
         }
         candidates.RemoveAll(c => tailCalls.Exists(offset => c.Start <= offset && offset < c.Stop));
-        // Leaves first, then the largest
-        var ordered = candidates
-            .OrderBy(c => candidates.Any(o => o != c && c.Start <= o.Start && o.Stop <= c.Stop))
+        var ordered = (options.Order == SplitOrder.OutsideLoopsFirst
+            ? candidates.OrderBy(c => c.Loops)
+            : candidates.OrderBy(c => candidates.Any(o => o != c && c.Start <= o.Start && o.Stop <= c.Stop)))
             .ThenByDescending(c => c.Cost.Load);
 
         var taken = new List<Candidate>();
@@ -527,7 +538,7 @@ internal sealed partial class FunctionCompiler
         return regions.Count > 0 ? regions : null;
 
         // Sequences of a body, as long as they fit, from cut to cut
-        void Chunk(List<(int Offset, Cost At)> list)
+        void Chunk(List<(int Offset, Cost At)> list, int loops)
         {
             int i = 0;
             while (i < list.Count - 1)
@@ -540,7 +551,7 @@ internal sealed partial class FunctionCompiler
                     continue;
                 }
                 var cost = list[last].At - list[i].At;
-                if (cost.Load >= options.MinRegion) candidates.Add(new Candidate(list[i].Offset, list[last].Offset, cost, Loop: false, Sequence: true));
+                if (cost.Load >= options.MinRegion) candidates.Add(new Candidate(list[i].Offset, list[last].Offset, cost, loops, Sequence: true));
                 i = last;
             }
         }
@@ -612,7 +623,7 @@ internal sealed partial class FunctionCompiler
 
         // The locals it uses and assigns, and the values that leave it (by type)
         var referenced = new SortedSet<int>();
-        var written = new SortedSet<int>();
+        var written = new HashSet<int>();
         var valueCount = new Dictionary<ValType, int>();
         Need(results);
         int depth = region.Sequence ? 0 : 1; // the region's own block or loop
@@ -630,14 +641,24 @@ internal sealed partial class FunctionCompiler
             }
         }
 
-        // Signature: int (ref local..., ref value slot...)
-        var localParam = new int[_localTypes.Length];
-        Array.Fill(localParam, -1);
-        var paramTypes = new List<Type>();
+        // Of the locals it uses: those live at its start are passed, by value unless it assigns them and they are live
+        // where it leaves for. Those go by reference (to a copy), like the ones it assigns first that are live afterwards
+        var live = _liveness![region.Start];
+        var passed = new List<int>();
+        var returned = new List<(int Local, int Parameter)>();
         foreach (int l in referenced)
         {
-            localParam[l] = paramTypes.Count;
-            paramTypes.Add(CompilationContext.ClrType(_localTypes[l]).MakeByRefType());
+            if (written.Contains(l) && IsLive(live.Out, l)) returned.Add((l, 0));
+            else if (IsLive(live.In, l)) passed.Add(l);
+        }
+
+        // Signature: int (value..., ref copy..., ref value slot...)
+        var paramTypes = new List<Type>();
+        foreach (int l in passed) paramTypes.Add(CompilationContext.ClrType(_localTypes[l]));
+        for (int i = 0; i < returned.Count; i++)
+        {
+            returned[i] = (returned[i].Local, paramTypes.Count);
+            paramTypes.Add(CompilationContext.ClrType(_localTypes[returned[i].Local]).MakeByRefType());
         }
         var valueParams = new Dictionary<(ValType, int), int>();
         foreach (var (t, n) in valueCount.OrderBy(kv => kv.Key))
@@ -651,22 +672,40 @@ internal sealed partial class FunctionCompiler
         var method = owner.DefineMethod($"{_method.Name}$region{region.Start:x}", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.HideBySig,
             typeof(int), [.. paramTypes]);
         method.SetImplementationFlags(_method.MethodImplementationFlags);
-        var outline = new Outline { Outer = outer, LocalParam = localParam, Written = [.. written], ValueParams = valueParams };
+        var outline = new Outline { Outer = outer, Returned = [.. returned], ValueParams = valueParams };
         var child = new FunctionCompiler(this, method, outline, [.. referenced], region);
-        child.CompileRegion(region);
+        child.CompileRegion(region, passed, live.In);
         SplitRegions++;
         SplitILSize += method.GetILGenerator().ILOffset;
 
-        // The call: references to the locals, then to the value slots
-        foreach (int l in referenced)
+        // The call: the values, references to the copies of the locals it gives back (value slots past those that
+        // carry values, holding the local's value if that is live), then to the value slots
+        foreach (int l in passed) EmitLoadLocal(l);
+        var copies = new LocalBuilder[returned.Count];
+        var used = new Dictionary<ValType, int>(valueCount);
+        for (int i = 0; i < copies.Length; i++)
         {
-            if (_localMap is not null) _il.Emit(OpCodes.Ldloca, _localMap[l]!);
-            else if (l < _paramCount) _il.Emit(OpCodes.Ldarga, (short)l);
-            else _il.Emit(OpCodes.Ldloca, Local(l));
+            int l = returned[i].Local;
+            var t = _localTypes[l];
+            int n = used.GetValueOrDefault(t);
+            used[t] = n + 1;
+            copies[i] = ValueSlot(t, n);
+            if (IsLive(live.In, l))
+            {
+                EmitLoadLocal(l);
+                _il.Emit(OpCodes.Stloc, copies[i]);
+            }
+            _il.Emit(OpCodes.Ldloca, copies[i]);
         }
         foreach (var key in valueParams.OrderBy(kv => kv.Value).Select(kv => kv.Key))
             _il.Emit(OpCodes.Ldloca, ValueSlot(key.Item1, key.Item2));
         _il.Emit(OpCodes.Call, method);
+        // With its code on the stack: the locals it gave back
+        for (int i = 0; i < copies.Length; i++)
+        {
+            _il.Emit(OpCodes.Ldloc, copies[i]);
+            EmitStoreLocal(returned[i].Local);
+        }
 
         // 0: the region ended (its results in the slots); k: take the k-th exit's branch with its values
         var fall = _il.DefineLabel();
@@ -732,16 +771,30 @@ internal sealed partial class FunctionCompiler
 
     // ---- The region method's side ----
 
-    private void CompileRegion(Region region)
+    /// <summary>
+    /// The region method's body. <paramref name="passed"/>: the locals whose values are the first parameters;
+    /// <paramref name="liveIn"/>: the locals live at the region's start.
+    /// </summary>
+    private void CompileRegion(Region region, List<int> passed, ulong[] liveIn)
     {
         var o = _outline!;
-        // Copy the caller's locals in
-        for (int l = 0; l < o.LocalParam.Length; l++)
+        // The values passed, and what the caller's copies of the locals to give back hold if that is live
+        for (int i = 0; i < passed.Count; i++)
         {
-            if (o.LocalParam[l] < 0) continue;
-            _il.Emit(OpCodes.Ldarg, (short)o.LocalParam[l]);
+            EmitLoadArgument(i);
+            _il.Emit(OpCodes.Stloc, _localMap![passed[i]]!);
+        }
+        foreach (var (l, parameter) in o.Returned)
+        {
+            if (!IsLive(liveIn, l)) continue;
+            EmitLoadArgument(parameter);
             EmitLoadIndirect(_localTypes[l]);
             _il.Emit(OpCodes.Stloc, _localMap![l]!);
+        }
+        if (o.Returned.Length > 0)
+        {
+            o.Leave = _il.DefineLabel();
+            o.ExitCode = _il.DeclareLocal(typeof(int));
         }
         if (_memBase is not null) EmitAddressBases(_localMap);
 
@@ -765,7 +818,19 @@ internal sealed partial class FunctionCompiler
         }
         if (_ctrl.Count != 1) throw new WasmCompileException($"{_name}: the region at 0x{region.Start:x} did not end properly");
         // The region ended: its results (on the stack; nothing after a sequence) go to the value slots, code 0
-        if (!_unreachable) EmitExitWith([.. _stack], 0);
+        if (!_unreachable) EmitExitWith([.. _stack], 0, last: true);
+        if (o.Returned.Length > 0)
+        {
+            _il.MarkLabel(o.Leave);
+            foreach (var (l, parameter) in o.Returned)
+            {
+                EmitLoadArgument(parameter);
+                _il.Emit(OpCodes.Ldloc, _localMap![l]!);
+                EmitStoreIndirect(_localTypes[l]);
+            }
+            _il.Emit(OpCodes.Ldloc, o.ExitCode!);
+            _il.Emit(OpCodes.Ret);
+        }
     }
 
     /// <summary>In a region method, whether a branch of that depth leaves the region, and to which of the caller's labels.</summary>
@@ -790,8 +855,11 @@ internal sealed partial class FunctionCompiler
         EmitExitWith(carried, code);
     }
 
-    /// <summary>Stores the values on the stack in the value slots and the assigned locals back, and returns <paramref name="code"/>.</summary>
-    private void EmitExitWith(ValType[] values, int code)
+    /// <summary>
+    /// Stores the values on the stack in the value slots and returns <paramref name="code"/>: through the block that
+    /// stores the locals to give back, if there are any (<paramref name="last"/>: that block follows).
+    /// </summary>
+    private void EmitExitWith(ValType[] values, int code, bool last = false)
     {
         var o = _outline!;
         for (int i = values.Length - 1; i >= 0; i--) _il.Emit(OpCodes.Stloc, Temp(values[i], i));
@@ -800,18 +868,18 @@ internal sealed partial class FunctionCompiler
         {
             int n = seen.GetValueOrDefault(values[i]);
             seen[values[i]] = n + 1;
-            _il.Emit(OpCodes.Ldarg, (short)o.ValueParams[(values[i], n)]);
+            EmitLoadArgument(o.ValueParams[(values[i], n)]);
             _il.Emit(OpCodes.Ldloc, Temp(values[i], i));
             EmitStoreIndirect(values[i]);
         }
-        foreach (int l in o.Written)
-        {
-            _il.Emit(OpCodes.Ldarg, (short)o.LocalParam[l]);
-            _il.Emit(OpCodes.Ldloc, _localMap![l]!);
-            EmitStoreIndirect(_localTypes[l]);
-        }
         _il.Emit(OpCodes.Ldc_I4, code);
-        _il.Emit(OpCodes.Ret);
+        if (o.ExitCode is null)
+        {
+            _il.Emit(OpCodes.Ret);
+            return;
+        }
+        _il.Emit(OpCodes.Stloc, o.ExitCode);
+        if (!last) _il.Emit(OpCodes.Br, o.Leave);
     }
 
     private void EmitLoadIndirect(ValType t)
@@ -851,10 +919,16 @@ public sealed record FunctionSplitOptions
 {
     /// <summary>
     /// The defaults: a function past 98% of a limit is cut down to 88%, with regions of 1% to 50%. A function that
-    /// fits is left whole, and one that does not gives up no more than needed: a region costs a call and copies of
-    /// locals at every entry, and a function's locals that a region shares stay in memory.
+    /// fits is left whole, and one that does not gives up no more than needed: a region costs a call at every entry,
+    /// with the locals that are live there as its arguments.
     /// </summary>
     public static FunctionSplitOptions Default { get; } = new();
+
+    /// <summary>
+    /// The defaults with <see cref="SplitOrder.OutsideLoopsFirst"/>: for a compiled program such as the kernel, whose
+    /// huge functions keep their inner loops (an interpreter's) and give up what runs once per call.
+    /// </summary>
+    public static FunctionSplitOptions OutsideLoops { get; } = new() { Order = SplitOrder.OutsideLoopsFirst };
 
     /// <summary>No function is split.</summary>
     public static FunctionSplitOptions Never { get; } = new() { Threshold = double.PositiveInfinity };
@@ -870,4 +944,23 @@ public sealed record FunctionSplitOptions
 
     /// <summary>The smallest: smaller blocks and loops stay where they are.</summary>
     public double MinRegion { get; init; } = 0.01;
+
+    /// <summary>Which of the blocks, loops and sequences that can move out do so first.</summary>
+    public SplitOrder Order { get; init; } = SplitOrder.LeavesFirst;
+}
+
+/// <summary>The order in which the parts of a huge function move into methods of their own.</summary>
+public enum SplitOrder
+{
+    /// <summary>
+    /// Those that contain no other, the largest first. For kwemu's modules: their members are loops, and the blocks
+    /// around them hold the dispatch that every branch between members goes through.
+    /// </summary>
+    LeavesFirst,
+
+    /// <summary>
+    /// Those inside the fewest loops, the largest first. For compiled programs: what a function runs once goes
+    /// before what it repeats, in as few parts as possible, and its inner loops stay whole.
+    /// </summary>
+    OutsideLoopsFirst,
 }

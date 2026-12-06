@@ -26,6 +26,11 @@ internal sealed class CompilationContext
     public required int[] CanonicalTypeIds { get; init; }
     /// <summary>How huge functions are split into several methods; null: never.</summary>
     public FunctionSplitOptions? Split { get; init; }
+    /// <summary>
+    /// With <see cref="Split"/>: estimate the IL of every function (a linked module reports it). Otherwise only of
+    /// those large enough to reach the threshold: a kernel has thousands of small ones.
+    /// </summary>
+    public bool EstimateAll { get; init; }
     /// <summary>The memory has guard pages behind it: accesses are not bounds-checked.</summary>
     public bool GuardedMemory { get; init; }
     /// <summary>

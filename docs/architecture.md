@@ -128,16 +128,40 @@ on the address space) the host falls back to checked accesses by itself. Host fu
 With the precompiled kernel the interpreter-only workloads of the table below run 10–30% faster on a guarded memory
 (the kernel is the interpreter), and the guest JIT's modules gain more, since their IL shrinks by a third.
 
-### Huge functions and the precompiled kernel
+### Huge functions: split for the JIT, whole for crossgen2
 
-CoreCLR's JIT compiles methods with too much IL (over 60,000 bytes), too many basic blocks or too many locals with
-MinOpts instead of optimizing them, and the release runtime offers no setting to change that. kwemu's instruction loop
-`kw_run` (107 KB of IL) and its decoder `.La64.decode.exec` (172 KB of IL) fall in this category: with the kernel
-compiled at start-up they run as unoptimized code, and they are where guest code spends its time until the guest JIT
-has compiled it (and around the compiled blocks afterwards).
+CoreCLR's JIT compiles methods with too much IL (over 60,000 bytes or 20,000 instructions), too many basic blocks or
+too many references to locals with MinOpts instead of optimizing them, and the release runtime offers no setting to
+change that. Nine functions of the kernel are past these limits (`ILCost`; compiled for a guarded memory): kwemu's
+instruction loop `kw_run` (54 KB of IL, 25,600 instructions) and its decoder `.La64.decode.exec` (85 KB, 43,900),
+which are where guest code spends its time until the guest JIT has compiled it (and around the compiled blocks
+afterwards), the guest JIT's own `emitOp` (174 KB, five times the limit), `emitModule` and `fpFast`, and
+`ZSTD_decompressBlock_internal`, `_start`, `dev_ioctl` and `kernel_clone`. Whole, they run as unoptimized code.
 
-The fix is to precompile the kernel ahead of time (ReadyToRun), which the size limits do not apply to (M8 of the design
-document, brought forward):
+Where the JIT compiles the kernel (compiled at start-up, or loaded from the saved assembly below), these functions
+are compiled in several methods (see Splitting huge functions; `KernelOptions.SplitKernelFunctions`, on by default,
+CLI `--no-kernel-split` to compare). 44 regions move out, and every method is within the limits:
+
+- kwemu's interpreter takes 0.56 ± 0.01 of the time (`--no-jit`: a shell loop 0.60, awk 0.49, a loop of `fork` and
+  `exec` 0.56, a `dd` of 64-byte blocks 0.23; four rounds of the three kernels in turns). The precompiled kernel
+  takes 0.53.
+- With the guest JIT, the base shell's workloads take 0.72 ± 0.01 of the time (four repeats each of a shell loop
+  0.81, awk 0.79, sort 0.81 and gzip 0.57; four rounds), where the precompiled kernel takes 0.71: 1.03 of its time.
+  Run once each right after the start (the table under Performance), they take 0.83 ± 0.02, the precompiled kernel
+  0.75.
+- The parts of a split function are compiled optimized at their first call. Left to the tiers, they ran
+  instrumented until the runtime got round to optimizing methods of this size in the background: the same
+  workloads once each took as long as with whole functions (0.99 ± 0.03), and with four repeats 0.83 ± 0.02, the
+  first of them the same or slower (a shell loop 1.05 ± 0.04 first and 0.77 ± 0.03 last). Whole, the JIT compiles
+  such a function once, unoptimized, and never again.
+- Starting takes as long as before from the saved assembly (2.3 s to the shell's prompt and off again) and 0.25 s
+  longer when the kernel is compiled at start-up (3.8 s against 3.55): the estimates of the larger functions, and
+  the plan and the liveness of nine, in code that runs for the first time.
+
+Precompiled ahead of time (ReadyToRun), the limits do not apply and the functions stay whole. A split only adds
+calls there: a split kernel precompiled ran 10% slower interpreting and 15% slower with the guest JIT than a whole
+one (four rounds in turns). Precompiling is still what makes the fastest kernel (M8 of the design document, brought
+forward):
 
 - `WasmCompiler.Save` emits the same code into a `PersistedAssemblyBuilder` (.NET 9+) and writes an assembly file. A
   literal field records `WasmCompiler.GetCompilationId` (a SHA-256 of the module and of the compiler's source, see
@@ -146,7 +170,9 @@ document, brought forward):
   running runtime's own assemblies and `Nunkernel.Runtime`, and keeps the image in the cache directory
   (`kernels/kernel-<hash>.dll`, about 28 MB, or 55 MB with bounds checks), named after the compilation ID, the build
   of `Nunkernel.Runtime` (its MVID: the image inlines its helpers), the runtime version, the platform and the
-  compiler options. When the saved kernel assembly below is current, it is the input and the save step is skipped. It takes about 11 s on 4 cores (2 s to save, 9 s for crossgen2).
+  compiler options. The assembly it compiles has every function whole (`KernelAssembly.SaveAsync` with
+  `splitFunctions: false`): the saved kernel assembly below is split for the JIT, and is the input only if it was
+  saved whole. It takes about 11 s on 4 cores (2 s to save, 9 s for crossgen2).
 - crossgen2 must be of the running runtime's version. It is the `Microsoft.NETCore.App.Crossgen2.<rid>` package: taken
   from the NuGet packages folder when restored there, else downloaded once from nuget.org (15 MB) into the cache
   (`KernelPrecompilerOptions`, `NUNKERNEL_CROSSGEN2` and `NUNKERNEL_NUGET_SOURCE` change where it comes from).
@@ -178,6 +204,9 @@ The CIL `WasmCompiler.Save` writes depends only on the kernel and on the source 
 machine, so the repository carries it: `kernel/unkernel.cil.dll`, saved by `eng/update-kernel` (CLI
 `--save-assembly`) for a guarded memory. `LinuxMachine` loads it like a precompiled image (`KernelAssembly`) and the
 runtime JIT-compiles its methods as it would a dynamic assembly's, without the 2 s of compilation at start-up.
+It holds the kernel as the JIT needs it, with the huge functions split, and says so in a literal field
+(`SavedAssemblyInfo.SplitFunctions`, `KernelAssembly.IsSplit`): the precompiler does not take such an assembly for
+its input, and a machine asked for whole functions (`SplitKernelFunctions = false`) compiles the kernel instead.
 
 - The compilation ID hashes `WasmCompiler.CompilerSourceHash`, a SHA-256 of `Nunkernel.Runtime`'s C# sources and
   project file computed by its build (an inline MSBuild task, line endings normalized), rather than the assembly's
@@ -536,21 +565,37 @@ Departures from upstream's host:
 
 - A region is a block or loop without parameters, or a sequence of instructions of a body between two points where
   the body's part of the operand stack is empty (statement boundaries, found by tracking the stack height).
-- The region method takes the Wasm locals it uses by reference, copies them into locals of its own at entry (so the
-  JIT keeps them in registers) and stores those it assigns back when it leaves; values on the operand stack below the
-  region stay on the caller's evaluation stack.
+- The region method has locals of its own for the Wasm locals the region uses, and its call passes only what is
+  live. A backwards pass over the function's structure (`FindLiveness`) finds the locals that are live where each
+  region starts and where it leaves for: its end, and the labels its branches go to (a loop's label is live with the
+  loop's head, so the pass repeats until those sets hold, once more per level of nested loops at most). A local
+  live at the start is an argument, by value. One that the region assigns and that is live afterwards comes back
+  through a reference to a copy the caller makes for the call. Whatever else the region uses is the region method's
+  alone. The caller's own locals never have their addresses taken, so the JIT keeps them in registers around the
+  calls; values on the operand stack below the region stay on the caller's evaluation stack.
 - It returns 0 when the region ends, or k when it leaves by a branch to a label outside it (or a return); the caller
   `switch`es on that to take the branch. The values that leave with it, and the region's results, go through
-  references to locals of the caller.
+  references to locals of the caller. With locals to give back, a region's exits share one block that stores them.
 - One scan of a function before anything is emitted (`FunctionCompiler.Scan`) estimates the IL of every Wasm
   instruction in the units of the JIT's limits. The estimate mirrors the emitter instruction for instruction and skips
   unreachable code as the emitter does (a test compiles kwemu-shaped functions and holds it to within 10% above the
   measured IL, never below; for kwemu's real modules its instruction count is exact). Only a function past 98% of a
   limit (`Threshold`) is planned at all: the planner builds a tree of the function's blocks with the cost of each, and
-  the function gives up regions until 88% remains (`Target`). Regions that contain no other candidate go first, the largest first: kwemu's members are such loops,
-  while the blocks around them hold the dispatch, which must stay in the caller so that branches between the members
-  that stay remain jumps. Each region costs a call and copies of locals per entry, and the locals it shares stay in
-  memory in the caller, so a function that fits is left whole and one that does not gives up as little as it can.
+  the function gives up regions until 88% remains (`Target`). Each region costs a call per entry, so a function that
+  fits is left whole and one that does not gives up as little as it can. Of a program's functions (not a linked
+  module's) only those are estimated whose code is large enough to reach the threshold: a byte of Wasm comes to
+  1/1500 of a limit at most, and nearly all of a kernel's 15,000 functions are far smaller.
+- The candidates move out in the order of `FunctionSplitOptions.Order`. `LeavesFirst`, for kwemu's modules: those
+  that contain no other candidate, the largest first. kwemu's members are such loops, while the blocks around them
+  hold the dispatch, which must stay in the caller so that branches between the members that stay remain jumps.
+  `OutsideLoopsFirst` (`FunctionSplitOptions.OutsideLoops`), for the kernel: those inside the fewest loops, the
+  largest first, so that a function gives up what it runs once per call, in a few large parts, and keeps its inner
+  loops whole.
+- A function that is split is compiled optimized at its first call, its regions too
+  (`MethodImplAttributes.AggressiveOptimization`; a linked module's methods all are). Whole, the JIT compiled it
+  once, without tiers and without optimizing it. Through the tiers, its parts would run instrumented until the
+  runtime gets round to optimizing methods of this size in the background, and with an interpreter's loop among
+  them that is the slowest code for seconds (see Huge functions for what it cost).
 - A block that contains a tail call is never a region: its method would have a frame of its own, and the tail call
   would replace that one, not the function's.
 - `CompileLinked` then measures the IL it produced (`ILCost.Measure`, which counts what the JIT's first pass counts)
@@ -559,9 +604,18 @@ Departures from upstream's host:
   none in the benchmark).
 - `LinkedModule.Prepare` compiles the region methods too, on the background thread.
 
-The kernel is not split (`WasmCompilerOptions.SplitFunctions` is off): LLVM's huge functions have a different shape,
-and with these heuristics `kw_run` keeps 83 KB of IL while small hot loops move out, which helps awk and slows the
-shell loop.
+The kernel's nine functions past the limits give up 44 regions (`emitOp` 29, the decoder 7, `fpFast` 2, the others
+one each), none above 0.52 of a limit, and what remains of each is within 0.89. `kw_run` gives up one block of 0.45
+that its outer loop runs before the instruction loop (ten arguments by value, three references), and the instruction
+loop stays whole. Two things had kept the kernel whole before:
+
+- Leaves first, `kw_run` gave up twenty small blocks out of its inner loops and was still past the limits, like
+  three other functions (336 regions in the kernel). Run that way, the interpreter is no faster than whole
+  (1.03 ± 0.01 of the time).
+- A region used to take every local it used by reference, copy all of them in and store those it assigned back at
+  each of its exits. A function that gave up a single region then had those locals in memory everywhere, and with
+  the largest regions first, which fits every method, the interpreter ran 12% slower than whole and unoptimized (a
+  shell loop of 1.5 million iterations: 347 s against 309).
 
 The JIT is on by default, as upstream's (`EnableJit`, CLI `--no-jit`); `-v` prints its counters. Results match the
 interpreter's (tests compare the output of floating-point, integer and string workloads with and without the JIT, and
@@ -736,14 +790,20 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
   saved as an assembly, loaded and JIT-compiled method by method; some run from the saved assembly, and `Load` must
   refuse assemblies of other modules. Splitting is checked by compiling modules whole and split and comparing results
   and traps (branches out of regions with values, `br_table` and `return` from inside, values below a region, float
-  values, sequences, both arms of an `if`, calls, a function past the limits split by default); the whole suite also
+  values, sequences, both arms of an `if`, calls, a function past the limits split by default), by the parameters
+  of the region methods (a value for what is live at the start, a reference for what is assigned and read
+  afterwards, also where only a branch out of the region leads to the read, nothing for the rest), and with random
+  functions of nested blocks, loops and ifs with branches to the labels around them, in both orders and cut into
+  sequences (each rule of the liveness pass left out fails one of these); the whole suite also
   passes with every block and loop, or every few instructions, split off (`NUNKERNEL_TEST_SPLIT=1` or `seq`).
 - `tests/Nunkernel.Test` boots the kernel and runs `uname -a`, `cat /proc/meminfo`, `echo`, a pipe into awk, Ctrl-C (`$?` = 130) and `poweroff`
   on the console; runs guest programs (output, exit codes, stdin, signals, timeouts, streaming, guest ports); mounts host directories
   read-write and read-only; keeps a file on the data disk
   across boots; reaches a host server through the NAT; boots Alpine from its distro image; checks that a workload
-  computes the same with and without the guest JIT (with modules split), and with the kernel precompiled and compiled
-  at start-up; that the precompiled image calls none of the helpers marked for inlining (read from the image's import cells);
+  computes the same with and without the guest JIT (with modules split), with the kernel precompiled and compiled
+  at start-up, and with the kernel's huge functions split and whole; that every method of the split kernel is within
+  the JIT's limits; that the saved assembly is split, and the precompiled image whole even when it is given a split
+  one; that the precompiled image calls none of the helpers marked for inlining (read from the image's import cells);
   that the guest JIT computes the same with bounds checks (`GuardedMemory` off), without chaining and with the registers in locals; and that an unusable
   precompiled image, or one for a guarded memory on a checked one, falls back to compiling. On Debian it runs the guest .NET programs:
   the CoreCLR runtime checks (with an HTTP request to the host), the Native AOT build when eng/build-guest-aot.sh has
@@ -780,10 +840,13 @@ package's CLI on Node.js 24.23):
 | `md5sum` of 32 MiB (no SIMD) | 0.14 s | 0.17 s | 0.22 s | 0.20 s | |
 
 With the SIMD instructions as helper calls, and the operator APIs as calls (see Generated code), GCM ran at 13 MB/s
-and SHA-256 at 12 (3 s runs). What remains between the default and `--precompile` is the kernel: its interpreter,
-decoder and instruction loop are the three functions that the JIT compiles with MinOpts (see Huge functions), and
+and SHA-256 at 12 (3 s runs). What separates the default from `--precompile` in this table is the kernel: its
+interpreter, decoder and instruction loop were functions that the JIT compiled with MinOpts (see Huge functions), and
 guest code returns to them between compiled blocks and for what kwemu leaves to the interpreter (a quarter of the
-samples of SHA-256). SHA-512, the one clearly behind upstream with `--precompile`, spends its time in the compiled
+samples of SHA-256). With those functions split, as they are by default now, most of it is gone (a later session,
+3 s runs, two rounds of the three kernels in turns): ChaCha20 runs at 270 MB/s against the precompiled kernel's 341,
+SHA-1 at 214 against 251, SHA-512 at 206 against 222, SHA-256 at 123 against 128, GCM at 85 against 89 and CBC at
+151 against 149, where the kernel with whole functions ran them at 131, 107, 131, 73, 59 and 140 MB/s. SHA-512, the one clearly behind upstream with `--precompile`, spends its time in the compiled
 module itself (lane-by-lane translations of the SHA-512 instructions in a method of more locals than the JIT tracks;
 `DOTNET_JitMaxLocalsToTrack=4000` gains another 4%).
 
@@ -791,25 +854,29 @@ The base shell's workloads of the table below, nine rounds of both in turns (rat
 median, measured with the SIMD helpers): awk 0.78 of the time (a third of its modules use SIMD), the shell loop
 1.04, sort 0.99, md5sum 0.89 and gzip 1.03, the last four within the runs' spread (±16%).
 
-Guest workloads in the base shell (seconds of guest time, `time` in the guest; the `--precompile` and Upstream
-columns are medians of eight runs taken in turns and the default column of four, in a slower session; the columns
-without the guest JIT are from an earlier session, medians of three runs or one run; this container's timings vary by
-±10% from run to run and drift by as much within minutes, and between sessions):
+Guest workloads in the base shell (seconds of guest time, `time` in the guest; the three columns with the guest JIT
+are medians of four runs taken in turns, Nunkernel's two without it of three; Upstream `--no-jit` is from an earlier
+session, medians of three runs or one run; this container's timings vary by ±10% from run to run and drift by as
+much within minutes, and between sessions). The default is the kernel that the JIT compiles, its huge functions
+split; whole, it took 1.29, 4.8, 2.2, 0.21 and 1.6 s with the guest JIT in the same rounds, and 4.2, 34.9, 11.8,
+1.93 and 3.4 s without:
 
 | Workload | `--precompile --no-jit` | `--precompile` | `--no-jit` | default | Upstream `--no-jit` | Upstream |
 |---|---|---|---|---|---|---|
-| A 20,000-iteration shell loop (`while [ $i -lt 20000 ]; do i=$((i+1)); done`) | 2.8 | 0.83 | 5.0 | 1.6 | 2.9 | 1.09 |
-| `seq 1 300000 \| awk '{s+=$1} END {print s}'` | 16.6 | 4.0 | 34.9 | 7.2 | 16.2 | 4.5 |
-| `seq 1 100000 \| sort -r \| tail -1` | 5.7 | 1.5 | 12.5 | 2.5 | 5.7 | 1.9 |
-| md5sum of 32 MB | 1.07 | 0.14 | 2.1 | 0.26 | 1.14 | 0.19 |
-| gzip of 1.3 MB of text | 1.7 | 0.62 | 4.1 | 2.0 | 1.8 | 0.90 |
+| A 20,000-iteration shell loop (`while [ $i -lt 20000 ]; do i=$((i+1)); done`) | 2.7 | 0.93 | 2.7 | 1.10 | 2.9 | 1.25 |
+| `seq 1 300000 \| awk '{s+=$1} END {print s}'` | 16.0 | 4.1 | 17.0 | 4.3 | 16.2 | 5.1 |
+| `seq 1 100000 \| sort -r \| tail -1` | 5.0 | 1.6 | 5.7 | 1.8 | 5.7 | 2.1 |
+| md5sum of 32 MB | 0.94 | 0.16 | 0.97 | 0.17 | 1.14 | 0.23 |
+| gzip of 1.3 MB of text | 1.5 | 0.70 | 1.7 | 1.02 | 1.8 | 1.04 |
 
-With the kernel precompiled, guest code with the guest JIT runs faster than upstream's: the shell loop takes 0.76
-of upstream's time, awk 0.88, sort 0.79, md5sum 0.74 and gzip 0.69. These short runs include the warm-up, which is
+Guest code with the guest JIT runs faster than upstream's. With the kernel precompiled, the shell loop takes 0.72
+of upstream's time, awk 0.80, sort 0.76, md5sum 0.70 and gzip 0.68 (0.77 ± 0.01 together, by the ratios within each
+round); by default 0.84, 0.85, 0.85, 0.76 and 0.99 (0.86 ± 0.01 together), where it took 1.03 ± 0.02 with the
+kernel's huge functions whole. These short runs include the warm-up, which is
 longer here (see compile latency below); with three times as much work each, the shell loop takes 2.5 s against
-upstream's 3.3, awk 14.4 against 16.1, sort 6.3 against 7.5 and gzip 2.1 against 3.2 (medians of five runs taken in
-turns, in a session in which everything ran slower than in the one of the table, and before the last of the changes
-below). kwemu's interpreter runs within 6%
+upstream's 3.3, awk 14.4 against 16.1, sort 6.3 against 7.5 and gzip 2.1 against 3.2 (with the kernel precompiled;
+medians of five runs taken in turns in an earlier session, before the last of the changes below). kwemu's
+interpreter runs within 6%
 of its speed on V8. Before the changes described above the guest JIT's runs took 2.6, 13.1, 4.1, 0.25 and 1.8 s, two
 to nearly three times upstream's:
 
@@ -840,6 +907,10 @@ to nearly three times upstream's:
   instead of from the register file: about 3% (four comparisons of six or eight rounds gave 5.8 ± 1.9%,
   2.5 ± 2.5%, and twice nothing within ± 3–6%), with the shell loop and sort ahead. In the profile below, taken
   before it, such reads were 1.6–2.8% of the time in the modules.
+- The kernel's huge functions split where the JIT compiles the kernel, which is the default (see Huge functions;
+  the precompiled kernel keeps them whole): half the time interpreted (0.51 ± 0.01 for the table's workloads), and
+  with the guest JIT 0.83 ± 0.02 for the table's short runs and 0.72 ± 0.01 with four repeats of each, within 3% of
+  the precompiled kernel there (1.027 of its time).
 
 The first of these gains were measured with runs in a fixed order (the old code, then the new, several times). A
 later session showed that the place of a run in such a round can be worth several percent either way on this
@@ -979,14 +1050,16 @@ Performance:
   dynamic assembly, type and entry point (a `DynamicMethod` would be cheaper to create but has no function pointer
   for `calli`), and the emitter itself (an IL writer of its own in place of `ILGenerator` might halve that, a few
   percent of a compile).
-- SIMD: with `--precompile` the crypto workloads run at 0.61–1.12 of upstream's speed, by default at 0.44–1.0; the
-  default's gap is the kernel's three MinOpts functions (next item). SHA-512 is the one behind with `--precompile`:
+- SIMD: with `--precompile` the crypto workloads run at 0.61–1.12 of upstream's speed, and by default at 0.8–1.0
+  of the precompiled kernel's. SHA-512 is the one behind with `--precompile`:
   its module's methods have more locals than the JIT tracks (the guest's vector registers are v128 locals, the
   register homes being for i64 locals only), and its translations work lane by lane. The SIMD instructions that
   still call a helper (`SimdInstructions.IsDirect`) could follow if a workload needs them.
-- Split the huge kernel functions too, so that a kernel compiled at start-up (and a platform without crossgen2) is
-  fast as well: `kw_run` and the decoder need regions chosen for LLVM's shape (sequences of the big switch arms rather
-  than small loops).
+- What the split of the kernel's huge functions still costs. The decoder's dispatch went into a region (the first
+  of its `br_table`'s nested blocks that fits, with twenty locals to give back), so a decoded instruction is two
+  calls: regions made of the arms, with the dispatch left where it is, would be one. What the precompiled kernel
+  still has over the default is the start (no compiling, and nothing to optimize while the first programs run:
+  0.75 against 0.83 of the whole kernel's time for the table's short runs) and some 5% for the interpreter.
 - Remove old precompiled images from the cache.
 
 Features:

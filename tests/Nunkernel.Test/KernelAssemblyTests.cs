@@ -1,3 +1,5 @@
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
 using Nunkernel.Runtime.Compilation;
 using Nunkernel.Runtime.Execution;
 using Nunkernel.Runtime.Wasm;
@@ -40,12 +42,37 @@ public class KernelAssemblyTests
             var other = WasmModule.Parse(new byte[] { 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
             Assert.Equal(KernelAssemblyStatus.Stale, KernelAssembly.Check(other, assembly));
 
+            // The JIT compiles this assembly's methods: the kernel's huge functions are split in it
+            Assert.True(KernelAssembly.IsSplit(assembly));
+            using (var pe = new PEReader(File.OpenRead(assembly)))
+            {
+                var md = pe.GetMetadataReader();
+                Assert.Contains(md.MethodDefinitions, h => md.GetString(md.GetMethodDefinition(h).Name).StartsWith("kw_run$region", StringComparison.Ordinal));
+            }
+
             await using var m = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = kernelPath, MemoryMiB = 128, EnableJit = false });
             await m.StartAsync(Token);
             Assert.True(m.Timings!.Precompiled);
             var r = await m.ExecuteAsync("sh", ["-c", Workload], new GuestProcessOptions { Timeout = TimeSpan.FromMinutes(3) }, Token);
             Assert.Equal(0, r.ExitCode);
             Assert.Equal("9004500500\naarch64\n", r.StandardOutput);
+
+            // A kernel with its functions whole is not what the assembly holds: it is compiled
+            await using (var whole = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = kernelPath, MemoryMiB = 128, EnableJit = false, SplitKernelFunctions = false }))
+            {
+                await whole.StartAsync(Token);
+                Assert.False(whole.Timings!.Precompiled);
+            }
+
+            // Saved whole, the assembly serves that too
+            await KernelAssembly.SaveAsync(kernel, assembly, splitFunctions: false, cancellationToken: Token);
+            Assert.Equal(KernelAssemblyStatus.Current, KernelAssembly.Check(kernel, assembly));
+            Assert.False(KernelAssembly.IsSplit(assembly));
+            await using (var whole = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = kernelPath, MemoryMiB = 128, EnableJit = false, SplitKernelFunctions = false }))
+            {
+                await whole.StartAsync(Token);
+                Assert.True(whole.Timings!.Precompiled);
+            }
         }
         finally
         {

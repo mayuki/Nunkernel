@@ -40,7 +40,9 @@ public sealed record KernelPrecompilerOptions
     /// <summary>
     /// A saved assembly of the kernel (<see cref="KernelAssembly"/>, such as the repository's
     /// <c>kernel/unkernel.cil.dll</c>) to precompile instead of compiling the kernel again. Ignored unless it is
-    /// current (<see cref="KernelAssembly.Check"/>). <see cref="LinuxMachine"/> sets it to the kernel's own.
+    /// current (<see cref="KernelAssembly.Check"/>) and holds the kernel's functions whole
+    /// (<see cref="KernelAssembly.IsSplit"/>): split for the JIT, as it is saved by default, the kernel would run a
+    /// tenth slower precompiled. <see cref="LinuxMachine"/> sets it to the kernel's own.
     /// </summary>
     public string? KernelAssemblyPath { get; init; }
     public Action<KernelPrecompileProgress>? Progress { get; init; }
@@ -54,12 +56,14 @@ public sealed record KernelPrecompilerOptions
 /// <para>
 /// A kernel compiled at start-up is a dynamic assembly, which the runtime JIT-compiles function by function. CoreCLR's
 /// JIT does not optimize huge methods at run time (it falls back to MinOpts past about 60 KB of IL), and the functions
-/// that matter most are huge: kwemu's interpreter loop (kw_run, 107 KB of IL) and its decoder (172 KB). Precompiled
-/// code is optimized whatever the size, and the kernel needs no compilation at start-up.
+/// that matter most are huge: kwemu's interpreter loop (kw_run) and its decoder. For the JIT they are split into
+/// several methods (<see cref="KernelOptions.SplitKernelFunctions"/>); precompiled code is optimized whatever the
+/// size, so here they stay whole, which is a little faster still, and the kernel needs neither compilation at
+/// start-up nor the JIT while the first programs run.
 /// </para>
 /// <para>
-/// The kernel is saved as an assembly (<see cref="KernelAssembly"/>; the saved one of
-/// <see cref="KernelPrecompilerOptions.KernelAssemblyPath"/> when it is current) and compiled by crossgen2, the SDK's
+/// The kernel is saved as an assembly with whole functions (<see cref="KernelAssembly"/>; the saved one of
+/// <see cref="KernelPrecompilerOptions.KernelAssemblyPath"/> when it is current and whole) and compiled by crossgen2, the SDK's
 /// ReadyToRun compiler, of the running runtime's version, against the running runtime's own assemblies. The image
 /// is named after the kernel, this build of Nunkernel, the runtime version, the compiler options and whether it is
 /// for a guarded memory, so a change of any of them builds a new one. Images are about 28 MB (55 MB with bounds checks); nothing deletes old ones.
@@ -139,15 +143,17 @@ public static class KernelPrecompiler
             string il = temp + ".il.dll", output = temp + ".tmp";
             try
             {
-                if (options?.KernelAssemblyPath is { } saved && KernelAssembly.Check(kernel, saved, Guarded(options)) == KernelAssemblyStatus.Current)
+                if (options?.KernelAssemblyPath is { } saved && KernelAssembly.Check(kernel, saved, Guarded(options)) == KernelAssemblyStatus.Current
+                    && !KernelAssembly.IsSplit(saved))
                 {
-                    // The kernel is already compiled to CIL (the repository's kernel/unkernel.cil.dll)
+                    // The kernel is already compiled to CIL, its functions whole
                     File.Copy(saved, il);
                 }
                 else
                 {
+                    // Whole functions: crossgen2 optimizes them whatever their size, and a split costs calls
                     options?.Progress?.Invoke(new KernelPrecompileProgress("compile"));
-                    await KernelAssembly.SaveAsync(kernel, il, Guarded(options), cancellationToken).ConfigureAwait(false);
+                    await KernelAssembly.SaveAsync(kernel, il, Guarded(options), splitFunctions: false, cancellationToken).ConfigureAwait(false);
                 }
 
                 options?.Progress?.Invoke(new KernelPrecompileProgress("crossgen2"));

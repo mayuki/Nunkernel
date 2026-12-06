@@ -38,6 +38,15 @@ public sealed record KernelOptions
     public bool PlaceTasks { get; init; } = true;
     /// <summary>CIL compiler options (when the kernel is compiled at start-up).</summary>
     public WasmCompilerOptions? CompilerOptions { get; init; }
+    /// <summary>
+    /// When the kernel is compiled at start-up: split its functions that are past the limits of CoreCLR's JIT, which
+    /// run unoptimized whole. kwemu's interpreter loop and its decoder are among them, so guest code that is not
+    /// (or not yet) compiled by the guest JIT runs about twice as fast split (<see cref="FunctionSplitOptions"/>; the
+    /// parts outside loops move out first). <see cref="CompilerOptions"/> with
+    /// <see cref="WasmCompilerOptions.SplitFunctions"/> set goes before this. A saved or precompiled kernel runs as it
+    /// was saved. On by default.
+    /// </summary>
+    public bool SplitKernelFunctions { get; init; } = true;
     /// <summary>kwblk disks: /dev/wda, /dev/wdb, ... in this order (at most 16).</summary>
     public IReadOnlyList<IBlockDevice> Disks { get; init; } = [];
     /// <summary>Offer the kwvsock device (host CID 2, guest CID 3): needed to run guest programs from the host.</summary>
@@ -244,7 +253,12 @@ public sealed class KernelHost : IDisposable
             }
         }
         bool precompiled = compiled is not null;
-        compiled ??= WasmCompiler.Compile(_module, (_options.CompilerOptions ?? new WasmCompilerOptions()) with { GuardedMemory = _memory.IsGuarded });
+        if (compiled is null)
+        {
+            var compilerOptions = (_options.CompilerOptions ?? new WasmCompilerOptions()) with { GuardedMemory = _memory.IsGuarded };
+            if (_options.SplitKernelFunctions) compilerOptions = compilerOptions with { SplitFunctions = compilerOptions.SplitFunctions ?? FunctionSplitOptions.OutsideLoops };
+            compiled = WasmCompiler.Compile(_module, compilerOptions);
+        }
         var compile = sw.Elapsed - parse;
 
         var args = string.IsNullOrEmpty(cmdline) ? new[] { "vmlinux" } : ["vmlinux", cmdline];

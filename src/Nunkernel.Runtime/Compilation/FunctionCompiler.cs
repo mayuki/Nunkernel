@@ -93,6 +93,15 @@ internal sealed partial class FunctionCompiler
     {
         _ctrl.Add(new Ctrl { Kind = CtrlKind.Function, Height = 0, Results = _type.Results });
         _regions = PlanSplit();
+        if (_regions is not null)
+        {
+            _liveness = FindLiveness(_regions);
+            // Whole, the JIT would have compiled the function once, without optimizing it. Its parts do not go
+            // through the tiers either: they would run instrumented until the runtime gets round to optimizing
+            // methods this large in the background, which for an interpreter's loop is seconds of the slowest code.
+            // The region methods take the flags of this one
+            _method.SetImplementationFlags(_method.MethodImplementationFlags | MethodImplAttributes.AggressiveOptimization);
+        }
         PlanHomes();
         var code = _body.Code.Span;
         var reader = new InstructionReader(code);
@@ -468,15 +477,7 @@ internal sealed partial class FunctionCompiler
         }
         else if (index < _paramCount)
         {
-            switch (index)
-            {
-                case 0: _il.Emit(OpCodes.Ldarg_0); break;
-                case 1: _il.Emit(OpCodes.Ldarg_1); break;
-                case 2: _il.Emit(OpCodes.Ldarg_2); break;
-                case 3: _il.Emit(OpCodes.Ldarg_3); break;
-                case <= 255: _il.Emit(OpCodes.Ldarg_S, (byte)index); break;
-                default: _il.Emit(OpCodes.Ldarg, (short)index); break;
-            }
+            EmitLoadArgument(index);
         }
         else if (IsInMemory(index, out int parameter, out int offset))
         {
@@ -485,6 +486,19 @@ internal sealed partial class FunctionCompiler
         else
         {
             _il.Emit(OpCodes.Ldloc, Local(index));
+        }
+    }
+
+    private void EmitLoadArgument(int index)
+    {
+        switch (index)
+        {
+            case 0: _il.Emit(OpCodes.Ldarg_0); break;
+            case 1: _il.Emit(OpCodes.Ldarg_1); break;
+            case 2: _il.Emit(OpCodes.Ldarg_2); break;
+            case 3: _il.Emit(OpCodes.Ldarg_3); break;
+            case <= 255: _il.Emit(OpCodes.Ldarg_S, (byte)index); break;
+            default: _il.Emit(OpCodes.Ldarg, (short)index); break;
         }
     }
 
