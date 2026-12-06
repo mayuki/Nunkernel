@@ -529,7 +529,7 @@ internal sealed partial class FunctionCompiler
         var reader = new InstructionReader(code);
         while (reader.Read(out var ins))
         {
-            if (ins.Opcode is >= 0x28 and <= 0x3E) return true;
+            if (ins.Opcode is >= 0x28 and <= 0x3E || IsSimdAccess(in ins)) return true;
         }
         return false;
     }
@@ -612,6 +612,14 @@ internal sealed partial class FunctionCompiler
         _il.Emit(OpCodes.Stloc, ea);
         var ok = _il.DefineLabel();
         _il.Emit(OpCodes.Ldloc, ea);
+        if (size == 16)
+        {
+            // A v128 access: ea + 16 <= size is ea + 8 <= size - 8 (no field holds size - 16)
+            _il.Emit(OpCodes.Ldc_I4_8);
+            _il.Emit(OpCodes.Conv_U8);
+            _il.Emit(OpCodes.Add);
+            size = 8;
+        }
         _il.Emit(OpCodes.Ldsfld, _ctx.MemLimitFields[SizeLog2(size)]);
         _il.Emit(OpCodes.Ble_Un, ok);
         _il.Emit(OpCodes.Ldloc, ea);
@@ -655,6 +663,21 @@ internal sealed partial class FunctionCompiler
         Pop(t); Pop(t);
         _il.Emit(op);
         Push(t);
+    }
+
+    // Rotations call BitOperations, which the JIT expands as an instruction wherever it is, not WasmOps, which it does not
+    // inline into a method with many locals (see FunctionCompiler.SimdDirect.cs): an i32 is passed as the uint it is, an i64's count narrowed to the int it is taken modulo
+    private static readonly MethodInfo RotateLeft32 = typeof(System.Numerics.BitOperations).GetMethod("RotateLeft", [typeof(uint), typeof(int)])!;
+    private static readonly MethodInfo RotateRight32 = typeof(System.Numerics.BitOperations).GetMethod("RotateRight", [typeof(uint), typeof(int)])!;
+    private static readonly MethodInfo RotateLeft64 = typeof(System.Numerics.BitOperations).GetMethod("RotateLeft", [typeof(ulong), typeof(int)])!;
+    private static readonly MethodInfo RotateRight64 = typeof(System.Numerics.BitOperations).GetMethod("RotateRight", [typeof(ulong), typeof(int)])!;
+
+    private void RotateI64(MethodInfo m)
+    {
+        Pop(ValType.I64); Pop(ValType.I64);
+        _il.Emit(OpCodes.Conv_I4);
+        _il.Emit(OpCodes.Call, m);
+        Push(ValType.I64);
     }
 
     private void BinaryCall(ValType t, MethodInfo m)
@@ -924,9 +947,10 @@ internal sealed partial class FunctionCompiler
                         I64 => "SelectI64",
                         F32 => "SelectF32",
                         F64 => "SelectF64",
+                        ValType.V128 => null,
                         _ => throw new NotSupportedException($"select on {t.ToShortName()}"),
                     };
-                    _il.Emit(OpCodes.Call, CompilationContext.Op(helper));
+                    _il.Emit(OpCodes.Call, helper is null ? SimdSelect : CompilationContext.Op(helper));
                     Push(t);
                     break;
                 }
@@ -1064,8 +1088,8 @@ internal sealed partial class FunctionCompiler
             case 0x74: Shift(I32, OpCodes.Shl); break;
             case 0x75: Shift(I32, OpCodes.Shr); break;
             case 0x76: Shift(I32, OpCodes.Shr_Un); break;
-            case 0x77: BinaryCall(I32, CompilationContext.Op("I32Rotl")); break;
-            case 0x78: BinaryCall(I32, CompilationContext.Op("I32Rotr")); break;
+            case 0x77: BinaryCall(I32, RotateLeft32); break;
+            case 0x78: BinaryCall(I32, RotateRight32); break;
 
             // i64 arithmetic
             case 0x79: UnaryCall(I64, I64, CompilationContext.Op("I64Clz")); break;
@@ -1084,8 +1108,8 @@ internal sealed partial class FunctionCompiler
             case 0x86: Shift(I64, OpCodes.Shl); break;
             case 0x87: Shift(I64, OpCodes.Shr); break;
             case 0x88: Shift(I64, OpCodes.Shr_Un); break;
-            case 0x89: BinaryCall(I64, CompilationContext.Op("I64Rotl")); break;
-            case 0x8A: BinaryCall(I64, CompilationContext.Op("I64Rotr")); break;
+            case 0x89: RotateI64(RotateLeft64); break;
+            case 0x8A: RotateI64(RotateRight64); break;
 
             // f32 arithmetic
             case 0x8B: UnaryCall(F32, F32, CompilationContext.MathFAbs); break;
@@ -1196,6 +1220,11 @@ internal sealed partial class FunctionCompiler
                 break;
 
             default:
+                if (ins.IsSimd)
+                {
+                    EmitSimd(in ins);
+                    break;
+                }
                 throw new WasmCompileException($"{_name}: unsupported instruction {OpcodeInfo.GetName(ins.Opcode)}");
         }
     }

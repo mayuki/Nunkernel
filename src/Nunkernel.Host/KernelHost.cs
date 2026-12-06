@@ -15,6 +15,8 @@ public sealed record KernelOptions
     public int MemoryMiB { get; init; } = 256;
     /// <summary>The kernel command line. When null, the bundled one is used.</summary>
     public string? CommandLine { get; init; }
+    /// <summary>Parameters appended to the command line (the given one or the bundled one), or null.</summary>
+    public string? ExtraCommandLine { get; init; }
     /// <summary>The initramfs (cpio). Null uses the bundled one; an empty array means none.</summary>
     public byte[]? Initrd { get; init; }
     /// <summary>The console size (columns, rows), or null when unknown.</summary>
@@ -40,6 +42,11 @@ public sealed record KernelOptions
     public IReadOnlyList<IBlockDevice> Disks { get; init; } = [];
     /// <summary>Offer the kwvsock device (host CID 2, guest CID 3): needed to run guest programs from the host.</summary>
     public bool EnableVsock { get; init; } = true;
+    /// <summary>
+    /// Offer kwshm (<see cref="ShmDevice"/>, /dev/kwshm in the guest): the host reads and writes guest shmem files in
+    /// place. The guest's Wayland relay hands its apps' buffers to the host through it.
+    /// </summary>
+    public bool EnableShm { get; init; }
     /// <summary>The guest's Ethernet device (kwnet), e.g. a <see cref="NetStack"/>; null for no network.</summary>
     public INetworkDevice? Network { get; init; }
     /// <summary>Offer kwemu's JIT tier: hot guest code is translated to Wasm and compiled to CIL. False: interpret only.</summary>
@@ -57,6 +64,11 @@ public sealed record KernelOptions
     /// while one of them runs, the helpers they call aside.
     /// </summary>
     public bool EnableJitRegisterHomes { get; init; } = true;
+    /// <summary>
+    /// With the JIT: offer SIMD (and fused multiply-adds), so that kwemu translates the guest's AdvSIMD and crypto
+    /// instructions (AES, SHA, PMULL) to Wasm SIMD too. False: those run through kwemu's interpreter.
+    /// </summary>
+    public bool EnableJitSimd { get; init; } = true;
     /// <summary>
     /// The threads that compile the guest JIT's modules in the background (code runs interpreted until its module is
     /// compiled). 0: the machine's processors less one for the kernel, four at most.
@@ -110,6 +122,7 @@ public sealed class KernelHost : IDisposable
     private readonly BlockHost _block;
     private readonly VsockDevice _vsockDevice;
     private readonly NetDevice _net;
+    private readonly ShmDevice _shm;
     private readonly JitHost _jit;
 
     public KernelHost(WasmModule module, KernelOptions options)
@@ -120,7 +133,8 @@ public sealed class KernelHost : IDisposable
         _block = new BlockHost(options.Disks, () => Memory, RaiseIrq, Log);
         _vsockDevice = new VsockDevice(options.EnableVsock, () => Memory, RaiseIrq);
         _net = new NetDevice(options.Network, () => Memory, RaiseIrq);
-        _jit = new JitHost(options.EnableJit, options.EnableJitChaining, options.EnableJitRegisterHomes, options.JitCompilerThreads, Log);
+        _shm = new ShmDevice(options.EnableShm, () => Memory, RaiseIrq);
+        _jit = new JitHost(options.EnableJit, options.EnableJitChaining, options.EnableJitRegisterHomes, options.JitCompilerThreads, Log, options.EnableJitSimd);
         if (options.EnableVsock)
         {
             Vsock = new VsockHost(_vsockDevice.Deliver, Log);
@@ -134,6 +148,9 @@ public sealed class KernelHost : IDisposable
 
     /// <summary>The host's end of vsock, or null when the device is disabled.</summary>
     public VsockHost? Vsock { get; }
+
+    /// <summary>The host's end of kwshm, or null when the device is disabled (<see cref="KernelOptions.EnableShm"/>).</summary>
+    public ShmDevice? Shm => _shm.Enabled ? _shm : null;
 
     /// <summary>Loads a kernel Wasm (unkernel.wasm or vmlinux32.wasm).</summary>
     public static KernelHost Load(string path, KernelOptions options)
@@ -188,6 +205,7 @@ public sealed class KernelHost : IDisposable
         byte[]? initrd = _options.Initrd ?? bundled.Initrd;
         if (initrd is { Length: 0 }) initrd = null;
         string cmdline = _options.CommandLine ?? bundled.CommandLine ?? "";
+        if (!string.IsNullOrWhiteSpace(_options.ExtraCommandLine)) cmdline = $"{cmdline} {_options.ExtraCommandLine}".Trim();
 
         if (_module.Imports.Any(i => i.Module == "unkernel" && i.Name == "wasm_cpu_start"))
             throw new NotSupportedException("SMP kernels are not supported yet; use the UP kernel");
@@ -292,6 +310,7 @@ public sealed class KernelHost : IDisposable
         _vsockDevice.Close();
         Vsock?.Shutdown();
         _net.Close();
+        _shm.Close();
         _wake.Set();
         _exited.TrySetResult(result);
     }
@@ -457,6 +476,13 @@ public sealed class KernelHost : IDisposable
         imports.AddFunction(M, "wasm_driver_net_send", new Func<long, long, long>(_net.Send));
         imports.AddFunction(M, "wasm_driver_net_rx_len", new Func<long>(_net.RxLength));
         imports.AddFunction(M, "wasm_driver_net_recv", new Func<long, long, long>(_net.Receive));
+
+        // kwshm
+        imports.AddFunction(M, "wasm_driver_shm_init", new Func<int, int>(_shm.Init));
+        imports.AddFunction(M, "wasm_driver_shm_request", new Func<long, int, int>(_shm.Request));
+        imports.AddFunction(M, "wasm_driver_shm_attach", new Action<int, int, int, long, long, int>(_shm.Attach));
+        imports.AddFunction(M, "wasm_driver_shm_detach", new Action<int>(_shm.Detach));
+        imports.AddFunction(M, "wasm_driver_shm_reply", new Action<int, int>(_shm.Reply));
 
         // Devices not implemented yet: the same answers as upstream with the devices disabled
         imports.AddFunction(M, "wasm_driver_virtio_init", new Func<int, int>(index => 0));

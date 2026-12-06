@@ -274,6 +274,21 @@ internal sealed class Code : Bytes
         return this;
     }
 
+    /// <summary>Immediate bytes as they are (a v128.const's, a shuffle's lanes).</summary>
+    public Code Data(ReadOnlySpan<byte> bytes)
+    {
+        Raw(bytes);
+        return this;
+    }
+
+    /// <summary>A SIMD instruction (0xFD prefix), without its immediates.</summary>
+    public Code Simd(int sub)
+    {
+        Byte(0xFD);
+        U32((uint)sub);
+        return this;
+    }
+
     private Code Imm(byte opcode, int index) { Byte(opcode); U32((uint)index); return this; }
 
     private Code Structured(byte opcode, ValType[] results)

@@ -26,10 +26,11 @@ namespace Nunkernel.Host;
 /// <param name="Recompiled">Modules compiled again because a method came out past the JIT's limits (<see cref="LinkedModule.Attempts"/>).</param>
 /// <param name="Unoptimized">Modules that still have a method past the JIT's limits, which runs unoptimized.</param>
 /// <param name="RegistersInMemory">Guest registers that the compiled modules use in the register file instead of loading them into a local (<see cref="LinkedModule.RegistersInMemory"/>).</param>
+/// <param name="Simd">Modules compiled that use SIMD (v128) instructions.</param>
 public sealed record JitStatistics(
     bool Enabled, bool Requested, long Compiled, int Live, int MaxLive, long Freed, long Failed, long Discarded,
     double CompileMilliseconds, double MaxCompileMilliseconds, long Bytes, long ILBytes, long Unloaded, long SplitRegions = 0, long Chained = 0,
-    long Split = 0, long Recompiled = 0, long Unoptimized = 0, long RegistersInMemory = 0);
+    long Split = 0, long Recompiled = 0, long Unoptimized = 0, long RegistersInMemory = 0, long Simd = 0);
 
 /// <summary>
 /// The host side of kwemu's JIT tier (upstream js/core/jit.ts; contract in src/emu/jitcore.zig). kwemu translates hot
@@ -60,16 +61,23 @@ public sealed record JitStatistics(
 /// many follow one another. A slot whose code has not arrived yet still holds its stub, which hands the block back to
 /// the interpreter as it does when the run loop enters it.
 /// </para>
+/// <para>
+/// SIMD (upstream's cap_simd and cap_fma): kwemu translates the guest's AdvSIMD, AES, SHA and PMULL instructions to
+/// Wasm SIMD, which the compiler turns into <see cref="System.Runtime.Intrinsics.Vector128{T}"/> operations; without
+/// it they run through the interpreter even inside compiled code. Its relaxed multiply-adds are always fused here
+/// (<see cref="System.Runtime.Intrinsics.Vector128.FusedMultiplyAdd(System.Runtime.Intrinsics.Vector128{double}, System.Runtime.Intrinsics.Vector128{double}, System.Runtime.Intrinsics.Vector128{double})"/>),
+/// which is what the FMA capability promises.
+/// </para>
 /// </remarks>
 internal sealed class JitHost
 {
-    private const int CapAvailable = 1, CapMem32 = 2, CapTable = 16, CapTail = 128, CapChain = 512;
+    private const int CapAvailable = 1, CapMem32 = 2, CapTable = 16, CapSimd = 32, CapFma = 64, CapTail = 128, CapChain = 512;
     private const int MaxModule = 1 << 20;
     private const int MaxLogged = 5;
 
     private sealed record Request(int Slot, long Generation, byte[] Module);
 
-    private readonly bool _enabled, _chaining, _registerHomes;
+    private readonly bool _enabled, _chaining, _registerHomes, _simd;
     private readonly int _compilerThreads;
     private readonly Action<string> _log;
     private readonly Lock _lock = new();
@@ -85,15 +93,17 @@ internal sealed class JitHost
     private FunctionTable? _table;
     private bool _requested, _stopped;
     private long _nextGeneration, _compiled, _freed, _failed, _discarded, _bytes, _ilBytes, _splitRegions, _chained, _unloaded, _ticks, _maxTicks;
-    private long _split, _recompiled, _unoptimized, _registersInMemory;
+    private long _split, _recompiled, _unoptimized, _registersInMemory, _simdModules;
     private int _maxLive, _logged;
 
     /// <param name="chaining">Offer tail calls and chaining: compiled modules enter one another without returning to kwemu's run loop.</param>
     /// <param name="registerHomes">Compile the guest registers a module holds in locals as the register file's memory (registerHomes of <see cref="WasmCompiler.CompileLinked"/>).</param>
     /// <param name="compilerThreads">The background compiler threads; 0: as many as the machine suggests (<see cref="CompilerThreads"/>).</param>
-    public JitHost(bool enabled, bool chaining, bool registerHomes, int compilerThreads, Action<string> log)
+    /// <param name="simd">Offer SIMD and fused multiply-adds: kwemu translates the guest's vector and crypto instructions too.</param>
+    public JitHost(bool enabled, bool chaining, bool registerHomes, int compilerThreads, Action<string> log, bool simd = true)
     {
         _enabled = enabled;
+        _simd = simd;
         _chaining = chaining;
         _registerHomes = registerHomes;
         _compilerThreads = CompilerThreads(compilerThreads, Environment.ProcessorCount);
@@ -132,20 +142,20 @@ internal sealed class JitHost
                 SweepReleased();
                 return new(_enabled, _requested, _compiled, _installed.Count, _maxLive, _freed, _failed, _discarded,
                     _ticks * 1000.0 / Stopwatch.Frequency, _maxTicks * 1000.0 / Stopwatch.Frequency, _bytes, _ilBytes, _unloaded, _splitRegions, _chained,
-                    _split, _recompiled, _unoptimized, _registersInMemory);
+                    _split, _recompiled, _unoptimized, _registersInMemory, _simdModules);
             }
         }
     }
 
     /// <summary>
-    /// kw_host_jit_caps(): available, 32-bit memory, the kernel's table as env.table, and (with chaining) tail calls
-    /// that pay and chaining, which needs both of those. No SIMD.
+    /// kw_host_jit_caps(): available, 32-bit memory, the kernel's table as env.table, SIMD with fused multiply-adds,
+    /// and (with chaining) tail calls that pay and chaining, which needs both of those.
     /// </summary>
     public int Caps()
     {
         _requested = true;
         if (!_enabled || _table is null) return 0;
-        return CapAvailable | CapMem32 | CapTable | (_chaining ? CapTail | CapChain : 0);
+        return CapAvailable | CapMem32 | CapTable | (_simd ? CapSimd | CapFma : 0) | (_chaining ? CapTail | CapChain : 0);
     }
 
     /// <summary>
@@ -238,9 +248,12 @@ internal sealed class JitHost
         }
         long start = Stopwatch.GetTimestamp();
         LinkedModule linked;
+        bool simd;
         try
         {
-            linked = WasmCompiler.CompileLinked(WasmModule.Parse(request.Module), _kernel!, "f", registerHomes: _registerHomes);
+            var module = WasmModule.Parse(request.Module);
+            simd = UsesSimd(module);
+            linked = WasmCompiler.CompileLinked(module, _kernel!, "f", registerHomes: _registerHomes);
             // The slot's stub and f must have the same type: kwemu enters it with call_indirect
             if (linked.CanonicalTypeId != _table!.TypeId(request.Slot)) throw new InvalidOperationException($"f has type {linked.Type}, not the slot's");
             linked.Prepare(); // compile the code here (the regions split off f too), not at the first call on a kernel thread
@@ -265,6 +278,7 @@ internal sealed class JitHost
             if (linked.Attempts > 1) _recompiled++;
             if (linked.Measured.Load > 1) _unoptimized++;
             _registersInMemory += linked.RegistersInMemory;
+            if (simd) _simdModules++;
             if (_stopped || !_generation.TryGetValue(request.Slot, out long current) || current != request.Generation)
             {
                 _discarded++;
@@ -276,6 +290,18 @@ internal sealed class JitHost
             _compiled++;
             _maxLive = Math.Max(_maxLive, _installed.Count);
         }
+    }
+
+    /// <summary>Whether a module has SIMD instructions (for the statistics).</summary>
+    private static bool UsesSimd(WasmModule module)
+    {
+        foreach (var body in module.Bodies)
+        {
+            var reader = new InstructionReader(body.Code.Span);
+            while (reader.Read(out var ins))
+                if (ins.IsSimd) return true;
+        }
+        return false;
     }
 
     private void Released(LinkedModule linked)

@@ -81,6 +81,27 @@ WACS and the other existing compilers were not evaluated. They remain candidates
   are implemented in `WasmOps` to match Wasm semantics.
 - Unreachable code (after `br` and similar) is not emitted; the polymorphic stack there is skipped rather than validated.
 - `memory.grow` succeeds only for 0 pages. The upstream host also gives the kernel a fixed-size memory.
+- SIMD (v128, the fixed-width SIMD proposal and relaxed SIMD; the kernel uses none, the guest JIT's modules do):
+  a v128 is a `Vector128<byte>` on the evaluation stack and in locals. Most instructions are calls of
+  `Vector128`'s own APIs (`i32x4.add` is `Vector128.Add<int>` between two `Vector128.As` reinterpretations,
+  `i32x4.extract_lane` `GetElement`, a shuffle `Vector128.Shuffle` of constant indices, the loads and stores
+  `ldobj`/`stobj`), which the JIT expands as intrinsics wherever they are; the others (the relaxed ones, extended
+  multiplications, pairwise additions, float minimum and maximum and a few more) call the `SimdOps` method named
+  after them (`i16x8.q15mulr_sat_s` is `I16x8Q15mulrSatS`, found by name through `SimdInstructions`). The JIT
+  inlines nothing into a method that has come close to the locals it tracks (`JitMaxLocalsToTrack`, 1,024; it
+  stops at 90%, its own temporaries counted), and kwemu's large modules have that many: there every helper stayed a
+  call, and so did the `Vector128` APIs that only call an operator of `Vector128<T>` (`Add`, `Xor`, `ShiftLeft`
+  and others), which the JIT expands by inlining them, so the compiler calls the operators (`op_Addition`) instead.
+  As calls, helpers and APIs made the crypto workloads up to 7 times slower (see Performance;
+  `SimdInstructions.IsDirect` says which instructions are which; `SimdConformanceTests` runs the cases in methods
+  with 1,100 more locals too). The process-wide `DOTNET_JitMaxLocalsToTrack` is read only from the environment, not
+  from runtimeconfig.json. Immediates are constants in the IL (a lane
+  index, the two halves of a `v128.const` or of a shuffle's indices), which the JIT folds. The scalar rotations
+  call `BitOperations` for the same reason. Loads and stores form their address as the scalar ones do (through a parameter's address base too); a
+  checked 16-byte access compares `ea + 8` with `MemLimit8`. The relaxed instructions take one of the results
+  their specification allows, always the same: the strict instruction's, and fused multiply-adds. Every
+  instruction is checked against V8's results (`SimdConformanceTests`: 410 functions, one per instruction, lane,
+  shuffle, constant and memory offset, on 32 inputs of special values).
 
 ### Guarded memory
 
@@ -232,7 +253,8 @@ and 18 µs to unwind the stack of a dead task, together a tenth of the loop's ti
 | `wasm_driver_block_*` | kwblk: `BlockHost` (below) |
 | `wasm_driver_vsock_*` | kwvsock: `VsockDevice` (below) |
 | `wasm_driver_net_*` | kwnet: `NetDevice` (below) |
-| Other `wasm_driver_*_init` | No device (`-ENODEV`): display, input, sound, camera, serial, USB, Bluetooth, shm, virtio |
+| `wasm_driver_shm_*` | kwshm: `ShmDevice` (below; offered with `EnableShm`) |
+| Other `wasm_driver_*_init` | No device (`-ENODEV`): display, input, sound, camera, serial, USB, Bluetooth, virtio |
 | Everything else | Stubs that trap when called (none is called during boot) |
 
 ### IRQs and console input
@@ -340,6 +362,19 @@ through per-flow backend sockets that expire after 60 s idle. `SocketNetworkBack
 resolver: the guest reaches what this process can reach. ICMP echo to other hosts, IPv6, IP fragments and inbound
 connections are not supported (port forwarding goes through vsock instead).
 
+### Shared memory (kwshm)
+
+The kernel runs in the direct map, so the pages of a guest shmem file (a memfd, a file in `/dev/shm`) already lie in
+the linear memory. kwshm (`drivers/misc/kwshm.c`) exports such a file, or a range of it, by id: a guest program asks
+with an ioctl on `/dev/kwshm` (the Wayland relay does for its apps' buffers), the kernel pins the pages and calls
+`wasm_driver_shm_attach` with their list, and `ShmDevice` keeps it as an `ShmExport` until `wasm_driver_shm_detach`.
+The host then reads and writes the file in place (`Read`, `Write`: runs of consecutive pages are copied as one).
+Ids are reused, so an export the kernel withdrew or refreshed is marked released and reads from it fail instead of
+reaching another file. The host can also open or create files in `/dev/shm` itself (`OpenAsync`, `CreateAsync`,
+`RefreshAsync`, `CloseAsync`): those requests are queued, announced with IRQ 7, taken by a kernel work item
+(`wasm_driver_shm_request`) and answered (`wasm_driver_shm_reply`). No import blocks. The device is off by default
+(`EnableShm`, CLI `--shm`).
+
 ## Guest JIT (M6)
 
 kwemu, the aarch64 emulator inside the kernel, has a JIT tier: it translates hot blocks of guest code (regions of up
@@ -350,7 +385,7 @@ it then enters the block through `call_indirect` instead of interpreting it. The
 
 | Import | Implementation |
 |---|---|
-| `kw_host_jit_caps` | Available, 32-bit memory, the kernel's table offered as `env.table`, tail calls and chaining (no SIMD: the compiler has no v128; module format v1) |
+| `kw_host_jit_caps` | Available, 32-bit memory, the kernel's table offered as `env.table`, SIMD with fused multiply-adds, tail calls and chaining (module format v1) |
 | `kw_host_jit_compile(ptr, len, slot, flags)` | Copies the module, answers "installed" and queues it for a background compiler thread |
 | `kw_host_jit_free(slot)` | Puts the slot's stub back and drops the module (discarding a compile still in progress) |
 
@@ -384,6 +419,19 @@ slot whose code has not arrived from the background compiler still holds its stu
 interpreter exactly as it does when the run loop enters it. `EnableJitChaining` (on by default) turns it off;
 `JitStatistics.Chained` counts the modules compiled with a chained exit. In the benchmark below it takes another
 10–20% off the transfer-heavy workloads.
+
+**SIMD.** Offered SIMD (upstream's cap_simd), kwemu translates the guest's AdvSIMD instructions and its crypto
+extensions (AES, SHA1, SHA2, SHA512, PMULL) to Wasm SIMD; without it they go through the interpreter even inside
+compiled code. With cap_fma, which promises that the relaxed
+multiply-adds are fused, its fused multiply-adds use them too. `JitHost` offers both (`EnableJitSimd`, on by
+default; CLI `--no-jit-simd`), and the compiler has every SIMD instruction (see Generated code; the relaxed
+multiply-adds are `Vector128.FusedMultiplyAdd`, fused on every processor). kwemu keeps the vector registers in v128
+locals that it loads from and stores to the register file, as it does the others; the register homes are for i64
+locals only, so these stay locals (their accesses through the register file use its address base, and a vector
+store over a scalar register's home keeps that register in a local). Its translations of the crypto instructions
+work lane by lane: in OpenSSL's SHA-256, a third of the SIMD instructions are `i32x4.extract_lane`, then shifts,
+`replace_lane`, ors and shuffles; the JIT compiles each to one or two instructions (`pextrd`, `pinsrd`, `pshufb` for
+a shuffle, whose indices are constants). `JitStatistics.Simd` counts the modules that use SIMD.
 
 **Transfers inside a module.** A region is a state machine: its loop starts with a `br_table` on a local, with a
 target per member, and a member that goes on to another one assigns the local a constant and branches to the loop.
@@ -550,6 +598,84 @@ Notes:
 - In this sandbox, HTTPS from the guest fails certificate checks (the sandbox's proxy re-signs connections); plain HTTP
   through the NAT works.
 
+## Wayland desktop
+
+Linux GUI apps of the guest show on the host as windows of their own, one host window per app window, as with WSLg.
+The compositor (`Nunkernel.Wayland`) is platform-independent and has no UI: it hands the windows, their pixels and
+their requests to the host's app, which shows them and feeds it input. `Nunkernel.Desktop.Windows` is that app for
+Windows (WPF).
+
+```text
+guest:  foot, GTK apps ──Wayland──▶ wlandr (the relay)  ──vsock port 1023──▶  host: WaylandCompositor ──▶ host app's windows
+                                       │ keeps the fds                              ▲ reads the pixels in place
+                                       └── buffers exported through kwshm ──────────┘
+```
+
+**The guest side** is upstream's: with `kw.wayland=1` on the kernel command line, the guest's init starts wland's relay
+(`wlandr --link vsock:2:1023 --buffers kwshm --link-on-demand --external-buffers`, with xwayland-satellite for X11 apps)
+listening on `wayland-0`. The relay accepts the apps' connections, keeps their file descriptors and streams everything
+else to the host: the Wayland wire messages as they are, the requests that carry a file descriptor with what the host
+needs of it (the size of an shm pool, the token of a pipe), and for each surface commit the buffer's pixels. With
+`--buffers kwshm` it exports each shm pool through kwshm and sends the export's id instead of the pixels.
+
+**The link** (`Nunkernel.Wayland.Link`) is wland's STREAM framing v2: records of a u32 length and a message of
+self-delimiting frames (WIRE, CONN_OPEN/CLOSE, FDMSG, HANDLE_OPEN/CLOSE, COMMIT, BUFFER, FEATURE, ...; LZ4 for the
+compressed ones). `StreamLinkTransport` runs it over the vsock connection's stream. The relay connects on demand, when
+the first app does.
+
+**The compositor** (`WaylandCompositor`, no UI) is the Wayland server for those apps: objects and their ids per
+connection, the registry and globals (wl_compositor 6, wl_subcompositor, wl_shm 2, wl_output 4, wl_seat 9,
+wl_data_device_manager 3, xdg_wm_base 6, zxdg_decoration_manager_v1, wp_viewporter, wp_fractional_scale_v1,
+wp_cursor_shape_v1), surfaces with double-buffered state (buffers, damage, input regions, buffer scale and transform,
+viewports, sub-surfaces with their synchronized commits), xdg-shell toplevels and popups (configure sequences,
+positioners with flip, slide and resize, popup grabs), the seat (pointer, keyboard with an xkb keymap it generates for
+the layout the host's app names, us or jp, cursor images and shapes) and the clipboard between apps (data offers,
+transfers through the relay's pipes). A protocol error ends the app's connection after wl_display.error, as on Linux.
+
+- *Single-threaded.* The host's app calls it on one thread (its UI thread); the link's reader only queues messages.
+- *One link message per entry point.* Each call (a message from the relay, an input event, a host request) runs in a
+  batch: the host answers the apps' requests (maximize, fullscreen, ...) first, then the configures queued meanwhile
+  go out, then the events, all in one message; only then does the host hear of changes (window mapped, updated, title
+  changed). So the configure that answers a request carries the host's answer, and the host sees a window once all of
+  the message that drew it has been handled.
+- *Buffers.* A COMMIT names the buffer's kwshm export (bound when the relay opened it as a handle), its offset, stride,
+  format and size, and the damaged rectangles. The compositor copies the damage (all of it on a new size) into the
+  surface's content (BGRA, kept per surface), then acknowledges the commit (ACK), and the relay releases the buffer to
+  the app. Without kwshm the relay sends the pixels (BUFFER, RGBA). `IBufferSource` abstracts where the pixels come
+  from; the Windows app's reads `ShmDevice` exports.
+- *Frames.* Frame callbacks fire when the host's app ticks the compositor (the Windows app ticks with WPF's rendering,
+  once per frame while an app waits for one).
+
+**The Windows desktop app** (`Nunkernel.Desktop.Windows`, WPF) boots Debian with the relay, kwshm and the network,
+listens on vsock port 1023 and shows what the compositor maps:
+
+- A toplevel gets a window. An app that lets the host decorate it (xdg-decoration server side: foot, weston's clients)
+  gets a normal Windows frame; the others (GTK) draw their own and get a borderless window (WindowChrome) showing their
+  window geometry, which they move and resize through requests that start Windows' own move and size loops. Until the
+  user resizes or maximizes it, a window takes the size the app draws at; then the app gets the window's size in its
+  configures. Maximized, fullscreen, activated and resizing states follow the window's. Two WPF details: a window that
+  sizes to its content stays that size when maximized, so maximizing turns that off first; and a borderless window is
+  maximized to the work area (WM_GETMINMAXINFO) instead of overhanging the monitor by the frame it does not have.
+- A popup (menus, combo boxes, tooltips) gets a borderless window that never takes the focus, placed over its parent
+  in device pixels. Positioners are constrained to the monitor's work area; a click outside the grabbing app's windows
+  dismisses its popups.
+- Input: Windows' keyboard messages become evdev codes (from the scan codes) for the generated keymap; the mouse over a
+  window goes to the surface under it, with an implicit grab while a button is down; the wheel gives axis events in
+  120ths of a notch. Input methods are off for now.
+- Scale: each window tells its surfaces its monitor's DPI scale (per-monitor DPI v2): the fractional scale for apps
+  that use it (foot draws at 1.5 for 150%), the preferred buffer scale rounded up for the others, and wl_output's scale,
+  rounded up, for GTK 3, which only knows that one: GTK 3 draws at 2 for 150% and the window scales that down, sharper
+  than drawing at 1 and scaling up. Logical pixels are WPF's device-independent pixels.
+- The pixels go into a `WriteableBitmap` per surface (only the damage is written), shown with an image brush.
+
+Verified on Windows 11 at 150% with the Debian image: weston-simple-shm (frame callbacks, shm buffers through kwshm),
+foot (server-side frame, typing through the generated keymap, the close button asking the app), gtk3-demo (its own
+header bar, the window geometry, menus and nested popups of combo boxes, picking an item, dismissing popups by
+clicking elsewhere, maximize and restore, the close button). `--control` lets scripts drive the app for such checks
+(type, click, screenshots of each window). Not done yet: the Windows clipboard (only between the guest's apps), input
+methods (text-input), primary selection, xdg-activation, drag and drop, touch; and the copy of each commit's damage
+into the window's bitmap, which a shared texture could avoid.
+
 ## Public API
 
 `LinuxMachine` follows the lifecycle of section 9.1 of the design document (`Created → Starting → Running → Stopping → Stopped`, `Faulted` on failure).
@@ -561,7 +687,8 @@ Notes:
 - `EnableJit`, `EnableJitChaining` and `EnableJitRegisterHomes` (all default true), `JitCompilerThreads`; `JitStatistics`.
 - `PlaceTasks` (default true): see Task switching. `Statistics`: task switches, tasks started and the threads they ran on, idles.
 - Console: `SendConsoleInput`, `ConsoleText`, `WaitForConsoleOutputAsync(text, timeout)`, `SkipConsoleOutput`, `ResizeConsole`.
-- Devices: `DistroImage`, `Disks`, `DataDiskPath`, `EnableVsock`, `Network` options.
+- Devices: `DistroImage`, `Disks`, `DataDiskPath`, `EnableVsock`, `Network` options; `EnableShm` and `Shm` (kwshm).
+- `ExtraCommandLine`: parameters appended to the kernel command line (`kw.wayland=1` starts the guest's Wayland relay).
 - Guest programs: `SpawnAsync`, `ExecuteAsync` (the design document's `ExecuteAsync`), `ConnectGuestAsync`, `ForwardPort`.
 - Host directories: `MountAsync` (a `GuestMount` to unmount).
 - `GuestProcessOptions.User` runs a guest program as another user (CLI `--user`).
@@ -630,6 +757,34 @@ Indicative numbers on a 4-core Linux x64 container, .NET 11 runtime, Release bui
 | CLI: `--exec 'uname -r'` on Alpine, process start to exit | about 1.2 s | about 5.5 s | — |
 
 Downloading 8 MB from the host through the NAT (`wget` in the guest) takes about 0.9 s (kernel compiled at start-up).
+
+Guest SIMD (Alpine with the `openssl`, `xz` and `zstd` packages; `openssl speed -seconds 10 -bytes 16384 -evp ...`,
+warm-up included; one run each; default is the repository's saved kernel assembly JIT-compiled, upstream the npm
+package's CLI on Node.js 24.23):
+
+| Workload | `--precompile` | default | default `--no-jit-simd` (3 s) | Upstream | `--precompile` / upstream |
+|---|---|---|---|---|---|
+| AES-128-GCM | 112 MB/s | 88 MB/s | 1.9 MB/s | 128 MB/s | 0.88 |
+| AES-128-CBC (encryption) | 178 MB/s | 170 MB/s | 2.8 MB/s | 170 MB/s | 1.05 |
+| SHA-1 | 305 MB/s | 146 MB/s | 2.7 MB/s | 328 MB/s | 0.93 |
+| SHA-256 | 182 MB/s | 98 MB/s | 2.6 MB/s | 200 MB/s | 0.91 |
+| SHA-512 | 193 MB/s | 157 MB/s | 0.85 MB/s | 317 MB/s | 0.61 |
+| ChaCha20 | 403 MB/s | 185 MB/s | 0.99 MB/s | 360 MB/s | 1.12 |
+| `zstd -19` of 2.6 MB of text | 8.8 s | 10.4 s | 14.0 s | 9.8 s | 0.90 of the time |
+| `xz` of 1.3 MB of text | 4.5 s | 5.4 s | 6.4 s | 5.4 s | 0.82 of the time |
+| `md5sum` of 32 MiB (no SIMD) | 0.14 s | 0.17 s | 0.22 s | 0.20 s | |
+
+With the SIMD instructions as helper calls, and the operator APIs as calls (see Generated code), GCM ran at 13 MB/s
+and SHA-256 at 12 (3 s runs). What remains between the default and `--precompile` is the kernel: its interpreter,
+decoder and instruction loop are the three functions that the JIT compiles with MinOpts (see Huge functions), and
+guest code returns to them between compiled blocks and for what kwemu leaves to the interpreter (a quarter of the
+samples of SHA-256). SHA-512, the one clearly behind upstream with `--precompile`, spends its time in the compiled
+module itself (lane-by-lane translations of the SHA-512 instructions in a method of more locals than the JIT tracks;
+`DOTNET_JitMaxLocalsToTrack=4000` gains another 4%).
+
+The base shell's workloads of the table below, nine rounds of both in turns (ratio of the times within a round,
+median, measured with the SIMD helpers): awk 0.78 of the time (a third of its modules use SIMD), the shell loop
+1.04, sort 0.99, md5sum 0.89 and gzip 1.03, the last four within the runs' spread (±16%).
 
 Guest workloads in the base shell (seconds of guest time, `time` in the guest; the `--precompile` and Upstream
 columns are medians of eight runs taken in turns and the default column of four, in a slower session; the columns
@@ -819,8 +974,11 @@ Performance:
   dynamic assembly, type and entry point (a `DynamicMethod` would be cheaper to create but has no function pointer
   for `calli`), and the emitter itself (an IL writer of its own in place of `ILGenerator` might halve that, a few
   percent of a compile).
-- SIMD (v128) in the compiler, so that the host can offer kwemu's SIMD capability: guest NEON and crypto code runs
-  2–13 times slower without it by upstream's measurements (none of the workloads above uses any).
+- SIMD: with `--precompile` the crypto workloads run at 0.61–1.12 of upstream's speed, by default at 0.44–1.0; the
+  default's gap is the kernel's three MinOpts functions (next item). SHA-512 is the one behind with `--precompile`:
+  its module's methods have more locals than the JIT tracks (the guest's vector registers are v128 locals, the
+  register homes being for i64 locals only), and its translations work lane by lane. The SIMD instructions that
+  still call a helper (`SimdInstructions.IsDirect`) could follow if a workload needs them.
 - Split the huge kernel functions too, so that a kernel compiled at start-up (and a platform without crossgen2) is
   fast as well: `kw_run` and the decoder need regions chosen for LLVM's shape (sequences of the big switch arms rather
   than small loops).
@@ -829,6 +987,8 @@ Performance:
 Features:
 
 - Host commands (programs of the host that the guest runs, vsock port 1020) and pty sessions (an interactive shell over vsock).
+- GUI apps: the Windows clipboard (the relay announces its selection cache), input methods (text-input), primary
+  selection, xdg-activation, drag and drop; showing the apps' pixels without copying them.
 - Disks over HTTP (range requests) and persistent copy-on-write overlays.
 - The SMP kernel (shared memory and atomics) and the memory64 kernel.
 - Snapshots (`wasm_snapshot_point`).

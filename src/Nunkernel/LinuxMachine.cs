@@ -34,6 +34,8 @@ public sealed record LinuxMachineOptions
     public int MemoryMiB { get; init; } = 256;
     /// <summary>The kernel command line. When null, the bundled one is used.</summary>
     public string? CommandLine { get; init; }
+    /// <summary>Parameters appended to the command line (the given one or the bundled one), such as <c>kw.wayland=1</c>.</summary>
+    public string? ExtraCommandLine { get; init; }
     /// <summary>The initramfs. Null uses the bundled one; an empty array means none.</summary>
     public byte[]? Initrd { get; init; }
     /// <summary>The console size.</summary>
@@ -65,6 +67,11 @@ public sealed record LinuxMachineOptions
     /// <summary>Offer the vsock device, which <see cref="LinuxMachine.ExecuteAsync"/> and <see cref="LinuxMachine.SpawnAsync"/> need.</summary>
     public bool EnableVsock { get; init; } = true;
     /// <summary>
+    /// Offer kwshm (/dev/kwshm in the guest, <see cref="LinuxMachine.Shm"/> on the host): guest shmem files read and
+    /// written in place. The guest's Wayland relay passes its apps' buffers to the host through it. Off by default.
+    /// </summary>
+    public bool EnableShm { get; init; }
+    /// <summary>
     /// The guest's Ethernet device, e.g. <c>new NetStack(new NetStackOptions { HostLoopback = true })</c> (a user-mode
     /// NAT: the guest is 10.0.2.15 and reaches what this process can reach). Null for no network. The caller keeps
     /// ownership and disposes it.
@@ -83,6 +90,11 @@ public sealed record LinuxMachineOptions
     /// slower here: see <see cref="KernelOptions.EnableJitRegisterHomes"/>. On by default.
     /// </summary>
     public bool EnableJitRegisterHomes { get; init; } = true;
+    /// <summary>
+    /// With the JIT: the guest's vector and crypto instructions (AdvSIMD, AES, SHA, PMULL) are compiled too, to
+    /// <see cref="System.Runtime.Intrinsics.Vector128{T}"/> operations; false leaves them to kwemu's interpreter. On by default.
+    /// </summary>
+    public bool EnableJitSimd { get; init; } = true;
     /// <summary>
     /// The threads that compile the guest JIT's modules in the background (guest code runs interpreted until its
     /// module is compiled). 0, the default: the machine's processors less one for the kernel, four at most.
@@ -188,6 +200,7 @@ public sealed class LinuxMachine : IAsyncDisposable
         {
             MemoryMiB = options.MemoryMiB,
             CommandLine = options.CommandLine,
+            ExtraCommandLine = options.ExtraCommandLine,
             Initrd = options.Initrd,
             ConsoleSize = options.ConsoleSize,
             ConsoleOutput = OnConsoleOutput,
@@ -195,10 +208,12 @@ public sealed class LinuxMachine : IAsyncDisposable
             Trace = options.Trace,
             Disks = disks,
             EnableVsock = options.EnableVsock,
+            EnableShm = options.EnableShm,
             Network = options.Network,
             EnableJit = options.EnableJit,
             EnableJitChaining = options.EnableJitChaining,
             EnableJitRegisterHomes = options.EnableJitRegisterHomes,
+            EnableJitSimd = options.EnableJitSimd,
             JitCompilerThreads = options.JitCompilerThreads,
             PlaceTasks = options.PlaceTasks,
             GuardedMemory = options.GuardedMemory,
@@ -379,6 +394,9 @@ public sealed class LinuxMachine : IAsyncDisposable
 
     /// <summary>The host's end of vsock (host CID 2, guest CID 3), or null when it is disabled.</summary>
     public VsockHost? Vsock => _host.Vsock;
+
+    /// <summary>The host's end of kwshm, or null when it is disabled (<see cref="LinuxMachineOptions.EnableShm"/>).</summary>
+    public ShmDevice? Shm => _host.Shm;
 
     private VsockHost RequireVsock()
         => _host.Vsock ?? throw new InvalidOperationException("guest programs need the vsock device (LinuxMachineOptions.EnableVsock)");

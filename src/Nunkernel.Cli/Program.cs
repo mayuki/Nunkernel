@@ -133,9 +133,11 @@ await using var machine = LinuxMachine.Create(new LinuxMachineOptions
         }
     },
     EnableVsock = !opts.NoVsock,
+    EnableShm = opts.Shm,
     EnableJit = !opts.NoJit,
     JitCompilerThreads = opts.JitThreads,
     EnableJitRegisterHomes = !opts.JitLocalRegisters,
+    EnableJitSimd = !opts.NoJitSimd,
     Precompile = opts.Precompile,
     PrecompilerOptions = new KernelPrecompilerOptions { Progress = PrecompileProgress() },
     GuardedMemory = !opts.CheckedMemory,
@@ -282,7 +284,7 @@ static void PrintStatistics(LinuxMachine machine, Stopwatch sw)
     Console.Error.WriteLine($"[host] {sw.Elapsed.TotalSeconds:F2} s, {st.TaskSwitches} task switches, {st.TasksStarted} tasks on {st.TaskThreads} threads, {st.Idles} idles");
     var j = machine.JitStatistics;
     if (j.Requested)
-        Console.Error.WriteLine($"[host] jit: {j.Compiled} compiled ({j.Bytes / 1024} KiB of Wasm, {j.ILBytes / 1024} KiB of IL, {j.Split} split into {j.SplitRegions} regions, {j.Recompiled} recompiled, {j.Unoptimized} unoptimized, {j.Chained} chained, {j.RegistersInMemory} registers in memory, {j.CompileMilliseconds:F0} ms in the background, max {j.MaxCompileMilliseconds:F1} ms), " +
+        Console.Error.WriteLine($"[host] jit: {j.Compiled} compiled ({j.Bytes / 1024} KiB of Wasm, {j.ILBytes / 1024} KiB of IL, {j.Split} split into {j.SplitRegions} regions, {j.Recompiled} recompiled, {j.Unoptimized} unoptimized, {j.Chained} chained, {j.Simd} with SIMD, {j.RegistersInMemory} registers in memory, {j.CompileMilliseconds:F0} ms in the background, max {j.MaxCompileMilliseconds:F1} ms), " +
             $"{j.Live} live (max {j.MaxLive}), {j.Freed} freed, {j.Discarded} discarded, {j.Unloaded} unloaded, {j.Failed} failed");
 }
 
@@ -342,10 +344,12 @@ internal sealed record CliOptions
     public string? Exec { get; init; }
     public string? User { get; init; }
     public bool NoVsock { get; init; }
+    public bool Shm { get; init; }
     public bool NoNet { get; init; }
     public bool NoJit { get; init; }
     public int JitThreads { get; init; }
     public bool JitLocalRegisters { get; init; }
+    public bool NoJitSimd { get; init; }
     public bool Precompile { get; init; }
     public bool CheckedMemory { get; init; }
     public int? NetMtu { get; init; }
@@ -370,6 +374,7 @@ internal sealed record CliOptions
                              and exit with its status; the console is shown on stderr with -v
           --user NAME        the guest user --exec runs as (default: the distro's, root in the base shell)
           --no-vsock         do not offer the vsock device
+          --shm              offer kwshm (/dev/kwshm: guest shmem files the host reads in place)
           --no-jit           interpret guest code only (by default kwemu's JIT tier compiles hot code)
           --jit-threads N    background threads compiling the guest JIT's code (default: the processors less one,
                              four at most)
@@ -377,6 +382,8 @@ internal sealed record CliOptions
                              compiled guest code copies the guest's registers into locals when it is entered and
                              back when it is left, as kwemu emits it (slower; by default it works on kwemu's
                              register file directly)
+          --no-jit-simd      the guest's vector and crypto instructions (AdvSIMD, AES, SHA) run through kwemu's
+                             interpreter, as without SIMD in the host (by default they are compiled too)
           --precompile       run the kernel precompiled to native code by crossgen2 (faster guest code and boot;
                              the first run builds the image, about 10 s, and downloads crossgen2 once; the image
                              is cached per kernel)
@@ -427,10 +434,12 @@ internal sealed record CliOptions
                     "--exec" => o with { Exec = Next() },
                     "--user" => o with { User = Next() },
                     "--no-vsock" => o with { NoVsock = true },
+                    "--shm" => o with { Shm = true },
                     "--no-net" => o with { NoNet = true },
                     "--no-jit" => o with { NoJit = true },
                     "--jit-threads" => o with { JitThreads = int.Parse(Next()) },
                     "--jit-local-registers" => o with { JitLocalRegisters = true },
+                    "--no-jit-simd" => o with { NoJitSimd = true },
                     "--precompile" => o with { Precompile = true },
                     "--checked-memory" => o with { CheckedMemory = true },
                     "--net-mtu" => o with { NetMtu = int.Parse(Next()) },
