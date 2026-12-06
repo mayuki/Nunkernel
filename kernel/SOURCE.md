@@ -4,7 +4,7 @@
 |---|---|---|
 | `unkernel.wasm` | The upstream unkernel kernel: `dist/unkernel.wasm` of the npm package `unkernel` (version and SHA-256 in [../upstream/manifest.json](../upstream/manifest.json)), unmodified | GPL-2.0-only as a whole |
 | `unkernel.cil.dll` | `unkernel.wasm` compiled to CIL by Nunkernel's compiler (`KernelAssembly.SaveAsync`, for a guarded memory, the functions too large for the JIT split) | GPL-2.0-only |
-| `unkernel.smp.cil.dll` | The SMP kernel that `unkernel.wasm` carries as a patch (its custom section `unkernel.kernel.smp.kwpatch`, applied by `KernelPatch`), compiled to CIL the same way; here once `eng/update-kernel` has saved it | GPL-2.0-only |
+| `unkernel.smp.cil.dll` | The SMP kernel that `unkernel.wasm` carries as a patch (its custom section `unkernel.kernel.smp.kwpatch`, applied by `KernelPatch`), compiled to CIL the same way | GPL-2.0-only |
 | `COPYING` | The text of the GNU General Public License, version 2 | |
 
 The binaries are covered by the GNU General Public License, version 2 ([COPYING](COPYING)). See
