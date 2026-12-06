@@ -48,11 +48,13 @@ Upstream's bundle has a fourth, `unkernel.kernel.smp.kwpatch`, the patch to its 
 it, and the repository's kernel does not carry it (it fits only the kernel it was made from). Upstream's own bundle
 runs as well (`--kernel`; `eng/fetch-unkernel` downloads the release's).
 
-`Nunkernel.Tools.Inspect` reports 15,328 defined functions, 83 imported functions plus the memory, 368 types, a table of 8,615 elements and 7.0 MB of code.
+`Nunkernel.Tools.Inspect` reports 15,396 defined functions, 83 imported functions plus the memory, 369 types, a table of 8,615 elements and 7.0 MB of code.
 The code uses the MVP instructions, sign extension, non-trapping float-to-int conversions and bulk memory (`memory.copy` / `memory.fill`).
 It uses no SIMD, no atomics, no multi-value functions and no block types given by type index (`target_features` declares multivalue and
-reference-types, but the code does not use them). The largest functions belong to kwemu: `.La64.jit.emit.emitOp` (123 KB),
-`.La64.decode.exec` (61 KB) and `kw_run` (36 KB).
+reference-types, but the code does not use them). The largest functions belong to kwemu: `.La64.decode.exec` (48 KB),
+`.La64.jit.emit.emitOp` (45 KB) and `.La64.jit.vec.emit` (35 KB). In upstream's own build, where the Wasm optimizer
+inlines kwemu's single-caller functions, they are `emitOp` (123 KB), `decode.exec` (61 KB) and the interpreter's
+`kw_run` (36 KB); see `kernel/SOURCE.md` for the difference.
 
 ## Wasm-to-CIL compiler (a departure from the plan)
 
@@ -116,6 +118,21 @@ on the address space) the host falls back to checked accesses by itself. Host fu
 
 With the precompiled kernel the interpreter-only workloads of the table below run 10–30% faster on a guarded memory
 (the kernel is the interpreter), and the guest JIT's modules gain more, since their IL shrinks by a third.
+
+On Linux a guarded memory also asks for large pages (`VirtualMemory.PreferLargePages`: `madvise` with
+`MADV_HUGEPAGE` over the committed part). The memory holds the guest's RAM and kwemu's own tables (its block table,
+the decoded ops, the software TLBs): tens of megabytes that the interpreter reads at scattered addresses, each read a
+miss of the host's TLB on 4 KiB pages. Most distributions give 2 MiB pages only to memory that asks (`madvise` in
+`/sys/kernel/mm/transparent_hugepage/enabled`; with `always` nothing needs to be asked, with `never` nothing is
+given), and the request is advice: a kernel that refuses it leaves the memory as it was. The boot measured in
+[dotnet-guest-performance.md](dotnet-guest-performance.md) (Large pages, and the interpreter's loop) is 7% shorter
+with it. A touched page then costs 2 MiB instead of 4 KiB: a boot that only runs `sleep` took 172 MiB of the host's
+memory instead of 163 MiB (`--mem 2048`), and the SDK benchmark, which fills 1.5 GiB, showed no difference. Where
+free memory is fragmented, the kernel may also compact it during a page fault of memory that asked (`madvise` in
+`transparent_hugepage/defrag`, the usual setting), which this host did not show. `NUNKERNEL_HUGEPAGES=0` leaves the
+request out. Windows has nothing like it for this memory: its large pages must be
+reserved and committed in one step, are never paged out and need the privilege to lock memory, and a guarded memory
+is committed inside a larger reservation.
 
 ### Huge functions and the precompiled kernel
 
@@ -187,6 +204,12 @@ methods: statics and calls without indirections); for `kw_run` and the decoder t
 and the runtime then discards it and keeps the precompiled code (`TieredCompilationManager::CompileCodeVersion`). The
 measurements agree: `DOTNET_TieredCompilation=0` changes nothing for them, while an image without precompiled code for
 these two functions runs the interpreter three times slower.
+
+The repository's kernel keeps kwemu's cold paths out of the interpreter's loop (`kernel/patches/0003`; in upstream's
+build the Wasm optimizer inlines them, and the loop with them into `kw_run`). Its loop is `.La64.tier.run`, 26 KB of
+IL on a guarded memory against `kw_run`'s 56 KB, and within the JIT's limits: the tier-1 recompilation is kept, with
+what the instrumented tier before it counted, and once the function is hot the interpreter runs from that code, not
+from the image's. The image's code still runs it until then, and runs the decoder (65 KB of IL) for good.
 
 ## Task switching
 

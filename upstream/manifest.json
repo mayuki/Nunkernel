@@ -2,11 +2,11 @@
   "upstream": "https://github.com/pithings/unkernel",
   "kernel": {
     "file": "kernel/unkernel.wasm",
-    "sha256": "5fe4f5c195c5d1145586006ed174c7c371ca69c4b7f2147022b43703b8d5c38a",
+    "sha256": "6aa9e5e7a76966e392360e1cd9d24d10a807fdfe144433685a3b1543a8f7aeef",
     "description": "vmlinux32.wasm (UP, 32-bit memory and table) built by eng/build-kernel.sh from upstream at commit with kernel/patches applied, with the release bundle's base.cpio, command line and data disk template in custom sections",
     "commit": "a406e9d3a6c491bafad70b48596d3ee6f66aee0e",
     "patches": "kernel/patches",
-    "linuxBanner": "Linux version 7.3.4+ (unkernel@unkernel) (clang version 22.1.8 (https://github.com/llvm/llvm-project ca7933e47d3a3451d81e72ac174dcb5aa28b59d1), LLD 22.1.8 (https://github.com/llvm/llvm-project.git 95880831dcb82af0d64d441a2e50498d8c4c3271)) #99c489dad06d Tue Dec  1 05:18:16 UTC 2026",
+    "linuxBanner": "Linux version 7.3.4+ (unkernel@unkernel) (clang version 22.1.8 (https://github.com/llvm/llvm-project ca7933e47d3a3451d81e72ac174dcb5aa28b59d1), LLD 22.1.8 (https://github.com/llvm/llvm-project.git 95880831dcb82af0d64d441a2e50498d8c4c3271)) #4a65a00dd9fd Tue Dec  1 05:18:16 UTC 2026",
     "kwAbiVersion": 4,
     "targetFeatures": ["mutable-globals", "nontrapping-fptoint", "bulk-memory", "sign-ext", "reference-types", "multivalue", "bulk-memory-opt", "call-indirect-overlong"]
   },

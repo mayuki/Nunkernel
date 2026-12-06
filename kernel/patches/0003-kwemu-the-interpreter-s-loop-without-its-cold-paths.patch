@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 6 Dec 2026 19:45:36 +0000
+Subject: [PATCH] kwemu: the interpreter's loop without its cold paths
+
+Nunkernel's change to kwemu, for the kernel Nunkernel carries.
+
+The kernel is lowered to a 32-bit memory with Binaryen's -O2, which
+inlines every function that has one caller, whatever its size. 71 of
+kwemu's functions end in their callers that way, and kw_run becomes
+36 KB of wasm with 80 locals: tier.run and runOps, and with them the
+block decoder (Blocks.decode), the lookup's miss path, the nursery's
+reset and the choice and installation of modules, which the source
+keeps out of the loop (noinline).
+
+Nunkernel compiles the kernel to CIL, and CoreCLR compiles that: ahead
+of time into a method of 62 KB that keeps much of the loop's state in a
+frame of 2.9 KB (its registers are allocated by linear scan), and not
+at all at run time, where the method is over the JIT's limits for
+optimized code.
+
+The lowering now passes --no-inline for kwemu's functions (.La64.*,
+.Lemu.*), and the two that belong in the loop are inline in the source:
+runOps, and jitcore.enter, which upstream keeps out of it (as a call
+per block, with its eight parameters, runOps was no faster on CoreCLR
+than the merged function). tier.run is then 16 KB of wasm with 39
+locals and kw_run a wrapper. What the code does is unchanged.
+
+A boot that creates and builds a .NET project under Nunkernel, four
+rounds interleaved: 215.5 s (212-220) against 220.0 s (218-222);
+restore 18.9 s against 20.2 s, a rebuild 57.2 s against 59.4 s
+(docs/dotnet-guest-performance.md in Nunkernel, Large pages, and the
+interpreter's loop).
+---
+ kernel/build.sh     | 11 ++++++++++-
+ src/a64/opexec.zig  |  4 +++-
+ src/emu/jitcore.zig |  7 ++++---
+ 3 files changed, 17 insertions(+), 5 deletions(-)
+
+diff --git a/kernel/build.sh b/kernel/build.sh
+index 238035d..2b62745 100755
+--- a/kernel/build.sh
++++ b/kernel/build.sh
+@@ -418,7 +418,16 @@ lower_kernel() {
+ 	# covers releases where they were separate passes. -O2 then optimizes
+ 	# the lowered module (about 4% smaller and as much faster on shell
+ 	# commands; -O3 was no faster).
+-	"$wasm_opt" "$k/vmlinux" -g --memory64-lowering --table64-lowering -O2 -o "$k/vmlinux32.wasm.tmp"
++	# Nunkernel: -O2 inlines every function that has one caller, whatever its
++	# size, and so made kwemu's block decoder, its lookup miss path and the
++	# JIT's bookkeeping part of kw_run (36 KB of wasm with 80 locals). That
++	# is more than CoreCLR's JIT optimizes at run time, and the code compiled
++	# for it ahead of time keeps the interpreter loop's state in the stack
++	# frame (its registers are allocated by linear scan). kwemu's functions
++	# stay as the source has them (--no-inline; the op loop and the call
++	# into compiled code are `inline` there).
++	"$wasm_opt" "$k/vmlinux" -g --memory64-lowering --table64-lowering \
++		'--no-inline=.La64.*' '--no-inline=.Lemu.*' -O2 -o "$k/vmlinux32.wasm.tmp"
+ 	mv "$k/vmlinux32.wasm.tmp" "$k/vmlinux32.wasm"
+ 	echo "kernel (32-bit memory): $k/vmlinux32.wasm ($("$wasm_opt" --version))"
+ }
+diff --git a/src/a64/opexec.zig b/src/a64/opexec.zig
+index f130ee2..288d029 100644
+--- a/src/a64/opexec.zig
++++ b/src/a64/opexec.zig
+@@ -655,7 +655,9 @@ inline fn word(o: [*]const Op) u64 {
+ /// interrupt is pending and no other CPU invalidated code (the poll at
+ /// every block end); anything that could invalidate the block itself (a
+ /// store into decoded code, IC IVAU) ends it with .stop.
+-pub fn runOps(o0: [*]const Op, x: [*]u64, cpu: *Cpu, end_pc: u64, pc0: u64, n: u64, left0: u64) Exit {
++/// Nunkernel: inline, so that it is part of `run` by the source and not by
++/// Binaryen's choice (kernel/build.sh, lower).
++pub inline fn runOps(o0: [*]const Op, x: [*]u64, cpu: *Cpu, end_pc: u64, pc0: u64, n: u64, left0: u64) Exit {
+     @setEvalBranchQuota(10000);
+     var left = left0;
+     var o = o0;
+diff --git a/src/emu/jitcore.zig b/src/emu/jitcore.zig
+index 3dbc7b3..5bba421 100644
+--- a/src/emu/jitcore.zig
++++ b/src/emu/jitcore.zig
+@@ -568,11 +568,12 @@ pub inline fn loopDone(b: *Block, n: u64) void {
+ }
+ 
+ /// Run `b`'s compiled code (`ready` returned .compiled) with `jl` extra
+-/// self-loop instructions allowed; returns (jl_left << 8) | code. Not
+-/// inlined: keeps the indirect call out of the interpreter's hot loop.
++/// self-loop instructions allowed; returns (jl_left << 8) | code.
++/// Nunkernel: inline (upstream keeps the indirect call out of the
++/// interpreter's hot loop; kernel/build.sh, lower, says why not here).
+ /// `run` has charged b in full; a region charges every further member it
+ /// enters against `jl` the same way, and `code` refers to `lastBlock`.
+-pub noinline fn enter(cpu: *Cpu, b: *Block, x: [*]u64, jl: u64) u64 {
++pub inline fn enter(cpu: *Cpu, b: *Block, x: [*]u64, jl: u64) u64 {
+     const s = b.jx.st;
+     b.jx.st = s | ref_bit; // referenced (clock)
+     cpu.priv.jit.entries += 1;

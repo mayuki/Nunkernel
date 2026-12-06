@@ -12,7 +12,7 @@ Both binaries are covered by the GNU General Public License, version 2 ([COPYING
 
 ## What is changed, and why
 
-The kernel is upstream's except for kwemu, the aarch64 emulator linked into it, which `patches/` changes in two
+The kernel is upstream's except for kwemu, the aarch64 emulator linked into it, which `patches/` changes in three
 ways (each patch says what it does and what was measured):
 
 - `0001`: the nursery of decoded blocks and the block table are four times larger (`KW_CPU_SIZE` grows from 9 to
@@ -20,12 +20,19 @@ ways (each patch says what it does and what was measured):
   wide, which a table of that size needs.
 - `0002`: a block is compiled after 2^18 instructions instead of 2^17 by default. Nunkernel's host asks kwemu to
   double that, so its guests compile at 2^19.
+- `0003`: the interpreter's loop is a function without kwemu's cold paths. Upstream lowers the kernel to a 32-bit
+  memory with Binaryen's `-O2`, which inlines every function that has one caller, and so puts the block decoder, the
+  lookup's miss path and the JIT's bookkeeping into `kw_run`; the patch tells Binaryen to leave kwemu's functions as
+  Zig compiled them, and makes the two that belong in the loop (`runOps`, `jitcore.enter`) `inline` in the source.
+  The patch changes which functions the code is in, not what it does.
 
-Both are for workloads that run a large amount of code a few times, the .NET SDK above all, on a host where each of
-kwemu's compiles is a RyuJIT compile: a boot that creates and builds a .NET project is a tenth shorter than with the
-release's kernel ([../docs/dotnet-guest-performance.md](../docs/dotnet-guest-performance.md), The repository's own
-kernel). Linux, the base initramfs and everything else are as upstream has them. Upstream's own kernel runs too:
-`eng/fetch-unkernel.sh` fetches the release's and `--kernel` takes it.
+The first two are for workloads that run a large amount of code a few times, the .NET SDK above all, on a host where
+each of kwemu's compiles is a RyuJIT compile: a boot that creates and builds a .NET project is a tenth shorter than
+with the release's kernel ([../docs/dotnet-guest-performance.md](../docs/dotnet-guest-performance.md), The
+repository's own kernel). The third is for CoreCLR's compilers, which do better with the smaller function (2% off
+the same boot; Large pages, and the interpreter's loop). Linux, the base initramfs and everything else are as
+upstream has them. Upstream's own kernel runs too: `eng/fetch-unkernel.sh` fetches the release's and `--kernel` takes
+it.
 
 ## Corresponding source
 
