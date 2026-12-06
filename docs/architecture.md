@@ -482,7 +482,9 @@ the loads and stores between the local and the register file, the prologue's and
   the register file. It costs no IL (a `ldloc` for a load). A function that uses SIMD keeps one temporary for all
   its stores and loads as before: the JIT's inlined vector code gives its method more locals than the JIT tracks
   (SHA-512's most), and past that number a temporary per register makes the code worse (1–3% more instructions
-  with the limit lowered to try it; the crypto workloads themselves were not measured with it).
+  with the limit lowered to try it). Measured with `openssl speed` (5 s each, six rounds of both in turns), a
+  temporary per register in those functions made SHA-512, SHA-256 and AES-128-CBC 1.5–3% slower (± 1.4–1.8%) and
+  SHA-1 and AES-128-GCM 1–3% faster (± 2.7%), ChaCha20 the same: nothing to gain there.
 
 Of the 2,977 register locals in the 157 modules of a run, 2,350 stay in the register file (in 143 modules), and the
 methods have a third fewer locals. `EnableJitRegisterHomes` (on by default; CLI `--jit-local-registers`) turns it
