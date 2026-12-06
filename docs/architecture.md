@@ -208,6 +208,13 @@ It holds the kernel as the JIT needs it, with the huge functions split, and says
 (`SavedAssemblyInfo.SplitFunctions`, `KernelAssembly.IsSplit`): the precompiler does not take such an assembly for
 its input, and a machine asked for whole functions (`SplitKernelFunctions = false`) compiles the kernel instead.
 
+The SMP kernel that the kernel file carries as a patch (see Several CPUs) is another module, so it has an assembly
+of its own beside the UP kernel's: `kernel/unkernel.smp.cil.dll` (`KernelAssembly.GetSmpPath`; `eng/update-kernel`
+saves both, the CLI with `--cpus 2 --save-assembly`). It matters more there: every CPU runs a copy of the kernel,
+so without it the kernel is compiled once per CPU at each start, and with it every copy is a load of the one file
+in a load context of its own. Booting to the shell's prompt and off again takes 2.6 s on two CPUs where it took
+5.0 s, and 4.1 s on four where it took 7.2 s (one CPU on the UP kernel: 2.3 s and 3.8 s; three runs each, 4 cores).
+
 - The compilation ID hashes `WasmCompiler.CompilerSourceHash`, a SHA-256 of `Nunkernel.Runtime`'s C# sources and
   project file computed by its build (an inline MSBuild task, line endings normalized), rather than the assembly's
   MVID, which changes with the Roslyn version, the paths and the line endings of a checkout. Any change to the
@@ -635,8 +642,9 @@ per CPU on one shared memory (upstream `.agents/kernel/smp.md`, `js/core/cpu.ts`
   `js/core/kpatch.ts` and `kremap.ts`; 0.14 s) and checks the SHA-256 of the base and of the result against the
   patch's. The SMP kernel has 16,507 functions, imports its memory as a shared one, has four more imports
   (`wasm_cpu_count`, `wasm_cpu_start`, `wasm_init_flag`, `wasm_stack_drop`) and exports `kw_secondary_entry`. It is
-  another module with another compilation ID: the saved assembly is the UP kernel's, so the SMP kernel is compiled
-  at start-up or precompiled (an image of its own).
+  another module with another compilation ID, so it has a saved assembly of its own (`kernel/unkernel.smp.cil.dll`:
+  see The saved kernel assembly) and a precompiled image of its own; without either it is compiled at start-up, once
+  per CPU.
 - **Atomics.** The SMP kernel has some 14,100 atomic instructions (the threads proposal, prefix 0xFE): 2,950 loads,
   2,935 16-bit additions (a ticket lock's unlock), the read-modify-writes of `atomic_t` and the bit operations,
   830 compare-exchanges, eight `memory.atomic.wait32` and two `notify`. The compiler emits each as the address of a
@@ -885,7 +893,8 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
   computes the same with and without the guest JIT (with modules split), with the kernel precompiled and compiled
   at start-up, and with the kernel's huge functions split and whole; that every method of the split kernel is within
   the JIT's limits; that the saved assembly is split, and the precompiled image whole even when it is given a split
-  one; that the precompiled image calls none of the helpers marked for inlining (read from the image's import cells);
+  one; that the SMP kernel's saved assembly boots two CPUs without compiling, and that it is not the UP kernel's
+  nor the UP kernel's its (the kernel is compiled then); that the precompiled image calls none of the helpers marked for inlining (read from the image's import cells);
   that the guest JIT computes the same with bounds checks (`GuardedMemory` off), without chaining and with the registers in locals;
   that the bundle's patch gives the SMP kernel (its hash is the patch's), which boots on two CPUs, with and without
   the guest JIT, where several programs at once compute what one computes and both CPUs run them; and that an unusable
@@ -1147,8 +1156,7 @@ Performance:
 - Remove old precompiled images from the cache.
 - Several CPUs: the guest JIT per CPU makes programs that start and stop slower on two CPUs than on one (see Several
   CPUs). Sharing compiled code between CPUs is kwemu's to do: the host sees different modules. What the host could
-  still do: a saved assembly of the SMP kernel (it is compiled at every start now, once per CPU, unless
-  precompiled), ending the threads of CPUs that wait in the kernel when the session ends (they stay parked until
+  still do: ending the threads of CPUs that wait in the kernel when the session ends (they stay parked until
   the process exits), and waits on Windows by address (`WaitOnAddress`) in place of the table
   (`NUNKERNEL_PORTABLE_WAITS=1` runs the table's waits on Linux too, which is how that path is tested).
 

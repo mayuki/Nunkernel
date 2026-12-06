@@ -23,7 +23,9 @@ public enum KernelAssemblyStatus
 /// The kernel compiled to CIL and saved as an assembly, which spares the compilation at start-up (about two seconds).
 /// The repository carries one next to its kernel (<c>kernel/unkernel.wasm</c> and <c>kernel/unkernel.cil.dll</c>,
 /// rebuilt by <c>eng/update-kernel</c>); <see cref="LinuxMachine"/> runs it when it is current and compiles the kernel
-/// otherwise.
+/// otherwise. The SMP kernel that a kernel file carries as a patch (<see cref="LinuxMachineOptions.Cpus"/>) is
+/// another module and has an assembly of its own beside it (<c>kernel/unkernel.smp.cil.dll</c>): every CPU runs a
+/// copy of the kernel, so without it the kernel is compiled once per CPU at each start.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -48,6 +50,13 @@ public static class KernelAssembly
 
     /// <summary>Where the assembly of a kernel file is kept: next to it, <c>unkernel.wasm</c> → <c>unkernel.cil.dll</c>.</summary>
     public static string GetPath(string kernelPath) => Path.ChangeExtension(kernelPath, ".cil.dll");
+
+    /// <summary>
+    /// Where the assembly of the SMP kernel that a kernel file carries is kept: next to the file too,
+    /// <c>unkernel.wasm</c> → <c>unkernel.smp.cil.dll</c>. (A kernel file that is an SMP kernel itself has its
+    /// assembly at <see cref="GetPath"/>.)
+    /// </summary>
+    public static string GetSmpPath(string kernelPath) => Path.ChangeExtension(kernelPath, ".smp.cil.dll");
 
     /// <summary>Whether the assembly at <paramref name="assemblyPath"/> was saved from <paramref name="kernel"/> by this compiler for the memory asked for.</summary>
     /// <param name="guardedMemory">For a guarded memory; false for checked memory. A process that cannot have a guarded memory has checked memory whatever is asked.</param>

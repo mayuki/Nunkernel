@@ -1,5 +1,6 @@
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
+using Nunkernel.Host;
 using Nunkernel.Runtime.Compilation;
 using Nunkernel.Runtime.Execution;
 using Nunkernel.Runtime.Wasm;
@@ -81,6 +82,67 @@ public class KernelAssemblyTests
     }
 
     [Fact]
+    public async Task ASavedAssemblyOfTheSmpKernelBootsEveryCpu()
+    {
+        Assert.SkipUnless(LinearMemory.IsGuardSupported, "address space cannot be reserved here");
+        string dir = Path.Combine(Path.GetTempPath(), $"nunkernel-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string kernelPath = Path.Combine(dir, "unkernel.wasm");
+            File.Copy(KernelOrSkip(), kernelPath);
+            byte[] bundle = File.ReadAllBytes(kernelPath);
+            byte[]? patched = KernelPatch.SmpKernelFromBundle(bundle);
+            Assert.SkipWhen(patched is null, "this kernel file carries no SMP kernel");
+            var smp = WasmModule.Parse(patched);
+
+            // The SMP kernel's assembly has a place of its own next to the kernel file, beside the UP kernel's
+            string assembly = KernelAssembly.GetSmpPath(kernelPath);
+            Assert.Equal(Path.Combine(dir, "unkernel.smp.cil.dll"), assembly);
+            Assert.Equal(Path.Combine(dir, "unkernel.cil.dll"), KernelAssembly.GetPath(kernelPath));
+            Assert.Equal(KernelAssemblyStatus.Missing, KernelAssembly.Check(smp, assembly));
+            await KernelAssembly.SaveAsync(smp, assembly, cancellationToken: Token);
+            Assert.Equal(KernelAssemblyStatus.Current, KernelAssembly.Check(smp, assembly));
+            Assert.True(KernelAssembly.IsSplit(assembly));
+            // It is that kernel's and no other's
+            Assert.Equal(KernelAssemblyStatus.Stale, KernelAssembly.Check(WasmModule.Parse(bundle), assembly));
+
+            // Several CPUs: every CPU's copy of the kernel is a load of the assembly, nothing is compiled
+            await using (var m = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = kernelPath, MemoryMiB = 128, Cpus = 2, EnableJit = false }))
+            {
+                await m.StartAsync(Token);
+                Assert.True(m.Timings!.Precompiled);
+                var r = await m.ExecuteAsync("sh", ["-c", "nproc; " + Workload], new GuestProcessOptions { Timeout = TimeSpan.FromMinutes(3) }, Token);
+                Assert.Equal(0, r.ExitCode);
+                Assert.Equal("2\n9004500500\naarch64\n", r.StandardOutput);
+                Assert.Equal(2, m.CpusStarted);
+            }
+
+            // One CPU runs the UP kernel, which has no assembly here: it is compiled, the SMP kernel's is not its
+            await using (var up = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = kernelPath, MemoryMiB = 128, EnableJit = false }))
+            {
+                await up.StartAsync(Token);
+                Assert.False(up.Timings!.Precompiled);
+                Assert.Equal(1, up.Cpus);
+            }
+
+            // And the UP kernel's assembly is not the SMP kernel's: with only that one, several CPUs compile
+            File.Delete(assembly);
+            await KernelAssembly.SaveAsync(WasmModule.Parse(bundle), KernelAssembly.GetPath(kernelPath), cancellationToken: Token);
+            await using (var m = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = kernelPath, MemoryMiB = 128, Cpus = 2, EnableJit = false }))
+            {
+                await m.StartAsync(Token);
+                Assert.False(m.Timings!.Precompiled);
+                Assert.Equal(2, m.Cpus);
+            }
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
     public void AFileThatIsNotAnAssemblyIsInvalid()
     {
         var kernel = WasmModule.Parse(File.ReadAllBytes(KernelOrSkip()));
@@ -96,12 +158,7 @@ public class KernelAssemblyTests
         }
     }
 
-    /// <summary>
-    /// The repository's kernel/unkernel.cil.dll goes stale with any change to Nunkernel.Runtime: then the kernel is
-    /// compiled at start-up, as without it, until eng/update-kernel saves it again. Reported as a skip, not a failure.
-    /// </summary>
-    [Fact]
-    public void TheRepositorysKernelAssemblyIsCurrent()
+    private static string RepositoryKernelOrSkip()
     {
         string? kernelPath = null;
         for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null && kernelPath is null; dir = dir.Parent)
@@ -110,9 +167,34 @@ public class KernelAssemblyTests
             if (File.Exists(candidate)) kernelPath = candidate;
         }
         Assert.SkipWhen(kernelPath is null, "the repository's kernel/unkernel.wasm was not found");
+        return kernelPath;
+    }
+
+    /// <summary>
+    /// The repository's kernel/unkernel.cil.dll goes stale with any change to Nunkernel.Runtime: then the kernel is
+    /// compiled at start-up, as without it, until eng/update-kernel saves it again. Reported as a skip, not a failure.
+    /// </summary>
+    [Fact]
+    public void TheRepositorysKernelAssemblyIsCurrent()
+    {
+        string kernelPath = RepositoryKernelOrSkip();
         var status = KernelAssembly.Check(WasmModule.Parse(File.ReadAllBytes(kernelPath)), KernelAssembly.GetPath(kernelPath));
         Assert.SkipWhen(status == KernelAssemblyStatus.Stale,
             $"kernel/unkernel.cil.dll is stale (Nunkernel.Runtime changed, compiler source {WasmCompiler.CompilerSourceHash[..12]}): run eng/update-kernel to save it again");
+        Assert.Equal(KernelAssemblyStatus.Current, status);
+    }
+
+    /// <summary>The same for kernel/unkernel.smp.cil.dll, the assembly of the SMP kernel that the kernel file carries.</summary>
+    [Fact]
+    public void TheRepositorysSmpKernelAssemblyIsCurrent()
+    {
+        string kernelPath = RepositoryKernelOrSkip();
+        byte[]? smp = KernelPatch.SmpKernelFromBundle(File.ReadAllBytes(kernelPath));
+        Assert.SkipWhen(smp is null, "the repository's kernel carries no SMP kernel");
+        var status = KernelAssembly.Check(WasmModule.Parse(smp), KernelAssembly.GetSmpPath(kernelPath));
+        Assert.SkipWhen(status == KernelAssemblyStatus.Missing, "kernel/unkernel.smp.cil.dll has not been saved: run eng/update-kernel");
+        Assert.SkipWhen(status == KernelAssemblyStatus.Stale,
+            $"kernel/unkernel.smp.cil.dll is stale (Nunkernel.Runtime changed, compiler source {WasmCompiler.CompilerSourceHash[..12]}): run eng/update-kernel to save it again");
         Assert.Equal(KernelAssemblyStatus.Current, status);
     }
 }

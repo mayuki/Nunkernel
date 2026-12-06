@@ -17,11 +17,20 @@ if (kernelPath is null || !File.Exists(kernelPath))
     return 2;
 }
 
-// --save-assembly PATH: compile the kernel to CIL, save it (the repository's kernel/unkernel.cil.dll) and exit
+// --save-assembly PATH: compile the kernel to CIL, save it (the repository's kernel/unkernel.cil.dll) and exit. With
+// --cpus above 1: the SMP kernel that the kernel file carries (kernel/unkernel.smp.cil.dll)
 if (opts.SaveAssembly is not null)
 {
     var saveTime = Stopwatch.StartNew();
-    var kernel = Nunkernel.Runtime.Wasm.WasmModule.Parse(File.ReadAllBytes(kernelPath));
+    byte[] bytes = File.ReadAllBytes(kernelPath);
+    if (opts.Cpus > 1 && Nunkernel.Host.KernelPatch.SmpKernelFromBundle(bytes) is { } smp) bytes = smp;
+    var kernel = Nunkernel.Runtime.Wasm.WasmModule.Parse(bytes);
+    if (opts.Cpus > 1 && !kernel.Imports.Any(i => i.Module == "unkernel" && i.Name == "wasm_cpu_start"))
+    {
+        // Neither a bundle with the SMP kernel as a patch nor an SMP kernel itself
+        Console.Error.WriteLine($"[host] {kernelPath} has no SMP kernel to save an assembly of");
+        return 1;
+    }
     await KernelAssembly.SaveAsync(kernel, opts.SaveAssembly, guardedMemory: !opts.CheckedMemory, splitFunctions: !opts.NoKernelSplit);
     Console.Error.WriteLine($"[host] saved {opts.SaveAssembly} ({new FileInfo(opts.SaveAssembly).Length / 1048576.0:F1} MiB, {saveTime.Elapsed.TotalSeconds:F1} s)");
     return 0;
@@ -415,7 +424,8 @@ internal sealed record CliOptions
           --save-assembly PATH
                              compile the kernel to CIL, save it as an assembly and exit (kernel/unkernel.cil.dll:
                              eng/update-kernel does it); with --checked-memory, for checked memory; with
-                             --no-kernel-split, with every function whole
+                             --no-kernel-split, with every function whole; with --cpus above 1, the SMP kernel
+                             (kernel/unkernel.smp.cil.dll)
         Interactive when stdin is a terminal; Ctrl-] quits.
         Exit codes: 0 power off, 1 halt, 2 restart, 124 timeout, 253 panic, 254 trap, 255 fatal.
         """;

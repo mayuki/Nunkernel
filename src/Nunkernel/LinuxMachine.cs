@@ -131,8 +131,9 @@ public sealed record LinuxMachineOptions
     public bool Precompile { get; init; }
     /// <summary>
     /// Run the kernel's saved assembly (<see cref="KernelAssembly"/>: <c>unkernel.cil.dll</c> next to the kernel, as
-    /// the repository's <c>kernel/</c> has) instead of compiling the kernel to CIL at start-up, when it is current.
-    /// On by default.
+    /// the repository's <c>kernel/</c> has; <c>unkernel.smp.cil.dll</c> for the SMP kernel of several
+    /// <see cref="Cpus"/>, every one of which runs a copy of it) instead of compiling the kernel to CIL at start-up,
+    /// when it is current. On by default.
     /// </summary>
     public bool UseKernelAssembly { get; init; } = true;
     /// <summary>Where precompiled kernels are kept, where crossgen2 comes from, progress.</summary>
@@ -162,7 +163,8 @@ public sealed class LinuxMachine : IAsyncDisposable
 {
     private readonly LinuxMachineOptions _options;
     private readonly WasmModule _module;
-    // The module is the bundle's SMP kernel, not the kernel file's own: the saved assembly next to the file is not its
+    // The module is the SMP kernel that the kernel file carries as a patch, not the file's own kernel: its saved
+    // assembly is the other one next to the file (KernelAssembly.GetSmpPath)
     private readonly bool _patched;
     private readonly KernelHost _host;
     private readonly TaskCompletionSource<ExitResult> _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -339,8 +341,8 @@ public sealed class LinuxMachine : IAsyncDisposable
         try
         {
             // The kernel compiled to CIL ahead of time (the repository's kernel/unkernel.cil.dll), when it is current
-            string assemblyPath = KernelAssembly.GetPath(KernelPath);
-            var assemblyStatus = _options.UseKernelAssembly && !_patched ? KernelAssembly.Check(_module, assemblyPath, _options.GuardedMemory) : KernelAssemblyStatus.Missing;
+            string assemblyPath = _patched ? KernelAssembly.GetSmpPath(KernelPath) : KernelAssembly.GetPath(KernelPath);
+            var assemblyStatus = _options.UseKernelAssembly ? KernelAssembly.Check(_module, assemblyPath, _options.GuardedMemory) : KernelAssemblyStatus.Missing;
             string? saved = assemblyStatus == KernelAssemblyStatus.Current ? assemblyPath : null;
             // It runs as it was saved: with the kernel's huge functions split, normally (SplitKernelFunctions)
             string? precompiled = saved is not null && (_options.SplitKernelFunctions || !KernelAssembly.IsSplit(saved)) ? saved : null;

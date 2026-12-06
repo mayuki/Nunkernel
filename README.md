@@ -60,8 +60,9 @@ See [docs/architecture.md](docs/architecture.md).
 - .NET 10 SDK or later
 
 The kernel is in the repository: `kernel/unkernel.wasm`, upstream unkernel's kernel at the version pinned in
-`upstream/manifest.json`, and `kernel/unkernel.cil.dll`, that kernel compiled to CIL. Both are GPL-2.0 (see
-[License](#license)).
+`upstream/manifest.json`, and `kernel/unkernel.cil.dll`, that kernel compiled to CIL (`kernel/unkernel.smp.cil.dll`
+is the same for the SMP kernel that the kernel file carries, which `--cpus` above 1 runs; `eng/update-kernel` saves
+both). They are GPL-2.0 (see [License](#license)).
 
 The saved CIL is tied to the source of `src/Nunkernel.Runtime`. After that changes, the kernel is compiled at
 start-up as before, until `eng/update-kernel.sh` (or `eng/update-kernel.ps1`) saves it again. The same script updates
@@ -111,7 +112,7 @@ As upstream's CLI, it boots Alpine with networking by default. Started from a te
 | `--input "TEXT"` | Text to type into the console. `\n` is Enter, `^C` is Ctrl-C, `{N}` waits N seconds |
 | `--timeout SECONDS` | Stop after SECONDS (exit code 124) |
 | `-v`, `--verbose` | Timings, statistics (the guest JIT's too) and host diagnostics |
-| `--save-assembly PATH` | Compile the kernel to CIL, save it as an assembly and exit (what `eng/update-kernel` does for `kernel/unkernel.cil.dll`); with `--no-kernel-split`, with every function whole |
+| `--save-assembly PATH` | Compile the kernel to CIL, save it as an assembly and exit (what `eng/update-kernel` does for `kernel/unkernel.cil.dll`); with `--no-kernel-split`, with every function whole; with `--cpus` above 1, the SMP kernel (`kernel/unkernel.smp.cil.dll`) |
 
 ```bash
 dotnet run --project src/Nunkernel.Cli -c Release -- --exec 'cat /etc/os-release; id'
@@ -254,7 +255,7 @@ license; [THIRD-PARTY.md](THIRD-PARTY.md) lists what and where:
 - Parts of the host are ports of upstream unkernel's JavaScript SDK (MIT, © Pooya Parsa); its notice is in
   THIRD-PARTY.md.
 - The kernel in `kernel/` (Linux, kwemu and the base initramfs with BusyBox) is GPL-2.0, and so is its translation to
-  CIL (`kernel/unkernel.cil.dll`) and any precompiled image built from it: translating Wasm to CIL mechanically does
+  CIL (`kernel/unkernel.cil.dll`, `kernel/unkernel.smp.cil.dll`) and any precompiled image built from it: translating Wasm to CIL mechanically does
   not make the result independent of the kernel's license. [kernel/SOURCE.md](kernel/SOURCE.md) says where the
   corresponding source is, and [kernel/COPYING](kernel/COPYING) is the license's text.
 - The distro images, crossgen2 and the other things downloaded at run time keep their own licenses and are not part
