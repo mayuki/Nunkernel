@@ -177,11 +177,12 @@ internal sealed partial class FunctionCompiler
                         if (ins.Opcode != 0x20 && innerLoop >= 0) frames[innerLoop].Writes |= 1UL << homeOf[ins.Imm];
                         break;
                     }
-                case >= 0x28 and <= 0x3E when marks[ins.Offset] is > 0 and < OmitMark && ins.Imm < MaxHomeOffset:
+                case (>= 0x28 and <= 0x3E) or (>= Instruction.SimdBase and <= Instruction.SimdBase + 0x5D) when marks[ins.Offset] is > 0 and < OmitMark && ins.Imm < MaxHomeOffset:
                     {
                         // Another access through a parameter: the homes it overlaps are not their locals' alone
                         int p = marks[ins.Offset] - 1;
-                        int last = (int)Math.Min((ins.Imm + AccessSize(ins.Opcode) - 1) / 8, HomeSlots - 1);
+                        int size = ins.IsSimd ? SimdInstructions.AccessSize(ins.SimdOpcode) : AccessSize(ins.Opcode);
+                        int last = (int)Math.Min((ins.Imm + size - 1) / 8, HomeSlots - 1);
                         for (int slot = (int)ins.Imm / 8; slot <= last; slot++) touched[p * (HomeSlots / 64) + slot / 64] |= 1UL << (slot % 64);
                         break;
                     }

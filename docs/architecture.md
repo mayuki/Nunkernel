@@ -81,6 +81,27 @@ WACS and the other existing compilers were not evaluated. They remain candidates
   are implemented in `WasmOps` to match Wasm semantics.
 - Unreachable code (after `br` and similar) is not emitted; the polymorphic stack there is skipped rather than validated.
 - `memory.grow` succeeds only for 0 pages. The upstream host also gives the kernel a fixed-size memory.
+- SIMD (v128, the fixed-width SIMD proposal and relaxed SIMD; the kernel uses none, the guest JIT's modules do):
+  a v128 is a `Vector128<byte>` on the evaluation stack and in locals. Most instructions are calls of
+  `Vector128`'s own APIs (`i32x4.add` is `Vector128.Add<int>` between two `Vector128.As` reinterpretations,
+  `i32x4.extract_lane` `GetElement`, a shuffle `Vector128.Shuffle` of constant indices, the loads and stores
+  `ldobj`/`stobj`), which the JIT expands as intrinsics wherever they are; the others (the relaxed ones, extended
+  multiplications, pairwise additions, float minimum and maximum and a few more) call the `SimdOps` method named
+  after them (`i16x8.q15mulr_sat_s` is `I16x8Q15mulrSatS`, found by name through `SimdInstructions`). The JIT
+  inlines nothing into a method that has come close to the locals it tracks (`JitMaxLocalsToTrack`, 1,024; it
+  stops at 90%, its own temporaries counted), and kwemu's large modules have that many: there every helper stayed a
+  call, and so did the `Vector128` APIs that only call an operator of `Vector128<T>` (`Add`, `Xor`, `ShiftLeft`
+  and others), which the JIT expands by inlining them, so the compiler calls the operators (`op_Addition`) instead.
+  As calls, helpers and APIs made the crypto workloads up to 7 times slower (see Performance;
+  `SimdInstructions.IsDirect` says which instructions are which; `SimdConformanceTests` runs the cases in methods
+  with 1,100 more locals too). The process-wide `DOTNET_JitMaxLocalsToTrack` is read only from the environment, not
+  from runtimeconfig.json. Immediates are constants in the IL (a lane
+  index, the two halves of a `v128.const` or of a shuffle's indices), which the JIT folds. The scalar rotations
+  call `BitOperations` for the same reason. Loads and stores form their address as the scalar ones do (through a parameter's address base too); a
+  checked 16-byte access compares `ea + 8` with `MemLimit8`. The relaxed instructions take one of the results
+  their specification allows, always the same: the strict instruction's, and fused multiply-adds. Every
+  instruction is checked against V8's results (`SimdConformanceTests`: 410 functions, one per instruction, lane,
+  shuffle, constant and memory offset, on 32 inputs of special values).
 
 ### Guarded memory
 
@@ -364,7 +385,7 @@ it then enters the block through `call_indirect` instead of interpreting it. The
 
 | Import | Implementation |
 |---|---|
-| `kw_host_jit_caps` | Available, 32-bit memory, the kernel's table offered as `env.table`, tail calls and chaining (no SIMD: the compiler has no v128; module format v1) |
+| `kw_host_jit_caps` | Available, 32-bit memory, the kernel's table offered as `env.table`, SIMD with fused multiply-adds, tail calls and chaining (module format v1) |
 | `kw_host_jit_compile(ptr, len, slot, flags)` | Copies the module, answers "installed" and queues it for a background compiler thread |
 | `kw_host_jit_free(slot)` | Puts the slot's stub back and drops the module (discarding a compile still in progress) |
 
@@ -398,6 +419,19 @@ slot whose code has not arrived from the background compiler still holds its stu
 interpreter exactly as it does when the run loop enters it. `EnableJitChaining` (on by default) turns it off;
 `JitStatistics.Chained` counts the modules compiled with a chained exit. In the benchmark below it takes another
 10–20% off the transfer-heavy workloads.
+
+**SIMD.** Offered SIMD (upstream's cap_simd), kwemu translates the guest's AdvSIMD instructions and its crypto
+extensions (AES, SHA1, SHA2, SHA512, PMULL) to Wasm SIMD; without it they go through the interpreter even inside
+compiled code. With cap_fma, which promises that the relaxed
+multiply-adds are fused, its fused multiply-adds use them too. `JitHost` offers both (`EnableJitSimd`, on by
+default; CLI `--no-jit-simd`), and the compiler has every SIMD instruction (see Generated code; the relaxed
+multiply-adds are `Vector128.FusedMultiplyAdd`, fused on every processor). kwemu keeps the vector registers in v128
+locals that it loads from and stores to the register file, as it does the others; the register homes are for i64
+locals only, so these stay locals (their accesses through the register file use its address base, and a vector
+store over a scalar register's home keeps that register in a local). Its translations of the crypto instructions
+work lane by lane: in OpenSSL's SHA-256, a third of the SIMD instructions are `i32x4.extract_lane`, then shifts,
+`replace_lane`, ors and shuffles; the JIT compiles each to one or two instructions (`pextrd`, `pinsrd`, `pshufb` for
+a shuffle, whose indices are constants). `JitStatistics.Simd` counts the modules that use SIMD.
 
 **Transfers inside a module.** A region is a state machine: its loop starts with a `br_table` on a local, with a
 target per member, and a member that goes on to another one assigns the local a constant and branches to the loop.
@@ -718,6 +752,34 @@ Indicative numbers on a 4-core Linux x64 container, .NET 11 runtime, Release bui
 
 Downloading 8 MB from the host through the NAT (`wget` in the guest) takes about 0.9 s (kernel compiled at start-up).
 
+Guest SIMD (Alpine with the `openssl`, `xz` and `zstd` packages; `openssl speed -seconds 10 -bytes 16384 -evp ...`,
+warm-up included; one run each; default is the repository's saved kernel assembly JIT-compiled, upstream the npm
+package's CLI on Node.js 24.23):
+
+| Workload | `--precompile` | default | default `--no-jit-simd` (3 s) | Upstream | `--precompile` / upstream |
+|---|---|---|---|---|---|
+| AES-128-GCM | 112 MB/s | 88 MB/s | 1.9 MB/s | 128 MB/s | 0.88 |
+| AES-128-CBC (encryption) | 178 MB/s | 170 MB/s | 2.8 MB/s | 170 MB/s | 1.05 |
+| SHA-1 | 305 MB/s | 146 MB/s | 2.7 MB/s | 328 MB/s | 0.93 |
+| SHA-256 | 182 MB/s | 98 MB/s | 2.6 MB/s | 200 MB/s | 0.91 |
+| SHA-512 | 193 MB/s | 157 MB/s | 0.85 MB/s | 317 MB/s | 0.61 |
+| ChaCha20 | 403 MB/s | 185 MB/s | 0.99 MB/s | 360 MB/s | 1.12 |
+| `zstd -19` of 2.6 MB of text | 8.8 s | 10.4 s | 14.0 s | 9.8 s | 0.90 of the time |
+| `xz` of 1.3 MB of text | 4.5 s | 5.4 s | 6.4 s | 5.4 s | 0.82 of the time |
+| `md5sum` of 32 MiB (no SIMD) | 0.14 s | 0.17 s | 0.22 s | 0.20 s | |
+
+With the SIMD instructions as helper calls, and the operator APIs as calls (see Generated code), GCM ran at 13 MB/s
+and SHA-256 at 12 (3 s runs). What remains between the default and `--precompile` is the kernel: its interpreter,
+decoder and instruction loop are the three functions that the JIT compiles with MinOpts (see Huge functions), and
+guest code returns to them between compiled blocks and for what kwemu leaves to the interpreter (a quarter of the
+samples of SHA-256). SHA-512, the one clearly behind upstream with `--precompile`, spends its time in the compiled
+module itself (lane-by-lane translations of the SHA-512 instructions in a method of more locals than the JIT tracks;
+`DOTNET_JitMaxLocalsToTrack=4000` gains another 4%).
+
+The base shell's workloads of the table below, nine rounds of both in turns (ratio of the times within a round,
+median, measured with the SIMD helpers): awk 0.78 of the time (a third of its modules use SIMD), the shell loop
+1.04, sort 0.99, md5sum 0.89 and gzip 1.03, the last four within the runs' spread (±16%).
+
 Guest workloads in the base shell (seconds of guest time, `time` in the guest; the `--precompile` and Upstream
 columns are medians of eight runs taken in turns and the default column of four; the columns without the guest JIT
 are from an earlier session, medians of three runs or one run; this container's timings vary by ±10% from run to run
@@ -860,8 +922,11 @@ Performance:
   dynamic assembly, type and entry point (a `DynamicMethod` would be cheaper to create but has no function pointer
   for `calli`), and the emitter itself (an IL writer of its own in place of `ILGenerator` might halve that, a few
   percent of a compile).
-- SIMD (v128) in the compiler, so that the host can offer kwemu's SIMD capability: guest NEON and crypto code runs
-  2–13 times slower without it by upstream's measurements (none of the workloads above uses any).
+- SIMD: with `--precompile` the crypto workloads run at 0.61–1.12 of upstream's speed, by default at 0.44–1.0; the
+  default's gap is the kernel's three MinOpts functions (next item). SHA-512 is the one behind with `--precompile`:
+  its module's methods have more locals than the JIT tracks (the guest's vector registers are v128 locals, the
+  register homes being for i64 locals only), and its translations work lane by lane. The SIMD instructions that
+  still call a helper (`SimdInstructions.IsDirect`) could follow if a workload needs them.
 - Split the huge kernel functions too, so that a kernel compiled at start-up (and a platform without crossgen2) is
   fast as well: `kw_run` and the decoder need regions chosen for LLVM's shape (sequences of the big switch arms rather
   than small loops).
