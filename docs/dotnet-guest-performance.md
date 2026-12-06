@@ -493,9 +493,13 @@ at 2^18:
 |---|---|---|---|---|---|---|---|
 | The host returns 0 (threshold 2^17) | 2 | 20.0 s (18.5–22.8) | 53.3 s | 28.8 s | 90.4 s (84.7–96.1) | 88.0 s | 330 s (321–339) |
 | The host returns 2 (2^18) | 2 | 19.4 s (17.9–21.3) | 50.2 s | 29.9 s | 87.6 s (82.6–92.6) | 86.5 s | 316 s (310–322) |
+| Later the same day: returns 0 | 2 | 19.8 s (17.5–20.5) | 47.3 s | 28.3 s | 85.0 s (81.9–88.0) | 84.8 s | 310 s (302–318) |
+| returns 2 | 2 | 18.8 s (16.7–19.9) | 45.5 s | 26.9 s | 77.6 s (75.5–79.6) | 77.3 s | 286 s (282–291) |
+| kwemu b033dc7 built with 2^19, returns 0 | 2 | 18.2 s (16.9–20.1) | 45.7 s | 26.7 s | 80.2 s (79.5–80.9) | 79.9 s | 291 s (291–291) |
 
-4% over the boot in two pairs of runs (17 s and 11 s), against 7% with the larger nursery and table; of the
-commands, only `dotnet new` is outside the other's range.
+Returning 2 is faster in each of the four pairs (by 17, 11, 11 and 36 s: 6% over the boot, the builds 2–3% in the
+first session and 9% in the second). 2^19 is no better than 2^18 with this kwemu's own nursery and table: upstream's
+bound suits the kernel it ships, and the further 4% of 2^19 above belongs to the larger nursery and table.
 
 A side effect to know: each module's assembly brings memory mappings of its own, and the process holds 53–55 K
 mappings at its peak in the base, 65–79 K with 4,096 slots and 92 K with both settings. Linux allows 65,530 by default
@@ -550,6 +554,19 @@ guest PC and a reason and ends in a `br` to the module's exit or to its dispatch
 hand-backs, transfers to another block of the module). Those bodies are 40% of the module's bytes (34 bytes each; half
 are 17 or less, a tenth above 76) and hold 53% of its constants and 7% of its loads.
 
+RyuJIT already moves those bodies out of the way (`DOTNET_JitDisasm`, 111 modules of a boot that runs hello and
+`dotnet --version`): the code a block runs straight through comes first, and what is only jumped to from far before
+it starts 47% into the method on average. In the part before it, guards are a compare and a forward jump. A tenth of
+a module's instructions read or write the stack frame (270 bytes on average, up to 984): values that found no
+register. One to five calls are inlined per module (helpers of Nunkernel's runtime); each is recorded in the
+runtime's map of inlinings, whose 6.6 s are 3% of the compile in the first half of the boot and in the second.
+
+The runtime maps JIT-compiled code twice, once to write and once to execute (W^X); the release of a module's code
+walks the list of all such blocks (`ExecutableAllocator::ReleaseWorker`). With `DOTNET_EnableWriteXorExecute=0` there
+is no second mapping, but as many mappings (37–38 K at their peak at 2^18, with or without it) and no gain that
+shows: the two boots' commands are within the default's range up to where the host slowed for ten minutes, a default
+boot between them included (308 and 318 s, the default 282, 291 and 355 s).
+
 **What follows.**
 
 - How the IL is emitted is not where the compile's time goes: Reflection.Emit and Nunkernel's compiler are 4% of it.
@@ -557,9 +574,10 @@ are 17 or less, a tenth above 76) and hold 53% of its constants and 7% of its lo
   none (`AggressiveOptimization`, `NoOptimization`), nothing between.
 - The compile is a smaller prize than it was. By the calibration's measure (250 s more of compiler CPU cost the guest
   9%), the compilers' work at 2^18 costs about 4% of the boot and at 2^19 2%.
-- An assembly per module costs a thread of its own to unload (25 s) and the mappings above.
-- Nunkernel's share of the code's size is small. The Wasm is kwemu's, and two fifths of it are the bodies that leave
-  a block's straight path; where RyuJIT puts them decides how dense the code that runs is.
+- An assembly per module costs a thread of its own to unload (25 s) and the mappings above, which W^X does not
+  explain: 37 K mappings for some 550 live modules and those waiting to be unloaded.
+- Nunkernel's share of the code's size is small, and its layout is already the right one. The Wasm is kwemu's; two
+  fifths of it are the bodies that leave a block's straight path, and they are out of that path in the native code.
 
 ## What would help
 
@@ -581,14 +599,14 @@ are 17 or less, a tenth above 76) and hold 53% of its constants and 7% of its lo
 - Compiling less: a compile threshold of 2^19 instructions instead of 2^17 makes the boot 10% faster with the larger
   nursery and table (2^18: 7%; 2^20 and more: nothing). kwemu takes the factor from the host, bounded at 2
   (`max_cost_shift`), so Nunkernel has 2^18 with the kernel it ships by returning 2 from `kw_host_jit_compile` (the
-  default now; `NUNKERNEL_JIT_COST=0` returns 0 as before: 4% over the boot in two pairs of runs); more needs
-  upstream's bound raised or a kernel built with `-Dkwemu-jit-threshold`.
-- On Nunkernel's side, the guest JIT's modules themselves: 110 bytes of native code per guest instruction and 12 ms
-  of a compiler thread per module (250 s of CPU a boot, which costs the guest 9% when it is doubled even on idle
-  cores). Smaller code and a cheaper compile make compiled code worth more than it is now, and move the best
-  threshold down again. A collectible assembly per module puts every module's code at the same offsets of blocks of
-  its own, which costs up to 1.7 times in a benchmark of calls into a few dozen methods and nothing measurable with
-  hundreds, and brings the process close to Linux's default limit of memory mappings.
+  default now; `NUNKERNEL_JIT_COST=0` returns 0 as before: 6% over the boot in four pairs of runs). With that kernel
+  2^19 gains nothing more: a higher bound is worth asking for only together with the larger nursery and table.
+- On Nunkernel's side, the guest JIT's modules themselves (What a module costs): what is left is small. The compile
+  is RyuJIT's time in proportion to the IL, and at 2^18 costs the guest about 4%; the native code is 1.28 times
+  kwemu's Wasm and laid out with the exits out of the way. A collectible assembly per module is the part that is
+  Nunkernel's choice: 25 s of a thread to unload them, 37 K memory mappings at 2^18 and 53–55 K at 2^17 against
+  Linux's default limit of 65,530, and every module's code at the same offsets of blocks of its own, which costs up
+  to 1.7 times in a benchmark of calls into a few dozen methods and nothing measurable with hundreds.
 - Compiled code that outlives the block-table entry and the process (What a cache of translated code would take): a
   fifth of the guest's instructions are interpreted in blocks whose code had been compiled earlier in the same boot,
   and a third in blocks an earlier boot met. Keyed by the block's physical address, such a cache needs neither a hash

@@ -237,6 +237,8 @@ internal sealed class JitHost
     /// </summary>
     private static readonly string? s_dumpDirectory = DumpDirectory(Environment.GetEnvironmentVariable("NUNKERNEL_JIT_DUMP"));
 
+    private static readonly Lock s_dumpLock = new();
+
     private static string? DumpDirectory(string? setting)
         => string.IsNullOrEmpty(setting) ? null : Directory.CreateDirectory(setting).FullName;
 
@@ -318,7 +320,7 @@ internal sealed class JitHost
         {
             // Per module: its number, the bytes of Wasm and of IL, the regions split off, and the milliseconds to the IL and in the JIT
             string line = FormattableString.Invariant($"{request.Generation},{request.Module.Length},{linked.ILSize},{linked.SplitRegions},{(emitted - start) * 1000.0 / Stopwatch.Frequency:F3},{(start + ticks - emitted) * 1000.0 / Stopwatch.Frequency:F3}\n");
-            lock (s_dumpDirectory) File.AppendAllText(Path.Combine(s_dumpDirectory, "compiles.csv"), line);
+            lock (s_dumpLock) File.AppendAllText(Path.Combine(s_dumpDirectory, "compiles.csv"), line);
         }
         lock (_lock)
         {
