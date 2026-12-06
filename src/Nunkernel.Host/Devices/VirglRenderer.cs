@@ -580,6 +580,10 @@ internal sealed unsafe class VirglRenderer
                 nint window = CreateWindowExW(0, name, name, 0, 0, 0, 16, 16, -3 /* HWND_MESSAGE */, 0, instance, 0);
                 if (window == 0) throw new InvalidOperationException($"OpenGL: CreateWindow failed ({Marshal.GetLastPInvokeError()})");
                 nint dc = GetDC(window);
+                // opengl32 has to be in the process before gdi32 is asked for a pixel format: with OpenGL on D3D12
+                // (the only OpenGL of a Windows on Arm machine), a SetPixelFormat that itself brings opengl32 in
+                // answers success and leaves the DC without a format, for good.
+                wglGetCurrentContext();
                 // Nothing is drawn to the window: every target is a framebuffer object
                 var format = new PIXELFORMATDESCRIPTOR
                 {
@@ -667,6 +671,7 @@ internal sealed unsafe class VirglRenderer
         [DllImport("user32", SetLastError = true)] private static extern ushort RegisterClassW(WNDCLASSW* windowClass);
         [DllImport("user32", SetLastError = true)] private static extern nint CreateWindowExW(uint exStyle, char* className, char* windowName, uint style, int x, int y, int width, int height, nint parent, nint menu, nint instance, nint parameter);
         [DllImport("user32")] private static extern nint GetDC(nint window);
+        [DllImport("opengl32")] private static extern nint wglGetCurrentContext();
         [DllImport("gdi32", SetLastError = true)] private static extern int ChoosePixelFormat(nint dc, PIXELFORMATDESCRIPTOR* format);
         [DllImport("gdi32", SetLastError = true)] private static extern int SetPixelFormat(nint dc, int index, PIXELFORMATDESCRIPTOR* format);
         [DllImport("opengl32", SetLastError = true)] private static extern nint wglCreateContext(nint dc);
