@@ -695,8 +695,9 @@ UP kernel (a single process 10–19% more in the short runs above). What a progr
 is the JIT per CPU. A task that moves finds none of its code compiled on the other CPU (551 moves in the
 sequence), and threads of one process on two CPUs each have theirs compiled: 8,342 modules where the UP kernel
 compiled 5,129, of which only 290 were the same bytes on both CPUs (kwemu forms its regions from what each CPU ran),
-so nothing the host could share. More compiler threads change nothing (three per CPU: 76, 128 and 34 s). Four
-CPUs on four cores leave the compiler threads no core of their own.
+so nothing the host could share. The compiler threads are not what is short: three per CPU change nothing
+(76, 128 and 34 s), and neither does a single one on the UP kernel (52, 175 and 22 s). Four CPUs on four cores
+leave the compiler threads no core of their own.
 
 ## .NET in the guest (M7)
 
