@@ -309,6 +309,7 @@ public sealed class KernelHost : IDisposable
         _shm.Close();
         _wake.Set();
         if (_instance is not null && _memory is not null) HostProfile.KwemuStats(_instance, _memory);
+        if (_memory is not null) KwCacheProfile.Report(_memory);
         HostProfile.Report();
         _exited.TrySetResult(result);
     }
@@ -339,7 +340,11 @@ public sealed class KernelHost : IDisposable
 
     // ---- Console ----
 
-    internal void ConsoleWrite(ReadOnlySpan<byte> data) => _options.ConsoleOutput?.Invoke(data);
+    internal void ConsoleWrite(ReadOnlySpan<byte> data)
+    {
+        if (KwCacheProfile.Enabled) KwCacheProfile.ConsoleOutput(data, _memory);
+        _options.ConsoleOutput?.Invoke(data);
+    }
 
     /// <summary>Sends console input. Callable from any thread.</summary>
     public void SendInput(ReadOnlySpan<byte> data)

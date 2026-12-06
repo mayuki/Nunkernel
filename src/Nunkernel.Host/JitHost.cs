@@ -158,6 +158,11 @@ internal sealed class JitHost
     /// </summary>
     public int Compile(long ptr, long length, int slot, int flags, LinearMemory memory)
     {
+        if ((uint)slot >= KwCacheProfile.EventBase)
+        {
+            KwCacheProfile.Event(memory, ptr, length, (uint)slot);
+            return 0;
+        }
         try
         {
             if (!_enabled || _table is null) throw new InvalidOperationException("the JIT is not enabled");
