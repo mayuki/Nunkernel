@@ -25,8 +25,7 @@ public class KernelAssemblyTests
     public async Task ASavedAssemblyBootsInsteadOfCompiling()
     {
         Assert.SkipUnless(LinearMemory.IsGuardSupported, "address space cannot be reserved here");
-        string dir = Path.Combine(Path.GetTempPath(), $"nunkernel-test-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(dir);
+        string dir = CreateDirectory();
         try
         {
             string kernelPath = Path.Combine(dir, "unkernel.wasm");
@@ -65,11 +64,16 @@ public class KernelAssemblyTests
                 Assert.False(whole.Timings!.Precompiled);
             }
 
-            // Saved whole, the assembly serves that too
-            await KernelAssembly.SaveAsync(kernel, assembly, splitFunctions: false, cancellationToken: Token);
-            Assert.Equal(KernelAssemblyStatus.Current, KernelAssembly.Check(kernel, assembly));
-            Assert.False(KernelAssembly.IsSplit(assembly));
-            await using (var whole = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = kernelPath, MemoryMiB = 128, EnableJit = false, SplitKernelFunctions = false }))
+            // Saved again with its functions whole, the assembly serves that too. On a copy of the two files: the
+            // process has loaded the first assembly by now, and Windows does not replace the file of one
+            string wholeKernelPath = Path.Combine(Directory.CreateDirectory(Path.Combine(dir, "whole")).FullName, "unkernel.wasm");
+            string wholeAssembly = KernelAssembly.GetPath(wholeKernelPath);
+            File.Copy(kernelPath, wholeKernelPath);
+            File.Copy(assembly, wholeAssembly);
+            await KernelAssembly.SaveAsync(kernel, wholeAssembly, splitFunctions: false, cancellationToken: Token);
+            Assert.Equal(KernelAssemblyStatus.Current, KernelAssembly.Check(kernel, wholeAssembly));
+            Assert.False(KernelAssembly.IsSplit(wholeAssembly));
+            await using (var whole = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = wholeKernelPath, MemoryMiB = 128, EnableJit = false, SplitKernelFunctions = false }))
             {
                 await whole.StartAsync(Token);
                 Assert.True(whole.Timings!.Precompiled);
@@ -77,7 +81,34 @@ public class KernelAssemblyTests
         }
         finally
         {
+            DeleteDirectory(dir);
+        }
+    }
+
+    private const string DirectoryPrefix = "nunkernel-test-assembly-";
+
+    /// <summary>
+    /// A directory for a kernel and the assembly saved next to it. Windows does not delete the file of an assembly
+    /// that a process has loaded, and a kernel's load context lasts as long as the process: there a run leaves its
+    /// assemblies behind, and a later run removes them.
+    /// </summary>
+    private static string CreateDirectory()
+    {
+        // Left an hour ago: not by a run that is still going on
+        foreach (string left in Directory.GetDirectories(Path.GetTempPath(), DirectoryPrefix + "*"))
+            if (Directory.GetCreationTimeUtc(left) < DateTime.UtcNow.AddHours(-1)) DeleteDirectory(left);
+        return Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), DirectoryPrefix + Guid.NewGuid().ToString("N"))).FullName;
+    }
+
+    /// <summary>Removes the directory, or on Windows what of it the system lets go.</summary>
+    private static void DeleteDirectory(string dir)
+    {
+        try
+        {
             Directory.Delete(dir, recursive: true);
+        }
+        catch (Exception ex) when (OperatingSystem.IsWindows() && ex is IOException or UnauthorizedAccessException)
+        {
         }
     }
 
@@ -85,8 +116,7 @@ public class KernelAssemblyTests
     public async Task ASavedAssemblyOfTheSmpKernelBootsEveryCpu()
     {
         Assert.SkipUnless(LinearMemory.IsGuardSupported, "address space cannot be reserved here");
-        string dir = Path.Combine(Path.GetTempPath(), $"nunkernel-test-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(dir);
+        string dir = CreateDirectory();
         try
         {
             string kernelPath = Path.Combine(dir, "unkernel.wasm");
@@ -117,6 +147,9 @@ public class KernelAssemblyTests
                 Assert.Equal("2\n9004500500\naarch64\n", r.StandardOutput);
                 Assert.Equal(2, m.CpusStarted);
             }
+            // Both CPUs loaded the one file. No copy of it is made, as one is of a precompiled image for each CPU
+            // after the first: this is CIL, which the JIT compiles for every load, and it lies next to the kernel
+            Assert.Equal(["unkernel.smp.cil.dll", "unkernel.wasm"], Directory.GetFiles(dir).Select(Path.GetFileName).Order());
 
             // One CPU runs the UP kernel, which has no assembly here: it is compiled, the SMP kernel's is not its
             await using (var up = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = kernelPath, MemoryMiB = 128, EnableJit = false }))
@@ -126,10 +159,12 @@ public class KernelAssemblyTests
                 Assert.Equal(1, up.Cpus);
             }
 
-            // And the UP kernel's assembly is not the SMP kernel's: with only that one, several CPUs compile
-            File.Delete(assembly);
-            await KernelAssembly.SaveAsync(WasmModule.Parse(bundle), KernelAssembly.GetPath(kernelPath), cancellationToken: Token);
-            await using (var m = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = kernelPath, MemoryMiB = 128, Cpus = 2, EnableJit = false }))
+            // And the UP kernel's assembly is not the SMP kernel's: with only that one, several CPUs compile. (In a
+            // directory of its own: Windows does not delete the file of an assembly that the process has loaded)
+            string upKernelPath = Path.Combine(Directory.CreateDirectory(Path.Combine(dir, "up")).FullName, "unkernel.wasm");
+            File.Copy(kernelPath, upKernelPath);
+            await KernelAssembly.SaveAsync(WasmModule.Parse(bundle), KernelAssembly.GetPath(upKernelPath), cancellationToken: Token);
+            await using (var m = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = upKernelPath, MemoryMiB = 128, Cpus = 2, EnableJit = false }))
             {
                 await m.StartAsync(Token);
                 Assert.False(m.Timings!.Precompiled);
@@ -138,7 +173,7 @@ public class KernelAssemblyTests
         }
         finally
         {
-            Directory.Delete(dir, recursive: true);
+            DeleteDirectory(dir);
         }
     }
 

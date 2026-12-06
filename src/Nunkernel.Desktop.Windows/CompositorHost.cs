@@ -16,12 +16,13 @@ namespace Nunkernel.Desktop.Windows;
 internal sealed class CompositorHost
 {
     private readonly Dispatcher _dispatcher;
-    private readonly ConcurrentQueue<(StreamLinkTransport Link, byte[] Message)> _incoming = new();
+    private readonly ConcurrentQueue<(StreamLinkTransport Link, byte[] Message, long Posted)> _incoming = new();
     private readonly List<SurfaceWindow> _windows = [];
     private StreamLinkTransport? _link;
     private int _drainScheduled;
     private bool _ticking;
     private TimeSpan _lastRenderingTime;
+    private long _queueTicks, _queueMaxTicks, _renders, _renderTicks, _renderMaxTicks;
 
     public CompositorHost(Dispatcher dispatcher)
     {
@@ -63,15 +64,39 @@ internal sealed class CompositorHost
 
     public int WindowCount => _windows.Count(w => w is ToplevelWindow);
 
+    /// <summary>A window showed its surfaces again (the pixels written to its bitmaps), in so many Stopwatch ticks.</summary>
+    public void CountRender(long ticks)
+    {
+        _renders++;
+        _renderTicks += ticks;
+        if (ticks > _renderMaxTicks) _renderMaxTicks = ticks;
+    }
+
+    /// <summary>
+    /// The counters of the compositor and of this host as name=value pairs, for scripts that compare two readings:
+    /// the times are sums in milliseconds since the start (t is the reading's own time), the two maxima are since the
+    /// reading before.
+    /// </summary>
+    public string Counters()
+    {
+        var c = Compositor.Counters;
+        static double Ms(long ticks) => Stopwatch.GetElapsedTime(0, ticks).TotalMilliseconds;
+        string line = FormattableString.Invariant($"t={Ms(Stopwatch.GetTimestamp()):F1} messages={c.Messages} messageMs={c.MessageMilliseconds:F1} queueMs={Ms(_queueTicks):F1} queueMaxMs={Ms(_queueMaxTicks):F1}")
+            + FormattableString.Invariant($" commits={c.Commits} copiedBytes={c.BytesCopied} copyMs={c.CopyMilliseconds:F1} renders={_renders} renderMs={Ms(_renderTicks):F1} renderMaxMs={Ms(_renderMaxTicks):F1}")
+            + FormattableString.Invariant($" ticks={c.Ticks} frameCallbacks={c.FrameCallbacks} frameWaitMs={c.FrameWaitMilliseconds:F1} renderTier={RenderCapability.Tier >> 16}");
+        _queueMaxTicks = _renderMaxTicks = 0;
+        return line;
+    }
+
     // ---- The link (called on any thread) ----
 
     /// <summary>A relay connected: serves it until it goes away.</summary>
-    public async Task ServeAsync(StreamLinkTransport link, IBufferSource buffers, CancellationToken cancellationToken)
+    public async Task ServeAsync(StreamLinkTransport link, IBufferSource buffers, IGpuSource? gpu, CancellationToken cancellationToken)
     {
         await _dispatcher.InvokeAsync(() =>
         {
             _link = link;
-            Compositor.AttachLink(link, buffers);
+            Compositor.AttachLink(link, buffers, gpu);
         });
         try
         {
@@ -98,7 +123,7 @@ internal sealed class CompositorHost
 
     private void Post(StreamLinkTransport link, byte[] message)
     {
-        _incoming.Enqueue((link, message));
+        _incoming.Enqueue((link, message, Stopwatch.GetTimestamp()));
         if (Interlocked.Exchange(ref _drainScheduled, 1) == 0)
             _dispatcher.BeginInvoke(DispatcherPriority.Input, Drain);
     }
@@ -110,6 +135,9 @@ internal sealed class CompositorHost
         var sw = Stopwatch.StartNew();
         while (_incoming.TryDequeue(out var item))
         {
+            long waited = Stopwatch.GetTimestamp() - item.Posted;
+            _queueTicks += waited;
+            if (waited > _queueMaxTicks) _queueMaxTicks = waited;
             if (item.Link == _link) Compositor.HandleMessage(item.Message);
             if (sw.ElapsedMilliseconds > 12 && !_incoming.IsEmpty)
             {

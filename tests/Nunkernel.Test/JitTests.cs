@@ -8,11 +8,11 @@ public class JitTests
     private static CancellationToken Token => TestContext.Current.CancellationToken;
 
     // Floating point, integer arithmetic and string processing, long enough for kwemu to compile its hot blocks
-    private const string Workload = """
+    private static readonly string Workload = BootedMachine.Script("""
         seq 1 20000 | awk '{ s += sqrt($1) * 1.5 / ($1 + 0.25); p = p * 1.0000001 + log($1) } END { printf "%.12f %.6e\n", s, p }'
         i=0; t=0; while [ $i -lt 3000 ]; do i=$((i+1)); t=$(( (t * 31 + i) % 1000003 )); done; echo $t
         seq 1 5000 | sed 's/\(.\)\(.\)/\2\1/' | sort | uniq -c | sort -rn | head -3 | md5sum
-        """;
+        """);
 
     private static async Task<(string Output, Host.JitStatistics Jit)> RunAsync(bool jit, bool guardedMemory = true, bool chaining = true, int compilerThreads = 0,
         bool registerHomes = true, bool simd = true)

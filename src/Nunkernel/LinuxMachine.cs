@@ -72,6 +72,13 @@ public sealed record LinuxMachineOptions
     /// </summary>
     public bool EnableShm { get; init; }
     /// <summary>
+    /// Offer a virtio-gpu device with this display (/dev/dri/card0 and renderD128 in the guest,
+    /// <see cref="LinuxMachine.Gpu"/> on the host): KMS for the guest's programs on one scanout. The guest renders in
+    /// software, or with <see cref="VirtioGpuOptions.Virgl"/>, where the host can, on the host's OpenGL. Null, the
+    /// default, for none.
+    /// </summary>
+    public VirtioGpuOptions? Gpu { get; init; }
+    /// <summary>
     /// The guest's Ethernet device, e.g. <c>new NetStack(new NetStackOptions { HostLoopback = true })</c> (a user-mode
     /// NAT: the guest is 10.0.2.15 and reaches what this process can reach). Null for no network. The caller keeps
     /// ownership and disposes it.
@@ -241,6 +248,7 @@ public sealed class LinuxMachine : IAsyncDisposable
             Disks = disks,
             EnableVsock = options.EnableVsock,
             EnableShm = options.EnableShm,
+            Gpu = options.Gpu,
             Network = options.Network,
             EnableJit = options.EnableJit,
             EnableJitChaining = options.EnableJitChaining,
@@ -438,6 +446,9 @@ public sealed class LinuxMachine : IAsyncDisposable
 
     /// <summary>The host's end of kwshm, or null when it is disabled (<see cref="LinuxMachineOptions.EnableShm"/>).</summary>
     public ShmDevice? Shm => _host.Shm;
+
+    /// <summary>The virtio-gpu device, or null when the guest is offered none (<see cref="LinuxMachineOptions.Gpu"/>).</summary>
+    public VirtioGpu? Gpu => _host.Gpu;
 
     private VsockHost RequireVsock()
         => _host.Vsock ?? throw new InvalidOperationException("guest programs need the vsock device (LinuxMachineOptions.EnableVsock)");

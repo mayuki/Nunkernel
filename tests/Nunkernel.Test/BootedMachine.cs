@@ -25,6 +25,13 @@ public sealed class BootedMachine : IAsyncLifetime
     public static async Task WaitForShellAsync(LinuxMachine machine)
         => await machine.WaitForConsoleOutputAsync(Prompt, BootTimeout, TestContext.Current.CancellationToken);
 
+    /// <summary>
+    /// A script of several lines for the guest's shell. The lines of a raw string end as the source file's do, CR LF
+    /// in a checkout that converts them (Git on Windows), and the shell takes a CR for part of the line: of a command's
+    /// last argument, or of the word that should end a here-document.
+    /// </summary>
+    public static string Script(string lines) => lines.ReplaceLineEndings("\n");
+
     public async ValueTask InitializeAsync()
     {
         if (LinuxMachine.FindKernel() is null) return; // each test skips itself

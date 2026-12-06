@@ -1,0 +1,10 @@
+# The native libraries of guest GL (virtio-gpu 3D on Windows), fetched by eng/fetch-virglrenderer.* into
+# artifacts/virglrenderer/RID: virglrenderer and what it loads, as MSYS2 builds them for its CLANG environments
+# (https://packages.msys2.org; they link the UCRT, and need no other runtime library than winpthreads).
+# One package a line: RID, the directory under https://mirror.msys2.org/mingw, the package file, its SHA-256, the DLL.
+win-x64 clang64 mingw-w64-clang-x86_64-virglrenderer-1.3.0-1-any.pkg.tar.zst f31eac9bbc0f10688c60a3d6d14ee357c2436733337612e42c421c9daec9564c libvirglrenderer-1.dll
+win-x64 clang64 mingw-w64-clang-x86_64-libepoxy-1.5.10-7-any.pkg.tar.zst 890aa831833f626d4f1d8cb0fe00b69761b781f4f0bbd2e581d1ff954a80132b libepoxy-0.dll
+win-x64 clang64 mingw-w64-clang-x86_64-libwinpthread-14.0.0.r777.g38da246f8-1-any.pkg.tar.zst 5b839c65c0ed4626cfdb6c4a27abdac3cf965c46b10a05de9802bcc18bd403d8 libwinpthread-1.dll
+win-arm64 clangarm64 mingw-w64-clang-aarch64-virglrenderer-1.3.0-1-any.pkg.tar.zst e43be7e601110f5c3261b672f1cfc164e920dc07d2e086e5c833b972441c0863 libvirglrenderer-1.dll
+win-arm64 clangarm64 mingw-w64-clang-aarch64-libepoxy-1.5.10-7-any.pkg.tar.zst 78f31bafa6b3bbbd11eebefa3301dcc6e0ce2f7be690f379320bb89a170d7956 libepoxy-0.dll
+win-arm64 clangarm64 mingw-w64-clang-aarch64-libwinpthread-14.0.0.r777.g38da246f8-1-any.pkg.tar.zst 1e91fe93328e9bf64500d6f00ee44a6e83bbcbc6c5d6742c0c5731d46ddba27d libwinpthread-1.dll

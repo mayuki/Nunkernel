@@ -64,6 +64,12 @@ public sealed record KernelOptions
     /// place. The guest's Wayland relay hands its apps' buffers to the host through it.
     /// </summary>
     public bool EnableShm { get; init; }
+    /// <summary>
+    /// Offer a virtio-gpu device over kwvirtio (<see cref="VirtioGpu"/>; /dev/dri/card0 and renderD128 in the guest),
+    /// with this display and, when asked for and the host can, 3D; null for none, and the kernel then registers
+    /// nothing of virtio.
+    /// </summary>
+    public VirtioGpuOptions? Gpu { get; init; }
     /// <summary>The guest's Ethernet device (kwnet), e.g. a <see cref="NetStack"/>; null for no network.</summary>
     public INetworkDevice? Network { get; init; }
     /// <summary>Offer kwemu's JIT tier: hot guest code is translated to Wasm and compiled to CIL. False: interpret only.</summary>
@@ -143,6 +149,7 @@ public sealed class KernelHost : IDisposable
     private readonly VsockDevice _vsockDevice;
     private readonly NetDevice _net;
     private readonly ShmDevice _shm;
+    private readonly VirtioHost _virtio;
     private readonly JitHost _jit;
     // An SMP kernel (it imports wasm_cpu_start, and its memory is shared): the CPUs it is offered, the other CPUs it
     // has started, and their copies of the compiled kernel
@@ -165,6 +172,12 @@ public sealed class KernelHost : IDisposable
         _vsockDevice = new VsockDevice(options.EnableVsock, () => Memory, RaiseIrq);
         _net = new NetDevice(options.Network, () => Memory, RaiseIrq);
         _shm = new ShmDevice(options.EnableShm, () => Memory, RaiseIrq);
+        _virtio = new VirtioHost(() => Memory, RaiseIrq, Log);
+        if (options.Gpu is { } gpu)
+        {
+            Gpu = VirtioGpu.TryCreate(gpu, () => Memory, Log);
+            if (Gpu is not null) _virtio.Add(Gpu);
+        }
         _jit = NewJitHost();
         if (options.EnableVsock)
         {
@@ -199,6 +212,12 @@ public sealed class KernelHost : IDisposable
 
     /// <summary>The host's end of kwshm, or null when the device is disabled (<see cref="KernelOptions.EnableShm"/>).</summary>
     public ShmDevice? Shm => _shm.Enabled ? _shm : null;
+
+    /// <summary>The virtio-gpu device, or null when the kernel is offered none (<see cref="KernelOptions.Gpu"/>).</summary>
+    public VirtioGpu? Gpu { get; }
+
+    /// <summary>The kernel has kwvirtio and asked for the host's virtio devices.</summary>
+    internal bool VirtioProbed => _virtio.Probed;
 
     /// <summary>Loads a kernel Wasm (unkernel.wasm or vmlinux32.wasm).</summary>
     public static KernelHost Load(string path, KernelOptions options)
@@ -583,8 +602,16 @@ public sealed class KernelHost : IDisposable
         imports.AddFunction(M, "wasm_driver_shm_detach", new Action<int>(_shm.Detach));
         imports.AddFunction(M, "wasm_driver_shm_reply", new Action<int, int>(_shm.Reply));
 
-        // Devices not implemented yet: the same answers as upstream with the devices disabled
-        imports.AddFunction(M, "wasm_driver_virtio_init", new Func<int, int>(index => 0));
+        // kwvirtio: with no device, init answers 0 and the kernel calls none of the others
+        imports.AddFunction(M, "wasm_driver_virtio_init", new Func<int, int>(_virtio.Init));
+        imports.AddFunction(M, "wasm_driver_virtio_features", new Func<int, long>(_virtio.Features));
+        imports.AddFunction(M, "wasm_driver_virtio_set_features", new Func<int, long, int>(_virtio.SetFeatures));
+        imports.AddFunction(M, "wasm_driver_virtio_config", new Action<int, int, long, int, int>(_virtio.Config));
+        imports.AddFunction(M, "wasm_driver_virtio_status", new Action<int, int>(_virtio.Status));
+        imports.AddFunction(M, "wasm_driver_virtio_queue_max", new Func<int, int, int>(_virtio.QueueMax));
+        imports.AddFunction(M, "wasm_driver_virtio_queue_set", new Func<int, int, int, long, long, long, int>(_virtio.QueueSet));
+        imports.AddFunction(M, "wasm_driver_virtio_notify", new Action<int, int>(_virtio.Notify));
+        imports.AddFunction(M, "wasm_driver_virtio_interrupt", new Func<int, int>(_virtio.Interrupt));
     }
 
     internal void DumpStackTrace(long buf, long max)
@@ -636,6 +663,8 @@ public sealed class KernelHost : IDisposable
     public void Dispose()
     {
         if (Result is null) Stop("disposed");
+        // Its renderer, if it has one, is for the next machine of the process
+        Gpu?.Dispose();
         // Kernel threads may still be running, so the memory and the wait handle live until the process exits
     }
 }

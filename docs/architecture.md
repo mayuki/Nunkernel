@@ -18,7 +18,8 @@ WasmInstance.Instantiate           … host-allocated memory, imports, table, da
   ▼
 KernelHost                         … runs _start on a dedicated thread; WASI and unkernel imports in C#
   │                                   every wasm_switch_to wakes a task thread and parks the caller
-  │                                   devices: kwblk (BlockHost), kwvsock (VsockDevice/VsockHost, P9Server), kwnet (NetDevice)
+  │                                   devices: kwblk (BlockHost), kwvsock (VsockDevice/VsockHost, P9Server), kwnet (NetDevice),
+  │                                   kwshm (ShmDevice), kwvirtio (VirtioHost) with a graphics card (VirtioGpu, VirglRenderer)
   │                                   guest JIT (JitHost): kwemu's Wasm modules → CompileLinked → the kernel's table
   ▼
 LinuxMachine / Nunkernel.Cli       … lifecycle, console, guest programs (kwtty), port forwarding, mounts, distro images
@@ -290,12 +291,13 @@ and 18 µs to unwind the stack of a dead task, together a tenth of the loop's ti
 | `wasm_driver_vsock_*` | kwvsock: `VsockDevice` (below) |
 | `wasm_driver_net_*` | kwnet: `NetDevice` (below) |
 | `wasm_driver_shm_*` | kwshm: `ShmDevice` (below; offered with `EnableShm`) |
-| Other `wasm_driver_*_init` | No device (`-ENODEV`): display, input, sound, camera, serial, USB, Bluetooth, virtio |
+| `wasm_driver_virtio_*` | kwvirtio: `VirtioHost` (below; its one device is the graphics card of `Gpu`) |
+| Other `wasm_driver_*_init` | No device (`-ENODEV`): display, input, sound, camera, serial, USB, Bluetooth |
 | Everything else | Stubs that trap when called (none is called during boot) |
 
 ### IRQs and console input
 
-The kernel takes pending IRQs from a 32-bit word at `wasm_host_irqs` (bit 1 console, 2 net, 3 block, 4 sync, 6 vsock).
+The kernel takes pending IRQs from a 32-bit word at `wasm_host_irqs` (bit 1 console, 2 net, 3 block, 4 sync, 6 vsock, 7 shm, 10 virtio).
 The UP kernel reads and writes the word non-atomically, so writing it from a host thread could lose updates.
 The host keeps its own pending bits instead and copies them into the word when a kernel thread enters the host (`clock_time_get`, `sched_yield`, `poll_oneoff`).
 New input wakes a waiting `poll_oneoff` through an `AutoResetEvent`.
@@ -410,6 +412,79 @@ reaching another file. The host can also open or create files in `/dev/shm` itse
 `RefreshAsync`, `CloseAsync`): those requests are queued, announced with IRQ 7, taken by a kernel work item
 (`wasm_driver_shm_request`) and answered (`wasm_driver_shm_reply`). No import blocks. The device is off by default
 (`EnableShm`, CLI `--shm`).
+
+### virtio devices (kwvirtio)
+
+kwvirtio (`drivers/virtio/kwvirtio.c`) is a virtio transport whose registers are host imports. The kernel asks for
+the host's devices by number (`wasm_driver_virtio_init`: a device's virtio ID, 0 past the last, so a kernel that is
+offered none registers nothing), then for a device's features, config space, status and queues, and from then on
+notifies a queue and asks for the interrupt status. `VirtioHost` (upstream js/core/virtio.ts) is the host's side:
+split virtqueues that it reads and writes in kernel memory (the kernel runs in the direct map and the transport
+offers no VIRTIO_F_ACCESS_PLATFORM, so an address in a ring or a command is an offset into the linear memory),
+VIRTIO_F_VERSION_1 and the device's own features, no indirect descriptors, no event index, no packed rings. A device
+model (`IVirtioDevice`) answers the config space and serves its queues: it takes the chains the driver made available
+(`Virtqueue.Pop`) and gives each back with its answer (`Complete`).
+
+The kernel makes every import on CPU 0, and the rings and the commands are touched only inside the imports. An answer
+given during the notification is in the used ring when the import returns. A model that answers from another thread
+has its answer kept by the transport, which raises IRQ 10 (one for all devices): the kernel's handler asks for the
+interrupt status (`wasm_driver_virtio_interrupt`), and that call writes the kept answers and their used-ring entries
+first. So the UP kernel, which has no barriers of its own, never sees a ring change under it. A malformed chain (a
+loop, a descriptor outside the table, memory the kernel does not have) stops the device until the driver resets it.
+
+### Graphics card (virtio-gpu)
+
+`VirtioGpu` (upstream js/core/virtio-gpu.ts) is a virtio-gpu device model for the kernel's stock
+`drivers/gpu/drm/virtio` driver: `/dev/dri/card0` and `renderD128` in the guest, KMS with one connector on one
+scanout. The guest gets it with `Gpu` (`VirtioGpuOptions`: the display's size and DPI, from which the EDID's one mode
+and its physical size come; CLI `--gpu`). `SetDisplaySize` tells a running driver of another size (a display event,
+which the guest sees as a hotplug).
+
+*2D.* Display info and EDID, resources of 4 bytes a pixel with their backing (guest pages the driver attached, read
+in place), SET_SCANOUT, TRANSFER_TO_HOST_2D and RESOURCE_FLUSH; the cursor queue is taken and ignored. The device
+offers no capsets, so Mesa in the guest renders in software on dumb buffers. The host keeps a copy (XRGB8888) only of
+resources that were scanned out: a transfer copies its rectangle into the copy, `Flushed` announces a frame and
+`CopyScanout` reads the copy, so a reader never sees half a transfer. Commands are answered inside the notify import.
+
+*3D.* With `Virgl` (`VirglMode.Preferred` or `Required`; CLI `--gl`) and the native
+[virglrenderer](https://gitlab.freedesktop.org/virgl/virglrenderer), the device offers VIRTIO_GPU_F_VIRGL and the
+renderer's capsets, and Mesa's virgl driver in the guest renders through it on the host's OpenGL. The commands map to
+virglrenderer's calls as in QEMU's `hw/display/virtio-gpu-virgl.c`: capsets, contexts, 3D resources, transfers to and
+from the host, and SUBMIT_3D, a context's stream of GL commands. A 3D resource's backing is given to the renderer in
+place (an iovec of the guest's pages), so a transfer copies between the guest's memory and the GPU. There is no
+VIRTIO_GPU_F_CONTEXT_INIT (with it the driver attaches a PRIME import made before a file's first 3D use to no
+context) and there are no blob resources: the guest's driver is virgl, not Venus, and it maps nothing of the host's.
+Dumb buffers stay with the 2D model.
+
+`VirglRenderer` loads the library and drives it from one thread, which owns the GL contexts and makes every call into
+it: WGL core profile contexts of the version virglrenderer asks for, all in one share group, on a window that is
+never shown. With a renderer the device only takes the commands inside the notify import; they run in order on the
+renderer's thread, and their answers go back at the kernel's next interrupt. The answer of a fenced command is its
+fence's signal, as in QEMU: it waits until the host's GPU is done with everything before it. Fences are polled
+(`virgl_renderer_poll`; virglrenderer's own thread for them needs what Windows has not) after each batch of work,
+and while one is pending the thread waits on a GL sync object, a millisecond at a time, so the GPU finishing wakes
+it. A 3D resource on the scanout is read back from the GPU at each flush. `ReadResource` reads any flat 3D resource
+back, after every command the guest sent before the call: the Wayland compositor's way to a GL app's buffer (see
+Wayland desktop).
+
+virglrenderer keeps one state a process, so a process has one renderer and one machine's card holds it at a time (a
+second machine gets the 2D card with `Preferred` and none with `Required`; disposing the first machine gives the
+renderer back, reset). Its thread and GL contexts live as long as the process.
+
+The native library is not in the repository. `eng/fetch-virglrenderer.ps1` (or `.sh`) downloads the packages pinned in
+`eng/virglrenderer.txt` (MSYS2's CLANG64 and CLANGARM64 builds of virglrenderer 1.3.0, libepoxy and winpthreads; they
+link the UCRT and need nothing else), checks each SHA-256 and puts the DLLs with their licenses into
+`artifacts/virglrenderer/win-x64` and `win-arm64`. `Nunkernel.Host`'s project copies what is there into
+`runtimes/<rid>/native` of every output. A process loads its own architecture's library: from the directory
+`VirglDirectory` names, else from the one `NUNKERNEL_VIRGLRENDERER` names, from `runtimes/<rid>/native` of the
+application directory, from the application directory, or from `artifacts/virglrenderer/<rid>` of the current or the
+application directory or one of their parents (`VirtioGpu.FindRenderer` tells which). Where there is none, or the
+host has no OpenGL the renderer can use, `Preferred` gives the 2D card and `Required` none; the log says why.
+
+Windows only so far, since the GL contexts are WGL's. On x64 it runs (tried on a Radeon 780M, OpenGL 4.6). On arm64
+nothing of it has run: the libraries are fetched and packaged as for x64 and the code has nothing specific to an
+architecture, but which OpenGL such a machine offers the renderer (its driver's, or the OpenGL Compatibility Pack's
+on Direct3D 12), and whether virglrenderer is content with it, is not known.
 
 ## Guest JIT (M6)
 
@@ -661,8 +736,13 @@ per CPU on one shared memory (upstream `.agents/kernel/smp.md`, `js/core/cpu.ts`
   shared traps.
 - **An instance per CPU.** The kernel's globals (`current`, the stack pointer, the interrupt flag) are per instance,
   which is how they are per CPU. Generated code keeps globals in static fields, so every CPU has a copy of the
-  compiled kernel: another load of the precompiled image in a load context of its own (the code pages are shared),
-  or another compile, made while CPU 0 boots. `wasm_cpu_start(cpu, idle)` starts the CPU's first thread
+  compiled kernel: a load of a copy of the precompiled image in a load context of its own, or another compile, made
+  while CPU 0 boots. A copy of the file (`kernel-….2.dll`, kept in the cache), because the runtime gives an image's
+  precompiled code to one module only: a second load of the same file is compiled by the JIT again, the
+  interpreter's huge functions unoptimized (three times the code), and Chromium's compositor ran 3–4 times slower
+  on such a CPU than on CPU 0. The saved assembly of the SMP kernel is CIL only and has no such code to lose:
+  every CPU loads the one file, which the JIT compiles for each, and no copy is written next to it.
+  `wasm_cpu_start(cpu, idle)` starts the CPU's first thread
   (`SecondaryCpu`), which checks that the word behind `wasm_init_flag` reads 2 (the start function of an instance
   initialises the data segments unless it does), instantiates the copy on the same memory and enters
   `kw_secondary_entry(idle)`.
@@ -753,7 +833,9 @@ Windows (WPF).
 ```text
 guest:  foot, GTK apps ──Wayland──▶ wlandr (the relay)  ──vsock port 1023──▶  host: WaylandCompositor ──▶ host app's windows
                                        │ keeps the fds                              ▲ reads the pixels in place
-                                       └── buffers exported through kwshm ──────────┘
+                                       ├── shm buffers exported through kwshm ──────┤
+                                       └── GL apps' buffers named by their ─────────┘ (read back from the host's GPU)
+                                           virtio-gpu resource
 ```
 
 **The guest side** is upstream's: with `kw.wayland=1` on the kernel command line, the guest's init starts wland's relay
@@ -761,7 +843,11 @@ guest:  foot, GTK apps ──Wayland──▶ wlandr (the relay)  ──vsock po
 listening on `wayland-0`. The relay accepts the apps' connections, keeps their file descriptors and streams everything
 else to the host: the Wayland wire messages as they are, the requests that carry a file descriptor with what the host
 needs of it (the size of an shm pool, the token of a pipe), and for each surface commit the buffer's pixels. With
-`--buffers kwshm` it exports each shm pool through kwshm and sends the export's id instead of the pixels.
+`--buffers kwshm` it exports each shm pool through kwshm and sends the export's id instead of the pixels. Where the
+guest has a render node (`/dev/dri/renderD128`: the graphics card with 3D, see Devices), the init adds
+`--dmabuf virtgpu:/dev/dri/renderD128 --no-fence-wait`: the relay then takes GL apps' dmabufs too, and a commit of one
+names the virtio-gpu resource behind it. It does not wait for the buffer's fence before it sends the commit: an app
+submits its rendering before it commits, and the kernel hands the host the commands before the commit's bytes.
 
 **The link** (`Nunkernel.Wayland.Link`) is wland's STREAM framing v2: records of a u32 length and a message of
 self-delimiting frames (WIRE, CONN_OPEN/CLOSE, FDMSG, HANDLE_OPEN/CLOSE, COMMIT, BUFFER, FEATURE, ...; LZ4 for the
@@ -771,7 +857,7 @@ the first app does.
 **The compositor** (`WaylandCompositor`, no UI) is the Wayland server for those apps: objects and their ids per
 connection, the registry and globals (wl_compositor 6, wl_subcompositor, wl_shm 2, wl_output 4, wl_seat 9,
 wl_data_device_manager 3, xdg_wm_base 6, zxdg_decoration_manager_v1, wp_viewporter, wp_fractional_scale_v1,
-wp_cursor_shape_v1), surfaces with double-buffered state (buffers, damage, input regions, buffer scale and transform,
+wp_cursor_shape_v1, and zwp_linux_dmabuf_v1 4 on a link whose GL buffers it can show), surfaces with double-buffered state (buffers, damage, input regions, buffer scale and transform,
 viewports, sub-surfaces with their synchronized commits), xdg-shell toplevels and popups (configure sequences,
 positioners with flip, slide and resize, popup grabs), the seat (pointer, keyboard with an xkb keymap it generates for
 the layout the host's app names, us or jp, cursor images and shapes) and the clipboard between apps (data offers,
@@ -788,11 +874,25 @@ transfers through the relay's pipes). A protocol error ends the app's connection
   surface's content (BGRA, kept per surface), then acknowledges the commit (ACK), and the relay releases the buffer to
   the app. Without kwshm the relay sends the pixels (BUFFER, RGBA). `IBufferSource` abstracts where the pixels come
   from; the Windows app's reads `ShmDevice` exports.
+- *GL apps' buffers* (linux-dmabuf). The relay says first what it takes (FEATURE frames: how its dmabuf commits
+  travel, then the DRM device and the table of formats and modifiers). The compositor offers zwp_linux_dmabuf_v1
+  only when it can show such commits: for the virtgpu kind, when the host's app gave it an `IGpuSource`; otherwise
+  the global is left out and GL apps fall back to software rendering into shm buffers. Version 4's feedback is the
+  relay's table (shipped as a memfd the relay makes) and one tranche on its device; older versions get the formats
+  as events. zwp_linux_buffer_params_v1 is checked as the protocol demands (planes, formats, sizes), while the
+  planes' fds stay with the relay; for `create`, the compositor names the new wl_buffer itself and tells the relay
+  the name (DMABUF_CREATED) before the app's `created` event. A COMMIT of the virtgpu kind names the resource, the
+  buffer's size, fourcc, flags and modifier, and the damage: the compositor has the `IGpuSource` read the whole
+  picture into the surface's content (top row first whatever `y_invert` says, BGRA premultiplied, opaque for a format
+  without alpha) and then goes on as for shm, so only the damage reaches the window. A picture that cannot be read
+  shows nothing, is logged once per link, and makes the surface's next commit a whole one.
 - *Frames.* Frame callbacks fire when the host's app ticks the compositor (the Windows app ticks with WPF's rendering,
   once per frame while an app waits for one).
 
 **The Windows desktop app** (`Nunkernel.Desktop.Windows`, WPF) boots Debian with the relay, kwshm and the network
-(`--cpus N` on the SMP kernel: see Several CPUs), listens on vsock port 1023 and shows what the compositor maps:
+(`--cpus N` on the SMP kernel: see Several CPUs) and, where the host can and `--no-gl` does not say otherwise, the
+graphics card with 3D (`VirglMode.Required`: without 3D the guest gets no card, and its init starts the relay
+without dmabufs, as before). It listens on vsock port 1023 and shows what the compositor maps:
 
 - A toplevel gets a window. An app that lets the host decorate it (xdg-decoration server side: foot, weston's clients)
   gets a normal Windows frame; the others (GTK) draw their own and get a borderless window (WindowChrome) showing their
@@ -812,14 +912,41 @@ transfers through the relay's pipes). A protocol error ends the app's connection
   rounded up, for GTK 3, which only knows that one: GTK 3 draws at 2 for 150% and the window scales that down, sharper
   than drawing at 1 and scaling up. Logical pixels are WPF's device-independent pixels.
 - The pixels go into a `WriteableBitmap` per surface (only the damage is written), shown with an image brush.
+- A GL app's picture comes from the graphics card (`VirtioGpuSource`, the app's `IGpuSource`): at each commit the UI
+  thread has `VirtioGpu.ReadResource` read the buffer's texture back from the host's GPU, which waits for the
+  renderer's thread to have run the commands the app submitted, and then the pixels go the same way as an shm
+  buffer's. Simple, and in order with everything else of the commit; the price is a copy of the whole picture from
+  the GPU into memory per commit, whatever its damage, and that one app's slow frame holds the UI thread, so every
+  window, for as long as the renderer takes.
 
 Verified on Windows 11 at 150% with the Debian image: weston-simple-shm (frame callbacks, shm buffers through kwshm),
 foot (server-side frame, typing through the generated keymap, the close button asking the app), gtk3-demo (its own
 header bar, the window geometry, menus and nested popups of combo boxes, picking an item, dismissing popups by
-clicking elsewhere, maximize and restore, the close button). `--control` lets scripts drive the app for such checks
-(type, click, screenshots of each window). Not done yet: the Windows clipboard (only between the guest's apps), input
+clicking elsewhere, maximize and restore, the close button). With the graphics card's 3D: weston-simple-egl (ARGB8888
+dmabufs, some 290 frames a second at 375 × 375, half a millisecond of readback each) and Debian's Chromium 156 on
+Wayland (ABGR8888 dmabufs with the linear modifier; `chrome://gpu` reports canvas, compositing, rasterization, video
+decode, WebGL and WebGPU as hardware accelerated, on `ANGLE (Mesa, virgl (AMD Radeon 780M Graphics), OpenGL ES 3.2)`).
+`--control` lets scripts drive the app for such checks (type, click, the wheel, screenshots of each window, the
+compositor's and the machine's counters). Not done yet: the Windows clipboard (only between the guest's apps), input
 methods (text-input), primary selection, xdg-activation, drag and drop, touch; and the copy of each commit's damage
-into the window's bitmap, which a shared texture could avoid.
+into the window's bitmap, and before it a GL app's whole picture out of the GPU, which presenting a texture could
+avoid.
+
+**Chromium's scrolling, measured.** Chromium 156 scrolling a long page by the wheel, thirty notches a second for ten
+seconds (`--control`: `wheel 500 300 120 300 33`, then `-120`), its buffer 1575 × 869 pixels (5.5 MB a commit). A
+Windows 11 x64 host with a Radeon 780M, reached over Remote Desktop, the kernel precompiled, two runs each on one day:
+
+| | Commits a second | What limits it |
+|---|---|---|
+| Software (`--no-gl`), 4 CPUs | 5.7, 5.8 | The guest: Chromium's compositor thread (`VizCompositorThread`) composites on the emulated CPU, busy 9.3 s of the 10 |
+| GPU, 4 CPUs | 29.8, 30.4 | The display: per commit the UI thread reads the picture back in 5 ms and then spends 20 ms in `WritePixels`, waiting for WPF's render thread, which draws in software in a Remote Desktop session (render tier 0). The guest's CPUs are two thirds idle; the renderer's thread uses 3% of a core |
+| GPU, 1 CPU | 10.9, 12.6 | The guest: its one CPU is busy throughout, shared by the browser's main thread, the compositor thread, the GPU process's main thread and the renderer's compositor |
+
+So on several CPUs Chromium scrolls five times as fast as it did, and what holds it at thirty is no longer the guest
+but this session's display path (at 11 commits a second the same `WritePixels` takes 0.4 ms: it is the wait for the
+render thread, not the copy). On a console session, where WPF renders on the GPU, the ceiling should be higher; that
+was not measured. On one CPU the GPU gains nothing (software rendering was at about 13 commits a second there on
+another day): the emulated CPU is what all of Chromium's threads wait for.
 
 ## Public API
 
@@ -832,7 +959,10 @@ into the window's bitmap, which a shared texture could avoid.
 - `EnableJit`, `EnableJitChaining` and `EnableJitRegisterHomes` (all default true), `JitCompilerThreads`; `JitStatistics`.
 - `PlaceTasks` (default true): see Task switching. `Statistics`: task switches, tasks started and the threads they ran on, idles.
 - Console: `SendConsoleInput`, `ConsoleText`, `WaitForConsoleOutputAsync(text, timeout)`, `SkipConsoleOutput`, `ResizeConsole`.
-- Devices: `DistroImage`, `Disks`, `DataDiskPath`, `EnableVsock`, `Network` options; `EnableShm` and `Shm` (kwshm).
+- Devices: `DistroImage`, `Disks`, `DataDiskPath`, `EnableVsock`, `Network` options; `EnableShm` and `Shm` (kwshm);
+  `Gpu` (`VirtioGpuOptions`: the display, `Virgl` for 3D) and the `Gpu` property (`VirtioGpu`: `Is3D` and `Renderer`,
+  `ScanoutChanged`, `Flushed` and `CopyScanout` for the display's picture, `ReadResource` for a 3D resource's,
+  `SetDisplaySize`, `Statistics`; `VirtioGpu.FindRenderer` for the native library).
 - `ExtraCommandLine`: parameters appended to the kernel command line (`kw.wayland=1` starts the guest's Wayland relay).
 - Guest programs: `SpawnAsync`, `ExecuteAsync` (the design document's `ExecuteAsync`), `ConnectGuestAsync`, `ForwardPort`.
 - Host directories: `MountAsync` (a `GuestMount` to unmount).
@@ -870,7 +1000,22 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
   processor of the task that woke it and may use all its processors afterwards; the block devices and kwsparse images; the 9p host directory backend (including that symlinks are never followed); the kwblk request protocol (synchronous and asynchronous completion,
   errors); the vsock host against a scripted guest (credit, shutdown, reset, listeners); and the network stack fed with hand-built frames
   (ARP, DHCP, ICMP, DNS, TCP, UDP); and kernel patches made by hand in upstream's format (differences, copies, seeks, runs across
-  controls, renumbered indices and addresses, a bundle's SMP kernel, and damaged or foreign patches refused).
+  controls, renumbered indices and addresses, a bundle's SMP kernel, and damaged or foreign patches refused). The virtio
+  transport against a driver written for the tests (`VirtioDriver`: rings in a linear memory): devices by number, the
+  config space, queues that need rings inside the memory, an answer during the notification and one from another
+  thread at the interrupt, a driver that wants no interrupt, a config change, a reset, and malformed chains. The
+  graphics card through that driver: the display info and an EDID that agree, a scanned-out resource showing what was
+  transferred (also in other channel orders), errors for what the device does not know, fences, a new display size,
+  a reset. And its 3D on this machine's OpenGL, skipped where virglrenderer was not fetched or there is no OpenGL:
+  the capsets, a texture's pixels to the GPU and back, another channel order, a context's commands that clear a
+  render target with the fenced command answered when the GPU is done, that picture on the scanout read back at a
+  flush, a reset, and that one device of a process has the renderer at a time.
+- `tests/Nunkernel.Wayland.Test` runs the compositor against a scripted relay (`FakeRelay`: link frames in, the
+  events and frames that come back), without a guest: the wire and the link's frames, surfaces, xdg-shell and
+  positioners, and for linux-dmabuf that the global is offered only where its buffers can be shown, the feedback
+  (the relay's table on its device) and the events of older versions, the protocol errors of
+  zwp_linux_buffer_params_v1, a buffer made by `create` named to the relay before its `created` event, and a GPU
+  commit showing the picture read from a GPU source.
 - `tests/Nunkernel.Runtime.Test` also compiles modules linked to a host module: shared memory and table, `call_indirect`
   in both directions, separate globals, that a released module is unloaded, that the entry point of a prepared module is
   the one the runtime gives for compiled code, and that regions are compiled before the function that calls them. Every module the tests compile is also
@@ -898,10 +1043,14 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
   that the guest JIT computes the same with bounds checks (`GuardedMemory` off), without chaining and with the registers in locals;
   that the bundle's patch gives the SMP kernel (its hash is the patch's), which boots on two CPUs, with and without
   the guest JIT, where several programs at once compute what one computes and both CPUs run them; and that an unusable
-  precompiled image, or one for a guarded memory on a checked one, falls back to compiling. On Debian it runs the guest .NET programs:
+  precompiled image, or one for a guarded memory on a checked one, falls back to compiling. A guest that is offered a
+  graphics card finds it with the stock driver (`card0`, `renderD128`, the connector's mode from the host's EDID), on
+  one CPU and on two, and one that is offered none has no virtio device at all. On Debian it runs the guest .NET programs:
   the CoreCLR runtime checks (with an HTTP request to the host), the Native AOT build when eng/build-guest-aot.sh has
-  made it, Kestrel serving the host through a forwarded port, and (explicit) the SDK creating, building and running an
-  app.
+  made it, Kestrel serving the host through a forwarded port, a KMS client (a dumb buffer on the card's connector,
+  whose picture and flushed rectangle the host reads), and (explicit) the SDK creating, building and running an
+  app. Guest OpenGL has no test that boots a guest (the image has no Mesa until it is installed on a data disk): the
+  guest program's `gl` check and the apps above were run by hand.
   It is skipped when the kernel (`kernel/unkernel.wasm`) is missing (the Alpine test also when the image cannot be downloaded).
 
 ## Performance
@@ -1165,6 +1314,13 @@ Features:
 - Host commands (programs of the host that the guest runs, vsock port 1020) and pty sessions (an interactive shell over vsock).
 - GUI apps: the Windows clipboard (the relay announces its selection cache), input methods (text-input), primary
   selection, xdg-activation, drag and drop; showing the apps' pixels without copying them.
+- GL apps: the readback at each commit is what there is to gain next (see Wayland desktop). In steps: read only the
+  commit's damage; read asynchronously (a pixel buffer object, or the renderer's thread delivering the picture) so
+  that a slow frame does not hold the UI thread; and present the texture itself, shared with Direct3D, in place of
+  the bitmap, which also takes WPF's software rendering in a Remote Desktop session out of the path. The frame
+  clock could then follow the display. The graphics card's 3D on arm64 Windows has to be run once, and on other
+  hosts it needs GL contexts that are not WGL's (EGL on Linux). The KMS scanout has no window of its own yet (the
+  API gives its picture), and the cursor queue is ignored.
 - Disks over HTTP (range requests) and persistent copy-on-write overlays.
 - The memory64 kernel.
 - Snapshots (`wasm_snapshot_point`).

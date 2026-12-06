@@ -143,6 +143,7 @@ await using var machine = LinuxMachine.Create(new LinuxMachineOptions
     },
     EnableVsock = !opts.NoVsock,
     EnableShm = opts.Shm,
+    Gpu = opts.Gl ? new VirtioGpuOptions { Virgl = VirglMode.Preferred } : opts.Gpu ? new VirtioGpuOptions() : null,
     EnableJit = !opts.NoJit,
     JitCompilerThreads = opts.JitThreads,
     Cpus = opts.Cpus,
@@ -357,6 +358,8 @@ internal sealed record CliOptions
     public string? User { get; init; }
     public bool NoVsock { get; init; }
     public bool Shm { get; init; }
+    public bool Gpu { get; init; }
+    public bool Gl { get; init; }
     public bool NoNet { get; init; }
     public bool NoJit { get; init; }
     public int JitThreads { get; init; }
@@ -389,6 +392,10 @@ internal sealed record CliOptions
           --user NAME        the guest user --exec runs as (default: the distro's, root in the base shell)
           --no-vsock         do not offer the vsock device
           --shm              offer kwshm (/dev/kwshm: guest shmem files the host reads in place)
+          --gpu              offer a virtio-gpu device (/dev/dri/card0 and renderD128; the guest renders in software)
+          --gl               that device with 3D: the guest's Mesa (its virtio_gpu driver) renders on the host's
+                             OpenGL through virglrenderer (Windows; eng/fetch-virglrenderer gets the native library).
+                             Without it, or without OpenGL, the device is as with --gpu
           --no-jit           interpret guest code only (by default kwemu's JIT tier compiles hot code)
           --cpus N           the guest's CPUs (default 1; at most 16). More than one run the bundle's SMP kernel, a
                              CPU on threads of its own each: guest programs run at the same time
@@ -456,6 +463,8 @@ internal sealed record CliOptions
                     "--user" => o with { User = Next() },
                     "--no-vsock" => o with { NoVsock = true },
                     "--shm" => o with { Shm = true },
+                    "--gpu" => o with { Gpu = true },
+                    "--gl" => o with { Gl = true },
                     "--no-net" => o with { NoNet = true },
                     "--no-jit" => o with { NoJit = true },
                     "--jit-threads" => o with { JitThreads = int.Parse(Next()) },

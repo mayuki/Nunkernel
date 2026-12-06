@@ -23,7 +23,9 @@ their documentation comments:
   `js/core/kremap.ts`)
 - `src/Nunkernel.Host/Devices/`: `BlockHost.cs` (`js/core/block.ts`), `VsockHost.cs`, `VsockDevice.cs`
   (`js/core/vsock.ts`), `P9Server.cs` (`js/core/9p.ts`), `P9FileSystem.cs` (the SDK's `node/nodefs.ts`),
-  `KwsparseImage.cs` (upstream's kwsparse format), `ShmDevice.cs` (`js/core/shm.ts`)
+  `KwsparseImage.cs` (upstream's kwsparse format), `ShmDevice.cs` (`js/core/shm.ts`), `VirtioHost.cs`
+  (`js/core/virtio.ts`), `VirtioGpu.cs` (`js/core/virtio-gpu.ts`; its 3D commands map to virglrenderer's calls as
+  QEMU's `hw/display/virtio-gpu-virgl.c` maps them, with none of QEMU's code)
 - `src/Nunkernel.Host/Networking/`: `NetStack.cs`, `INetworkBackend.cs`, `TcpConnection.cs`, `NetDevice.cs`
   (`js/core/net.ts`, `js/core/kernel.ts`), `SocketNetworkBackend.cs` (the SDK's `node/net.ts`)
 - `src/Nunkernel/GuestProcess.cs` (`js/core/tty.ts`), `DistroImages.cs` (upstream's distro release layout)
@@ -101,3 +103,11 @@ These are downloaded by Nunkernel or its scripts and are not distributed by this
 - **The .NET SDK for linux-arm64** (`eng/fetch-guest-sdk.sh`), MIT, and **Debian's arm64 packages** for the Native AOT
   sysroot (`eng/build-guest-aot.sh`), under their own licenses.
 - **NuGet packages** of the build and tests (xunit.v3, Apache-2.0, and its dependencies).
+- **virglrenderer and what it loads** (`eng/fetch-virglrenderer.ps1`, `.sh`; OpenGL for the guest on Windows):
+  [MSYS2](https://www.msys2.org)'s builds, for win-x64 and win-arm64, of
+  [virglrenderer](https://gitlab.freedesktop.org/virgl/virglrenderer) (MIT),
+  [libepoxy](https://github.com/anholt/libepoxy) (MIT) and mingw-w64's winpthreads (MIT, with parts under a 3-clause
+  BSD license), at the versions and SHA-256 pinned in `eng/virglrenderer.txt`. The script keeps each package's license
+  text beside its DLL (`artifacts/virglrenderer/<rid>/licenses`). A build copies the DLLs that were fetched into its
+  output: whoever passes such an output on passes these libraries on, under their licenses. Nunkernel calls
+  virglrenderer through its public C API (`virglrenderer.h`) and contains none of its code.

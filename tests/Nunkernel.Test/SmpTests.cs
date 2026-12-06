@@ -45,12 +45,12 @@ public class SmpTests
     }
 
     // Floating point, integer arithmetic and string processing, long enough for kwemu to compile its hot blocks
-    private const string Prepare = """
+    private static readonly string Prepare = BootedMachine.Script("""
         cat > /tmp/w.awk <<'EOF'
         { s += sqrt($1) * 1.5 / ($1 + 0.25); p = p * 1.0000001 + log($1) } END { printf "%.12f %.6e\n", s, p }
         EOF
         echo 'seq 1 20000 | awk -f /tmp/w.awk' > /tmp/w.sh
-        """;
+        """);
     private const string WorkResult = "421.208834342082 1.782438e+05\n";
 
     [Theory]

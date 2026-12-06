@@ -114,6 +114,8 @@ public sealed class WlSurface : Resource
     internal WpViewport? Viewport { get; set; }
     internal WpFractionalScale? FractionalScale { get; set; }
     internal List<WlCallback> FrameCallbacks { get; } = [];
+    /// <summary>When the surface started waiting for the frame clock (a Stopwatch timestamp).</summary>
+    internal long FrameRequestedAt { get; set; }
     public bool HasCommitted { get; private set; }
 
     /// <summary>Whether the surface shows something: it has a buffer and pixels.</summary>
