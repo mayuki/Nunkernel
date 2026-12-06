@@ -2,8 +2,11 @@ using Nunkernel.Wayland.Wire;
 
 namespace Nunkernel.Wayland.Protocol;
 
-/// <summary>A global the registry advertises.</summary>
-internal sealed record Global(uint Name, string Interface, uint Version, Func<WaylandClient, uint, uint, Resource> Bind);
+/// <summary>
+/// A global the registry advertises; one with <paramref name="Offered"/> only while that holds (what the link's
+/// relay can do, known before its first app connects).
+/// </summary>
+internal sealed record Global(uint Name, string Interface, uint Version, Func<WaylandClient, uint, uint, Resource> Bind, Func<bool>? Offered = null);
 
 internal sealed class WlDisplay(WaylandClient client) : Resource(client, 1, 1)
 {

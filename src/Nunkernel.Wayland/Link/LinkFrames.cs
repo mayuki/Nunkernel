@@ -86,6 +86,30 @@ internal readonly ref struct CommitFrame
         stride = (int)s;
         return true;
     }
+
+    /// <summary>
+    /// Kind virtgpu: the virtio-gpu resource behind a dmabuf and what its client said of the buffer (the first 36
+    /// bytes of the ref; fields are only ever appended). The damage is checked too: at least one rect, none empty,
+    /// all inside the buffer.
+    /// </summary>
+    public bool TryGetGpu(out GpuBuffer buffer)
+    {
+        buffer = default;
+        if (Kind != 2 || Ref.Length < 36) return false;
+        uint resource = BinaryPrimitives.ReadUInt32LittleEndian(Ref);
+        uint w = BinaryPrimitives.ReadUInt32LittleEndian(Ref[4..]);
+        uint h = BinaryPrimitives.ReadUInt32LittleEndian(Ref[8..]);
+        if (resource == 0 || w == 0 || h == 0 || w > 16384 || h > 16384 || RectCount == 0) return false;
+        var bounds = new RectI(0, 0, (int)w, (int)h);
+        for (int i = 0; i < RectCount; i++)
+        {
+            var r = Rect(i);
+            if (r.IsEmpty || r.Intersect(bounds) != r) return false;
+        }
+        buffer = new GpuBuffer(resource, (int)w, (int)h, BinaryPrimitives.ReadUInt32LittleEndian(Ref[12..]),
+            BinaryPrimitives.ReadUInt32LittleEndian(Ref[16..]), BinaryPrimitives.ReadUInt64LittleEndian(Ref[28..]));
+        return true;
+    }
 }
 
 /// <summary>Receives the frames of one link message, in order.</summary>
@@ -319,6 +343,18 @@ internal sealed class LinkMessageBuilder
         Byte(FrameType.Ack);
         U32(conn);
         U32(serial);
+    }
+
+    /// <summary>
+    /// The wl_buffer the compositor made for zwp_linux_buffer_params_v1.create: the relay ties the params' plane to
+    /// it. Goes just before the WIRE frame that holds the buffer's <c>created</c> event.
+    /// </summary>
+    public void DmabufCreated(uint conn, uint paramsId, uint bufferId)
+    {
+        Byte(FrameType.DmabufCreated);
+        U32(conn);
+        U32(paramsId);
+        U32(bufferId);
     }
 
     /// <summary>Takes the message built so far (null when empty) and starts a new one.</summary>

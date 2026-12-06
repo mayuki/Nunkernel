@@ -91,12 +91,12 @@ internal sealed class CompositorHost
     // ---- The link (called on any thread) ----
 
     /// <summary>A relay connected: serves it until it goes away.</summary>
-    public async Task ServeAsync(StreamLinkTransport link, IBufferSource buffers, CancellationToken cancellationToken)
+    public async Task ServeAsync(StreamLinkTransport link, IBufferSource buffers, IGpuSource? gpu, CancellationToken cancellationToken)
     {
         await _dispatcher.InvokeAsync(() =>
         {
             _link = link;
-            Compositor.AttachLink(link, buffers);
+            Compositor.AttachLink(link, buffers, gpu);
         });
         try
         {

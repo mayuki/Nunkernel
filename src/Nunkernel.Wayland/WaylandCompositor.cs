@@ -30,6 +30,12 @@ public sealed class WaylandCompositor : ILinkFrameHandler
     private readonly HashSet<XdgToplevel> _properties = [];
     private ILinkSender? _link;
     private IBufferSource? _bufferSource;
+    private IGpuSource? _gpuSource;
+    // What the link's relay said of GPU clients' buffers: the formats it takes, and how their commits travel
+    // (0: as pixels, like wl_shm's; else the COMMIT kind)
+    private DmabufFormats? _dmabufFormats;
+    private uint _dmabufKind;
+    private bool _dmabufRefused, _gpuReadFailed;
     private int _depth;
     private bool _flushing;
     private uint _serial;
@@ -58,9 +64,26 @@ public sealed class WaylandCompositor : ILinkFrameHandler
         Add("wp_viewporter", 1, (c, id, v) => new Viewporter(c, id, v));
         Add("wp_fractional_scale_manager_v1", 1, (c, id, v) => new FractionalScaleManager(c, id, v));
         Add("wp_cursor_shape_manager_v1", 1, (c, id, v) => new CursorShapeManager(c, id, v));
+        _globals.Add(new Global(name++, "zwp_linux_dmabuf_v1", 4, (c, id, v) => new LinuxDmabuf(c, id, v), () => Dmabuf is not null));
     }
 
-    internal IReadOnlyList<Global> Globals => _globals;
+    internal IEnumerable<Global> Globals => _globals.Where(g => g.Offered?.Invoke() ?? true);
+
+    /// <summary>
+    /// The formats GPU clients may use, when linux-dmabuf is offered on this link: its relay takes dmabufs and the
+    /// compositor can show their commits (as pixels in the link, or with the embedder's <see cref="IGpuSource"/>).
+    /// </summary>
+    internal DmabufFormats? Dmabuf => _dmabufFormats is not null && DmabufShowable ? _dmabufFormats : null;
+
+    private bool DmabufShowable => _dmabufKind switch
+    {
+        0 or 1 => true,
+        2 => _gpuSource is not null,
+        _ => false,
+    };
+
+    /// <summary>Whether apps are offered linux-dmabuf (GPU clients render on the GPU) on the link there is.</summary>
+    public bool OffersDmabuf => Dmabuf is not null;
     internal Seat Seat { get; }
     internal PopupGrabs Popups { get; }
     internal DataDevices DataDevices { get; }
@@ -139,13 +162,21 @@ public sealed class WaylandCompositor : ILinkFrameHandler
 
     // ---- The link ----
 
-    /// <summary>Starts serving a link (a relay connected); a link that was there is detached first.</summary>
-    public void AttachLink(ILinkSender sender, IBufferSource? bufferSource)
+    /// <summary>
+    /// Starts serving a link (a relay connected); a link that was there is detached first. With a
+    /// <paramref name="gpuSource"/>, GPU clients of a relay that names their buffers by GPU resource are offered
+    /// linux-dmabuf.
+    /// </summary>
+    public void AttachLink(ILinkSender sender, IBufferSource? bufferSource, IGpuSource? gpuSource = null)
     {
         if (_link is not null) DetachLink();
         _link = sender;
         _bufferSource = bufferSource;
+        _gpuSource = gpuSource;
         _features.Clear();
+        _dmabufFormats = null;
+        _dmabufKind = 0;
+        _dmabufRefused = _gpuReadFailed = false;
         Log("link attached");
     }
 
@@ -227,6 +258,10 @@ public sealed class WaylandCompositor : ILinkFrameHandler
             case FdKind.ShmPool:
                 Dispatch(client, wire);
                 break;
+            case FdKind.Dmabuf when Dmabuf is not null:
+                // zwp_linux_buffer_params_v1.add: the relay kept the plane's fd
+                Dispatch(client, wire);
+                break;
             case FdKind.Pipe:
             {
                 if (aux.Length < 4)
@@ -243,7 +278,7 @@ public sealed class WaylandCompositor : ILinkFrameHandler
                 break;
             }
             default:
-                // dmabuf is never advertised; pipe_read is never asked for
+                // dmabuf was not advertised; pipe_read is never asked for
                 KillClient(client, new ProtocolErrorException(1, 0, $"unsupported fd kind {kind}"));
                 break;
         }
@@ -279,6 +314,11 @@ public sealed class WaylandCompositor : ILinkFrameHandler
         try
         {
             if (!_clients.TryGetValue(commit.Conn, out var client) || client.Find(commit.Surface) is not WlSurface surface) return;
+            if (commit.TryGetGpu(out var gpu))
+            {
+                ShowGpu(surface, gpu, commit);
+                return;
+            }
             if (!commit.TryGetShm(out uint handleId, out uint offset, out int width, out int height, out int stride, out uint format))
             {
                 Trace($"conn {commit.Conn}: commit {commit.Serial} of kind {commit.Kind} not shown");
@@ -326,6 +366,52 @@ public sealed class WaylandCompositor : ILinkFrameHandler
         }
     }
 
+    /// <summary>
+    /// A GPU client's commit: the picture of its buffer is read back from the embedder's renderer, whole (each buffer
+    /// of a swapchain holds the whole surface), and the commit's rects are what changed of it.
+    /// </summary>
+    private void ShowGpu(WlSurface surface, in GpuBuffer buffer, in CommitFrame commit)
+    {
+        if (_gpuSource is not { } source)
+        {
+            Trace($"conn {commit.Conn}: commit {commit.Serial} names a GPU resource and there is no GPU source");
+            _forceFull.Add(surface);
+            return;
+        }
+        int width = buffer.Width, height = buffer.Height;
+        var content = surface.Content;
+        bool sameSize = content is not null && content.Width == width && content.Height == height;
+        bool full = !sameSize || _forceFull.Remove(surface);
+        // A read that fails leaves what the surface shows as it is
+        var target = sameSize ? content! : new SurfaceContent(width, height, buffer.Opaque);
+        long start = System.Diagnostics.Stopwatch.GetTimestamp();
+        bool read = false;
+        try
+        {
+            read = source.Read(buffer, target.Pixels);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Log($"conn {commit.Conn}: reading GPU resource {buffer.Resource} of commit {commit.Serial}: {ex.Message}");
+        }
+        _copyTicks += System.Diagnostics.Stopwatch.GetTimestamp() - start;
+        if (!read)
+        {
+            if (!_gpuReadFailed) Log($"conn {commit.Conn}: GPU resource {buffer.Resource} ({width}x{height}, format 0x{buffer.Format:x8}) cannot be read: its commits show nothing");
+            _gpuReadFailed = true;
+            _forceFull.Add(surface);
+            return;
+        }
+        _bytesCopied += (long)width * height * 4;
+        surface.Content = target;
+        target.Opaque = buffer.Opaque;
+        if (full) target.AddDamage(new RectI(0, 0, width, height));
+        else
+            for (int i = 0; i < commit.RectCount; i++) target.AddDamage(commit.Rect(i));
+        target.Version++;
+        OnContentChanged(surface);
+    }
+
     private void CopyRect(IBufferHandle handle, uint offset, int stride, SurfaceContent content, RectI r)
     {
         int rowBytes = r.Width * 4;
@@ -347,7 +433,7 @@ public sealed class WaylandCompositor : ILinkFrameHandler
         _commits++;
         if (!_clients.TryGetValue(conn, out var client) || client.Find(surfaceId) is not WlSurface surface) return;
         if (width <= 0 || height <= 0 || width > 16384 || height > 16384) return;
-        bool opaque = surface.Buffer?.Format == WlShm.FormatXrgb8888;
+        bool opaque = surface.Buffer?.Opaque == true;
         var content = surface.Content;
         if (content is null || content.Width != width || content.Height != height)
         {
@@ -387,6 +473,29 @@ public sealed class WaylandCompositor : ILinkFrameHandler
     {
         _features.Add(feature);
         Trace($"link: feature {feature} ({bytes.Length} bytes)");
+        switch (feature)
+        {
+            case LinkFeature.DmabufKind:
+                // A kind the compositor does not know (or no kind at all) is one it cannot show
+                _dmabufKind = bytes.Length >= 4 ? BinaryPrimitives.ReadUInt32LittleEndian(bytes) : uint.MaxValue;
+                break;
+            case LinkFeature.LinuxDmabuf:
+                _dmabufFormats = DmabufFormats.Parse(bytes);
+                if (_dmabufFormats is null) Log($"link: a linux_dmabuf feature of {bytes.Length} bytes is not a format table");
+                break;
+            default:
+                return;
+        }
+        // Either order: without a way to show them, GPU clients find no linux-dmabuf and render in software
+        if (_dmabufFormats is not null && !DmabufShowable && !_dmabufRefused)
+        {
+            _dmabufRefused = true;
+            Log(_dmabufKind == 2
+                ? "link: the relay names GPU buffers by resource and there is no GPU source: linux-dmabuf is not offered (GPU apps render in software)"
+                : $"link: the relay's GPU buffers travel as commits of kind {_dmabufKind}, which cannot be shown: linux-dmabuf is not offered");
+        }
+        else if (_dmabufFormats is { } formats && DmabufShowable && feature == LinkFeature.LinuxDmabuf)
+            Log($"link: linux-dmabuf offered ({formats.Count} formats{(_dmabufKind == 2 ? ", buffers read from the GPU" : "")})");
     }
 
     void ILinkFrameHandler.OnUnknownFrame(byte type) => Log($"link: unknown frame type 0x{type:x2}; the rest of the message is dropped");
@@ -447,6 +556,18 @@ public sealed class WaylandCompositor : ILinkFrameHandler
         _builder.Wire(client.ConnectionId, all[..^wire.Length]);
         _builder.FdMsg(client.ConnectionId, kind, wire, aux);
         client.Events.Clear();
+    }
+
+    /// <summary>
+    /// Tells the relay which wl_buffer the compositor made for a params object's create (the relay ties the planes it
+    /// holds to it). The caller writes <c>created</c> next: the frame goes before the WIRE frame with that event,
+    /// after the client's earlier events.
+    /// </summary>
+    internal void AnnounceDmabufBuffer(WaylandClient client, uint paramsId, uint bufferId)
+    {
+        _builder.Wire(client.ConnectionId, client.Events.Written);
+        client.Events.Clear();
+        _builder.DmabufCreated(client.ConnectionId, paramsId, bufferId);
     }
 
     internal uint? TakePipeToken()

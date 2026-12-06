@@ -1,7 +1,8 @@
 # Nunkernel
 
 Nunkernel runs the Linux kernel of [unkernel](https://github.com/pithings/unkernel) (WebAssembly) on .NET (CoreCLR) by compiling it to CIL.
-The upstream JavaScript host is rewritten in C#, so Linux boots from managed code only: no Node.js, no Wasmtime, no native DLLs.
+The upstream JavaScript host is rewritten in C#, so Linux boots from managed code only: no Node.js, no Wasmtime, no native DLLs
+(the one exception is optional: OpenGL for the guest on Windows, through virglrenderer).
 
 ```text
 $ dotnet run --project src/Nunkernel.Cli -c Release
@@ -37,6 +38,10 @@ Milestones M0–M7 of the design document work, and the precompiled kernel of M8
   (port forwarding).
 - **Network** (kwnet): a user-mode NAT of TCP and UDP over host sockets, with DHCP, DNS and ping to the gateway.
 - **Host directories** in the guest: a 9P2000.L server over vsock, read-write or read-only.
+- **A graphics card** (virtio-gpu over kwvirtio, optional): the guest's stock `virtio_gpu` driver gets a card with one
+  display, whose picture the host reads. On Windows (x64 and arm64) the card can do 3D: the guest's Mesa renders on
+  the host's OpenGL through [virglrenderer](https://gitlab.freedesktop.org/virgl/virglrenderer), a native library that
+  a script fetches (see [Requirements](#requirements)).
 - **Guest JIT**: kwemu translates hot guest code into Wasm modules, which the host compiles to CIL in the background and
   installs in the kernel's function table; functions too big for the JIT to optimize are split into several methods;
   released code is unloaded. The guest's vector and crypto instructions (AdvSIMD, AES, SHA) are compiled too, to
@@ -48,11 +53,13 @@ Milestones M0–M7 of the design document work, and the precompiled kernel of M8
   serves the guest's Wayland relay over vsock and reads the apps' buffers in place through kwshm (the guest's shared
   memory device). On Windows, the desktop app (`Nunkernel.Desktop.Windows`, WPF) shows each app window as a window of
   its own, with menus and popups, the keyboard and mouse, high DPI and window controls. foot, GTK 3 and weston's
-  clients run.
+  clients run, and with the graphics card's 3D, GL apps render on the host's GPU (linux-dmabuf): Chromium composites
+  and rasterizes there.
 - A public API, `LinuxMachine`.
 
-Not supported yet: host commands run by the guest, pty sessions over vsock, the GPU, sound and the other devices,
-the memory64 kernel, snapshots; the Windows clipboard and input methods for GUI apps.
+Not supported yet: host commands run by the guest, pty sessions over vsock, sound and the other devices,
+the memory64 kernel, snapshots; the Windows clipboard and input methods for GUI apps. The 3D of the graphics card is
+built for Windows on arm64 as for x64, but has only run on x64.
 See [docs/architecture.md](docs/architecture.md).
 
 ## Requirements
@@ -72,6 +79,20 @@ Distro images are downloaded on first use from the matching upstream release and
 Precompiled kernels (`--precompile`) go to the same cache. They are built with crossgen2 of the running runtime's version
 (the `Microsoft.NETCore.App.Crossgen2.<rid>` package), taken from the NuGet packages folder or downloaded once from nuget.org
 (`NUNKERNEL_CROSSGEN2` points at another crossgen2 executable).
+
+OpenGL for the guest (optional, Windows only) needs the native virglrenderer, which the repository does not carry:
+
+```powershell
+eng/fetch-virglrenderer.ps1
+```
+
+The script (`eng/fetch-virglrenderer.sh` does the same from a POSIX shell) downloads the packages pinned in
+`eng/virglrenderer.txt` (virglrenderer 1.3.0, libepoxy and winpthreads as [MSYS2](https://www.msys2.org) builds them,
+1.3 MB an architecture), checks their SHA-256 and puts the three DLLs and their licenses into
+`artifacts/virglrenderer/win-x64` and `artifacts/virglrenderer/win-arm64` (name one to fetch only that:
+`eng/fetch-virglrenderer.ps1 win-arm64`). A build after that copies them next to the apps (`runtimes/<rid>/native`),
+and a process loads its own architecture's. `NUNKERNEL_VIRGLRENDERER` names another directory to load them from.
+Without the library everything else works as before, and the guest renders in software.
 
 ## Usage
 
@@ -100,6 +121,8 @@ As upstream's CLI, it boots Alpine with networking by default. Started from a te
 | `--net-mtu N` | The MTU handed out by DHCP |
 | `--no-vsock` | Do not offer the vsock device (`--exec`, `--forward` and `--mount` need it) |
 | `--shm` | Offer kwshm (`/dev/kwshm`: guest shared memory files the host reads in place; the Wayland relay needs it) |
+| `--gpu` | Offer a graphics card (virtio-gpu: `/dev/dri/card0` and `renderD128` in the guest, KMS on one display of 1280×800). The guest renders in software |
+| `--gl` | That card with 3D: the guest's Mesa (its `virtio_gpu` driver) renders on the host's OpenGL through virglrenderer (Windows; `eng/fetch-virglrenderer` gets the native library). Where the library or OpenGL is missing, the card is as with `--gpu` |
 | `--no-jit` | Interpret guest code only (by default kwemu's JIT tier compiles hot code) |
 | `--cpus N` | The guest's CPUs (default 1, at most 16). More than one run the bundle's SMP kernel, every CPU on threads of its own: the guest's programs run at the same time (two CPU-bound jobs in half the time), while a program that starts and stops takes longer, since every CPU compiles the guest code it runs for itself |
 | `--jit-threads N` | Background threads compiling the guest JIT's code (default: the processors less one, four at most) |
@@ -155,6 +178,12 @@ the guest's console log and a command box: a command runs in the guest as `user`
 Installed packages stay on the data disk (`%LOCALAPPDATA%\Nunkernel\desktop\debian-data.img`), and the log is written
 next to it (`desktop.log`).
 
+GL apps render on the host's GPU once `eng/fetch-virglrenderer.ps1` has fetched virglrenderer (see
+[Requirements](#requirements)): the guest gets a graphics card with 3D, the relay offers the apps linux-dmabuf, and
+Mesa's virgl driver in the guest (Debian's `libgl1-mesa-dri`, which GL apps depend on) does the rest. The log then
+says `GL apps render on` and the host's OpenGL renderer, and Chromium's `chrome://gpu` shows hardware compositing and
+rasterization on `virgl`. Without the library, or with `--no-gl`, apps render in software as before.
+
 | Option | Description |
 |---|---|
 | `--run "COMMAND"` | Run a command once the guest is up (repeatable: each waits for the one before to end) |
@@ -164,6 +193,7 @@ next to it (`desktop.log`).
 | `--cpus N` | The guest's CPUs (default 1, at most 16; more than one run the SMP kernel, as the CLI's `--cpus`) |
 | `--data FILE` | The data disk (default above) |
 | `--no-precompile` | Run the kernel compiled at start-up instead of the precompiled one |
+| `--no-gl` | No graphics card for the guest: GL apps render in software (by default they render on the host's GPU when virglrenderer is there) |
 | `--verbose` | Log the compositor's protocol traces (window, pointer and state changes) |
 | `--control` | Listen on the named pipe `nunkernel-desktop` for commands from scripts: `run`, `exec CMD`, `windows`, `screenshot DIR`, `stats`, `counters`, `type TEXT`, `key NAME`, `click X Y`, `wheel X Y VALUE120 [COUNT [INTERVAL]]` |
 
@@ -214,26 +244,28 @@ memory accesses need no bounds checks. `GuardedMemory = false` checks every acce
 then ends the machine with a trap rather than the process with an access violation.
 Disks are `IBlockDevice`s: `FileBlockDevice`, `MemoryBlockDevice` (also a copy-on-write overlay over another device) or your own.
 The console API (`SendConsoleInput`, `WaitForConsoleOutputAsync`) automates the console expect-style.
+`Gpu = new VirtioGpuOptions { Virgl = VirglMode.Preferred }` offers the guest a graphics card, with 3D where the host
+can (`machine.Gpu`: the display's picture and its frames, a resource's picture read back from the GPU, counters).
 
 ## Layout
 
 | Project | Contents |
 |---|---|
 | `src/Nunkernel.Runtime` | Wasm parser, Wasm-to-CIL compiler (Reflection.Emit, dynamic or saved assemblies), linear memory, instantiation |
-| `src/Nunkernel.Host` | The kernel host: WASI, unkernel imports, task switching, IRQs, console, devices (block, vsock, 9p, network) |
+| `src/Nunkernel.Host` | The kernel host: WASI, unkernel imports, task switching, IRQs, console, devices (block, vsock, 9p, network, shared memory, virtio-gpu) |
 | `src/Nunkernel` | The public API: `LinuxMachine`, guest programs, port forwarding, mounts, distro images, the kernel precompiler |
 | `src/Nunkernel.Cli` | The console CLI |
 | `src/Nunkernel.Wayland` | A Wayland compositor for the apps behind the guest's relay: the relay's link protocol, the Wayland protocols, buffers, input; platform-independent, no UI |
 | `src/Nunkernel.Desktop.Windows` | The desktop app for Windows (WPF): boots the guest, serves its Wayland relay, a window per app window |
 | `src/Nunkernel.Tools.Inspect` | Prints the imports, exports and instruction statistics of a Wasm module as JSON |
 | `tests/Nunkernel.Runtime.Test` | Compiler unit tests (Wasm modules built in C#) |
-| `tests/Nunkernel.Host.Test` | Task switcher, block device, vsock, 9p backend and network stack unit tests |
+| `tests/Nunkernel.Host.Test` | Task switcher, block device, vsock, 9p backend, network stack, virtio transport and graphics card unit tests |
 | `tests/Nunkernel.Test` | Integration tests that boot the kernel (skipped without the kernel) |
 | `tests/Nunkernel.Wayland.Test` | Compositor unit tests against a scripted relay (no guest) |
 | `tests/guest` | .NET programs for the guest (runtime checks, an ASP.NET Core app), built into `artifacts/guest` |
 | `kernel/` | The upstream kernel (`unkernel.wasm`) and its CIL (`unkernel.cil.dll`), GPL-2.0, with where their source is (`SOURCE.md`) |
 | `upstream/manifest.json` | Version and hashes of the upstream artifacts |
-| `eng/` | Scripts that update the kernel, build the Native AOT guest program and fetch the guest SDK |
+| `eng/` | Scripts that update the kernel, build the Native AOT guest program, fetch the guest SDK and fetch virglrenderer |
 
 ## Tests
 
@@ -245,6 +277,8 @@ The tests run on Microsoft.Testing.Platform (xUnit v3), selected in `global.json
 The Alpine and Debian integration tests download their images on first run and are skipped when they cannot.
 The guest .NET tests run the programs the solution builds into `artifacts/guest`; the Native AOT one needs
 `eng/build-guest-aot.sh` first, and the SDK one (minutes long) needs `eng/fetch-guest-sdk.sh` and `dotnet test -- --explicit on`.
+The graphics card's 3D tests run where `eng/fetch-virglrenderer` has put the native library and the machine has OpenGL,
+and are skipped elsewhere.
 
 ## License
 
@@ -257,5 +291,5 @@ license; [THIRD-PARTY.md](THIRD-PARTY.md) lists what and where:
   CIL (`kernel/unkernel.cil.dll`) and any precompiled image built from it: translating Wasm to CIL mechanically does
   not make the result independent of the kernel's license. [kernel/SOURCE.md](kernel/SOURCE.md) says where the
   corresponding source is, and [kernel/COPYING](kernel/COPYING) is the license's text.
-- The distro images, crossgen2 and the other things downloaded at run time keep their own licenses and are not part
-  of this repository.
+- The distro images, crossgen2, virglrenderer and the other things downloaded at run time or by the scripts keep their
+  own licenses and are not part of this repository.

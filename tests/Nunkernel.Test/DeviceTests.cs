@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using Nunkernel.Devices;
 using Nunkernel.Networking;
 
 namespace Nunkernel.Test;
@@ -66,6 +67,33 @@ public class DeviceTests
         Assert.True(network.Statistics.TcpOpened >= 1);
     }
 
+    /// <summary>virtio-gpu over kwvirtio: the stock driver finds the card, on one CPU and on several.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task TheGuestGetsAGraphicsCardWhenItIsOfferedOne(int cpus)
+    {
+        await using var m = BootedMachine.CreateOrSkip(o => o with { Cpus = cpus, Gpu = new VirtioGpuOptions { Width = 1024, Height = 600 } });
+        await m.StartAsync(Token);
+        // The connector's modes come from the host's EDID once it is probed
+        var r = await m.ExecuteAsync("sh", ["-c", "ls /dev/dri; cd /sys/class/drm/card0-Virtual-1 && echo detect > status && cat status modes; " +
+            "dmesg | grep -o 'Initialized virtio_gpu [0-9.]* for kwvirtio.0'"], cancellationToken: Token);
+        Assert.Equal(0, r.ExitCode);
+        Assert.Matches(@"^card0\nrenderD128\nconnected\n1024x600\nInitialized virtio_gpu [0-9.]+ for kwvirtio\.0\n$", r.StandardOutput);
+        Assert.Equal((1024, 600, 96), m.Gpu!.DisplaySize);
+        Assert.Equal(0, m.Gpu.Statistics.Errors);
+        Assert.True(m.Gpu.Statistics.Commands >= 2); // the display info and the EDID at least
+    }
+
+    [Fact]
+    public async Task AGuestThatIsOfferedNoGraphicsCardHasNone()
+    {
+        await using var m = BootedMachine.CreateOrSkip();
+        await m.StartAsync(Token);
+        Assert.Null(m.Gpu);
+        var r = await m.ExecuteAsync("sh", ["-c", "ls /dev/dri /sys/bus/virtio/devices 2>&1; dmesg | grep -c -i -E 'kwvirtio|drm'"], cancellationToken: Token);
+        Assert.Equal("ls: /dev/dri: No such file or directory\n/sys/bus/virtio/devices:\n0\n", r.StandardOutput);
+    }
     [Fact]
     public async Task AlpineBootsFromItsDistroImage()
     {

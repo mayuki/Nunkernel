@@ -4,6 +4,13 @@
     <ProjectReference Include="..\Nunkernel.Runtime\Nunkernel.Runtime.csproj" />
   </ItemGroup>
 
+  <!-- Guest GL's native libraries, once fetched (eng/fetch-virglrenderer.*): beside the application, where the
+       virtio-gpu device looks for them, for each architecture of Windows the application may run on -->
+  <ItemGroup>
+    <None Include="../../artifacts/virglrenderer/win-x64/*.dll" Link="runtimes/win-x64/native/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" Visible="false" />
+    <None Include="../../artifacts/virglrenderer/win-arm64/*.dll" Link="runtimes/win-arm64/native/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" Visible="false" />
+  </ItemGroup>
+
   <ItemGroup>
     <InternalsVisibleTo Include="Nunkernel" />
     <InternalsVisibleTo Include="Nunkernel.Host.Test" />

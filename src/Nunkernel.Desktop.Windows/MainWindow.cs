@@ -124,8 +124,9 @@ internal sealed class MainWindow : Window
     }
 
     /// <summary>
-    /// --distro NAME, --mem MIB, --cpus N, --data FILE, --no-precompile; --run CMD and --run-root CMD run commands once the guest
-    /// is up (in order, each after the last one ended; a Wayland app's command ends when the app does, so put it last).
+    /// --distro NAME, --mem MIB, --cpus N, --data FILE, --no-precompile, --no-gl (GL apps render in software); --run CMD and
+    /// --run-root CMD run commands once the guest is up (in order, each after the last one ended; a Wayland app's command
+    /// ends when the app does, so put it last).
     /// </summary>
     private SessionOptions ParseOptions(string[] args)
     {
@@ -139,6 +140,7 @@ internal sealed class MainWindow : Window
                 case "--cpus" when i + 1 < args.Length && int.TryParse(args[i + 1], out int cpus): o = o with { Cpus = Math.Clamp(cpus, 1, Nunkernel.Host.KernelHost.MaxCpus) }; i++; break;
                 case "--data" when i + 1 < args.Length: o = o with { DataDisk = args[++i] }; break;
                 case "--no-precompile": o = o with { Precompile = false }; break;
+                case "--no-gl": o = o with { Gl = false }; break;
                 case "--run" when i + 1 < args.Length: _startup.Add((args[++i], false)); break;
                 case "--run-root" when i + 1 < args.Length: _startup.Add((args[++i], true)); break;
                 case "--verbose": _host.Compositor.Verbose = true; break;
@@ -220,7 +222,10 @@ internal sealed class MainWindow : Window
         if (_session.Machine is not { } machine) return "";
         var s = machine.Statistics;
         var j = machine.JitStatistics;
-        return FormattableString.Invariant($"cpus={machine.Cpus} taskSwitches={s.TaskSwitches} idles={s.Idles} jitCompiled={j.Compiled} jitCompileMs={j.CompileMilliseconds:F0} jitLive={j.Live} jitFreed={j.Freed}");
+        string line = FormattableString.Invariant($"cpus={machine.Cpus} taskSwitches={s.TaskSwitches} idles={s.Idles} jitCompiled={j.Compiled} jitCompileMs={j.CompileMilliseconds:F0} jitLive={j.Live} jitFreed={j.Freed}");
+        if (machine.Gpu is not { } gpu) return line;
+        var g = gpu.Statistics;
+        return line + FormattableString.Invariant($" gpuCommands={g.Commands} gpuErrors={g.Errors} gpuSubmits={g.Submits} gpuSubmitBytes={g.SubmitBytes} gpuFences={g.Fences} gpuReadbacks={g.Readbacks}");
     }
 
     private void SetStatus(string state)
