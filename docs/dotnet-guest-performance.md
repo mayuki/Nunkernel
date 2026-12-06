@@ -485,13 +485,14 @@ ones that pay least, and each costs 12 ms of a compiler thread and 14 KB of nati
 caches. Past 2^19 the interpreter's extra work outweighs what is saved. Upstream found
 the same shape with a slow host (jitcore.zig, `max_cost_shift`: 2^18 beat 2^17 by 7%, 2^19 was worse again) and lets
 a host ask for it: a positive result N of `kw_host_jit_compile` multiplies the threshold by 2^(N−1), bounded at 2 in
-0.3.0. Nunkernel returns 0. With `NUNKERNEL_JIT_COST=2` it returns 2, and the kernel of the unkernel build it ships
-(kwemu b033dc7, its own nursery and table) then compiles at 2^18:
+0.3.0. Nunkernel returned 0 until this measurement and returns 2 since (`NUNKERNEL_JIT_COST=0` gives kwemu's own
+threshold back): the kernel of the unkernel build it ships (kwemu b033dc7, its own nursery and table) then compiles
+at 2^18:
 
 | unkernel 0.3.0's kernel | Runs | csc | `new` | `restore` | `build` | `build --no-incremental` | Whole boot |
 |---|---|---|---|---|---|---|---|
-| As it is (threshold 2^17) | 2 | 20.0 s (18.5–22.8) | 53.3 s | 28.8 s | 90.4 s (84.7–96.1) | 88.0 s | 330 s (321–339) |
-| The host asks for 2^18 | 2 | 19.4 s (17.9–21.3) | 50.2 s | 29.9 s | 87.6 s (82.6–92.6) | 86.5 s | 316 s (310–322) |
+| The host returns 0 (threshold 2^17) | 2 | 20.0 s (18.5–22.8) | 53.3 s | 28.8 s | 90.4 s (84.7–96.1) | 88.0 s | 330 s (321–339) |
+| The host returns 2 (2^18) | 2 | 19.4 s (17.9–21.3) | 50.2 s | 29.9 s | 87.6 s (82.6–92.6) | 86.5 s | 316 s (310–322) |
 
 4% over the boot in two pairs of runs (17 s and 11 s), against 7% with the larger nursery and table; of the
 commands, only `dotnet new` is outside the other's range.
@@ -509,6 +510,56 @@ that compiles the same code again sooner (a countdown kept per contents) runs in
 threshold did. On this host the workload gains from less compiled code, not more: the whole JIT tier takes 11% off the
 boot, and a quarter of its modules do better than all of them. What the cache would need in order to pay is what would
 pay without it: less native code per guest instruction and a cheaper compile.
+
+## What a module costs: the compilers' time and the modules' size
+
+The calibration ends on "less native code per guest instruction and a cheaper compile". Where both come from was read
+from what its base boot left (the perf samples of the 305 s boot, 21.4 K modules) and from one short boot of the shipped
+kernel (hello and csc once, 450–470 modules).
+
+**Compile time.** The compiler threads' 225 s of CPU, with the runtime's symbols (Microsoft's symbol server has them by
+build id), by the function sampled (no call stacks, so a phase's helpers that several phases share are listed apart):
+
+| Where the compiler threads run | CPU | |
+|---|---|---|
+| RyuJIT (`libclrjit.so`) | 180.3 s | 80% |
+| – SSA and what works on it: value numbering, copy and assertion propagation, redundant branches, CSE, ranges, loops | 77 s | `optReachable` 8.7 s, `AddPhiArgsToSuccessors` 7.8 s, `optVnCopyProp` 7.1 s |
+| – importing, morphing, the flow graph, locals, early liveness, tree walks | 54 s | |
+| – register allocation and its liveness | 28 s | `doRegisterAllocation` 10.4 s |
+| – lowering, code generation, emission | 21 s | |
+| The runtime (`libcoreclr.so`) | 19.4 s | `JITInlineTrackingMap::AddInliningDontTakeLock` 6.6 s, the JIT's memory 2.7 s |
+| Nunkernel's compiler, Wasm to IL | 8.9 s | Reading the Wasm 2.8 s; Reflection.Emit 0.7 s more |
+| Host OS | 8.1 s | |
+| libc (`malloc`, `memset`) | 5.5 s | |
+
+The finalizer thread's 25.0 s are the unloading of the modules' assemblies, 1.2 ms a module: 18.7 s in the runtime
+(`ExecutableAllocator::ReleaseWorker` 10.7 s) and 5.7 s in the host OS (unmapping and the TLB shootdowns that follow).
+
+The JIT's time grows in proportion to the IL (the short boot, `NUNKERNEL_JIT_DUMP`, which writes each module and a
+line of sizes and times): 0.55 ms per KB of IL for modules of 5 to 30 KB of IL and 0.67 ms above. The 22% of the
+modules above 30 KB of IL take 59% of it. Smaller methods would not compile faster; less IL would. Wasm to IL takes
+2.7 ms a module in the short boot, where the compiler's own code is still unoptimized, and 0.4 ms over a whole boot.
+
+**Size.** By the JIT's own list (`DOTNET_JitDisasmSummary`), a module is 10.3 KB of Wasm, 15.8 KB of IL and 13.2 KB of
+native code on average (median 7.7 KB of native code, a tenth above 35 KB, the largest 63 KB). The native code is 0.84
+times the IL and 1.28 times the Wasm: the 110 bytes per guest instruction are about 85 bytes of Wasm to begin with,
+and what Nunkernel's compiler and RyuJIT add to them is a quarter. A module has 5,100 to 5,500 Wasm instructions:
+`i64.const` is a third of its bytes (1,070 a module, 3.5 bytes each), `local.get`, `local.set` and `local.tee`
+another third, loads 9% (250 a module). Of its 139 `if`s, 129 have a body that does not fall through: it sets the
+guest PC and a reason and ends in a `br` to the module's exit or to its dispatch loop (side exits, slow paths,
+hand-backs, transfers to another block of the module). Those bodies are 40% of the module's bytes (34 bytes each; half
+are 17 or less, a tenth above 76) and hold 53% of its constants and 7% of its loads.
+
+**What follows.**
+
+- How the IL is emitted is not where the compile's time goes: Reflection.Emit and Nunkernel's compiler are 4% of it.
+  Four fifths are RyuJIT optimizing, in proportion to the IL, and the runtime offers a method full optimization or
+  none (`AggressiveOptimization`, `NoOptimization`), nothing between.
+- The compile is a smaller prize than it was. By the calibration's measure (250 s more of compiler CPU cost the guest
+  9%), the compilers' work at 2^18 costs about 4% of the boot and at 2^19 2%.
+- An assembly per module costs a thread of its own to unload (25 s) and the mappings above.
+- Nunkernel's share of the code's size is small. The Wasm is kwemu's, and two fifths of it are the bodies that leave
+  a block's straight path; where RyuJIT puts them decides how dense the code that runs is.
 
 ## What would help
 
@@ -529,9 +580,9 @@ pay without it: less native code per guest instruction and a cheaper compile.
   threshold is 4.5 times the modules, more than three compiler threads deliver.
 - Compiling less: a compile threshold of 2^19 instructions instead of 2^17 makes the boot 10% faster with the larger
   nursery and table (2^18: 7%; 2^20 and more: nothing). kwemu takes the factor from the host, bounded at 2
-  (`max_cost_shift`), so Nunkernel can have 2^18 with the kernel it ships by returning 2 from `kw_host_jit_compile`
-  (`NUNKERNEL_JIT_COST=2`, off by default: 4% over the boot in two pairs of runs); more needs upstream's bound raised
-  or a kernel built with `-Dkwemu-jit-threshold`.
+  (`max_cost_shift`), so Nunkernel has 2^18 with the kernel it ships by returning 2 from `kw_host_jit_compile` (the
+  default now; `NUNKERNEL_JIT_COST=0` returns 0 as before: 4% over the boot in two pairs of runs); more needs
+  upstream's bound raised or a kernel built with `-Dkwemu-jit-threshold`.
 - On Nunkernel's side, the guest JIT's modules themselves: 110 bytes of native code per guest instruction and 12 ms
   of a compiler thread per module (250 s of CPU a boot, which costs the guest 9% when it is doubled even on idle
   cores). Smaller code and a cheaper compile make compiled code worth more than it is now, and move the best

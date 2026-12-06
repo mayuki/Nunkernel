@@ -365,7 +365,7 @@ it then enters the block through `call_indirect` instead of interpreting it. The
 | Import | Implementation |
 |---|---|
 | `kw_host_jit_caps` | Available, 32-bit memory, the kernel's table offered as `env.table`, tail calls and chaining (no SIMD: the compiler has no v128; module format v1) |
-| `kw_host_jit_compile(ptr, len, slot, flags)` | Copies the module, answers "installed" and queues it for a background compiler thread |
+| `kw_host_jit_compile(ptr, len, slot, flags)` | Copies the module, queues it for a background compiler thread and answers 2: "installed, and compiles are costly here", for which kwemu doubles its compile threshold (`NUNKERNEL_JIT_COST` sets another answer, 0 for none) |
 | `kw_host_jit_free(slot)` | Puts the slot's stub back and drops the module (discarding a compile still in progress) |
 
 `WasmCompiler.CompileLinked` compiles a module against the kernel's compiled module: the generated code reads the

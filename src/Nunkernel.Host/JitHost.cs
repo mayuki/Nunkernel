@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Threading.Channels;
 using Nunkernel.Runtime.Compilation;
 using Nunkernel.Runtime.Execution;
@@ -156,8 +157,9 @@ internal sealed class JitHost
     }
 
     /// <summary>
-    /// kw_host_jit_compile(ptr, len, slot, flags): queues the module and answers 0 ("installed", no cost opinion), or
-    /// -1 when it cannot be taken. The slot keeps its stub until the background compile has finished.
+    /// kw_host_jit_compile(ptr, len, slot, flags): queues the module and answers "installed, and compiles are costly
+    /// here" (<see cref="s_compileResult"/>), or -1 when it cannot be taken. The slot keeps its stub until the
+    /// background compile has finished.
     /// </summary>
     public int Compile(long ptr, long length, int slot, int flags, LinearMemory memory)
     {
@@ -198,6 +200,7 @@ internal sealed class JitHost
                 HostProfile.KwemuRing(memory);
                 HostProfile.JitQueued();
             }
+            if (s_dumpDirectory is not null) File.WriteAllBytes(Path.Combine(s_dumpDirectory, $"{request.Generation:D6}.wasm"), bytes);
             _queue.Writer.TryWrite(request);
             return s_compileResult;
         }
@@ -210,12 +213,32 @@ internal sealed class JitHost
     }
 
     /// <summary>
-    /// What kw_host_jit_compile returns for a module it takes. 0 says nothing. N &gt; 0 tells kwemu that this host's
-    /// compiles are costly: blocks decoded from then on run 2^(N-1) times kwemu's built-in threshold of instructions
-    /// before they are compiled, up to a factor kwemu bounds (2 in unkernel 0.3.0: N = 2 and above make the threshold
-    /// 262,144 instructions instead of 131,072). An experiment (NUNKERNEL_JIT_COST=N); the default stays 0.
+    /// What kw_host_jit_compile returns for a module it takes: 2, or NUNKERNEL_JIT_COST. A result N &gt; 0 tells kwemu
+    /// that this host's compiles are costly: blocks decoded from then on run 2^(N-1) times kwemu's built-in threshold
+    /// of instructions before they are compiled, up to a factor kwemu bounds (2 in unkernel 0.3.0, so 2 and above make
+    /// the threshold 262,144 instructions instead of 131,072). 0 has no opinion and leaves kwemu's threshold as it is;
+    /// a kwemu from before the result had this meaning takes any result but a negative one as "installed".
     /// </summary>
-    private static readonly int s_compileResult = int.TryParse(Environment.GetEnvironmentVariable("NUNKERNEL_JIT_COST"), out int cost) && cost > 0 ? cost : 0;
+    /// <remarks>
+    /// CoreCLR's JIT takes 12 ms of a compiler thread for a module, and the modules the lower threshold adds are the
+    /// ones that run least: with 2 the .NET SDK benchmark's boot is 4% shorter on unkernel 0.3.0's kernel
+    /// (docs/dotnet-guest-performance.md, "Calibrating the cache").
+    /// </remarks>
+    private static readonly int s_compileResult = CompileResult(Environment.GetEnvironmentVariable("NUNKERNEL_JIT_COST"));
+
+    /// <summary>The result for a value of NUNKERNEL_JIT_COST: the number when it is one from 0 to 30, otherwise 2.</summary>
+    internal static int CompileResult(string? setting)
+        => int.TryParse(setting, NumberStyles.None, CultureInfo.InvariantCulture, out int cost) && cost <= 30 ? cost : 2;
+
+    /// <summary>
+    /// For looking at kwemu's modules (NUNKERNEL_JIT_DUMP=directory): each one taken is written there, numbered in
+    /// order, and compiles.csv gets a line for each one compiled (number, bytes of Wasm, bytes of IL, regions split
+    /// off, milliseconds from the Wasm to the IL, milliseconds in the JIT).
+    /// </summary>
+    private static readonly string? s_dumpDirectory = DumpDirectory(Environment.GetEnvironmentVariable("NUNKERNEL_JIT_DUMP"));
+
+    private static string? DumpDirectory(string? setting)
+        => string.IsNullOrEmpty(setting) ? null : Directory.CreateDirectory(setting).FullName;
 
     /// <summary>kw_host_jit_free(slot): puts the slot's original function back (and discards a compile in progress).</summary>
     public void Free(int slot)
@@ -272,13 +295,14 @@ internal sealed class JitHost
                 return; // freed or recompiled before its turn
             }
         }
-        long start = Stopwatch.GetTimestamp();
+        long start = Stopwatch.GetTimestamp(), emitted;
         LinkedModule linked;
         try
         {
             linked = WasmCompiler.CompileLinked(WasmModule.Parse(request.Module), _kernel!, "f", registerHomes: _registerHomes);
             // The slot's stub and f must have the same type: kwemu enters it with call_indirect
             if (linked.CanonicalTypeId != _table!.TypeId(request.Slot)) throw new InvalidOperationException($"f has type {linked.Type}, not the slot's");
+            emitted = Stopwatch.GetTimestamp();
             linked.Prepare(); // compile the code here (the regions split off f too), not at the first call on a kernel thread
         }
         catch (Exception ex)
@@ -290,6 +314,12 @@ internal sealed class JitHost
         }
         long ticks = Stopwatch.GetTimestamp() - start;
         if (HostProfile.Enabled) HostProfile.JitCompiled(ticks);
+        if (s_dumpDirectory is not null)
+        {
+            // Per module: its number, the bytes of Wasm and of IL, the regions split off, and the milliseconds to the IL and in the JIT
+            string line = FormattableString.Invariant($"{request.Generation},{request.Module.Length},{linked.ILSize},{linked.SplitRegions},{(emitted - start) * 1000.0 / Stopwatch.Frequency:F3},{(start + ticks - emitted) * 1000.0 / Stopwatch.Frequency:F3}\n");
+            lock (s_dumpDirectory) File.AppendAllText(Path.Combine(s_dumpDirectory, "compiles.csv"), line);
+        }
         lock (_lock)
         {
             _ticks += ticks;
