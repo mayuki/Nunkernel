@@ -590,6 +590,8 @@ after 0.3.0 (the same patches to Linux; in kwemu above all the 16,384-entry data
 - a compile threshold of 2^18 instructions by default, which the host's answer 2 doubles to 2^19 (Calibrating the
   cache).
 
+A third patch came after the measurements of this section (Large pages, and the interpreter's loop).
+
 The base initramfs, the command line and the data disk template are the release's, so the release's distro images
 go with it. The cost is memory: kwemu's state grows from 9 to 32 MiB of the kernel's static data, and the guest has
 23 MiB less (`MemTotal` 223,480 kB instead of 247,032 kB at the default `--mem 256`).
@@ -629,6 +631,80 @@ marks dropped with their pages) is not faster here than a406e9d: 275 s against 2
 against 266 s without, in overlapping ranges. The kernel is pinned to a406e9d, the commit the kwemu measurements
 above were made on. The patches apply to both unchanged.
 
+## Large pages, and the interpreter's loop
+
+Two changes on the host's side that do not depend on what the guest runs. Both came from the host's profile of the
+boot above with the previous section's kernel: `kw_run` has 64.2% of the kernel thread's samples, the guest JIT's modules
+23.2%, kwemu's check of a cached block against the guest's code (`Blocks.validate`) 4.8% and the decoder
+`.La64.decode.exec` 1.5%.
+
+**Large pages for the guest's memory.** The costliest instruction of `kw_run` is the load of a block-table entry's
+PC, with 12.7% of the function's samples: the table has 7.3 MB with the first patch, and an entry is found by a
+hash of the PC. The table is part of the guest's memory, like the decoded ops (22.5 MB), the software TLBs and the
+guest's RAM. Nunkernel reserves that memory with `mmap` and commits it with `mprotect`, and Linux backs it with
+4 KiB pages unless transparent huge pages are given to everything; this host, like most distributions, gives them
+to memory that asks (`madvise` in `/sys/kernel/mm/transparent_hugepage/enabled`). A guarded memory now asks
+(`madvise` with `MADV_HUGEPAGE`; `NUNKERNEL_HUGEPAGES=0` leaves it out). Four rounds, interleaved, the previous
+section's kernel in both rows:
+
+| Guest memory | Runs | csc | `new` | `restore` | `build` | `build --no-incremental` | Whole boot |
+|---|---|---|---|---|---|---|---|
+| 4 KiB pages (`NUNKERNEL_HUGEPAGES=0`) | 4 | 16.1 s (14.0–19.4) | 38.6 s | 22.5 s | 66.0 s (62.7–71.0) | 67.4 s (64.6–70.1) | 246 s (235–265) |
+| Large pages asked for | 4 | 15.2 s (13.6–18.0) | 37.9 s | 21.2 s | 61.3 s (58.0–67.0) | 59.8 s (59.2–60.5) | 229 s (222–238) |
+
+Every boot with large pages is shorter than the one with small pages before it (by 32, 18, 11 and 7 s): 7% over the
+boot, 7% and 11% in the builds. (The host itself was faster than when the previous section's table was measured,
+where the same kernel with small pages took 262 s; rows compare within a table.) The host process's peak memory in
+this benchmark (`--mem 2048`) was 1,550 MiB in a boot with small pages and 1,536–1,597 MiB in eight with large ones,
+so no difference shows; a boot that only runs `sleep 4` peaked at 172 MiB against 163 MiB, 80 MiB of it in large
+pages.
+
+**What the Wasm optimizer inlines.** unkernel lowers the kernel to a 32-bit memory with Binaryen
+(`wasm-opt --memory64-lowering --table64-lowering -O2`), and Binaryen's `-O2` inlines every function that has one
+caller, whatever its size. 71 of kwemu's functions (140,604 bytes of Wasm) end inside their callers that way, among
+them all that Zig had kept out of the interpreter's loop: the block decoder (`Blocks.decode`, 9,927 bytes with 40
+locals), the lookup's miss path, the nursery's reset, the choice and the installation of modules. That is how
+`kw_run` comes to 36,361 bytes of Wasm with 80 locals, of which the loop over blocks (`tier.run`, 3,022 bytes, 22
+locals) and the loop over ops (`runOps`, 13,362 bytes, 16 locals) are less than half, and to the native method of
+Inside kwemu's interpreter (61,698 bytes with a frame of 2,920 bytes in that kernel). Binaryen's
+`--no-inline=<pattern>` before `-O2` keeps functions apart; three ways were measured:
+
+- All of kwemu's functions as Zig compiled them, the op loop and the call into compiled code (`jitcore.enter`)
+  included: no gain (264 s (258–270) against 263 s (262–264), two rounds, small pages). The op loop's own code is
+  far better then, but it is called once per block, with eight parameters and a result returned through memory, and
+  a precompiled method that uses the memory starts by calling the helper for its statics' base.
+- The cold functions apart, the op loop and `enter` still inlined (by a list of the 69 names): shorter in five of
+  six pairs, by 10, 17 and 19 s and longer by 14 s with small pages, by 7 and 15 s with large ones.
+- The same in the source, which is the third patch (`kernel/patches/0003`): `runOps` and `enter` are `inline` in
+  Zig, and the lowering passes `--no-inline` for kwemu's functions (`.La64.*`, `.Lemu.*`).
+
+With the patch the loop is `.La64.tier.run`: 16,454 bytes of Wasm with 39 locals, and 26,043 bytes of IL where
+`kw_run` had 55,825 (`kw_run` itself is a wrapper its callers inline). Four rounds, interleaved, large pages in both
+rows:
+
+| Kernel | Runs | csc | `new` | `restore` | `build` | `build --no-incremental` | Whole boot |
+|---|---|---|---|---|---|---|---|
+| The first two patches | 4 | 14.5 s (13.1–15.9) | 36.0 s | 20.2 s | 57.8 s (56.3–59.3) | 59.4 s (57.4–62.5) | 220 s (218–222) |
+| With the third | 4 | 14.8 s (12.3–18.5) | 34.9 s | 18.9 s | 57.0 s (55.9–58.5) | 57.2 s (55.5–58.6) | 215.5 s (212–220) |
+
+That is 2% over the boot (10, 7 and 3 s shorter, 2 s longer), 6% in `restore` and 4% in the rebuild, with csc inside
+its range: less than the large pages give, and close to what the host varies by. With the six pairs of the second
+variant, eight of ten are shorter, by 7 s on average.
+
+The committed kernel is the second row's file. Booted once through the default path, with large pages, it took
+208 s (csc 14.1 s, `new` 30.8 s, `restore` 19.2 s, the builds 55.7 s and 57.5 s), the host process peaking at
+1,549 MiB.
+
+The smaller function also changes which code runs. CoreCLR recompiles hot precompiled methods at tier 1; for
+`kw_run` that compile exceeds the JIT's limits, falls back to MinOpts and is discarded, so the interpreter stays
+in the image's code (architecture.md, Huge functions and the precompiled kernel). `.La64.tier.run` is within the
+limits: in a profile of a boot with both changes, 53.8% of the kernel thread's samples are in its tier-1 code, 0.5%
+in the instrumented code before that and 4.4% in the image's. Together with `Blocks.decode` (3.1%) and the lookup's
+miss path (1.0%), now functions of their own, that is 62.8%, where `kw_run` had 64.2%; the modules have 23.8%,
+`Blocks.validate` 5.1%, `decode.exec` 1.2%.
+The boot under the profiler took 106,316 samples against 128,701: a fifth fewer in the interpreter and a seventh
+fewer in the compiled modules, which read the guest's memory through the same pages.
+
 ## What would help
 
 - Less JIT work in the guest: the analyzers and source generators are the largest single item (removing them takes
@@ -639,6 +715,9 @@ above were made on. The patches apply to both unchanged.
   1.4 s) instead of `dotnet run` (27–71 s) skips loading MSBuild to evaluate the project.
 - The SDK on a local disk image (ext4 or erofs over kwblk) instead of 9p saves the first run's reads and 0.15 s per
   SDK command; a longer 9p `metatimeout` would save the latter too.
+- On the host's side, whatever the guest runs: large pages for the guest's memory (7% off the boot) and kwemu's
+  cold paths kept out of the interpreter's loop, which upstream's build inlines into it (2–3%). Both are in (Large
+  pages, and the interpreter's loop).
 - On the emulator's side (upstream kwemu): a faster interpreter, above all less decoding, speeds up exactly this
   kind of workload, which runs a large amount of code a few times. A nursery and block table four times larger
   together with upstream's 16,384-entry data TLBs made csc 11–13% and the builds 7–10% faster (Trying changes in
