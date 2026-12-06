@@ -579,6 +579,56 @@ boot between them included (308 and 318 s, the default 282, 291 and 355 s).
 - Nunkernel's share of the code's size is small, and its layout is already the right one. The Wasm is kwemu's; two
   fifths of it are the bodies that leave a block's straight path, and they are out of that path in the native code.
 
+## The repository's own kernel
+
+Since these measurements the repository carries a kernel of its own build instead of the release's
+(`kernel/unkernel.wasm`, built by `eng/build-kernel.sh`; `kernel/SOURCE.md`). It is upstream at a406e9d, three days
+after 0.3.0 (the same patches to Linux; in kwemu above all the 16,384-entry data TLBs), with two patches to kwemu in
+`kernel/patches/`:
+
+- the nursery and the block table four times larger, with the member lists 32 bits wide (Trying changes in kwemu);
+- a compile threshold of 2^18 instructions by default, which the host's answer 2 doubles to 2^19 (Calibrating the
+  cache).
+
+The base initramfs, the command line and the data disk template are the release's, so the release's distro images
+go with it. The cost is memory: kwemu's state grows from 9 to 32 MiB of the kernel's static data, and the guest has
+23 MiB less (`MemTotal` 223,480 kB instead of 247,032 kB at the default `--mem 256`).
+
+The same boot script, two rounds interleaved, the host answering 2 in every row:
+
+| Kernel | Runs | csc | `new` | `restore` | `build` | `build --no-incremental` | Whole boot |
+|---|---|---|---|---|---|---|---|
+| unkernel 0.3.0's (compiles at 2^18) | 2 | 18.4 s (16.6–21.0) | 47.8 s | 26.9 s | 76.7 s (76.7–76.7) | 81.1 s (79.0–83.2) | 291 s (290–292) |
+| The repository's: a406e9d with the patches (2^19) | 2 | 18.2 s (15.2–19.7) | 43.3 s | 23.9 s | 68.7 s (67.6–69.8) | 67.9 s (64.5–71.2) | 262 s (253–272) |
+| – with `norandmaps` | 2 | 16.7 s (15.0–20.4) | 41.9 s | 23.7 s | 72.1 s (69.2–75.1) | 75.0 s (70.5–79.4) | 266 s (255–278) |
+| Upstream's main a day later (329c3e2) with the patches | 2 | 18.1 s (15.9–21.9) | 45.0 s | 23.2 s | 75.2 s (75.0–75.4) | 73.5 s (70.5–76.6) | 275 s (264–286) |
+| – with `norandmaps` | 2 | 15.6 s (12.6–18.7) | 43.0 s | 24.7 s | 69.6 s (67.8–71.3) | 72.9 s (69.3–76.6) | 260 s (249–272) |
+| unkernel 0.3.0's with `norandmaps` | 2 | 18.1 s (16.7–21.1) | 45.0 s | 25.6 s | 79.6 s (76.2–83.0) | 82.7 s (79.7–85.7) | 291 s (288–294) |
+
+The repository's kernel takes a tenth off the boot (262 s against 291 s; each of its two boots is shorter than each
+of the release's): the builds are 10% and 16% faster, `dotnet new` 9% and `restore` 11%; csc is within the range of
+its runs. The committed file is that build again with the test change of the first patch, which alters only the
+build number in its banner (the hash covers kwemu's test files); booted once through the default path, it took
+265 s (csc 16.9 s, `new` 41.3 s, `restore` 24.8 s, the builds 72.6 s and 72.2 s). A second build of it from the same
+sources gave the same file.
+
+Two things were tried with it and left out.
+
+**The guest's address-space randomisation.** Upstream turned it off in its base initramfs after 0.3.0 (7fc2d4e:
+`/init` writes 0 to `kernel.randomize_va_space` unless `kw.aslr=1`), because kwemu finds decoded and compiled code
+again by address: a process whose program and libraries map where an earlier one's did reuses its code. Upstream
+measured 9% fewer main-thread cycles over its benchmark on V8 (37% fewer in a loop of shell processes, 17% in a C
+build, within 2% for Node and Bun). The release's initramfs, which this kernel carries, leaves it on; the kernel
+parameter `norandmaps` turns it off (`randomize_va_space` then reads 0 in the guest). On this workload nothing
+holds: csc is faster in each of the three pairs (2–14%), but the builds are 2–10% slower with the release's kernel
+and with the repository's, and faster only with upstream's main, which also moves the mmap area for this case
+(7c927da); the boots are 291 against 291 s, 266 against 262 s and 260 against 275 s. It stays on, as Linux has it.
+
+**Upstream's main** (329c3e2: more FP, AdvSIMD, CRC32 and SHA3 forms translated inline, direct exits at SVC, code
+marks dropped with their pages) is not faster here than a406e9d: 275 s against 262 s with randomisation, 260 s
+against 266 s without, in overlapping ranges. The kernel is pinned to a406e9d, the commit the kwemu measurements
+above were made on. The patches apply to both unchanged.
+
 ## What would help
 
 - Less JIT work in the guest: the analyzers and source generators are the largest single item (removing them takes
@@ -589,18 +639,20 @@ boot between them included (308 and 318 s, the default 282, 291 and 355 s).
   1.4 s) instead of `dotnet run` (27–71 s) skips loading MSBuild to evaluate the project.
 - The SDK on a local disk image (ext4 or erofs over kwblk) instead of 9p saves the first run's reads and 0.15 s per
   SDK command; a longer 9p `metatimeout` would save the latter too.
-- On the emulator's side (upstream kwemu): a faster interpreter, above all less decoding (a nursery and block table four
-  times larger together with upstream's 16,384-entry data TLBs: csc 11–13% and builds 7–10% faster, Trying changes in
-  kwemu; or keeping decoded blocks across a flush by evicting part of the area or by heat) would speed up exactly this
-  kind of workload, which runs a large amount of code a few times. Keeping compiled modules longer does not, as things
-  are: a tenured ring and slot pool four times larger compile a third less and run 75% of the instructions compiled
-  instead of 67%, and the boot is 11% slower (Calibrating the cache). Nor does compiling sooner: a quarter of the
-  threshold is 4.5 times the modules, more than three compiler threads deliver.
+- On the emulator's side (upstream kwemu): a faster interpreter, above all less decoding, speeds up exactly this
+  kind of workload, which runs a large amount of code a few times. A nursery and block table four times larger
+  together with upstream's 16,384-entry data TLBs made csc 11–13% and the builds 7–10% faster (Trying changes in
+  kwemu), and the repository's kernel is built with them (The repository's own kernel); keeping decoded blocks
+  across a flush by evicting part of the area or by heat is what is left to try. Keeping compiled modules longer
+  does not help, as things are: a tenured ring and slot pool four times larger compile a third less and run 75% of
+  the instructions compiled instead of 67%, and the boot is 11% slower (Calibrating the cache). Nor does compiling
+  sooner: a quarter of the threshold is 4.5 times the modules, more than three compiler threads deliver.
 - Compiling less: a compile threshold of 2^19 instructions instead of 2^17 makes the boot 10% faster with the larger
   nursery and table (2^18: 7%; 2^20 and more: nothing). kwemu takes the factor from the host, bounded at 2
-  (`max_cost_shift`), so Nunkernel has 2^18 with the kernel it ships by returning 2 from `kw_host_jit_compile` (the
-  default now; `NUNKERNEL_JIT_COST=0` returns 0 as before: 6% over the boot in four pairs of runs). With that kernel
-  2^19 gains nothing more: a higher bound is worth asking for only together with the larger nursery and table.
+  (`max_cost_shift`), so Nunkernel returns 2 from `kw_host_jit_compile` (`NUNKERNEL_JIT_COST=0` returns 0 as before):
+  that is 2^18 with the release's kernel (6% over the boot in four pairs of runs; 2^19 gains nothing more there) and
+  2^19 with the repository's, which is built with 2^18. Together with its nursery and table that takes a tenth off
+  the boot against the release's kernel at 2^18 (The repository's own kernel).
 - On Nunkernel's side, the guest JIT's modules themselves (What a module costs): what is left is small. The compile
   is RyuJIT's time in proportion to the IL, and at 2^18 costs the guest about 4%; the native code is 1.28 times
   kwemu's Wasm and laid out with the exits out of the way. A collectible assembly per module is the part that is
