@@ -3,13 +3,15 @@ using Nunkernel.Runtime.Compilation;
 namespace Nunkernel.Runtime.Wasm;
 
 /// <summary>
-/// One decoded instruction. Instructions with the 0xFC prefix use Opcode = 0xFC00 | sub, and those with the 0xFD
-/// prefix (SIMD) <see cref="SimdBase"/> | sub.
+/// One decoded instruction. Instructions with the 0xFC prefix use Opcode = 0xFC00 | sub, those with the 0xFD
+/// prefix (SIMD) <see cref="SimdBase"/> | sub, and those with the 0xFE prefix (atomics) <see cref="AtomicBase"/> | sub.
 /// </summary>
 public struct Instruction
 {
     /// <summary>The opcode of SIMD instruction 0 (0xFD 0x00, v128.load); its sub-opcodes go up to 0x113.</summary>
     public const ushort SimdBase = 0xF000;
+    /// <summary>The opcode of atomic instruction 0 (0xFE 0x00, memory.atomic.notify); see <see cref="AtomicInstructions"/>.</summary>
+    public const ushort AtomicBase = 0xFE00;
 
     public ushort Opcode;
     /// <summary>The main immediate (constant, index, label depth, offset, ...).</summary>
@@ -30,6 +32,12 @@ public struct Instruction
 
     /// <summary>The sub-opcode of a SIMD instruction.</summary>
     public readonly int SimdOpcode => Opcode - SimdBase;
+
+    /// <summary>Whether this is an atomic instruction (0xFE prefix).</summary>
+    public readonly bool IsAtomic => Opcode is >= AtomicBase and < AtomicBase + 0x100;
+
+    /// <summary>The sub-opcode of an atomic instruction.</summary>
+    public readonly int AtomicOpcode => Opcode - AtomicBase;
 }
 
 /// <summary>Decodes the instructions of a function body in order.</summary>
@@ -149,7 +157,23 @@ public ref struct InstructionReader
                     }
                     break;
                 }
-            case 0xFE: throw new WasmFormatException("atomic (0xFE) instructions are not supported", ins.Offset);
+            case 0xFE:
+                {
+                    uint sub = _r.ReadU32();
+                    if (!AtomicInstructions.IsValid((int)sub)) throw new WasmFormatException($"unknown atomic (0xFE) sub-opcode 0x{sub:x}", ins.Offset);
+                    ins.Opcode = (ushort)(Instruction.AtomicBase + sub);
+                    if (sub == 3)
+                    {
+                        // atomic.fence: a reserved byte
+                        if (_r.ReadByte() != 0) throw new WasmFormatException("atomic.fence with a non-zero byte", ins.Offset);
+                        break;
+                    }
+                    ReadMemArg(ref ins);
+                    // Unlike a plain access's, an atomic access's alignment is no hint: it has to be the natural one
+                    if (1L << (int)ins.Imm2 != AtomicInstructions.Size((int)sub))
+                        throw new WasmFormatException($"{AtomicInstructions.Name((int)sub)} with an alignment that is not its size", ins.Offset);
+                    break;
+                }
             default:
                 if (!OpcodeInfo.IsKnownSimple(op))
                     throw new WasmFormatException($"unknown opcode 0x{op:x2}", ins.Offset);
@@ -196,6 +220,7 @@ public static class OpcodeInfo
     {
         if (opcode is >= Instruction.SimdBase and < Instruction.SimdBase + 0x200)
             return SimdInstructions.GetName(opcode - Instruction.SimdBase) ?? $"0xfd {opcode - Instruction.SimdBase}";
+        if (opcode >= Instruction.AtomicBase) return AtomicInstructions.Name(opcode - Instruction.AtomicBase);
         if (opcode >= 0xFC00)
         {
             return (opcode & 0xFF) switch

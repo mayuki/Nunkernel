@@ -140,7 +140,7 @@ internal sealed partial class FunctionCompiler
         while (reader.Read(out var ins))
         {
             int next = reader.EndOfCode ? -1 : code[reader.Position];
-            if (ins.Opcode is >= 0x28 and <= 0x3E || IsSimdAccess(in ins)) _usesMemory |= _ctx.GuardedMemory;
+            if (ins.Opcode is >= 0x28 and <= 0x3E || IsSimdAccess(in ins) || IsAtomicAccess(in ins)) _usesMemory |= _ctx.GuardedMemory;
             _usesSimd |= ins.IsSimd;
             if (!unreachable || ins.Opcode is 0x05 or 0x0B) total.Add(in ins, _ctx.GuardedMemory, next, constantShift, mark: 0);
             constantShift = (ins.Opcode == 0x41 && next is >= 0x74 and <= 0x76) || (ins.Opcode == 0x42 && next is >= 0x86 and <= 0x88);
@@ -247,7 +247,7 @@ internal sealed partial class FunctionCompiler
     /// <summary>What an instruction of straight-line code pops and pushes; false for control flow and instructions this does not know.</summary>
     private bool TryGetStackUse(in Instruction ins, out int pops, out int pushes)
     {
-        if (TryGetSimdStackUse(in ins, out pops, out pushes)) return true;
+        if (TryGetSimdStackUse(in ins, out pops, out pushes) || TryGetAtomicStackUse(in ins, out pops, out pushes)) return true;
         (pops, pushes) = ins.Opcode switch
         {
             0x01 => (0, 0),
@@ -319,7 +319,7 @@ internal sealed partial class FunctionCompiler
         /// <param name="mark">The instruction's mark (<see cref="_marks"/>): a skipped local.get or wrap emits nothing, a load or store with a parameter's address base less.</param>
         public void Add(in Instruction ins, bool guarded, int next, bool constantShift, byte mark)
         {
-            if (AddSimdCost(ref this, in ins, guarded, mark)) return;
+            if (AddSimdCost(ref this, in ins, guarded, mark) || AddAtomicCost(ref this, in ins, guarded)) return;
             switch (ins.Opcode)
             {
                 case 0x20 or 0xA7 when mark == SkipMark: break;
@@ -569,7 +569,7 @@ internal sealed partial class FunctionCompiler
     }
 
     /// <summary>How an instruction changes the height of the operand stack, or null for one this does not know.</summary>
-    private int? StackEffect(in Instruction ins) => TryGetSimdStackUse(in ins, out int pops, out int pushes) ? pushes - pops : ins.Opcode switch
+    private int? StackEffect(in Instruction ins) => TryGetSimdStackUse(in ins, out int pops, out int pushes) || TryGetAtomicStackUse(in ins, out pops, out pushes) ? pushes - pops : ins.Opcode switch
     {
         0x01 => 0,
         0x0D => -1,

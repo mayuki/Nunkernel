@@ -543,7 +543,7 @@ internal sealed partial class FunctionCompiler
         var reader = new InstructionReader(code);
         while (reader.Read(out var ins))
         {
-            if (ins.Opcode is >= 0x28 and <= 0x3E || IsSimdAccess(in ins)) return true;
+            if (ins.Opcode is >= 0x28 and <= 0x3E || IsSimdAccess(in ins) || IsAtomicAccess(in ins)) return true;
         }
         return false;
     }
@@ -1237,6 +1237,11 @@ internal sealed partial class FunctionCompiler
                 if (ins.IsSimd)
                 {
                     EmitSimd(in ins);
+                    break;
+                }
+                if (ins.IsAtomic)
+                {
+                    EmitAtomic(in ins);
                     break;
                 }
                 throw new WasmCompileException($"{_name}: unsupported instruction {OpcodeInfo.GetName(ins.Opcode)}");

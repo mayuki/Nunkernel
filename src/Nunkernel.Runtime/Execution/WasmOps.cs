@@ -254,4 +254,317 @@ public static unsafe class WasmOps
         if (d + n > size || s + n > segLen) throw OutOfBounds(d + n);
         if (n != 0) segment.AsSpan((int)s, (int)n).CopyTo(new Span<byte>(mem + d, (int)n));
     }
+
+    // ---- Atomics (the threads proposal) ----
+    // The address is the native one; every access is sequentially consistent. A store is an exchange (a volatile
+    // write is no barrier for the reads that follow it), and what Interlocked lacks is a loop of compare-exchanges.
+    // The narrow ones take and return their value in an int, zero-extended.
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static Exception UnalignedAtomic() => new WasmTrapException("unaligned atomic access");
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static Exception WaitNotShared() => new WasmTrapException("atomic wait on a memory that is not shared");
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Aligned(byte* p, nint mask)
+    {
+        if (((nint)p & mask) != 0) throw UnalignedAtomic();
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int AtomicLoad8(byte* p) => Volatile.Read(ref *p);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int AtomicLoad16(byte* p)
+    {
+        Aligned(p, 1);
+        return Volatile.Read(ref *(ushort*)p);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int AtomicLoad32(byte* p)
+    {
+        Aligned(p, 3);
+        return Volatile.Read(ref *(int*)p);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static long AtomicLoad64(byte* p)
+    {
+        Aligned(p, 7);
+        return Volatile.Read(ref *(long*)p);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void AtomicStore8(byte* p, int value) => Interlocked.Exchange(ref *p, (byte)value);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void AtomicStore16(byte* p, int value)
+    {
+        Aligned(p, 1);
+        Interlocked.Exchange(ref *(ushort*)p, (ushort)value);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void AtomicStore32(byte* p, int value)
+    {
+        Aligned(p, 3);
+        Interlocked.Exchange(ref *(int*)p, value);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void AtomicStore64(byte* p, long value)
+    {
+        Aligned(p, 7);
+        Interlocked.Exchange(ref *(long*)p, value);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int AtomicExchange8(byte* p, int value) => Interlocked.Exchange(ref *p, (byte)value);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int AtomicExchange16(byte* p, int value)
+    {
+        Aligned(p, 1);
+        return Interlocked.Exchange(ref *(ushort*)p, (ushort)value);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int AtomicExchange32(byte* p, int value)
+    {
+        Aligned(p, 3);
+        return Interlocked.Exchange(ref *(int*)p, value);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static long AtomicExchange64(byte* p, long value)
+    {
+        Aligned(p, 7);
+        return Interlocked.Exchange(ref *(long*)p, value);
+    }
+
+    /// <summary>Stores <paramref name="replacement"/> if the value is <paramref name="expected"/> (cut to the width); returns the value found.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int AtomicCompareExchange8(byte* p, int expected, int replacement) => Interlocked.CompareExchange(ref *p, (byte)replacement, (byte)expected);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int AtomicCompareExchange16(byte* p, int expected, int replacement)
+    {
+        Aligned(p, 1);
+        return Interlocked.CompareExchange(ref *(ushort*)p, (ushort)replacement, (ushort)expected);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int AtomicCompareExchange32(byte* p, int expected, int replacement)
+    {
+        Aligned(p, 3);
+        return Interlocked.CompareExchange(ref *(int*)p, replacement, expected);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static long AtomicCompareExchange64(byte* p, long expected, long replacement)
+    {
+        Aligned(p, 7);
+        return Interlocked.CompareExchange(ref *(long*)p, replacement, expected);
+    }
+
+    // Add returns the old value, as the instruction does (Interlocked.Add returns the new one); a subtraction is the
+    // addition of the negated operand
+    public static int AtomicAdd8(byte* p, int value)
+    {
+        byte old = Volatile.Read(ref *p);
+        while (true)
+        {
+            byte seen = Interlocked.CompareExchange(ref *p, (byte)(old + value), old);
+            if (seen == old) return old;
+            old = seen;
+        }
+    }
+
+    public static int AtomicAdd16(byte* p, int value)
+    {
+        Aligned(p, 1);
+        ref ushort location = ref *(ushort*)p;
+        ushort old = Volatile.Read(ref location);
+        while (true)
+        {
+            ushort seen = Interlocked.CompareExchange(ref location, (ushort)(old + value), old);
+            if (seen == old) return old;
+            old = seen;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int AtomicAdd32(byte* p, int value)
+    {
+        Aligned(p, 3);
+        return Interlocked.Add(ref *(int*)p, value) - value;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static long AtomicAdd64(byte* p, long value)
+    {
+        Aligned(p, 7);
+        return Interlocked.Add(ref *(long*)p, value) - value;
+    }
+
+    public static int AtomicAnd8(byte* p, int value)
+    {
+        byte old = Volatile.Read(ref *p);
+        while (true)
+        {
+            byte seen = Interlocked.CompareExchange(ref *p, (byte)(old & value), old);
+            if (seen == old) return old;
+            old = seen;
+        }
+    }
+
+    public static int AtomicAnd16(byte* p, int value)
+    {
+        Aligned(p, 1);
+        ref ushort location = ref *(ushort*)p;
+        ushort old = Volatile.Read(ref location);
+        while (true)
+        {
+            ushort seen = Interlocked.CompareExchange(ref location, (ushort)(old & value), old);
+            if (seen == old) return old;
+            old = seen;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int AtomicAnd32(byte* p, int value)
+    {
+        Aligned(p, 3);
+        return Interlocked.And(ref *(int*)p, value);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static long AtomicAnd64(byte* p, long value)
+    {
+        Aligned(p, 7);
+        return Interlocked.And(ref *(long*)p, value);
+    }
+
+    public static int AtomicOr8(byte* p, int value)
+    {
+        byte old = Volatile.Read(ref *p);
+        while (true)
+        {
+            byte seen = Interlocked.CompareExchange(ref *p, (byte)(old | value), old);
+            if (seen == old) return old;
+            old = seen;
+        }
+    }
+
+    public static int AtomicOr16(byte* p, int value)
+    {
+        Aligned(p, 1);
+        ref ushort location = ref *(ushort*)p;
+        ushort old = Volatile.Read(ref location);
+        while (true)
+        {
+            ushort seen = Interlocked.CompareExchange(ref location, (ushort)(old | value), old);
+            if (seen == old) return old;
+            old = seen;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int AtomicOr32(byte* p, int value)
+    {
+        Aligned(p, 3);
+        return Interlocked.Or(ref *(int*)p, value);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static long AtomicOr64(byte* p, long value)
+    {
+        Aligned(p, 7);
+        return Interlocked.Or(ref *(long*)p, value);
+    }
+
+    public static int AtomicXor8(byte* p, int value)
+    {
+        byte old = Volatile.Read(ref *p);
+        while (true)
+        {
+            byte seen = Interlocked.CompareExchange(ref *p, (byte)(old ^ value), old);
+            if (seen == old) return old;
+            old = seen;
+        }
+    }
+
+    public static int AtomicXor16(byte* p, int value)
+    {
+        Aligned(p, 1);
+        ref ushort location = ref *(ushort*)p;
+        ushort old = Volatile.Read(ref location);
+        while (true)
+        {
+            ushort seen = Interlocked.CompareExchange(ref location, (ushort)(old ^ value), old);
+            if (seen == old) return old;
+            old = seen;
+        }
+    }
+
+    public static int AtomicXor32(byte* p, int value)
+    {
+        Aligned(p, 3);
+        ref int location = ref *(int*)p;
+        int old = Volatile.Read(ref location);
+        while (true)
+        {
+            int seen = Interlocked.CompareExchange(ref location, old ^ value, old);
+            if (seen == old) return old;
+            old = seen;
+        }
+    }
+
+    public static long AtomicXor64(byte* p, long value)
+    {
+        Aligned(p, 7);
+        ref long location = ref *(long*)p;
+        long old = Volatile.Read(ref location);
+        while (true)
+        {
+            long seen = Interlocked.CompareExchange(ref location, old ^ value, old);
+            if (seen == old) return old;
+            old = seen;
+        }
+    }
+
+    /// <summary>memory.atomic.wait32: 0 when notified, 1 when the value is not the expected one, 2 after the timeout (nanoseconds; negative: none).</summary>
+    public static int AtomicWait32(byte* p, int expected, long timeout)
+    {
+        Aligned(p, 3);
+        return AtomicWaiters.Wait32((int*)p, expected, timeout);
+    }
+
+    public static int AtomicWait64(byte* p, long expected, long timeout)
+    {
+        Aligned(p, 7);
+        return AtomicWaiters.Wait64((long*)p, expected, timeout);
+    }
+
+    /// <summary>A wait on a memory that is not shared traps (once its address has passed the checks).</summary>
+    public static int AtomicWait32NotShared(byte* p, int expected, long timeout)
+    {
+        Aligned(p, 3);
+        throw WaitNotShared();
+    }
+
+    public static int AtomicWait64NotShared(byte* p, long expected, long timeout)
+    {
+        Aligned(p, 7);
+        throw WaitNotShared();
+    }
+
+    /// <summary>memory.atomic.notify: wakes up to <paramref name="count"/> (unsigned) waiters at the address; returns how many.</summary>
+    public static int AtomicNotify(byte* p, int count)
+    {
+        Aligned(p, 3);
+        return AtomicWaiters.Notify(p, count);
+    }
 }

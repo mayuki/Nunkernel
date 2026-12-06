@@ -33,6 +33,10 @@ internal sealed class CompilationContext
     public bool EstimateAll { get; init; }
     /// <summary>The memory has guard pages behind it: accesses are not bounds-checked.</summary>
     public bool GuardedMemory { get; init; }
+    /// <summary>The module's memory is a shared one (the threads proposal): only such a memory can be waited on.</summary>
+    public bool SharedMemory => _sharedMemory ??=
+        Module.Imports.FirstOrDefault(i => i.Memory is not null)?.Memory!.Limits.Shared ?? (Module.Memories.Count > 0 && Module.Memories[0].Limits.Shared);
+    private bool? _sharedMemory;
     /// <summary>
     /// On a guarded memory: compute base + parameter once per method for the parameters that loads and stores are
     /// addressed through (kwemu's modules; see FunctionCompiler.Scan).
