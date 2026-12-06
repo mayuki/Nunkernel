@@ -198,6 +198,14 @@ public class AtomicTests
         Assert.Equal(2, wait32(64, 7, 20_000_000));
         Assert.True(sw.ElapsedMilliseconds >= 15, $"waited {sw.ElapsedMilliseconds} ms");
         Assert.Equal(2, wait64(64, 7, 0));
+        // A wait64 queues in the table of waiters on every platform (so does a wait32 where there are no futexes):
+        // its timeout counts in milliseconds, and one below a millisecond is spent yielding
+        sw.Restart();
+        Assert.Equal(2, wait64(64, 7, 20_000_000));
+        Assert.InRange(sw.ElapsedMilliseconds, 15, 2000);
+        sw.Restart();
+        Assert.Equal(2, wait64(64, 7, 200_000));
+        Assert.InRange(sw.Elapsed.TotalMilliseconds, 0.15, 1000);
         // Nobody waits: nobody is woken
         Assert.Equal(0, m.GetFunction<Func<int, int, int>>("notify")(64, 5));
         Assert.Equal(3, m.GetFunction<Func<int, int>>("fence")(3));

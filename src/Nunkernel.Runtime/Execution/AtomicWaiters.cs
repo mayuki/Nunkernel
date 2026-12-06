@@ -14,8 +14,8 @@ namespace Nunkernel.Runtime.Execution;
 /// <item>On Linux a wait32 is a futex on the memory itself: the kernel does that compare-and-sleep, the timeout
 /// has the resolution of the system's timers, and a notify with nobody waiting is one system call.</item>
 /// <item>Elsewhere, and for wait64 (a futex word has 32 bits), waiters queue in a table by address under a lock
-/// per bucket; a notify looks there only while somebody waits that way. A timeout below the resolution of the
-/// platform's waits is spent spinning and yielding.</item>
+/// per bucket; a notify looks there only while somebody waits that way. A timeout is rounded up to milliseconds,
+/// the resolution of the platform's waits; one below a millisecond is spent yielding.</item>
 /// </list>
 /// </remarks>
 public static unsafe partial class AtomicWaiters
@@ -179,14 +179,20 @@ public static unsafe partial class AtomicWaiters
             waiter.Signal.Wait();
             return Ok;
         }
-        long started = System.Diagnostics.Stopwatch.GetTimestamp();
-        while (!waiter.Woken)
+        // The platform's waits count in milliseconds. A wait of a millisecond or more sleeps for its time rounded up
+        // (a CPU's idle until its next timer: late by less than the platform's timer resolution, and no processor
+        // time spent); a shorter one (the kernel waits 100 µs at a time for a lock's holder) yields until its time is up
+        if (timeout >= 1_000_000)
         {
-            long left = timeout - (long)System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalNanoseconds;
-            if (left <= 0) break;
-            // The platform's waits count in milliseconds: the rest of a shorter time is spent yielding
-            if (left >= 2_000_000) waiter.Signal.Wait((int)Math.Min(left / 1_000_000 - 1, int.MaxValue));
-            else if (!Thread.Yield()) Thread.SpinWait(20);
+            waiter.Signal.Wait((int)Math.Min((timeout + 999_999) / 1_000_000, int.MaxValue));
+        }
+        else
+        {
+            long started = System.Diagnostics.Stopwatch.GetTimestamp();
+            while (!waiter.Woken && System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalNanoseconds < timeout)
+            {
+                if (!Thread.Yield()) Thread.SpinWait(20);
+            }
         }
         lock (bucket.Lock)
         {
@@ -210,6 +216,8 @@ public static unsafe partial class AtomicWaiters
     private static bool Probe()
     {
         if (!OperatingSystem.IsLinux() || s_futex == 0) return false;
+        // NUNKERNEL_PORTABLE_WAITS=1: the table of waiters also where there are futexes (to test that path on Linux)
+        if (Environment.GetEnvironmentVariable("NUNKERNEL_PORTABLE_WAITS") == "1") return false;
         try
         {
             // The call works (a sandbox may refuse it): a wake-up of nobody
