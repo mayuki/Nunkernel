@@ -52,7 +52,7 @@ Milestones M0–M7 of the design document work, and the precompiled kernel of M8
 - A public API, `LinuxMachine`.
 
 Not supported yet: host commands run by the guest, pty sessions over vsock, the GPU, sound and the other devices,
-SMP, the memory64 kernel, snapshots; the Windows clipboard and input methods for GUI apps.
+the memory64 kernel, snapshots; the Windows clipboard and input methods for GUI apps.
 See [docs/architecture.md](docs/architecture.md).
 
 ## Requirements
@@ -101,6 +101,7 @@ As upstream's CLI, it boots Alpine with networking by default. Started from a te
 | `--no-vsock` | Do not offer the vsock device (`--exec`, `--forward` and `--mount` need it) |
 | `--shm` | Offer kwshm (`/dev/kwshm`: guest shared memory files the host reads in place; the Wayland relay needs it) |
 | `--no-jit` | Interpret guest code only (by default kwemu's JIT tier compiles hot code) |
+| `--cpus N` | The guest's CPUs (default 1, at most 16). More than one run the bundle's SMP kernel, every CPU on threads of its own: the guest's programs run at the same time (two CPU-bound jobs in half the time), while a program that starts and stops takes longer, since every CPU compiles the guest code it runs for itself |
 | `--jit-threads N` | Background threads compiling the guest JIT's code (default: the processors less one, four at most) |
 | `--jit-local-registers` | Compiled guest code copies the guest's registers into locals when it is entered and back when it is left, as kwemu emits it (slower; by default it works on kwemu's register file directly) |
 | `--no-jit-simd` | The guest's vector and crypto instructions (AdvSIMD, AES, SHA) run through kwemu's interpreter, as without SIMD in the host (by default they are compiled too) |

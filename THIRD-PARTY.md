@@ -19,7 +19,8 @@ The host of the kernel is a C# rewrite of the host in upstream unkernel's JavaSc
 their documentation comments:
 
 - `src/Nunkernel.Host/WasiHost.cs` (`js/core/wasi.ts`), `KernelHost.cs` and `KernelTypes.cs` (`js/core/kernel.ts`),
-  `JitHost.cs` (`js/core/jit.ts`)
+  `JitHost.cs` (`js/core/jit.ts`), `SecondaryCpu.cs` (`js/core/cpu.ts`), `KernelPatch.cs` (`js/core/kpatch.ts`,
+  `js/core/kremap.ts`)
 - `src/Nunkernel.Host/Devices/`: `BlockHost.cs` (`js/core/block.ts`), `VsockHost.cs`, `VsockDevice.cs`
   (`js/core/vsock.ts`), `P9Server.cs` (`js/core/9p.ts`), `P9FileSystem.cs` (the SDK's `node/nodefs.ts`),
   `KwsparseImage.cs` (upstream's kwsparse format), `ShmDevice.cs` (`js/core/shm.ts`)

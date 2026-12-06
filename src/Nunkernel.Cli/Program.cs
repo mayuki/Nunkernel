@@ -136,6 +136,7 @@ await using var machine = LinuxMachine.Create(new LinuxMachineOptions
     EnableShm = opts.Shm,
     EnableJit = !opts.NoJit,
     JitCompilerThreads = opts.JitThreads,
+    Cpus = opts.Cpus,
     EnableJitRegisterHomes = !opts.JitLocalRegisters,
     EnableJitSimd = !opts.NoJitSimd,
     SplitKernelFunctions = !opts.NoKernelSplit,
@@ -282,7 +283,8 @@ return code;
 static void PrintStatistics(LinuxMachine machine, Stopwatch sw)
 {
     var st = machine.Statistics;
-    Console.Error.WriteLine($"[host] {sw.Elapsed.TotalSeconds:F2} s, {st.TaskSwitches} task switches, {st.TasksStarted} tasks on {st.TaskThreads} threads, {st.Idles} idles");
+    Console.Error.WriteLine($"[host] {sw.Elapsed.TotalSeconds:F2} s, {st.TaskSwitches} task switches, {st.TasksStarted} tasks on {st.TaskThreads} threads, {st.Idles} idles"
+        + (machine.Cpus > 1 ? $", {machine.CpusStarted} of {machine.Cpus} CPUs" : ""));
     var j = machine.JitStatistics;
     if (j.Requested)
         Console.Error.WriteLine($"[host] jit: {j.Compiled} compiled ({j.Bytes / 1024} KiB of Wasm, {j.ILBytes / 1024} KiB of IL, {j.Split} split into {j.SplitRegions} regions, {j.Recompiled} recompiled, {j.Unoptimized} unoptimized, {j.Chained} chained, {j.Simd} with SIMD, {j.RegistersInMemory} registers in memory, {j.CompileMilliseconds:F0} ms in the background, max {j.MaxCompileMilliseconds:F1} ms), " +
@@ -349,6 +351,7 @@ internal sealed record CliOptions
     public bool NoNet { get; init; }
     public bool NoJit { get; init; }
     public int JitThreads { get; init; }
+    public int Cpus { get; init; } = 1;
     public bool JitLocalRegisters { get; init; }
     public bool NoJitSimd { get; init; }
     public bool NoKernelSplit { get; init; }
@@ -378,6 +381,8 @@ internal sealed record CliOptions
           --no-vsock         do not offer the vsock device
           --shm              offer kwshm (/dev/kwshm: guest shmem files the host reads in place)
           --no-jit           interpret guest code only (by default kwemu's JIT tier compiles hot code)
+          --cpus N           the guest's CPUs (default 1; at most 16). More than one run the bundle's SMP kernel, a
+                             CPU on threads of its own each: guest programs run at the same time
           --jit-threads N    background threads compiling the guest JIT's code (default: the processors less one,
                              four at most)
           --jit-local-registers
@@ -444,6 +449,7 @@ internal sealed record CliOptions
                     "--no-net" => o with { NoNet = true },
                     "--no-jit" => o with { NoJit = true },
                     "--jit-threads" => o with { JitThreads = int.Parse(Next()) },
+                    "--cpus" => o with { Cpus = int.Parse(Next()) },
                     "--jit-local-registers" => o with { JitLocalRegisters = true },
                     "--no-jit-simd" => o with { NoJitSimd = true },
                     "--no-kernel-split" => o with { NoKernelSplit = true },

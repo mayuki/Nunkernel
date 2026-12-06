@@ -202,6 +202,46 @@ public class TaskSwitcherTests
         Assert.Empty(faults.TaskFaults);
     }
 
+    [Fact]
+    public async Task ATaskMovedToAnotherCpuHasItsStackDroppedHere()
+    {
+        // An SMP kernel's tasks stay on the CPU that holds their stack. One that moves starts afresh on the other
+        // CPU, and this CPU is told to drop the stack it has parked (wasm_stack_drop)
+        var faults = new Faults();
+        int unwinds = 0;
+        var switcher = Create((s, prev, next) =>
+        {
+            try
+            {
+                s.SwitchTo(next, prev, 0, 0);
+            }
+            catch (StackDroppedException)
+            {
+                Interlocked.Increment(ref unwinds);
+                throw;
+            }
+        }, faults);
+
+        await RunOnThread(() =>
+        {
+            switcher.SwitchTo(1, 2, 1, 0); // task 2 runs, switches back and stays parked
+            Assert.Equal(1, switcher.ParkedCount);
+            switcher.DropStack(2);
+            Assert.Equal(0, switcher.ParkedCount);
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref unwinds) == 1, Timeout));
+            // Its thread takes the next new task; a task that is not parked here is nobody's to drop
+            Assert.True(SpinWait.SpinUntil(() => switcher.IdleThreads == 1, Timeout));
+            switcher.DropStack(2);
+            switcher.DropStack(77);
+            switcher.SwitchTo(1, 3, 1, 0);
+        });
+
+        Assert.Equal(1, switcher.ThreadsStarted);
+        Assert.Equal(2, switcher.TasksStarted);
+        Assert.Empty(faults.TaskFaults);
+        Assert.Empty(faults.Fatal);
+    }
+
     [Theory]
     [InlineData(false), InlineData(true)]
     public async Task ADeadTasksThreadRunsTheNextNewTask(bool portableWaits)

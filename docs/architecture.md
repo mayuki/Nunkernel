@@ -36,7 +36,7 @@ Nunkernel uses `dist/unkernel.wasm`: the UP `vmlinux32.wasm` (32-bit memory and 
 | `unkernel.initrd` | The base initramfs (BusyBox) |
 | `unkernel.cmdline` | The kernel command line |
 | `unkernel.datadisk` | The data disk template (a gzipped kwsparse image) |
-| `unkernel.kernel.smp.kwpatch` | The patch to the SMP kernel (unused) |
+| `unkernel.kernel.smp.kwpatch` | The patch to the SMP kernel (applied for more than one CPU: see Several CPUs) |
 
 `Nunkernel.Tools.Inspect` reports 15,328 defined functions, 83 imported functions plus the memory, 368 types, a table of 8,615 elements and 7.0 MB of code.
 The code uses the MVP instructions, sign extension, non-trapping float-to-int conversions and bulk memory (`memory.copy` / `memory.fill`).
@@ -622,6 +622,82 @@ interpreter's (tests compare the output of floating-point, integer and string wo
 with the registers in locals), and
 in a long run most released modules are unloaded (238 freed, 216 unloaded in the benchmark below).
 
+## Several CPUs (the SMP kernel)
+
+One CPU is the default, on the bundle's UP kernel. `LinuxMachineOptions.Cpus` (`KernelOptions.Cpus`, CLI `--cpus N`,
+at most 16) runs the SMP kernel instead: upstream's `CONFIG_SMP` build of the same tree, an instance of the module
+per CPU on one shared memory (upstream `.agents/kernel/smp.md`, `js/core/cpu.ts`).
+
+- **The kernel.** The bundle carries the SMP kernel as a patch to its UP kernel (the custom section
+  `unkernel.kernel.smp.kwpatch`, format KWP1): tables that renumber the UP kernel's function, global and type
+  indices and its data addresses to the SMP kernel's, so that the two code sections are the same bytes wherever
+  they do the same, then a byte difference in the manner of bsdiff. `KernelPatch` applies it (a port of upstream's
+  `js/core/kpatch.ts` and `kremap.ts`; 0.14 s) and checks the SHA-256 of the base and of the result against the
+  patch's. The SMP kernel has 16,507 functions, imports its memory as a shared one, has four more imports
+  (`wasm_cpu_count`, `wasm_cpu_start`, `wasm_init_flag`, `wasm_stack_drop`) and exports `kw_secondary_entry`. It is
+  another module with another compilation ID: the saved assembly is the UP kernel's, so the SMP kernel is compiled
+  at start-up or precompiled (an image of its own).
+- **Atomics.** The SMP kernel has some 14,100 atomic instructions (the threads proposal, prefix 0xFE): 2,950 loads,
+  2,935 16-bit additions (a ticket lock's unlock), the read-modify-writes of `atomic_t` and the bit operations,
+  830 compare-exchanges, eight `memory.atomic.wait32` and two `notify`. The compiler emits each as the address of a
+  plain access (checked, or unchecked on a guarded memory) and a call of a `WasmOps` helper, which checks the
+  alignment (an unaligned atomic access traps) and uses `Interlocked` or `Volatile`. Every access is sequentially
+  consistent: a store is an exchange, since a volatile write is no barrier for the reads that follow it, and what
+  `Interlocked` lacks (8- and 16-bit additions and logic, exclusive or) is a loop of compare-exchanges.
+- **Waits.** `memory.atomic.wait32` and `notify` are futexes on the memory itself on Linux (`AtomicWaiters`): the
+  system compares and sleeps as one step, and timeouts have the resolution of its timers, which matters because the
+  kernel waits for a lock's holder 100 µs at a time. Elsewhere, and for `wait64`, waiters queue in a table by address
+  (a lock per bucket; a notifier looks there only while somebody is counted as waiting, and a waiter is counted
+  before it reads the value), and a timeout below a millisecond is spent yielding. A wait on a memory that is not
+  shared traps.
+- **An instance per CPU.** The kernel's globals (`current`, the stack pointer, the interrupt flag) are per instance,
+  which is how they are per CPU. Generated code keeps globals in static fields, so every CPU has a copy of the
+  compiled kernel: another load of the precompiled image in a load context of its own (the code pages are shared),
+  or another compile, made while CPU 0 boots. `wasm_cpu_start(cpu, idle)` starts the CPU's first thread
+  (`SecondaryCpu`), which checks that the word behind `wasm_init_flag` reads 2 (the start function of an instance
+  initialises the data segments unless it does), instantiates the copy on the same memory and enters
+  `kw_secondary_entry(idle)`.
+- **Tasks.** Each CPU has a `TaskSwitcher`: a task's stack is a thread that runs that CPU's copy of the code, so a
+  task stays on its CPU, as upstream's stays in the thread that holds its JSPI stack (`ARCH_TASKS_STAY_ON_CPU`). The
+  kernel moves a task only where its stack holds nothing: it starts the task afresh on the other CPU, and the old
+  CPU calls `wasm_stack_drop(task)`, at which the parked thread unwinds and takes the next new task.
+- **Interrupts and idling.** Other CPUs set their interrupts for CPU 0 in `wasm_host_irqs` and notify it. So the
+  host sets a device's bit there at once, atomically, and notifies too (for the UP kernel, which reads and writes
+  the word plainly, bits wait for a kernel thread to pass by), and CPU 0 idles in a wait on that word, which an
+  interrupt from another CPU ends as a host event does. A secondary idles in the kernel itself (`wait32` on its
+  own word, with its timer's timeout).
+- **Devices** stay with CPU 0: the kernel calls every device import there and queues what other CPUs want. A
+  secondary's host serves the clocks (CPU 0's), randomness, console and panic output (the console under a lock,
+  in the order of the kernel's calls), the yields, the exit, task switches and the guest JIT; any other import
+  there is a kernel bug and ends the session.
+- **The guest JIT** is per CPU, as upstream's: each CPU's kwemu has its own block cache and compiles into its own
+  instance's function table through a `JitHost` of its own. The hosts share the compiler threads
+  (`JitHost.CompilerPool`), and `JitStatistics` adds them up.
+
+Measured on a 4-core host, one run each: the base shell's rows with the kernel compiled at start-up, and `dotnet`
+10.0.404 on Debian with the SDK mounted and the kernels precompiled (`dotnet new console`,
+`dotnet build --disable-build-servers` and `dotnet run --no-build`):
+
+| | 1 CPU (UP kernel) | 2 CPUs | 2 CPUs, the work pinned to one | 4 CPUs |
+|---|---|---|---|---|
+| Two `seq \| awk` at once | 7.5 s | 3.5 s | | 3.7 s |
+| `seq 1 300000 \| awk` (two processes) | 4.5 s | 3.6 s | | 3.6 s |
+| awk alone | 3.2 s | 3.6 s | | 3.3 s |
+| `dotnet new console` | 50 s | 75 s | 50 s | 83 s |
+| `dotnet build` | 171 s | 130 s | 175 s | 153 s |
+| `dotnet run --no-build` | 21 s | 32 s | 21 s | 37 s |
+| Guest JIT modules compiled (time in the background) | 5,129 (59 s) | 8,342 (98 s) | 4,895 (54 s) | 10,576 (164 s) |
+
+Work that is parallel runs in parallel: two jobs take half the time, and the build, which has two tasks that want a
+CPU on average (23% of the samples of the UP kernel's run queue had one, 56% two, 20% more), takes 0.76 of the
+time. The SMP kernel itself costs little: pinned to one of its CPUs the whole sequence takes what it takes on the
+UP kernel (a single process 10–19% more in the short runs above). What a program that starts and stops pays for
+is the JIT per CPU. A task that moves finds none of its code compiled on the other CPU (551 moves in the
+sequence), and threads of one process on two CPUs each have theirs compiled: 8,342 modules where the UP kernel
+compiled 5,129, of which only 290 were the same bytes on both CPUs (kwemu forms its regions from what each CPU ran),
+so nothing the host could share. More compiler threads change nothing (three per CPU: 76, 128 and 34 s). Four
+CPUs on four cores leave the compiler threads no core of their own.
+
 ## .NET in the guest (M7)
 
 The runtime tests of section 12 of the design document all pass. Nothing in the host had to change for them: the
@@ -779,16 +855,20 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
   last byte and above 2 GiB, saved and linked modules, and split regions; `NUNKERNEL_TEST_GUARDED=1` runs the whole suite on code compiled
   without bounds checks (and `NUNKERNEL_TEST_SPLIT=1` or `seq` with every function split).
 - `tests/Nunkernel.Host.Test` checks that a round robin of tasks never runs two tasks at once, that stopped and re-forked tasks unwind their
-  stacks, and fatal errors; that the thread of a dead task or of a dropped stack runs the next new task, that only so many idle threads
+  stacks, and fatal errors; that the thread of a dead task or of a dropped stack (a re-forked task's, or one the kernel moved to another CPU) runs the next new task, that only so many idle threads
   are kept and that they end when the kernel stops (with the futex and with the semaphore); on Linux, that a resumed task starts on the
   processor of the task that woke it and may use all its processors afterwards; the block devices and kwsparse images; the 9p host directory backend (including that symlinks are never followed); the kwblk request protocol (synchronous and asynchronous completion,
   errors); the vsock host against a scripted guest (credit, shutdown, reset, listeners); and the network stack fed with hand-built frames
-  (ARP, DHCP, ICMP, DNS, TCP, UDP).
+  (ARP, DHCP, ICMP, DNS, TCP, UDP); and kernel patches made by hand in upstream's format (differences, copies, seeks, runs across
+  controls, renumbered indices and addresses, a bundle's SMP kernel, and damaged or foreign patches refused).
 - `tests/Nunkernel.Runtime.Test` also compiles modules linked to a host module: shared memory and table, `call_indirect`
   in both directions, separate globals, that a released module is unloaded, that the entry point of a prepared module is
   the one the runtime gives for compiled code, and that regions are compiled before the function that calls them. Every module the tests compile is also
   saved as an assembly, loaded and JIT-compiled method by method; some run from the saved assembly, and `Load` must
-  refuse assemblies of other modules. Splitting is checked by compiling modules whole and split and comparing results
+  refuse assemblies of other modules. The atomic instructions are checked at every width against plain accesses
+  (what a read-modify-write returns and leaves, compare-exchanges that store and that do not, unaligned and
+  out-of-bounds accesses, waits that find another value, time out, or are woken by a notify of as many as asked,
+  a store before a notify that no waiter misses, threads adding to one counter). Splitting is checked by compiling modules whole and split and comparing results
   and traps (branches out of regions with values, `br_table` and `return` from inside, values below a region, float
   values, sequences, both arms of an `if`, calls, a function past the limits split by default), by the parameters
   of the region methods (a value for what is live at the start, a reference for what is assigned and read
@@ -804,7 +884,9 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
   at start-up, and with the kernel's huge functions split and whole; that every method of the split kernel is within
   the JIT's limits; that the saved assembly is split, and the precompiled image whole even when it is given a split
   one; that the precompiled image calls none of the helpers marked for inlining (read from the image's import cells);
-  that the guest JIT computes the same with bounds checks (`GuardedMemory` off), without chaining and with the registers in locals; and that an unusable
+  that the guest JIT computes the same with bounds checks (`GuardedMemory` off), without chaining and with the registers in locals;
+  that the bundle's patch gives the SMP kernel (its hash is the patch's), which boots on two CPUs, with and without
+  the guest JIT, where several programs at once compute what one computes and both CPUs run them; and that an unusable
   precompiled image, or one for a guarded memory on a checked one, falls back to compiling. On Debian it runs the guest .NET programs:
   the CoreCLR runtime checks (with an HTTP request to the host), the Native AOT build when eng/build-guest-aot.sh has
   made it, Kestrel serving the host through a forwarded port, and (explicit) the SDK creating, building and running an
@@ -1061,6 +1143,11 @@ Performance:
   still has over the default is the start (no compiling, and nothing to optimize while the first programs run:
   0.75 against 0.83 of the whole kernel's time for the table's short runs) and some 5% for the interpreter.
 - Remove old precompiled images from the cache.
+- Several CPUs: the guest JIT per CPU makes programs that start and stop slower on two CPUs than on one (see Several
+  CPUs). Sharing compiled code between CPUs is kwemu's to do: the host sees different modules. What the host could
+  still do: a saved assembly of the SMP kernel (it is compiled at every start now, once per CPU, unless
+  precompiled), ending the threads of CPUs that wait in the kernel when the session ends (they stay parked until
+  the process exits), and waits on Windows by address (`WaitOnAddress`) in place of the table.
 
 Features:
 
@@ -1068,6 +1155,6 @@ Features:
 - GUI apps: the Windows clipboard (the relay announces its selection cache), input methods (text-input), primary
   selection, xdg-activation, drag and drop; showing the apps' pixels without copying them.
 - Disks over HTTP (range requests) and persistent copy-on-write overlays.
-- The SMP kernel (shared memory and atomics) and the memory64 kernel.
+- The memory64 kernel.
 - Snapshots (`wasm_snapshot_point`).
 - Windows x64 / Arm64 testing and CI.

@@ -139,6 +139,21 @@ internal sealed class TaskSwitcher
         return self.ResumeValue;
     }
 
+    /// <summary>
+    /// unkernel.wasm_stack_drop(task): the task was started afresh on another CPU, so its stack here never runs again.
+    /// Its thread unwinds and takes the next new task.
+    /// </summary>
+    public void DropStack(long task)
+    {
+        TaskThread? dropped;
+        lock (_lock)
+        {
+            if (!_parked.Remove(task, out dropped)) return;
+            dropped.Drop = true;
+        }
+        dropped.Baton.Release(here: false);
+    }
+
     /// <summary>The calling thread's state: a task thread's own, or one made now (the kernel's first thread).</summary>
     private TaskThread Current()
     {

@@ -36,6 +36,14 @@ public sealed record KernelOptions
     /// with it. Only the wake-up is placed: a running task may use every processor it could before. On by default.
     /// </summary>
     public bool PlaceTasks { get; init; } = true;
+    /// <summary>
+    /// The CPUs an SMP kernel is offered (at most <see cref="KernelHost.MaxCpus"/>): each is an instance of the kernel
+    /// on one shared memory, with threads of its own, and guest programs run on them at the same time. A UP kernel
+    /// has one CPU whatever this says. The SMP kernel is another build than the UP one (a bundle carries it as a
+    /// patch: <see cref="KernelPatch.SmpKernelFromBundle"/>), with atomic instructions where the UP kernel has plain
+    /// ones, so one CPU is best served by the UP kernel.
+    /// </summary>
+    public int Cpus { get; init; } = 1;
     /// <summary>CIL compiler options (when the kernel is compiled at start-up).</summary>
     public WasmCompilerOptions? CompilerOptions { get; init; }
     /// <summary>
@@ -109,7 +117,10 @@ public sealed class KernelHost : IDisposable
     public const int IrqBlock = 3;
     public const int IrqSync = 4;
 
-    private const int ENODEV = 19;
+    /// <summary>The most CPUs the SMP kernel runs on (its NR_CPUS).</summary>
+    public const int MaxCpus = 16;
+
+    private const int ENODEV = 19, ENOSYS = 38;
 
     private readonly KernelOptions _options;
     private readonly WasmModule _module;
@@ -133,17 +144,28 @@ public sealed class KernelHost : IDisposable
     private readonly NetDevice _net;
     private readonly ShmDevice _shm;
     private readonly JitHost _jit;
+    // An SMP kernel (it imports wasm_cpu_start, and its memory is shared): the CPUs it is offered, the other CPUs it
+    // has started, and their copies of the compiled kernel
+    private readonly bool _smp;
+    private readonly JitHost.CompilerPool _jitCompilers;
+    private readonly List<SecondaryCpu> _secondaries = [];
+    private readonly Lock _consoleLock = new();
+    private Task<CompiledModule>[] _kernelCopies = [];
 
     public KernelHost(WasmModule module, KernelOptions options)
     {
         _module = module;
         _options = options;
+        _smp = module.Imports.Any(i => i.Module == "unkernel" && i.Name == "wasm_cpu_start");
+        Cpus = _smp ? Math.Clamp(options.Cpus, 1, MaxCpus) : 1;
+        // Every CPU's kwemu has a JIT of its own; they share the threads that compile
+        _jitCompilers = new JitHost.CompilerPool(JitHost.CompilerThreads(options.JitCompilerThreads, Environment.ProcessorCount));
         if (options.ConsoleSize is { } cs) _consoleSize = (cs.Rows << 16) | (cs.Columns & 0xFFFF);
         _block = new BlockHost(options.Disks, () => Memory, RaiseIrq, Log);
         _vsockDevice = new VsockDevice(options.EnableVsock, () => Memory, RaiseIrq);
         _net = new NetDevice(options.Network, () => Memory, RaiseIrq);
         _shm = new ShmDevice(options.EnableShm, () => Memory, RaiseIrq);
-        _jit = new JitHost(options.EnableJit, options.EnableJitChaining, options.EnableJitRegisterHomes, options.JitCompilerThreads, Log, options.EnableJitSimd);
+        _jit = NewJitHost();
         if (options.EnableVsock)
         {
             Vsock = new VsockHost(_vsockDevice.Deliver, Log);
@@ -152,8 +174,25 @@ public sealed class KernelHost : IDisposable
         }
     }
 
-    /// <summary>Counters of the guest JIT.</summary>
-    public JitStatistics JitStatistics => _jit.Statistics;
+    private JitHost NewJitHost()
+        => new(_options.EnableJit, _options.EnableJitChaining, _options.EnableJitRegisterHomes, _options.JitCompilerThreads, Log, _options.EnableJitSimd, _jitCompilers);
+
+    /// <summary>The CPUs the kernel is offered: one unless it is an SMP kernel (<see cref="KernelOptions.Cpus"/>).</summary>
+    public int Cpus { get; }
+
+    /// <summary>The CPUs the kernel has started (CPU 0 included).</summary>
+    public int CpusStarted
+    {
+        get { lock (_secondaries) return 1 + _secondaries.Count; }
+    }
+
+    private SecondaryCpu[] Secondaries
+    {
+        get { lock (_secondaries) return [.. _secondaries]; }
+    }
+
+    /// <summary>Counters of the guest JIT, of all CPUs together.</summary>
+    public JitStatistics JitStatistics => Secondaries.Aggregate(_jit.Statistics, (sum, cpu) => sum + cpu.Jit.Statistics);
 
     /// <summary>The host's end of vsock, or null when the device is disabled.</summary>
     public VsockHost? Vsock { get; }
@@ -172,11 +211,11 @@ public sealed class KernelHost : IDisposable
     public ExitResult? Result => Volatile.Read(ref _result);
     public BootTimings? Timings { get; private set; }
     public string? Banner { get; private set; }
-    public long TaskSwitches => _tasks?.Switches ?? 0;
+    public long TaskSwitches => (_tasks?.Switches ?? 0) + Secondaries.Sum(cpu => cpu.Tasks?.Switches ?? 0);
     /// <summary>The threads started for tasks; a dead task's thread runs the next new task.</summary>
-    public int TaskThreads => _tasks?.ThreadsStarted ?? 0;
-    /// <summary>The tasks started (processes and threads of the guest, and the kernel's own threads).</summary>
-    public int TasksStarted => _tasks?.TasksStarted ?? 0;
+    public int TaskThreads => (_tasks?.ThreadsStarted ?? 0) + Secondaries.Sum(cpu => cpu.Tasks?.ThreadsStarted ?? 0);
+    /// <summary>The tasks started (processes and threads of the guest, and the kernel's own threads; a task that moves to another CPU starts again there).</summary>
+    public int TasksStarted => (_tasks?.TasksStarted ?? 0) + Secondaries.Sum(cpu => cpu.Tasks?.TasksStarted ?? 0);
     public long Idles => Interlocked.Read(ref _idles);
 
     public void Log(string message) => (_options.Log ?? (m => Console.Error.WriteLine(m)))(message);
@@ -216,14 +255,11 @@ public sealed class KernelHost : IDisposable
         string cmdline = _options.CommandLine ?? bundled.CommandLine ?? "";
         if (!string.IsNullOrWhiteSpace(_options.ExtraCommandLine)) cmdline = $"{cmdline} {_options.ExtraCommandLine}".Trim();
 
-        if (_module.Imports.Any(i => i.Module == "unkernel" && i.Name == "wasm_cpu_start"))
-            throw new NotSupportedException("SMP kernels are not supported yet; use the UP kernel");
+        if (!_smp && _options.Cpus > 1) Log($"[host] this kernel is not an SMP kernel: one CPU, not {_options.Cpus}");
         var memImport = _module.Imports.FirstOrDefault(i => i.Kind == ExternalKind.Memory)
             ?? throw new InvalidOperationException("vmlinux must import its memory");
         if (memImport.Memory!.Limits.Is64)
             throw new NotSupportedException("the memory64 kernel is not supported; use the lowered vmlinux32.wasm or the bundle");
-        if (memImport.Memory.Limits.Shared)
-            throw new NotSupportedException("kernels on a shared memory are not supported yet");
 
         // The memory first: whether it is guarded decides how the kernel is compiled
         ulong pages = (ulong)_options.MemoryMiB * 1024 * 1024 / LinearMemory.PageSize;
@@ -253,12 +289,21 @@ public sealed class KernelHost : IDisposable
             }
         }
         bool precompiled = compiled is not null;
-        if (compiled is null)
+        // The generated code keeps its state in static fields, so every CPU needs its own copy: another load of the
+        // image, or another compile. The other CPUs' copies are made while CPU 0 boots
+        Func<CompiledModule> another;
+        if (compiled is not null)
+        {
+            another = () => KernelLoadContext.Load(_module, precompiledKernelPath!);
+        }
+        else
         {
             var compilerOptions = (_options.CompilerOptions ?? new WasmCompilerOptions()) with { GuardedMemory = _memory.IsGuarded };
             if (_options.SplitKernelFunctions) compilerOptions = compilerOptions with { SplitFunctions = compilerOptions.SplitFunctions ?? FunctionSplitOptions.OutsideLoops };
-            compiled = WasmCompiler.Compile(_module, compilerOptions);
+            another = () => WasmCompiler.Compile(_module, compilerOptions);
         }
+        _kernelCopies = [.. Enumerable.Range(1, Cpus - 1).Select(_ => Task.Run(another))];
+        compiled ??= another();
         var compile = sw.Elapsed - parse;
 
         var args = string.IsNullOrEmpty(cmdline) ? new[] { "vmlinux" } : ["vmlinux", cmdline];
@@ -274,6 +319,7 @@ public sealed class KernelHost : IDisposable
         _instance = WasmInstance.Instantiate(compiled, imports);
         _jit.Attach(_instance);
         _irqAddr = (ulong)Convert.ToInt64(_instance.GetGlobal("wasm_host_irqs"));
+        DeliverPendingIrqs();
         if (_instance.HasExport("linux_banner"))
             Banner = _memory.ReadCString((ulong)Convert.ToInt64(_instance.GetGlobal("linux_banner")), 512).Trim();
 
@@ -321,6 +367,9 @@ public sealed class KernelHost : IDisposable
         if (Interlocked.CompareExchange(ref _result, result, null) != null) return;
         _tasks?.Stop();
         _jit.Stop();
+        foreach (var cpu in Secondaries) cpu.Stop();
+        _jitCompilers.Stop();
+        WakeCpu0();
         _vsockDevice.Close();
         Vsock?.Shutdown();
         _net.Close();
@@ -338,7 +387,7 @@ public sealed class KernelHost : IDisposable
         Exit(new ExitResult(ExitResult.CodeFatal, message, ExitKind.Fatal));
     }
 
-    private void OnTrap(Exception ex)
+    internal void OnTrap(Exception ex)
     {
         if (ex is StackDroppedException) return;
         if (Result is not null) return; // ignore exceptions after the kernel stopped
@@ -355,7 +404,16 @@ public sealed class KernelHost : IDisposable
 
     // ---- Console ----
 
-    internal void ConsoleWrite(ReadOnlySpan<byte> data) => _options.ConsoleOutput?.Invoke(data);
+    internal void ConsoleWrite(ReadOnlySpan<byte> data)
+    {
+        if (!_smp)
+        {
+            _options.ConsoleOutput?.Invoke(data);
+            return;
+        }
+        // Every CPU writes here, in the order the kernel made the calls (it holds the console's lock meanwhile)
+        lock (_consoleLock) _options.ConsoleOutput?.Invoke(data);
+    }
 
     /// <summary>Sends console input. Callable from any thread.</summary>
     public void SendInput(ReadOnlySpan<byte> data)
@@ -413,8 +471,18 @@ public sealed class KernelHost : IDisposable
     /// The UP kernel reads and writes wasm_host_irqs non-atomically, so the bits are written to guest memory
     /// only when a kernel thread calls into the host (<see cref="DeliverPendingIrqs"/>).
     /// </summary>
+    /// <remarks>
+    /// An SMP kernel's other CPUs set bits in that word too (their interrupts for CPU 0), atomically, and CPU 0 waits
+    /// on it: there the bit is set at once, atomically, and the word's waiters are notified.
+    /// </remarks>
     public void RaiseIrq(int bit)
     {
+        if (_smp && Volatile.Read(ref _irqAddr) != 0 && _memory is { } memory)
+        {
+            memory.AtomicOr32(_irqAddr, 1u << bit);
+            WakeCpu0();
+            return;
+        }
         Interlocked.Or(ref _pendingIrqs, 1 << bit);
         _wake.Set();
     }
@@ -424,8 +492,16 @@ public sealed class KernelHost : IDisposable
     {
         int bits = Interlocked.Exchange(ref _pendingIrqs, 0);
         if (bits == 0 || _memory is null) return false;
-        _memory.WriteU32(_irqAddr, _memory.ReadU32(_irqAddr) | (uint)bits);
+        if (_smp) _memory.AtomicOr32(_irqAddr, (uint)bits);
+        else _memory.WriteU32(_irqAddr, _memory.ReadU32(_irqAddr) | (uint)bits);
         return true;
+    }
+
+    /// <summary>Ends CPU 0's wait, wherever it waits: in its idle, or in the kernel for another CPU (on its word of pending interrupts).</summary>
+    private unsafe void WakeCpu0()
+    {
+        _wake.Set();
+        if (_smp && Volatile.Read(ref _irqAddr) != 0 && _memory is { } memory) AtomicWaiters.Notify(memory.Pointer + _irqAddr, int.MaxValue);
     }
 
     /// <summary>A point the kernel passes regularly (reading the clock, yielding).</summary>
@@ -436,10 +512,19 @@ public sealed class KernelHost : IDisposable
     }
 
     /// <summary>The poll_oneoff wait. Returns on a host event, a stop or the timeout.</summary>
-    internal void Idle(long timeoutNs)
+    /// <remarks>
+    /// CPU 0 of an SMP kernel idles until its word of pending interrupts is no longer 0 or is notified: another
+    /// CPU's interrupt for it ends the wait as a host event does.
+    /// </remarks>
+    internal unsafe void Idle(long timeoutNs)
     {
         Interlocked.Increment(ref _idles);
         if (timeoutNs <= 0) return;
+        if (_smp)
+        {
+            AtomicWaiters.Wait32((int*)(Memory.Pointer + _irqAddr), 0, timeoutNs == long.MaxValue ? -1 : timeoutNs);
+            return;
+        }
         int ms = timeoutNs >= (long)int.MaxValue * 1_000_000 ? Timeout.Infinite : (int)((timeoutNs + 999_999) / 1_000_000);
         _wake.WaitOne(ms);
     }
@@ -459,13 +544,13 @@ public sealed class KernelHost : IDisposable
             Trace("[host] wasm_snapshot_point called without a snapshot in progress");
             return 0;
         }));
-        imports.AddFunction(M, "wasm_dump_stacktrace", new Action<long, long>((buf, max) =>
-        {
-            var s = Encoding.UTF8.GetBytes(Environment.StackTrace);
-            int n = (int)Math.Min(s.Length, Math.Max(0, max - 1));
-            Memory.Write((ulong)buf, s.AsSpan(0, n));
-            Memory.WriteU8((ulong)buf + (ulong)n, 0);
-        }));
+        imports.AddFunction(M, "wasm_dump_stacktrace", new Action<long, long>(DumpStackTrace));
+        // An SMP kernel: the address of the word that says whether the data segments are initialised, the CPUs it
+        // may bring up, and their start
+        imports.AddFunction(M, "wasm_init_flag", new Func<long>(InitFlag));
+        imports.AddFunction(M, "wasm_cpu_count", new Func<int>(() => Cpus));
+        imports.AddFunction(M, "wasm_cpu_start", new Func<int, long, int>(StartCpu));
+        imports.AddFunction(M, "wasm_stack_drop", new Action<long>(task => _tasks!.DropStack(task)));
         imports.AddFunction(M, "wasm_driver_console_size", new Func<int>(() => Volatile.Read(ref _consoleSize)));
 
         // kwemu's JIT tier (kw_host_jit_*)
@@ -500,6 +585,31 @@ public sealed class KernelHost : IDisposable
 
         // Devices not implemented yet: the same answers as upstream with the devices disabled
         imports.AddFunction(M, "wasm_driver_virtio_init", new Func<int, int>(index => 0));
+    }
+
+    internal void DumpStackTrace(long buf, long max)
+    {
+        var s = Encoding.UTF8.GetBytes(Environment.StackTrace);
+        int n = (int)Math.Min(s.Length, Math.Max(0, max - 1));
+        Memory.Write((ulong)buf, s.AsSpan(0, n));
+        Memory.WriteU8((ulong)buf + (ulong)n, 0);
+    }
+
+    /// <summary>The address of __wasm_init_memory_flag (the kernel exports it), or 0.</summary>
+    private long InitFlag()
+        => _instance is { } instance && instance.HasExport("__wasm_init_memory_flag") ? Convert.ToInt64(instance.GetGlobal("__wasm_init_memory_flag")) : 0;
+
+    /// <summary>
+    /// unkernel.wasm_cpu_start(cpu, idle): starts a secondary CPU, which enters the kernel with its idle task once its
+    /// copy of the kernel is compiled. The kernel waits for it to come online.
+    /// </summary>
+    private int StartCpu(int cpu, long idle)
+    {
+        if (!_smp || cpu < 1 || cpu >= Cpus || Result is not null) return -ENOSYS;
+        var secondary = new SecondaryCpu(this, _wasi!, _options, cpu, idle, NewJitHost());
+        lock (_secondaries) _secondaries.Add(secondary);
+        secondary.Start(_kernelCopies[cpu - 1], InitFlag());
+        return 0;
     }
 
     /// <summary>

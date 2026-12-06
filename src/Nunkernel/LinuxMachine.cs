@@ -104,8 +104,16 @@ public sealed record LinuxMachineOptions
     /// </summary>
     public bool SplitKernelFunctions { get; init; } = true;
     /// <summary>
+    /// The guest's CPUs (1 to <see cref="KernelHost.MaxCpus"/>). One, the default, runs the bundle's UP kernel. More
+    /// run its SMP kernel, which the bundle carries as a patch: every CPU is an instance of that kernel on one
+    /// shared memory with threads of its own, so the guest's programs run at the same time, on as many of the
+    /// host's processors. A kernel file without the patch runs on one CPU (unless it is an SMP kernel itself).
+    /// </summary>
+    public int Cpus { get; init; } = 1;
+    /// <summary>
     /// The threads that compile the guest JIT's modules in the background (guest code runs interpreted until its
-    /// module is compiled). 0, the default: the machine's processors less one for the kernel, four at most.
+    /// module is compiled). 0, the default: the machine's processors less one for the kernel, four at most. The
+    /// CPUs of an SMP kernel share them.
     /// </summary>
     public int JitCompilerThreads { get; init; }
     /// <summary>
@@ -154,6 +162,8 @@ public sealed class LinuxMachine : IAsyncDisposable
 {
     private readonly LinuxMachineOptions _options;
     private readonly WasmModule _module;
+    // The module is the bundle's SMP kernel, not the kernel file's own: the saved assembly next to the file is not its
+    private readonly bool _patched;
     private readonly KernelHost _host;
     private readonly TaskCompletionSource<ExitResult> _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Lock _lock = new();
@@ -174,7 +184,18 @@ public sealed class LinuxMachine : IAsyncDisposable
     {
         _options = options;
         KernelPath = kernelPath;
-        var module = _module = WasmModule.Parse(File.ReadAllBytes(kernelPath));
+        byte[] kernel = File.ReadAllBytes(kernelPath);
+        if (options.Cpus > 1)
+        {
+            // The SMP kernel of the bundle: its kernel patched, with the bundle's initramfs, command line and data disk
+            if (KernelPatch.SmpKernelFromBundle(kernel) is { } smp)
+            {
+                kernel = smp;
+                _patched = true;
+            }
+            else options.Trace?.Invoke($"[host] {kernelPath} carries no SMP kernel");
+        }
+        var module = _module = WasmModule.Parse(kernel);
         var disks = new List<IBlockDevice>();
         try
         {
@@ -207,6 +228,7 @@ public sealed class LinuxMachine : IAsyncDisposable
         _host = new KernelHost(module, new KernelOptions
         {
             MemoryMiB = options.MemoryMiB,
+            Cpus = options.Cpus,
             CommandLine = options.CommandLine,
             ExtraCommandLine = options.ExtraCommandLine,
             Initrd = options.Initrd,
@@ -286,6 +308,12 @@ public sealed class LinuxMachine : IAsyncDisposable
     /// <summary>Counters of the guest JIT.</summary>
     public JitStatistics JitStatistics => _host.JitStatistics;
 
+    /// <summary>The guest's CPUs: one unless the kernel is an SMP kernel (<see cref="LinuxMachineOptions.Cpus"/>).</summary>
+    public int Cpus => _host.Cpus;
+
+    /// <summary>The CPUs the kernel has brought up so far.</summary>
+    public int CpusStarted => _host.CpusStarted;
+
     /// <summary>Whether the started machine runs on a guarded memory, without bounds checks (<see cref="LinuxMachineOptions.GuardedMemory"/>).</summary>
     public bool GuardedMemory => _host.GuardedMemory;
 
@@ -312,7 +340,7 @@ public sealed class LinuxMachine : IAsyncDisposable
         {
             // The kernel compiled to CIL ahead of time (the repository's kernel/unkernel.cil.dll), when it is current
             string assemblyPath = KernelAssembly.GetPath(KernelPath);
-            var assemblyStatus = _options.UseKernelAssembly ? KernelAssembly.Check(_module, assemblyPath, _options.GuardedMemory) : KernelAssemblyStatus.Missing;
+            var assemblyStatus = _options.UseKernelAssembly && !_patched ? KernelAssembly.Check(_module, assemblyPath, _options.GuardedMemory) : KernelAssemblyStatus.Missing;
             string? saved = assemblyStatus == KernelAssemblyStatus.Current ? assemblyPath : null;
             // It runs as it was saved: with the kernel's huge functions split, normally (SplitKernelFunctions)
             string? precompiled = saved is not null && (_options.SplitKernelFunctions || !KernelAssembly.IsSplit(saved)) ? saved : null;
