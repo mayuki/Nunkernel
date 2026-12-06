@@ -251,9 +251,10 @@ back before op 0". Upstream's hosts compile inside `kw_host_jit_compile`, so the
 from it at once and compiles on background threads, 17–19 ms from the request to the code in its slot (2–3 ms of it in
 the queue), and kwemu marks the module's blocks compiled when the call returns. Every pass through one of them in that
 window calls the stub and then runs interpreted: 44–55 M calls a boot (63% of the hand-backs on b033dc7, 95% with HEAD's
-data TLBs) and 1.3–1.6 G instructions, 4–5% of the boot's (counters added to kwemu for this: `State.last_stub` cleared
-in `enter` and read in `jitStats`). Compiling inside the call instead would stop the guest for 15 ms per module, 180 to
-350 s a boot.
+data TLBs) and 0.43–0.50 G instructions, 1.5% of the boot's (counters added to kwemu for this: `State.last_stub` cleared
+in `enter` and read in `jitStats`; the blocks handed back hold 1.3–1.6 G instructions, but a pass leaves most of them
+at a side exit, 10 instructions in on average). Compiling inside the call instead would stop the guest for 15 ms per
+module, 180 to 350 s a boot.
 
 The ×4 rows were first measured without widening the member lists, and that build is the one to avoid. With 131,072
 blocks a 16-bit entry names another block, so `freeSlot` left a freed slot's members above index 65,534 marked compiled
@@ -264,6 +265,102 @@ that counted it, no call reached another module's code, though nothing in kwemu 
 evicts a block, which clears its mark, before the pool's hand comes back to its slot (the hand never found a slot in
 use; at most 585 of the 1,024 held a module). Every guest command succeeded, and the timings were within the noise of
 the corrected build's (csc 22.9 s, builds 97.8 and 97.3 s; with HEAD 21.4 s, 93.6 and 94.0 s).
+
+## What a cache of translated code would take
+
+A block's compile countdown and its compiled code belong to its entry in kwemu's block table. Both are lost when the
+entry is taken for another block, when the tenured ring evicts the block's ops, and in every new process, whose code
+sits at other addresses (and so in other entries). This section counts how much of the interpreter's work is code
+whose translation had existed: what a cache of compiled code keyed by the code, not by the table entry, would take.
+
+Stats builds of kwemu got counters for this (`eng/kwemu-cache-study.patch`, against b033dc7; not upstream's): per
+table entry, the instructions its block ran outside compiled code and why, and a call to the host at each decode and
+each compile (through `kw_host_jit_compile` with a slot no table has, so the kernel's imports stay the same). The host
+(`NUNKERNEL_KWCACHE=1`, `KwCacheProfile`) hashes each decoded block's instruction bytes with its offset in the page
+("contents") and notes whether those contents were decoded or compiled before: under the same address space and pc
+(the same process), at the same physical address (another process that maps the same page), or anywhere.
+`NUNKERNEL_KWCACHE_SAVE` and `NUNKERNEL_KWCACHE_LOAD` carry the contents of one boot to the next. The boot is the one
+used above (hello three times, csc three times, `dotnet new`, restore, build, build again), run as root so that the
+script can mark the end of each command on the kernel's console. kwemu's own counters agree with the added ones
+(instructions in total, in compiled code, counting down, after a hand-back).
+
+| | b033dc7 (3 boots) | HEAD + nursery and table ×4 (2 boots) |
+|---|---|---|
+| Guest instructions | 31.4–31.8 G | 31.6–31.9 G |
+| run by the interpreter | 38.9–40.0% | 32.7–32.8% |
+| – in blocks counting down to their compile | 94.7–95.2% of those | 94.8–95.0% |
+| – in blocks whose module has not arrived (the stub) | 3.5–3.7% | 4.7–4.8% |
+| – finishing a pass that compiled code handed back | 1.3–1.8% | 0.3–0.4% |
+| – in blocks that will never be compiled | none | none |
+| Countdown instructions in blocks whose contents had been compiled before the block was decoded | 54.5–55.6% | 64.2–66.9% |
+| – by the same process at the same pc | 19.4–20.2% | 29.9–33.7% |
+| – by another process, at the same physical address | 34.5–34.9% | 32.4–33.7% |
+| – the same bytes at another physical address | 0.5% | 0.6–0.7% |
+| Stub instructions in blocks whose contents had been compiled before that compile | 87% | 88% |
+| Both together, of all guest instructions | 21–22% (6.8–7.0 G) | 21–22% (6.8–7.0 G) |
+| Countdown instructions past each block's first 131,072, were the countdown never lost within a process | 33.6% | 23.4% |
+| – were it kept per contents, across processes | 73.5–73.8% | 68.6–68.9% |
+| Countdown instructions in contents the previous boot decoded | 98.2–98.3% | 98.1% |
+| – in contents the previous boot compiled | 70.8–70.9% | 78.2% |
+| Decodes | 60.6–61.0 M | 12.2–14.9 M |
+| – of contents not decoded before in the boot | 1.1% | 4.4–5.3% |
+| Blocks compiled (members of modules) | 78–80 K | 122–144 K |
+| – with contents never compiled before in the boot | 16% | 13–14% |
+| Distinct contents decoded | 652–653 K (9.1 M instructions) | 645–653 K |
+| – compiled | 12.7–12.9 K (0.27 M instructions) | 16.9–18.2 K (0.35–0.37 M) |
+
+Almost all interpreted instructions run in blocks that are waiting to be compiled, and over half of those (two thirds
+with the larger table) in blocks whose code had been compiled before in the same boot. A cache of compiled blocks
+keyed by physical address and checked against the bytes would run them compiled: 21–22% of all guest instructions,
+55–68% of what is interpreted now. It needs no hash of the code (the same bytes at another address are 0.5%) and no
+file. A third of the countdown is code another process compiled, which no size of table recovers; the larger table
+moves instructions out of the interpreter (40% to 33%) but leaves the cache as much to take: it compiles more, and the
+ring, unchanged, then drops more compiled blocks (120 K against 46 K a boot), which count down again. The same shows in the compiles: five of six
+compiled blocks repeat one compiled before, and in three quarters of the modules every member does.
+
+By command (b033dc7, ranges over the three boots; the last two columns from the two boots that had a previous one):
+
+| Command | Interpreted | Of all instructions: interpreted, and compiled earlier in the boot | … compiled in the previous boot | … decoded in the previous boot |
+|---|---|---|---|---|
+| hello, first | 66–72% | 2–3% | 47–48% | 66–67% |
+| hello, second and third | 60–64% | 24–33% | 49–52% | 60–62% |
+| csc, first | 37–39% | 5–6% | 27–28% | 37% |
+| csc, second | 37–38% | 16–18% | 27–28% | 37% |
+| csc, third | 37–39% | 19–21% | 27–28% | 36–37% |
+| `dotnet new` | 37–41% | 17–19% | 25% | 36% |
+| restore | 42–43% | 24–25% | 29% | 41% |
+| build | 39–40% | 24–25% | 28% | 38% |
+| build again | 39–40% | 27–28% | 28% | 38% |
+
+A cache within one boot does nothing for the first run of a program and grows with each later one. Across boots the
+code is the same: 98% of the countdown instructions run in contents the previous boot had decoded, although a third
+of the distinct contents are new each boot (presumably code the guest's JIT writes, with addresses that differ from
+run to run; they carry 2% of the countdown).
+What the previous boot compiled covers 71–78% of the countdown, about what an in-boot cache reaches late in the run,
+and it is there for the first command.
+
+The code that matters is small. Counting each contents' countdown instructions over a whole boot (b033dc7):
+
+| Contents with more countdown instructions than | Contents | Their code | Countdown instructions in them |
+|---|---|---|---|
+| 262,144 | 8.6 K | 0.19 M instructions (0.7 MiB) | 81% |
+| 131,072 | 13.0 K | 0.27 M (1.0 MiB) | 88% |
+| 16,384 | 35.2 K | 0.63 M (2.4 MiB) | 97% |
+| 1,024 | 95 K | 1.45 M (5.5 MiB) | 99.6% |
+| 0 | 551 K | 6.46 M (24.6 MiB) | 100% |
+
+A cache that fills over boots and holds the 13–35 K hottest contents would leave 3–12% of today's countdown to the
+interpreter, which is 33–36% of all guest instructions moved to compiled code.
+
+What that is worth in time was not measured; it would take building the cache. Two readings bound it. By the profile
+of the SDK run (Inside kwemu's interpreter), the interpreter takes 64.5% of the kernel thread for 40% of the
+instructions and compiled modules 31.9% for 60%, three times the cost per instruction; at those averages a fifth of
+the instructions moving over saves a quarter of the emulated time, and a third saves two fifths. By the run without
+the JIT tier (`--no-jit`: csc 30.2 s against 26.9 s), compiled code gains 2.5 ns on each of the 62% of csc's
+instructions it runs, and at that rate a fifth more saves 4–5% and a third 7%. The instructions in question pay for
+decodes and block lookups that hot code does not (96% of the decodes repeat a block the same process had decoded), so
+the first reading is closer if the cache also spares the decode, and the second if it does not; the four times larger
+table, which removed four fifths of the decodes, gained 3–7%.
 
 ## What would help
 
@@ -280,6 +377,10 @@ the corrected build's (csc 22.9 s, builds 97.8 and 97.3 s; with HEAD 21.4 s, 93.
   kwemu; or keeping decoded blocks across a flush by evicting part of the area or by heat), keeping compiled modules
   longer (a larger decoded-block ring, or evicting by heat rather than first in, first out, and not releasing a whole
   region for one evicted member; more slots alone would not help while half of them are free), or a lower compile
-  latency (each module takes 10–60 ms here against under 1 ms in upstream's V8; 4–5% of the guest's instructions run
+  latency (each module takes 10–60 ms here against under 1 ms in upstream's V8; 1.5% of the guest's instructions run
   interpreted in blocks whose module has not arrived) would speed up exactly this kind of workload, which runs a large
   amount of code a few times.
+- Compiled code that outlives the block-table entry and the process (What a cache of translated code would take): a
+  fifth of the guest's instructions are interpreted in blocks whose code had been compiled earlier in the same boot,
+  and a third in blocks an earlier boot met. Keyed by the block's physical address, such a cache needs neither a hash
+  of the code nor a file; kept across boots it needs both, and holds a few MiB.
