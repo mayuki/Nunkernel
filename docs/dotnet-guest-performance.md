@@ -352,7 +352,8 @@ The code that matters is small. Counting each contents' countdown instructions o
 A cache that fills over boots and holds the 13–35 K hottest contents would leave 3–12% of today's countdown to the
 interpreter, which is 33–36% of all guest instructions moved to compiled code.
 
-What that is worth in time was not measured; it would take building the cache. Two readings bound it. By the profile
+What that is worth in time was not measured; it would take building the cache. Two readings bound it (the next
+section prices them with settings kwemu has, and the first does not hold). By the profile
 of the SDK run (Inside kwemu's interpreter), the interpreter takes 64.5% of the kernel thread for 40% of the
 instructions and compiled modules 31.9% for 60%, three times the cost per instruction; at those averages a fifth of
 the instructions moving over saves a quarter of the emulated time, and a third saves two fifths. By the run without
@@ -361,6 +362,153 @@ instructions it runs, and at that rate a fifth more saves 4–5% and a third 7%.
 decodes and block lookups that hot code does not (96% of the decodes repeat a block the same process had decoded), so
 the first reading is closer if the cache also spares the decode, and the second if it does not; the four times larger
 table, which removed four fifths of the decodes, gained 3–7%.
+
+## Calibrating the cache: a larger ring, another threshold
+
+Before building a cache, two settings kwemu already has were used to price what it would do: keeping compiled code
+longer (the tenured ring of decoded blocks and the pool of module slots, both four times larger: `ten_default` 512K
+ops, `npool` 4,096, `KW_CPU_SIZE` 40 MiB) and compiling sooner (`-Dkwemu-jit-threshold=32768`, a quarter of the
+default 131,072 instructions). Both came out slower, so the threshold was also raised, up to sixteen times the
+default, and the JIT tier turned off. The base is upstream HEAD a406e9d with the nursery and block table ×4 (Trying
+changes in kwemu), on Nunkernel at this branch's head, which has da06536 and is faster than the tables above (csc 18 s
+against 21.5 s); the boot is the same script. One more variant is the base with every module compiled once more on a
+thread of its own and thrown away (`NUNKERNEL_JIT_EXTRA=1`: the compilers' work doubled, the wait for a module
+unchanged). Runs of different variants were taken in turns; the host's speed drifted by 5–7% over the day.
+
+| kwemu (HEAD, nursery and table ×4) | Runs | csc | `new` | `restore` | `build` | `build --no-incremental` | Whole boot |
+|---|---|---|---|---|---|---|---|
+| Base (threshold 2^17) | 5 | 17.9 s (15.1–19.6) | 48.4 s | 26.7 s | 80.4 s (77.2–87.3) | 77.7 s (75.2–82.8) | 292 s (284–304) |
+| Ring and slot pool ×4 | 2 | 18.7 s (16.6–21.4) | 50.4 s | 32.6 s | 89.4 s (85.6–93.2) | 90.7 s (86.0–95.4) | 323 s (313–333) |
+| Threshold 2^15 | 1 | 27.9 s (26.8–29.9) | 69.7 s | 38.7 s | 115.4 s | 110.9 s | 430 s |
+| Both | 1 | 24.8 s (21.0–28.8) | 60.5 s | 37.5 s | 173.3 s | 107.7 s | 467 s |
+| Base, every module compiled twice | 2 | 21.6 s (20.0–23.4) | 52.1 s | 31.0 s | 82.0 s (77.9–86.1) | 82.5 s (81.7–83.3) | 317 s (312–322) |
+| Threshold 2^18 | 2 | 17.1 s (16.2–18.3) | 42.9 s | 22.2 s | 73.8 s (72.4–75.2) | 75.5 s (72.2–78.9) | 273 s (269–277) |
+| Threshold 2^19 | 2 | 16.2 s (14.1–18.7) | 40.9 s | 22.4 s | 72.1 s (65.7–78.5) | 70.5 s (68.4–72.7) | 262 s (257–267) |
+| Threshold 2^20 | 2 | 18.8 s (16.8–20.2) | 46.6 s | 26.7 s | 78.4 s (75.5–81.3) | 79.0 s (73.2–84.8) | 294 s (286–303) |
+| Threshold 2^21 | 2 | 18.5 s (17.0–20.4) | 48.2 s | 26.2 s | 77.8 s (77.1–78.6) | 80.2 s (78.6–81.8) | 296 s (289–302) |
+| No JIT tier (`--no-jit`) | 1 | 20.6 s (18.5–23.4) | 61.3 s | 28.6 s | 85.4 s | 88.4 s | 329 s |
+
+Keeping more code compiled and compiling sooner both cost time: the larger ring 11% over the boot (the builds
+11–17%, csc 4%), a quarter of the threshold 47%. Compiling later gains: twice the threshold 7%, four times 10%, and
+from eight times on the gain is gone. Against a boot without the JIT tier (one run), all the compiled code takes 11%
+off at the default threshold and 20% at four times it.
+
+One boot of each with the counters of the previous section (stats builds, slower: 348, 428, 460 and 328 s):
+
+| | Base | Ring and pool ×4 | Threshold 2^15 | Threshold 2^19 |
+|---|---|---|---|---|
+| Instructions in compiled code | 67.3% | 74.9% | 55.2% | 57.2% |
+| Interpreted in blocks counting down | 9.85 G | 7.74 G | 7.86 G | 13.49 G |
+| Interpreted in blocks whose module has not arrived | 0.50 G | 0.36 G | 6.45 G | 0.20 G |
+| Modules compiled | 21.4 K | 14.1 K | 96.5 K | 5.6 K |
+| The compiler threads' work | 249 s | 169 s | 1,132 s | 63 s |
+| A module's wait for a compiler thread: average, longest | 2.1 ms, 0.13 s | 1.3 ms, 0.19 s | 593 ms, 4.6 s | 0.4 ms, 0.03 s |
+| From the request to the code in its slot | 13.7 ms | 13.4 ms | 435 ms | 11.5 ms |
+| Calls that found the stub | 51 M | 37 M | 658 M | 21 M |
+| Compiled blocks the tenured ring evicted | 122 K | 45 K | 592 K | 28 K |
+| Modules in their slots: on average, at most | 549, 625 | 2,213, 2,376 | 562, 740 | 513, 564 |
+| Compiled blocks at a nursery reset, on average | 3.4 K | 12.1 K | 3.6 K | 3.1 K |
+| Decodes | 12.8 M | 16.7 M | 12.8 M | 11.6 M |
+| Countdown progress lost with replaced table entries | 1.8 G | 3.3 G | 1.1 G | 1.9 G |
+| CPU time of the host process | 598 s | 608 s | 1,441 s | 391 s |
+| The runtime's GC pauses | 0.2 s | 0.6 s | 0.8 s | 0.1 s |
+
+**A lower threshold asks for more compiles than the host can deliver.** A quarter of the threshold is 4.5 times the
+modules. Each takes 12 ms of a compiler thread whatever the setting, so the three threads are busy for the whole boot
+(the process uses 3.1 cores), a module waits 0.6 s for one instead of 2 ms, and its blocks, marked compiled when the
+request is made, run interpreted behind the stub meanwhile: 6.5 G instructions, a fifth of the boot's, against 0.5 G.
+The ring is no larger, so it evicts five times as many compiled blocks (95% of the modules leave their slot within 10
+s, against two thirds). Less runs compiled than before (55% against 67%). At 12 ms a module, three threads deliver 250
+modules a second; the base asks for 70 a second on average, in bursts.
+
+**A larger ring does what it was meant to, and the boot is slower.** A third fewer modules are compiled, the ring
+evicts a third as many compiled blocks, and the interpreter runs 2.2 G fewer instructions (compiled code 74.9% of the
+boot's against 67.3%). A host CPU profile of one boot of each (perf `cpu-clock`, plain builds; the boots took 305 and
+339 s) shows where the time went:
+
+| Seconds of CPU | Base | Ring and pool ×4 |
+|---|---|---|
+| The kernel's thread | 267.6 | 308.7 |
+| – kwemu's interpreter (`kw_run`, the decoder) | 140.7 | 136.1 |
+| – the guest JIT's modules | 90.4 | 130.7 |
+| – kwemu's other code (`tier.Blocks.validate` 17–21 s) | 23.2 | 28.5 |
+| – kwemu's translator | 2.5 | 1.7 |
+| – the rest of the guest's kernel | 3.2 | 3.7 |
+| – the host's runtime and OS | 7.6 | 8.1 |
+| The compiler threads | 225.1 | 153.2 |
+| Other threads of the host (the finalizer 25 s; the runtime's tiered JIT 7 and 18 s) | 37.9 | 49.9 |
+
+With the instruction counts of the stats boots, compiled code costs 4.2 ns per guest instruction in the base and
+5.4 ns with the larger ring, and the interpreter 13.6 and 16.7 ns. The modules run 14% more instructions in 45% more
+time; the interpreter runs 21% fewer in 3% less. kwemu's own counters show the same modules entered the same way in
+both (20 instructions per entry, 0.8 branches between a module's members per entry, 713 M and 849 M entries from
+another module), so the code is not different; there is four times as much of it in its slots. An entry costs 82 ns
+in the base and 107 ns with the larger ring: 25 ns more, one or two misses of a cache or a TLB.
+
+**Compiled code is large, and its cost on this host depends on how much of it is in use.** The modules of a boot are
+318 MB of native code: 14.5 KB a module for about 130 guest instructions (6 blocks of 21), which is 110 bytes of x64
+for each 4-byte guest instruction. 549 modules in their slots are 8 MB of code, 2,213 are 27 MB, against 2 MiB of
+second-level cache per core, and each module is a collectible assembly of its own, whose code the runtime places at
+the same offset (0x20) of a 64 KiB-aligned block of its own. A program that does only this
+(`eng/code-placement-bench.cs`: N methods of 17.6 KB, each a switch over 32 blocks of 80 instructions; a call runs
+one block of one method, both chosen at random) measures the cost of a call by how many methods are in use:
+
+| Methods in use | 1 | 8 | 32 | 128 | 512 | 2,048 |
+|---|---|---|---|---|---|---|
+| A collectible assembly each (Nunkernel's modules; 3 runs) | 23–26 ns | 37–40 ns | 56–65 ns | 105–124 ns | 230–298 ns | 581–693 ns |
+| A collectible assembly for every 64 (2 runs) | 22–23 ns | 32–33 ns | 37–43 ns | 100–129 ns | 191–206 ns | 463–527 ns |
+| A DynamicMethod each (2 runs) | 23–25 ns | 33–36 ns | 39–40 ns | 88–112 ns | 151–298 ns | 392–592 ns |
+| An assembly each that is never unloaded (2 runs) | 22–32 ns | 33–45 ns | 42–48 ns | 88–104 ns | 231–262 ns | 460–495 ns |
+
+The same 80 instructions cost four to five times as much among 128 methods as in one, 7 to 13 times among 512 and 17
+to 30 times among 2,048, wherever the code is. Where it is matters with few methods: at 32, an assembly per method
+costs 1.3 to 1.7 times more than code the runtime packs (the benchmark's assemblies put their code 128 KiB apart, the
+size of one way of the second-level cache of 2 MiB and 16 ways, so the same offsets of all methods share the same sets
+and sixteen methods fill them); with more methods the runs differ as much as the placements do. The guest's code has
+more locality than a random choice, and its modules pay less than that, but in the same direction. The host is a
+virtual machine (4 KiB pages, nested paging; its hardware counters are not available, so cache and TLB misses were not
+counted), and a machine with more cache to itself would lose less.
+
+The interpreter does not get faster in step either. What leaves it is its cheapest work, hot blocks that were counting
+down again; what stays is decoding and finding blocks, which the larger ring makes worse: its blocks hold entries of
+the block table (131,072) for longer, the other blocks replace one another more often (11.3 M decodes into an entry
+that held another block against 7.8 M), and they lose twice the countdown progress.
+
+**The compilers' work is not free on other cores.** Compiling every module twice (22 K more compiles, 254–260 s of
+CPU on a fourth thread) makes the boot 9% slower (csc 21%, the builds 2–6%), with the same compiled code arriving at
+the same time. Collections are not the cause (0.1–0.8 s of pauses a boot).
+
+**A higher threshold is faster, up to four times the default.** At 2^19 a quarter of the modules are compiled (5.6 K),
+the compilers work 63 s instead of 249 s, the ring evicts a quarter of the compiled blocks, and 3.0 G fewer
+instructions run compiled (57% against 67%); the boot is 10% faster. The modules a lower threshold adds are the
+ones that pay least, and each costs 12 ms of a compiler thread and 14 KB of native code that is new to the host's
+caches. Past 2^19 the interpreter's extra work outweighs what is saved. Upstream found
+the same shape with a slow host (jitcore.zig, `max_cost_shift`: 2^18 beat 2^17 by 7%, 2^19 was worse again) and lets
+a host ask for it: a positive result N of `kw_host_jit_compile` multiplies the threshold by 2^(N−1), bounded at 2 in
+0.3.0. Nunkernel returns 0. With `NUNKERNEL_JIT_COST=2` it returns 2, and the kernel of the unkernel build it ships
+(kwemu b033dc7, its own nursery and table) then compiles at 2^18:
+
+| unkernel 0.3.0's kernel | Runs | csc | `new` | `restore` | `build` | `build --no-incremental` | Whole boot |
+|---|---|---|---|---|---|---|---|
+| As it is (threshold 2^17) | 2 | 20.0 s (18.5–22.8) | 53.3 s | 28.8 s | 90.4 s (84.7–96.1) | 88.0 s | 330 s (321–339) |
+| The host asks for 2^18 | 2 | 19.4 s (17.9–21.3) | 50.2 s | 29.9 s | 87.6 s (82.6–92.6) | 86.5 s | 316 s (310–322) |
+
+4% over the boot in two pairs of runs (17 s and 11 s), against 7% with the larger nursery and table; of the
+commands, only `dotnet new` is outside the other's range.
+
+A side effect to know: each module's assembly brings memory mappings of its own, and the process holds 53–55 K
+mappings at its peak in the base, 65–79 K with 4,096 slots and 92 K with both settings. Linux allows 65,530 by default
+(`vm.max_map_count`); past it the runtime ends the process ("Failed to create RW mapping for RX memory"). These boots
+ran with the limit raised.
+
+**What this says about the cache.** The larger ring is a small version of what a cache within a boot does: more of the
+code that was compiled once stays compiled. It moved a third as much as the cache's 21–22% and cost time, so the first
+reading of the previous section (three times the cost per instruction, a quarter of the emulated time) does not hold:
+the cost of compiled code is not a constant, and the instructions that move are the interpreter's cheapest. A cache
+that compiles the same code again sooner (a countdown kept per contents) runs into the compilers first, as the lower
+threshold did. On this host the workload gains from less compiled code, not more: the whole JIT tier takes 11% off the
+boot, and a quarter of its modules do better than all of them. What the cache would need in order to pay is what would
+pay without it: less native code per guest instruction and a cheaper compile.
 
 ## What would help
 
@@ -374,13 +522,25 @@ table, which removed four fifths of the decodes, gained 3–7%.
   SDK command; a longer 9p `metatimeout` would save the latter too.
 - On the emulator's side (upstream kwemu): a faster interpreter, above all less decoding (a nursery and block table four
   times larger together with upstream's 16,384-entry data TLBs: csc 11–13% and builds 7–10% faster, Trying changes in
-  kwemu; or keeping decoded blocks across a flush by evicting part of the area or by heat), keeping compiled modules
-  longer (a larger decoded-block ring, or evicting by heat rather than first in, first out, and not releasing a whole
-  region for one evicted member; more slots alone would not help while half of them are free), or a lower compile
-  latency (each module takes 10–60 ms here against under 1 ms in upstream's V8; 1.5% of the guest's instructions run
-  interpreted in blocks whose module has not arrived) would speed up exactly this kind of workload, which runs a large
-  amount of code a few times.
+  kwemu; or keeping decoded blocks across a flush by evicting part of the area or by heat) would speed up exactly this
+  kind of workload, which runs a large amount of code a few times. Keeping compiled modules longer does not, as things
+  are: a tenured ring and slot pool four times larger compile a third less and run 75% of the instructions compiled
+  instead of 67%, and the boot is 11% slower (Calibrating the cache). Nor does compiling sooner: a quarter of the
+  threshold is 4.5 times the modules, more than three compiler threads deliver.
+- Compiling less: a compile threshold of 2^19 instructions instead of 2^17 makes the boot 10% faster with the larger
+  nursery and table (2^18: 7%; 2^20 and more: nothing). kwemu takes the factor from the host, bounded at 2
+  (`max_cost_shift`), so Nunkernel can have 2^18 with the kernel it ships by returning 2 from `kw_host_jit_compile`
+  (`NUNKERNEL_JIT_COST=2`, off by default: 4% over the boot in two pairs of runs); more needs upstream's bound raised
+  or a kernel built with `-Dkwemu-jit-threshold`.
+- On Nunkernel's side, the guest JIT's modules themselves: 110 bytes of native code per guest instruction and 12 ms
+  of a compiler thread per module (250 s of CPU a boot, which costs the guest 9% when it is doubled even on idle
+  cores). Smaller code and a cheaper compile make compiled code worth more than it is now, and move the best
+  threshold down again. A collectible assembly per module puts every module's code at the same offsets of blocks of
+  its own, which costs up to 1.7 times in a benchmark of calls into a few dozen methods and nothing measurable with
+  hundreds, and brings the process close to Linux's default limit of memory mappings.
 - Compiled code that outlives the block-table entry and the process (What a cache of translated code would take): a
   fifth of the guest's instructions are interpreted in blocks whose code had been compiled earlier in the same boot,
   and a third in blocks an earlier boot met. Keyed by the block's physical address, such a cache needs neither a hash
-  of the code nor a file; kept across boots it needs both, and holds a few MiB.
+  of the code nor a file; kept across boots it needs both, and holds a few MiB. It is not the next step: by the
+  calibration, more code kept compiled does not pay on this host until compiled code is smaller and cheaper to make,
+  and a cache that brings code back by compiling it again is bounded by the compilers.
