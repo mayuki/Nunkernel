@@ -125,6 +125,9 @@ internal sealed class JitHost
     {
         lock (_lock) _stopped = true;
         _queue.Writer.TryComplete();
+        _extraQueue.Writer.TryComplete();
+        if (s_extraCompiles > 0)
+            Console.Error.WriteLine(FormattableString.Invariant($"[host] jit extra: {Interlocked.Read(ref _extraCount)} modules compiled {s_extraCompiles} more times, {Interlocked.Read(ref _extraTicks) * 1000.0 / Stopwatch.Frequency:F0} ms"));
     }
 
     public JitStatistics Statistics
@@ -196,7 +199,7 @@ internal sealed class JitHost
                 HostProfile.JitQueued();
             }
             _queue.Writer.TryWrite(request);
-            return 0;
+            return s_compileResult;
         }
         catch (Exception ex)
         {
@@ -205,6 +208,14 @@ internal sealed class JitHost
             return -1;
         }
     }
+
+    /// <summary>
+    /// What kw_host_jit_compile returns for a module it takes. 0 says nothing. N &gt; 0 tells kwemu that this host's
+    /// compiles are costly: blocks decoded from then on run 2^(N-1) times kwemu's built-in threshold of instructions
+    /// before they are compiled, up to a factor kwemu bounds (2 in unkernel 0.3.0: N = 2 and above make the threshold
+    /// 262,144 instructions instead of 131,072). An experiment (NUNKERNEL_JIT_COST=N); the default stays 0.
+    /// </summary>
+    private static readonly int s_compileResult = int.TryParse(Environment.GetEnvironmentVariable("NUNKERNEL_JIT_COST"), out int cost) && cost > 0 ? cost : 0;
 
     /// <summary>kw_host_jit_free(slot): puts the slot's original function back (and discards a compile in progress).</summary>
     public void Free(int slot)
@@ -236,6 +247,7 @@ internal sealed class JitHost
             // CoreCLR's JIT runs on these threads, beside the kernel's
             _compilers = [.. Enumerable.Range(0, _compilerThreads).Select(i => new Thread(CompileLoop) { IsBackground = true, Name = $"kwemu JIT compiler {i}" })];
             foreach (var t in _compilers) t.Start();
+            if (s_extraCompiles > 0) new Thread(ExtraCompileLoop) { IsBackground = true, Name = "kwemu JIT extra compiles" }.Start();
         }
     }
 
@@ -301,6 +313,35 @@ internal sealed class JitHost
             _installed[request.Slot] = linked;
             _compiled++;
             _maxLive = Math.Max(_maxLive, _installed.Count);
+        }
+        if (s_extraCompiles > 0) _extraQueue.Writer.TryWrite(request);
+    }
+
+    /// <summary>
+    /// An experiment (NUNKERNEL_JIT_EXTRA=N): every module is compiled N more times on a thread of its own and thrown
+    /// away, after the real one is in its slot, to see what the compilers' work costs the guest beside the wait.
+    /// </summary>
+    private static readonly int s_extraCompiles = int.TryParse(Environment.GetEnvironmentVariable("NUNKERNEL_JIT_EXTRA"), out int n) ? n : 0;
+    private readonly Channel<Request> _extraQueue = Channel.CreateUnbounded<Request>();
+    private long _extraTicks, _extraCount;
+
+    private void ExtraCompileLoop()
+    {
+        var reader = _extraQueue.Reader;
+        while (reader.WaitToReadAsync().AsTask().GetAwaiter().GetResult())
+        {
+            while (reader.TryRead(out var request))
+            {
+                lock (_lock)
+                {
+                    if (_stopped) return;
+                }
+                long start = Stopwatch.GetTimestamp();
+                for (int i = 0; i < s_extraCompiles; i++)
+                    WasmCompiler.CompileLinked(WasmModule.Parse(request.Module), _kernel!, "f", registerHomes: _registerHomes).Prepare();
+                Interlocked.Add(ref _extraTicks, Stopwatch.GetTimestamp() - start);
+                Interlocked.Increment(ref _extraCount);
+            }
         }
     }
 

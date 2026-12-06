@@ -374,6 +374,9 @@ internal static class HostProfile
         double wall = Ms(Stopwatch.GetTimestamp() - s_start), idle = Ms(s_idleTicks);
         var sb = new StringBuilder();
         sb.AppendLine(string.Create(ic, $"[profile] {wall / 1000:F2} s: the kernel idle {idle / 1000:F2} s ({idle * 100 / wall:F1}%, {s_idleCount} waits in poll_oneoff), running {(wall - idle) / 1000:F2} s"));
+        // What the runtime did beside the kernel's thread: a collection stops every managed thread, the kernel's too
+        using (var process = Process.GetCurrentProcess())
+            sb.AppendLine(string.Create(ic, $"[profile] GC paused {GC.GetTotalPauseDuration().TotalMilliseconds:F0} ms in {GC.CollectionCount(0)} collections ({GC.CollectionCount(1)} of generation 1, {GC.CollectionCount(2)} of generation 2), {GC.GetTotalAllocatedBytes() >> 20} MiB allocated; the process used {process.TotalProcessorTime.TotalSeconds:F0} s of CPU ({process.UserProcessorTime.TotalSeconds:F0} s user), peak working set {process.PeakWorkingSet64 >> 20} MiB"));
         var (p9, p9Ticks) = P9Totals();
         if (p9 > 0)
         {
