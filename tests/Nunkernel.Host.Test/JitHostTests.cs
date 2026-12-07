@@ -20,4 +20,11 @@ public class JitHostTests
     [InlineData("-1", 2), InlineData("31", 2), InlineData("2147483648", 2), InlineData("two", 2)]
     public void TheCompileResultAsksForTwiceTheThresholdUnlessSet(string? setting, int expected)
         => Assert.Equal(expected, JitHost.CompileResult(setting));
+
+    [Theory]
+    // Sixteen modules share a collectible assembly; 1 gives each an assembly of its own
+    [InlineData(null, 16), InlineData("", 16), InlineData("1", 1), InlineData("16", 16), InlineData("64", 64), InlineData("1024", 1024)]
+    [InlineData("0", 16), InlineData("-1", 16), InlineData("1025", 16), InlineData("2147483648", 16), InlineData("many", 16)]
+    public void SixteenModulesShareAnAssemblyUnlessSet(string? setting, int expected)
+        => Assert.Equal(expected, JitHost.ModulesPerAssembly(setting));
 }

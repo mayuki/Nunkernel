@@ -558,8 +558,14 @@ kernel's static fields for the memory pointer, its bounds and the function table
 kernel's memory and table, and its own `call_indirect`s reach kwemu's helper functions; on a guarded memory it checks
 no bounds either), and it takes its canonical
 type IDs from the kernel's `WasmTypeRegistry`, so type checks agree in both directions. Only its globals are its own.
-Each module goes into its own collectible assembly with its functions marked `AggressiveOptimization`; its entry
-point (`RuntimeMethodHandle.GetFunctionPointer`) replaces the entry point of the slot's entry in the kernel's
+The modules go into collectible assemblies, sixteen that a compiler thread compiles one after another into each
+(`LinkedAssembly`; the runtime gives every collectible assembly heaps, a block of code and memory mappings of its
+own, and with an assembly per module a boot of the .NET SDK benchmark had eight times the mappings, 200 MiB more
+memory and took 3% longer: dotnet-guest-performance.md, Modules that share an assembly), with their functions
+marked `AggressiveOptimization`. An assembly holds the modules of one kernel instance: the copies of the kernel that
+several CPUs run are assemblies of one name, and a dynamic assembly binds every reference to an assembly of that
+name to the first one it referenced. A module's entry point (`RuntimeMethodHandle.GetFunctionPointer`) replaces the
+entry point of the slot's entry in the kernel's
 function table (a pointer-sized store; the entry's type stays, and the module's must be the same).
 
 The entry point is taken after the code is compiled (`LinkedModule.Prepare`, then `EntryPoint`). For a method that
@@ -666,10 +672,10 @@ Departures from upstream's host:
   allows this: kwemu's stubs answer "handed back at op 0", so until the code arrives the interpreter runs the block as
   before. A generation per slot discards a result whose slot was freed or recompiled meanwhile.
 - **Releasing code.** The only strong reference to a module is the host's record of the slot. A free puts the stub back
-  and drops it; the runtime then unloads the collectible assembly once no thread runs its code. That includes a kernel
-  task parked in `wasm_switch_to` in the middle of a compiled block (it may have called into the kernel through a
-  helper): a method on any thread's stack keeps its collectible assembly loaded, as JSPI's suspended stacks keep a
-  Wasm instance alive upstream.
+  and drops it; the runtime unloads the module's collectible assembly once all of its modules are released and no
+  thread runs their code. That includes a kernel task parked in `wasm_switch_to` in the middle of a compiled block
+  (it may have called into the kernel through a helper): a method on any thread's stack keeps its collectible
+  assembly loaded, as JSPI's suspended stacks keep a Wasm instance alive upstream.
 - **Fitting big modules into the JIT's limits.** A region is one function: its members' code in a `loop` over a
   `br_table`, each member a `loop` of its own, the guest registers in locals. The JIT does not optimize a method past
   60,000 bytes of IL, 20,000 IL instructions, 2,000 basic blocks or 8,000 local references (`ILCost`), and

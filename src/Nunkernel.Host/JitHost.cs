@@ -61,8 +61,10 @@ public sealed record JitStatistics(
 /// the block. A free (or a compile into the same slot) before the background compile finishes discards its result.
 /// </para>
 /// <para>
-/// The module's collectible assembly stays referenced while it is installed; a free puts the stub back and drops the
-/// reference, so the code is unloaded once no thread (a parked kernel task included) runs it.
+/// The modules go into collectible assemblies, sixteen that a compiler thread compiles for this host one after
+/// another into each (<see cref="ModulesPerAssembly"/>). A module stays referenced while it is installed; a free
+/// puts the stub back and drops the reference, and the code is unloaded with its assembly: once all of that
+/// assembly's modules are released and no thread (a parked kernel task included) runs any of them.
 /// </para>
 /// <para>
 /// Chaining (upstream's cap_chain): told that tail calls pay, kwemu ends a module with the lookup of the next block
@@ -111,19 +113,19 @@ internal sealed class JitHost
                 lock (_lock)
                 {
                     // CoreCLR's JIT runs on these threads, beside the kernel's
-                    _compilers ??= [.. Enumerable.Range(0, Threads).Select(i => new Thread(CompileLoop) { IsBackground = true, Name = $"kwemu JIT compiler {i}" })];
+                    _compilers ??= [.. Enumerable.Range(0, Threads).Select(i => new Thread(() => CompileLoop(i)) { IsBackground = true, Name = $"kwemu JIT compiler {i}" })];
                     foreach (var t in _compilers.Where(t => t.ThreadState.HasFlag(System.Threading.ThreadState.Unstarted))) t.Start();
                 }
             }
             _queue.Writer.TryWrite(request);
         }
 
-        private void CompileLoop()
+        private void CompileLoop(int compiler)
         {
             var reader = _queue.Reader;
             while (reader.WaitToReadAsync().AsTask().GetAwaiter().GetResult())
             {
-                while (reader.TryRead(out var request)) request.Owner.CompileInBackground(request);
+                while (reader.TryRead(out var request)) request.Owner.CompileInBackground(request, compiler);
             }
         }
 
@@ -140,6 +142,8 @@ internal sealed class JitHost
     private readonly Dictionary<int, nint> _saved = [];
     private readonly Dictionary<int, long> _generation = [];
     private readonly Dictionary<int, LinkedModule> _installed = [];
+    // Per compiler thread, and that thread's alone: the assembly its next module for this host goes into
+    private readonly LinkedAssembly?[] _assemblies;
     private readonly List<WeakReference> _released = [];
     private CompiledModule? _kernel;
     private FunctionTable? _table;
@@ -161,6 +165,7 @@ internal sealed class JitHost
         _registerHomes = registerHomes;
         _ownsPool = pool is null;
         _pool = pool ?? new CompilerPool(CompilerThreads(compilerThreads, Environment.ProcessorCount));
+        _assemblies = new LinkedAssembly?[_pool.Threads];
         _log = log;
     }
 
@@ -331,7 +336,8 @@ internal sealed class JitHost
         if (HostProfile.Enabled) HostProfile.JitFreed(slot, live);
     }
 
-    internal void CompileInBackground(Request request)
+    /// <param name="compiler">The compiler thread it runs on, by its number in the pool.</param>
+    internal void CompileInBackground(Request request, int compiler)
     {
         if (HostProfile.Enabled) HostProfile.JitDequeued(request.Queued);
         lock (_lock)
@@ -350,7 +356,9 @@ internal sealed class JitHost
         {
             var module = WasmModule.Parse(request.Module);
             simd = UsesSimd(module);
-            linked = WasmCompiler.CompileLinked(module, _kernel!, "f", registerHomes: _registerHomes);
+            ref var assembly = ref _assemblies[compiler];
+            if (assembly is null || assembly.Modules >= s_modulesPerAssembly) assembly = new LinkedAssembly();
+            linked = WasmCompiler.CompileLinked(module, _kernel!, "f", registerHomes: _registerHomes, assembly: assembly);
             // The slot's stub and f must have the same type: kwemu enters it with call_indirect
             if (linked.CanonicalTypeId != _table!.TypeId(request.Slot)) throw new InvalidOperationException($"f has type {linked.Type}, not the slot's");
             emitted = Stopwatch.GetTimestamp();
@@ -359,6 +367,7 @@ internal sealed class JitHost
         catch (Exception ex)
         {
             // The stub stays: kwemu keeps interpreting the block (it hands back at op 0) until it frees the slot
+            _assemblies[compiler] = null; // what the compile left there is unfinished: the next module starts another
             Interlocked.Increment(ref _failed);
             Warn($"compile into slot {request.Slot} failed: {ex.Message}");
             return;
@@ -398,6 +407,26 @@ internal sealed class JitHost
         }
         if (s_extraCompiles > 0) _extraQueue.Writer.TryWrite(request);
     }
+
+    /// <summary>
+    /// The modules of a host that a compiler thread puts into one collectible assembly, one after another: 16, or
+    /// NUNKERNEL_JIT_GROUP (1: an assembly for each module). Each CPU's host has assemblies of its own: its modules
+    /// are compiled against its copy of the kernel, and an assembly holds modules of one host (<see cref="LinkedAssembly"/>).
+    /// </summary>
+    /// <remarks>
+    /// The runtime gives every collectible assembly heaps, a block of code and memory mappings of its own, and unloads
+    /// each on the finalizer thread. With an assembly per module, the .NET SDK benchmark's boot has 33,000 memory
+    /// mappings (Linux allows a process 65,530 by default) and the finalizer thread works 2.3 s; with 16 modules in
+    /// each it has 4,000, the finalizer thread works 0.1 s, the process's memory peaks 200 MiB lower and the boot is
+    /// 3% shorter. The price is that a released module's code stays loaded until every module of its assembly is
+    /// released: one that stays installed holds back fifteen others' code at most, and 64 in each gave no shorter
+    /// a boot (docs/dotnet-guest-performance.md, "Modules that share an assembly").
+    /// </remarks>
+    private static readonly int s_modulesPerAssembly = ModulesPerAssembly(Environment.GetEnvironmentVariable("NUNKERNEL_JIT_GROUP"));
+
+    /// <summary>The number for a value of NUNKERNEL_JIT_GROUP: the value when it is one from 1 to 1024, otherwise 16.</summary>
+    internal static int ModulesPerAssembly(string? setting)
+        => int.TryParse(setting, NumberStyles.None, CultureInfo.InvariantCulture, out int modules) && modules is >= 1 and <= 1024 ? modules : 16;
 
     /// <summary>
     /// An experiment (NUNKERNEL_JIT_EXTRA=N): every module is compiled N more times on a thread of its own and thrown
@@ -453,8 +482,12 @@ internal sealed class JitHost
     private void Released(LinkedModule linked)
     {
         _released.Add(new WeakReference(linked.KeepAlive[^1]));
-        if (_released.Count >= 1024) SweepReleased();
+        if (_released.Count >= _sweepAt) SweepReleased();
     }
+
+    // The length of the list at which it is swept again: twice what the last sweep left on it, since a released
+    // module stays on it while another module of its assembly is installed
+    private int _sweepAt = 1024;
 
     /// <summary>Counts the released modules the runtime has unloaded.</summary>
     private void SweepReleased()
@@ -466,6 +499,7 @@ internal sealed class JitHost
             else _unloaded++;
         }
         _released.RemoveRange(alive, _released.Count - alive);
+        _sweepAt = Math.Max(1024, 2 * alive);
     }
 
     /// <summary>An existing, non-null table entry that is not slot 0 (under the lock).</summary>

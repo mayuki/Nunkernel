@@ -1042,6 +1042,59 @@ and the entry's address stored to the frame and read back for each compare (the 
 the sixth of the lookups the note does not answer run both. What the lookup cost was the wait for the entry, which
 the reads ahead took away; what is left of it is as short with the hash as without.
 
+## Modules that share an assembly
+
+What a module costs left one item that was Nunkernel's own choice: every module of the guest JIT was a collectible
+assembly of its own, and the runtime gives each such assembly heaps, a block of code and memory mappings of its own
+and unloads each one on the finalizer thread. A compiler thread now puts sixteen modules, one after another, into
+one assembly (`LinkedAssembly`, `JitHost.ModulesPerAssembly`; `NUNKERNEL_JIT_GROUP=1` gives every module its own
+again). A module keeps globals of its own and its slot of the function table, and its code is what the JIT made of
+it before. What changes is when the code goes: with its assembly, once all the assembly's modules are released and
+no thread runs any of them.
+
+The SDK benchmark on the kernel of the five patches, about 5 K modules a boot: one boot each with 1, 16 and 64
+modules in an assembly, then three rounds of 1 and 16, interleaved (190 and 185 s, 196 and 191 s, 196 and 190 s):
+
+| Modules in an assembly | Runs | csc | `new` | `restore` | `build` | `build --no-incremental` | Whole boot |
+|---|---|---|---|---|---|---|---|
+| 1 | 3 | 12.0 s (11.2–12.8) | 31.8 s | 18.1 s | 50.2 s | 51.4 s | 194.0 s (190–196) |
+| 16 | 3 | 11.6 s (10.8–12.7) | 29.9 s | 17.5 s | 51.1 s | 50.6 s | 188.7 s (185–191) |
+| 1 | 1 | 11.4 s (10.8–11.7) | 29.6 s | 17.3 s | 47.5 s | 49.0 s | 185 s |
+| 16 | 1 | 11.7 s (11.0–12.0) | 27.9 s | 16.9 s | 48.5 s | 47.9 s | 180 s |
+| 64 | 1 | 12.2 s (12.0–12.4) | 29.6 s | 17.1 s | 50.1 s | 51.1 s | 190 s |
+
+| Modules in an assembly | 1 (4 boots) | 16 (4 boots) | 64 (1 boot) |
+|---|---|---|---|
+| Memory mappings of the process at their peak | 32.5–33.8 K | 3.8–4.1 K | 2.3 K |
+| The process's memory at its peak | 1,580–1,586 MiB | 1,362–1,396 MiB | 1,328 MiB |
+| CPU time of the finalizer thread | 2.2–2.5 s | 0.0–0.1 s | 0.0 s |
+| Released modules whose code is still loaded when the kernel exits | 92–454 | 392–1,007 | 991 |
+
+(The mappings and the finalizer thread were read from `/proc` every 5 s.) In each of the four pairs the boot with
+sixteen is 5 or 6 s shorter, 3%; csc, `new` and `restore` are shorter in the rounds' averages and the builds are
+within their ranges. The process has an eighth of the mappings, so Linux's limit of 65,530 is far away at any
+compile threshold, and peaks 200 MiB lower. The finalizer thread took 0.5 ms to unload a module's assembly here
+(1.2 ms among the 21.4 K modules of What a module costs: the release walks a list of all code blocks) and has
+next to nothing left to do. Which of these the 3% comes from was not taken apart: fewer mappings to make and
+remove, the finalizer's work, less memory touched, or the code of sixteen modules next to one another instead of
+each at the start of a 64 KiB block of its own (among 32 methods in use the benchmark of Calibrating the cache
+measured 37–43 ns a call against 56–65 ns). More released code is loaded at the end of a boot, and less memory is
+in use all the same. Sixty-four in an assembly have fewer mappings still, as much memory and, in the one boot, no
+shorter a time than either of the others; sixteen is the default, with which a module that stays installed can hold
+back the code of fifteen released ones at most. (These boots ran a build that took the number from the setting and
+kept an assembly per compiler thread; what is in keeps one per compiler thread and CPU, and one boot of it with its
+default took 180 s with 3.9 K mappings and 1,372 MiB.)
+
+**One CPU's modules in an assembly.** On several CPUs every CPU runs a copy of the kernel, an assembly of the same
+name as the others, and the compiler threads serve all of them. A dynamic assembly resolves a reference to another
+assembly by that assembly's name, and the first assembly it referenced under a name stands for every later one: a
+program that makes two dynamic assemblies of one name with a static field each, and a third with a method that reads
+each field, gets the first assembly's field from both methods (each its own when the names differ). A module of the
+second CPU compiled into an assembly that already held a module of the first ran on the first CPU's copy of the
+kernel's table and globals, and the test that runs programs on two CPUs at once printed wrong results. So an
+assembly holds the modules of one CPU's host (`LinkedAssembly` refuses a module of another), and a compiler thread
+has one open for each CPU.
+
 ## What would help
 
 - Less JIT work in the guest: the analyzers and source generators are the largest single item (removing them takes
@@ -1084,10 +1137,12 @@ the reads ahead took away; what is left of it is as short with the hash as witho
   the boot against the release's kernel at 2^18 (The repository's own kernel).
 - On Nunkernel's side, the guest JIT's modules themselves (What a module costs): what is left is small. The compile
   is RyuJIT's time in proportion to the IL, and at 2^18 costs the guest about 4%; the native code is 1.28 times
-  kwemu's Wasm and laid out with the exits out of the way. A collectible assembly per module is the part that is
+  kwemu's Wasm and laid out with the exits out of the way. A collectible assembly per module was the part that was
   Nunkernel's choice: 25 s of a thread to unload them, 37 K memory mappings at 2^18 and 53–55 K at 2^17 against
   Linux's default limit of 65,530, and every module's code at the same offsets of blocks of its own, which costs up
-  to 1.7 times in a benchmark of calls into a few dozen methods and nothing measurable with hundreds.
+  to 1.7 times in a benchmark of calls into a few dozen methods and nothing measurable with hundreds. Sixteen
+  modules share an assembly now: 3% off the boot, an eighth of the mappings and 200 MiB less memory at the peak
+  (Modules that share an assembly).
 - Compiled code that outlives the block-table entry and the process (What a cache of translated code would take): a
   fifth of the guest's instructions are interpreted in blocks whose code had been compiled earlier in the same boot,
   and a third in blocks an earlier boot met. Keyed by the block's physical address, such a cache needs neither a hash
