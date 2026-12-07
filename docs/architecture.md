@@ -33,8 +33,9 @@ kernel file carries and whose distro images go with them (`release`: the npm pac
 The repository carries the kernel as `kernel/unkernel.wasm`, with its CIL (see
 [The saved kernel assembly](#the-saved-kernel-assembly)). `eng/build-kernel.sh` builds it with upstream's own
 `kernel/build.sh` from that commit and the patches in `kernel/patches/`: kwemu's nursery of decoded blocks and its
-block table four times larger, and its compile threshold 2^18 instructions instead of 2^17 (why:
-[dotnet-guest-performance.md](dotnet-guest-performance.md)). `kernel/SOURCE.md` says where the GPL source is and how
+block table four times larger, its compile threshold 2^18 instructions instead of 2^17, the interpreter's loop kept
+apart from its cold paths, an exec TLB of 4,096 sets instead of 256, and the next block's table entry read ahead
+(why: [dotnet-guest-performance.md](dotnet-guest-performance.md)). `kernel/SOURCE.md` says where the GPL source is and how
 the file is built. It has the layout of upstream's `dist/unkernel.wasm`: the UP `vmlinux32.wasm` (32-bit memory and
 table, i64 pointers in the code) with these custom sections:
 
@@ -48,11 +49,11 @@ Upstream's bundle has a fourth, `unkernel.kernel.smp.kwpatch`, the patch to its 
 it, and the repository's kernel does not carry it (it fits only the kernel it was made from). Upstream's own bundle
 runs as well (`--kernel`; `eng/fetch-unkernel` downloads the release's).
 
-`Nunkernel.Tools.Inspect` reports 15,396 defined functions, 83 imported functions plus the memory, 369 types, a table of 8,615 elements and 7.0 MB of code.
+`Nunkernel.Tools.Inspect` reports 15,398 defined functions, 83 imported functions plus the memory, 369 types, a table of 8,615 elements and 7.0 MB of code.
 The code uses the MVP instructions, sign extension, non-trapping float-to-int conversions and bulk memory (`memory.copy` / `memory.fill`).
 It uses no SIMD, no atomics, no multi-value functions and no block types given by type index (`target_features` declares multivalue and
-reference-types, but the code does not use them). The largest functions belong to kwemu: `.La64.decode.exec` (48 KB),
-`.La64.jit.emit.emitOp` (45 KB) and `.La64.jit.vec.emit` (35 KB). In upstream's own build, where the Wasm optimizer
+reference-types, but the code does not use them). The largest functions belong to kwemu: `.La64.decode.exec` (47 KB),
+`.La64.jit.emit.emitOp` (46 KB) and `.La64.jit.vec.emit` (35 KB). In upstream's own build, where the Wasm optimizer
 inlines kwemu's single-caller functions, they are `emitOp` (123 KB), `decode.exec` (61 KB) and the interpreter's
 `kw_run` (36 KB); see `kernel/SOURCE.md` for the difference.
 
@@ -207,9 +208,19 @@ these two functions runs the interpreter three times slower.
 
 The repository's kernel keeps kwemu's cold paths out of the interpreter's loop (`kernel/patches/0003`; in upstream's
 build the Wasm optimizer inlines them, and the loop with them into `kw_run`). Its loop is `.La64.tier.run`, 26 KB of
-IL on a guarded memory against `kw_run`'s 56 KB, and within the JIT's limits: the tier-1 recompilation is kept, with
-what the instrumented tier before it counted, and once the function is hot the interpreter runs from that code, not
-from the image's. The image's code still runs it until then, and runs the decoder (65 KB of IL) for good.
+IL on a guarded memory against `kw_run`'s 56 KB, and within the JIT's limits: the tier-1 recompilation is kept, and
+once the function is hot the interpreter runs from that code, not from the image's. The image's code still runs it
+until then, and runs the decoder (65 KB of IL) for good. Until then is the first 9 to 15 s of a boot of the .NET SDK
+benchmark, since the runtime pauses tiering while methods are still being called for the first time; for this loop
+the image's code is as fast as the tier-1 code.
+
+The repository's apps run without dynamic PGO (`<TieredPGO>false</TieredPGO>` in `Nunkernel.Cli` and the Windows
+app; `DOTNET_TieredPGO=1` in the environment turns it on, and a host of its own decides for its process). With it
+the runtime compiles a hot precompiled method twice, the first time with instrumentation, and what the JIT then
+makes of the loop is no better for it: its listing says "optimized using Synthesized PGO", the code was 24.4 KB
+where it was 22.0 KB without (the kernel of the first four patches), and 7% slower, after an instrumented phase
+that took 3% of the kernel thread's time in a boot. Without dynamic PGO the boot of the .NET SDK benchmark is 6% shorter, and short workloads in the
+base shell lose nothing (dotnet-guest-performance.md, The exec TLB, dynamic PGO and the next block).
 
 ## Task switching
 
@@ -862,10 +873,11 @@ Things that were tried and made no difference: a higher limit on the locals the 
 modules, compiling the newest request first instead of the oldest, telling kwemu that compiles are costly (its
 compile threshold doubles), and a cheaper clock read (the sampling profiler attributes 5% to the kernel's clock
 function, but that is where a kernel thread is first stopped after a slice of guest code, not where it spends time).
-For the precompiled kernel: compiling it for the x86-64-v3 instruction set (crossgen2's `--instruction-set`), and
-the process without dynamic PGO (`DOTNET_TieredPGO=0`, which changes the code of the guest JIT's modules too, though
-they are never instrumented: some runs were up to 25% faster, but not when repeated in another order, and gzip was
-10% slower).
+For the precompiled kernel: compiling it for the x86-64-v3 instruction set (crossgen2's `--instruction-set`). The
+process without dynamic PGO (`DOTNET_TieredPGO=0`, which changes the code of the guest JIT's modules too, though
+they are never instrumented) was on this list while the interpreter ran from the image's code: some runs were up to
+25% faster, but not when repeated in another order, and gzip was 10% slower. With the loop in tier-1 code it is a
+gain, and gzip is no slower: see Huge functions and the precompiled kernel.
 For the registers: loading them per member instead of per region (every member loads what it uses when it is
 entered and stores what it wrote when it leaves for another member or the exit) made the workloads 11% slower
 together, sort 33%, with 27% more IL; keeping what two members share in locals across a direct transfer between

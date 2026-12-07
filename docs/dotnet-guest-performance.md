@@ -705,6 +705,118 @@ miss path (1.0%), now functions of their own, that is 62.8%, where `kw_run` had 
 The boot under the profiler took 106,316 samples against 128,701: a fifth fewer in the interpreter and a seventh
 fewer in the compiled modules, which read the guest's memory through the same pages.
 
+## The exec TLB, dynamic PGO and the next block
+
+Three more changes that do not depend on what the guest runs, again from the host's profile of the boot above. With
+the previous section's kernel and large pages, `tier.run` has 58.7% of the kernel thread's samples, the modules
+23.8%, `Blocks.validate` 5.1% and `Blocks.decode` 3.1%.
+
+**kwemu's exec TLB.** `Blocks.validate` compares a cached block's instruction words with the guest's memory. kwemu
+runs a block without that compare while the block's generation is the one its page's exec-TLB entry got when it was
+filled; when the entry has been replaced since, the block takes the lookup's miss path and is compared. The exec TLB
+has 256 sets of two entries (the data TLBs have 16,384 entries each). One boot each, with counters added to a
+`-Dkwemu-stats` build for it:
+
+| | 256 sets | 4,096 sets |
+|---|---|---|
+| Fills of the exec TLB | 17.6 M | 0.42 M |
+| – that replace a valid entry | 17.4 M | 65 K |
+| Flushes of all TLBs | 1,822 | 1,828 |
+| Lookups on the miss path | 158.3 M | 16.4 M |
+| – a block compared with memory and kept | 145.1 M | 3.3 M |
+| – a decode | 13.2 M | 13.1 M |
+
+99% of the fills replace an entry that is in use: a build runs code from more pages than 512 entries hold, and the
+switches between address spaces, which flush everything, are few. The fourth patch (`kernel/patches/0004`) gives the
+exec TLB 4,096 sets. Its table has 256 KiB then, and kwemu walked the whole table in four places (the flush of
+everything, the retirement of all generations, the guest's `IC IVAU` for a page that holds decoded code, and a code
+page's mark given up); the patch logs the sets in use, as upstream does for the data TLBs, and the walks visit the
+logged sets. A JIT in the guest flushes new code line by line, so a page's entries are not searched again while no
+block has been compared since they were retired: the walks had 0.7% and 1.1% of the kernel thread's samples in two
+profiles without that, and 0.5% in one with it. The table and the log take 248 KiB from the nursery.
+
+**Dynamic PGO in the host.** Since the third patch the interpreter's loop runs from tier-1 code, so how the runtime
+gets there counts. With dynamic PGO, the default, a hot precompiled method is compiled again with instrumentation
+and then once more. For `tier.run` the JIT reports that last compile as "optimized using Synthesized PGO"
+(`DOTNET_JitDisasm`): 24,445 bytes of code, after 34,366 instrumented. Without dynamic PGO (`DOTNET_TieredPGO=0`)
+there is one compile, "No PGO data", of 22,029 bytes. One boot each under the profiler, with 4,096 sets:
+
+| Samples of the kernel thread | Dynamic PGO | Without |
+|---|---|---|
+| All | 102,975 | 95,853 |
+| `tier.run`, the image's code | 2.9 K | 4.6 K |
+| `tier.run`, tier-1 code | 60.7 K | 56.4 K |
+| `tier.run`, instrumented code | 1.1 K | – |
+| The runtime and the dynamic loader (`libcoreclr.so`, `ld-linux`) | 2.2 K | 0.1 K |
+| Compiled modules | 24.7 K | 23.3 K |
+
+The loop's code is 7% slower with the synthesized profile, and the instrumented phase costs the thread 3%. The
+image's code runs the loop for the first 9 s and 14 s of these boots: the runtime pauses tiering while methods are
+still being called for the first time (its `TieredCompilationPause` event), which a kernel that boots and starts its
+first processes keeps doing. Nothing is lost there, the image's code is as fast as the tier-1 code without a
+profile: in the boot without dynamic PGO the first csc ran on it but for its last second and took 12.0 s of user
+time, the second and third, on tier-1 code, 11.8 s and 12.6 s (in the profiled boot of the next point 11.0 s, all
+of it on the image's code, against 11.2 s and 11.2 s). With dynamic PGO they took 16.5 s, 13.3 s and 13.3 s, the
+first with the instrumented phase in it.
+
+Three rounds, interleaved, of the previous section's kernel and one with 4,096 sets (without the fourth patch's last
+point), each with dynamic PGO and without:
+
+| Kernel | Dynamic PGO | Runs | csc | `new` | `restore` | `build` | `build --no-incremental` | Whole boot |
+|---|---|---|---|---|---|---|---|---|
+| The first three patches | on | 3 | 16.1 s | 36.2 s | 19.9 s | 59.9 s | 61.3 s | 228.7 s (216–245) |
+| 4,096 sets | on | 3 | 14.0 s | 34.1 s | 19.7 s | 56.6 s | 56.1 s | 211.3 s (204–219) |
+| The first three patches | off | 3 | 13.7 s | 35.6 s | 19.5 s | 56.7 s | 57.8 s | 213.7 s (207–225) |
+| 4,096 sets | off | 3 | 12.7 s | 31.3 s | 18.6 s | 52.7 s | 53.8 s | 198.0 s (193–203) |
+
+The larger exec TLB makes every boot shorter than its neighbour: by 26, 12 and 14 s with dynamic PGO, by 16, 9 and
+22 s without (7%). Without dynamic PGO the boots are 36, 9 and 0 s shorter with the old kernel and 26, 6 and 8 s
+with the new one (6%); both together, 52, 18 and 22 s (13%). The host process's peak memory does not differ (1,534 to
+1,581 MiB over the twelve boots).
+
+`Nunkernel.Cli` and the Windows app are now built without dynamic PGO (`<TieredPGO>false</TieredPGO>` in their
+projects). It is a setting of the process, so a host of its own sets it in its own project;
+`DOTNET_TieredPGO=1` in the environment turns it on again. An earlier comparison found no difference that held
+(architecture.md): the interpreter ran from the image's code then, which dynamic PGO does not touch. Short
+workloads in the base shell, where the guest's code is mostly compiled, lose nothing: a shell loop, awk, sort, md5sum
+and gzip (those of architecture.md's table with three times the work, each twice per boot; four boots each way,
+interleaved, with the kernel of all five patches) take 40.7 s (39.6–41.6) together without dynamic PGO and 42.1 s
+(41.6–43.0) with it; awk is 8–9% faster without (10.1 s and 9.7 s against 11.0 s and 10.7 s), the others are
+within their ranges.
+
+**The lookup of the next block.** The JIT's listing of the loop's tier-1 code, with the profile's samples at each
+instruction (no dynamic PGO, 4,096 sets): the dispatch of an op has 20% of the loop's samples, the handler of
+`LDR X` 10%, and the lookup of the next block 17.5%, of which 11.5% are on the two instructions after the first read
+of the block table's entry. The table has 7.3 MB, an entry is found by a hash of the pc, and the boot interprets
+1.8 G blocks of 16 instructions on average, most of them a few times each. With the fifth patch
+(`kernel/patches/0005`) a block notes which block ran after it, and when it runs again the loop reads that block's
+table entry and first op before the block's own ops run. Wasm has no prefetch, so these are loads whose values are
+dropped. A table entry is 64 bytes for it, on a line of the host's cache; the megabyte comes from the nursery. Three
+rounds, interleaved, both kernels without dynamic PGO:
+
+| Kernel | Runs | csc | `new` | `restore` | `build` | `build --no-incremental` | Whole boot |
+|---|---|---|---|---|---|---|---|
+| With the fourth patch | 3 | 12.7 s (11.7–13.9) | 32.5 s | 18.2 s | 51.7 s (51.2–52.2) | 51.7 s (49.9–53.3) | 195.3 s (192–201) |
+| With the fifth | 3 | 11.5 s (10.6–12.1) | 29.8 s | 17.1 s | 48.3 s (47.9–48.7) | 51.1 s (49.5–53.4) | 183.7 s (181–187) |
+
+Each boot is shorter than the one before it, by 9, 6 and 20 s (6%). In a profile the kernel thread has 89,799
+samples where it had 95,853, the loop 52.1 K where it had 56.4 K. The two instructions after the lookup's read have
+3.6% of the loop's samples, and the instructions after the reads ahead 12.9%: the wait has moved there, where the
+processor has the block's own ops to go on with. Compiling a dropped load to a prefetch instruction (`prefetcht0`,
+tried in Nunkernel's compiler for guarded memories) changed nothing, 190.7 s (183–195) against 190.0 s (188–194) in
+three rounds, and is not in.
+
+The committed kernel has the five patches. Three rounds, interleaved, of the previous section's state (its kernel,
+with dynamic PGO) and the repository as it is now, through the default path:
+
+| State | Runs | csc | `new` | `restore` | `build` | `build --no-incremental` | Whole boot |
+|---|---|---|---|---|---|---|---|
+| The first three patches, dynamic PGO | 3 | 14.7 s (12.8–17.1) | 34.7 s | 19.9 s | 57.6 s (56.0–60.6) | 57.7 s (55.7–60.9) | 217.0 s (210–225) |
+| The five patches, no dynamic PGO | 3 | 11.7 s (11.0–12.4) | 29.8 s | 16.8 s | 49.1 s (45.9–51.0) | 49.2 s (46.2–52.6) | 182.7 s (175–188) |
+
+Every boot is shorter than the one before it, by 41, 25 and 37 s: 16% over the boot, 20% in csc and 15% in the
+builds. The host process peaks at 1,552–1,565 MiB, against 1,550–1,570 MiB.
+
 ## What would help
 
 - Less JIT work in the guest: the analyzers and source generators are the largest single item (removing them takes
@@ -717,7 +829,11 @@ fewer in the compiled modules, which read the guest's memory through the same pa
   SDK command; a longer 9p `metatimeout` would save the latter too.
 - On the host's side, whatever the guest runs: large pages for the guest's memory (7% off the boot) and kwemu's
   cold paths kept out of the interpreter's loop, which upstream's build inlines into it (2–3%). Both are in (Large
-  pages, and the interpreter's loop).
+  pages, and the interpreter's loop), and so are an exec TLB of 4,096 sets (7%), the host without dynamic PGO (6%)
+  and the next block's table entry read ahead (6%; The exec TLB, dynamic PGO and the next block). What the loop's
+  profile shows after them is the dispatch of an op, a sixth of the loop and one indirect jump for all ops, which
+  neither Wasm nor CIL can spread over the handlers. Tier-1 code for the loop sooner would give nothing: the
+  image's code, which runs it for the first seconds of a boot, is as fast.
 - On the emulator's side (upstream kwemu): a faster interpreter, above all less decoding, speeds up exactly this
   kind of workload, which runs a large amount of code a few times. A nursery and block table four times larger
   together with upstream's 16,384-entry data TLBs made csc 11–13% and the builds 7–10% faster (Trying changes in
