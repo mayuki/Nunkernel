@@ -817,11 +817,12 @@ with dynamic PGO) and the repository as it is now, through the default path:
 Every boot is shorter than the one before it, by 41, 25 and 37 s: 16% over the boot, 20% in csc and 15% in the
 builds. The host process peaks at 1,552–1,565 MiB, against 1,550–1,570 MiB.
 
-## Two blocks ahead, a larger block table, two CPUs
+## Attempts that are not in
 
-Three more attempts, on the kernel of the five patches after `main` was merged (SIMD in the guest JIT, the kernel's
-huge functions split, the SMP kernel; the boot takes what it took, 183.3 s (180–188) in the first table below). None
-of them moved a boot by more than the runs differ among themselves, and none is in.
+Four more attempts, on the kernel of the five patches after `main` was merged (SIMD in the guest JIT, the kernel's
+huge functions split, the SMP kernel; the boot takes what it took, 183.3 s (180–188) in the first table below):
+reads two blocks ahead, a larger block table, two CPUs and a dispatch per handler. None of them made a boot or the
+interpreter faster by more than the runs differ among themselves, and none is in.
 
 **Reading two blocks ahead.** After the fifth patch the wait for a table entry sits on the reads ahead (12.9% of
 the loop's samples). A read issued one block ahead has the time of one block to arrive: the loop's 52.1 K samples at
@@ -890,6 +891,22 @@ Every step is slower on two CPUs, the boot by 10%. The SDK's commands are what a
 kernel to cost: programs that start, JIT-compile and stop, while each CPU's kwemu decodes and compiles what it runs
 for itself.
 
+**A dispatch per handler.** The dispatch of an op, 16% of the loop's samples, is one indirect jump for all ops:
+kwemu's `runOps` is a loop around a `br_table` of 89 targets, and Wasm's structured control flow leaves it no other
+form (upstream tried a threaded `switch`, which becomes a `br_table` per handler in a loop seven times larger, and
+found it much slower; kwemu.md, Rejected designs). CIL has no such limit. For the test, Nunkernel's compiler
+recognized the shape, a loop whose head is blocks and plain instructions up to a `br_table`, with a block that the
+handlers leave through, followed by plain instructions and the `br` back to the loop, and at each of the 79 `br`s by
+which a handler continues it compiled the instructions that advance to the next op, the head's that fetch it and a
+`switch` of its own to the table's labels. The loop's IL grows from 26 KB to 59 KB, still within the JIT's limits, and
+its tier-1 code from 23,471 to 95,984 bytes, 920 a copy. The JIT's register allocator does not keep the handlers' live
+values in the same registers at every copy, so behind a copy's jump three of four targets are a block of its own that
+moves them and jumps on to the handler (5,178 such blocks): a copy saves the jump to the shared dispatch and adds one.
+Interpreting only (`--no-jit`: a shell loop, awk, sort, md5sum and gzip in the base shell, twice per boot, the kernel
+precompiled; three rounds, interleaved) the workloads take 130.3 s (129.5–132.3) where they took 127.5 s
+(127.1–127.7): 2% slower, the shell loop 5%. With 10 and with 30 copies, in two rounds, 134.6 s and 132.2 s against
+133.0 s (132.0–134.0).
+
 ## What would help
 
 - Less JIT work in the guest: the analyzers and source generators are the largest single item (removing them takes
@@ -905,10 +922,10 @@ for itself.
   pages, and the interpreter's loop), and so are an exec TLB of 4,096 sets (7%), the host without dynamic PGO (6%)
   and the next block's table entry read ahead (6%; The exec TLB, dynamic PGO and the next block). What the loop's
   profile shows after them is the dispatch of an op, a sixth of the loop and one indirect jump for all ops: Wasm
-  cannot spread it over the handlers, and Nunkernel's compiler, which could repeat the `switch` after each of them,
-  does not. Tier-1 code for the loop sooner would give nothing: the image's code, which runs it for the first
-  seconds of a boot, is as fast. Nor do reads two blocks ahead, a block table two or four times larger or a second
-  CPU for this workload (Two blocks ahead, a larger block table, two CPUs).
+  cannot spread it over the handlers, and a `switch` after each of them in the CIL makes the loop slower. Tier-1
+  code for the loop sooner would give nothing: the image's code, which runs it for the first seconds of a boot, is
+  as fast. Nor do reads two blocks ahead, a block table two or four times larger or a second CPU for this workload
+  (Attempts that are not in).
 - On the emulator's side (upstream kwemu): a faster interpreter, above all less decoding, speeds up exactly this
   kind of workload, which runs a large amount of code a few times. A nursery and block table four times larger
   together with upstream's 16,384-entry data TLBs made csc 11–13% and the builds 7–10% faster (Trying changes in
