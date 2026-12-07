@@ -817,6 +817,79 @@ with dynamic PGO) and the repository as it is now, through the default path:
 Every boot is shorter than the one before it, by 41, 25 and 37 s: 16% over the boot, 20% in csc and 15% in the
 builds. The host process peaks at 1,552–1,565 MiB, against 1,550–1,570 MiB.
 
+## Two blocks ahead, a larger block table, two CPUs
+
+Three more attempts, on the kernel of the five patches after `main` was merged (SIMD in the guest JIT, the kernel's
+huge functions split, the SMP kernel; the boot takes what it took, 183.3 s (180–188) in the first table below). None
+of them moved a boot by more than the runs differ among themselves, and none is in.
+
+**Reading two blocks ahead.** After the fifth patch the wait for a table entry sits on the reads ahead (12.9% of
+the loop's samples). A read issued one block ahead has the time of one block to arrive: the loop's 52.1 K samples at
+499 Hz are 104 s for 1.8 G blocks, 58 ns each. So `chain` was given a second step: it reads the note of the block
+it expects next (the block that ran after that one the last time), and then that block's table entry, the first way
+of its set and its first op. And for the processor not to wait for such reads at all, Nunkernel's compiler was made,
+for the test, to compile a load whose value is dropped to `prefetcht0` on a guarded memory (581 loads of that
+kernel, 6 of them in the loop). Three rounds, interleaved:
+
+| Kernel | Dropped loads | Runs | csc | `new` | `restore` | `build` | `build --no-incremental` | Whole boot |
+|---|---|---|---|---|---|---|---|---|
+| The five patches | loads | 3 | 11.7 s (10.8–14.4) | 28.4 s | 17.4 s | 48.2 s | 51.3 s | 183.3 s (180–188) |
+| Two blocks ahead | loads | 3 | 11.7 s (10.8–12.5) | 29.2 s | 16.5 s | 49.2 s | 48.9 s | 182.0 s (176–187) |
+| Two blocks ahead | `prefetcht0` | 3 | 11.9 s (11.3–12.6) | 30.7 s | 16.4 s | 47.8 s | 48.5 s | 182.0 s (177–186) |
+| The five patches | `prefetcht0` | 3 | 11.6 s (10.9–12.5) | 29.0 s | 16.2 s | 47.8 s | 49.2 s | 180.0 s (179–182) |
+
+A profile of the third row shows where the second step stops: the instructions after the reads ahead have 5.9% of
+the loop's samples where they had 12.9%, and 4.0% of those are after the read of the expected block's note. That
+read needs the expected block's entry, so where a run of blocks is new to the cache each entry is waited for in
+turn, as before. The two instructions after the lookup's own read have 4.0% (3.6%). The loop has 49.3 K of the
+kernel thread's 88.4 K samples where it had 52.1 K of 89.8 K, which would be 6 s of a boot; the boots say 1 s, with
+up to 11 s between the shortest and the longest of a row, and the prefetch instruction alone, which had changed
+nothing when it was tried with the fifth patch, does no worse than both together. A note of the block two ahead in
+the entry itself would spare the dependent read, but the entry's 64 bytes are full.
+
+**A larger block table.** Of the 12 to 13 M decodes of a boot, 7 M replace another block in the table (most of the
+rest decode a block again whose ops a nursery reset discarded). Kernels with the table's 65,536 sets, with twice
+and with four times as many (`KW_CPU_SIZE` 41 and 57 MiB instead of 32, the nursery as it is), built with
+`-Dkwemu-stats`, one boot each:
+
+| | 65,536 sets | 131,072 sets | 262,144 sets |
+|---|---|---|---|
+| Decodes | 12.3 M | 9.4 M | 8.0 M |
+| – into a way that held another block | 7.0 M | 4.3 M | 2.9 M |
+| – of a block whose ops a nursery reset discarded | 5.2 M | 4.8 M | 4.6 M |
+| Nursery resets | 227 | 176 | 149 |
+| Blocks compiled | 673 K | 545 K | 464 K |
+| Instructions run from compiled code | 55.9% | 57.4% | 58.6% |
+| Blocks interpreted | 1.78 G | 1.74 G | 1.69 G |
+
+What the table lacks is entries: twice the sets take away 38% of the replacements and a fifth of the compiled
+blocks.
+Four rounds, interleaved, of the same three kernels without the counters:
+
+| Sets | Runs | csc | `new` | `restore` | `build` | `build --no-incremental` | Whole boot |
+|---|---|---|---|---|---|---|---|
+| 65,536 | 4 | 11.6 s (10.8–12.4) | 30.4 s | 17.4 s | 49.0 s | 51.1 s | 186.0 s (175–198) |
+| 131,072 | 4 | 12.3 s (10.9–14.8) | 30.3 s | 17.2 s | 50.1 s | 49.1 s | 186.5 s (169–201) |
+| 262,144 | 4 | 11.5 s (10.7–13.1) | 30.2 s | 17.1 s | 48.7 s | 50.8 s | 184.5 s (173–194) |
+
+Nothing. A decode is cheap by now: `Blocks.decode` had 3.1% of the kernel thread's samples for 13 M decodes, so 3
+or 4 M fewer are 1% at most, and the compiles that are saved run on other threads. (With the counters in, which a
+decode pays for, the three boots took 226, 217 and 215 s.) More ways in a table of the same size, which kwemu's
+JIT would have to follow in the lookup it emits, were not built: they add no entries.
+
+**Two CPUs.** `main` runs the SMP kernel on several CPUs (architecture.md, Several CPUs, measured there with
+upstream's kernels). The same benchmark with the repository's kernels, precompiled, two rounds, interleaved, on the
+4-core host:
+
+| CPUs | Runs | csc | `new` | `restore` | `build` | `build --no-incremental` | Whole boot | Host's peak memory |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 2 | 11.5 s (11.1–11.8) | 28.5 s | 16.8 s | 47.4 s | 48.2 s | 178.5 s (178–179) | 1,564–1,586 MiB |
+| 2 | 2 | 12.5 s (11.7–14.3) | 30.9 s | 19.0 s | 52.7 s | 53.2 s | 196.5 s (196–197) | 1,731–1,741 MiB |
+
+Every step is slower on two CPUs, the boot by 10%. The SDK's commands are what architecture.md found the SMP
+kernel to cost: programs that start, JIT-compile and stop, while each CPU's kwemu decodes and compiles what it runs
+for itself.
+
 ## What would help
 
 - Less JIT work in the guest: the analyzers and source generators are the largest single item (removing them takes
@@ -831,9 +904,11 @@ builds. The host process peaks at 1,552–1,565 MiB, against 1,550–1,570 MiB.
   cold paths kept out of the interpreter's loop, which upstream's build inlines into it (2–3%). Both are in (Large
   pages, and the interpreter's loop), and so are an exec TLB of 4,096 sets (7%), the host without dynamic PGO (6%)
   and the next block's table entry read ahead (6%; The exec TLB, dynamic PGO and the next block). What the loop's
-  profile shows after them is the dispatch of an op, a sixth of the loop and one indirect jump for all ops, which
-  neither Wasm nor CIL can spread over the handlers. Tier-1 code for the loop sooner would give nothing: the
-  image's code, which runs it for the first seconds of a boot, is as fast.
+  profile shows after them is the dispatch of an op, a sixth of the loop and one indirect jump for all ops: Wasm
+  cannot spread it over the handlers, and Nunkernel's compiler, which could repeat the `switch` after each of them,
+  does not. Tier-1 code for the loop sooner would give nothing: the image's code, which runs it for the first
+  seconds of a boot, is as fast. Nor do reads two blocks ahead, a block table two or four times larger or a second
+  CPU for this workload (Two blocks ahead, a larger block table, two CPUs).
 - On the emulator's side (upstream kwemu): a faster interpreter, above all less decoding, speeds up exactly this
   kind of workload, which runs a large amount of code a few times. A nursery and block table four times larger
   together with upstream's 16,384-entry data TLBs made csc 11–13% and the builds 7–10% faster (Trying changes in
