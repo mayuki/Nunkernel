@@ -822,7 +822,9 @@ builds. The host process peaks at 1,552–1,565 MiB, against 1,550–1,570 MiB.
 Five more attempts, on the kernel of the five patches after `main` was merged (SIMD in the guest JIT, the kernel's
 huge functions split, the SMP kernel; the boot takes what it took, 183.3 s (180–188) in the first table below):
 reads two blocks ahead, a larger block table, two CPUs, what two CPUs could share and a dispatch per handler. None of
-them made a boot or the interpreter faster by more than the runs differ among themselves, and none is in.
+them made a boot or the interpreter faster by more than the runs differ among themselves, and none is in. What the
+second CPU costs the SDK's commands turned out to be the guest's own: .NET's tiered compilation (What the guest adds
+on a second CPU).
 
 **Reading two blocks ahead.** After the fifth patch the wait for a table entry sits on the reads ahead (12.9% of
 the loop's samples). A read issued one block ahead has the time of one block to arrive: the loop's 52.1 K samples at
@@ -889,7 +891,7 @@ upstream's kernels). The same benchmark with the repository's kernels, precompil
 
 Every step is slower on two CPUs, the boot by 10%. The SDK's commands are what architecture.md found the SMP
 kernel to cost: programs that start, JIT-compile and stop, while each CPU's kwemu decodes and compiles what it runs
-for itself.
+for itself. (That is not where the loss comes from: the next two parts.)
 
 **What two CPUs could share.** Each CPU's kwemu decodes and compiles for itself, and architecture.md puts the cost
 of a second CPU for programs like these there. A store of decoded blocks and compiled modules for all CPUs is a large
@@ -908,12 +910,12 @@ and the same host address of its page) and whether it is compiled there. One boo
 | Instructions interpreted in a block the other CPU had compiled | | 2.4 G | 1.3 G | 1.2 G |
 
 On two CPUs the guest runs a third more instructions for the same commands, and that is the guest's doing, not
-kwemu's: with `DOTNET_PROCESSOR_COUNT=1` in the guest (it sets what `Environment.ProcessorCount` reports, by which
-the runtime and MSBuild size their parallelism) two CPUs run the instructions of one, seven eighths of them on one
+kwemu's: with `DOTNET_PROCESSOR_COUNT=1` in the guest (the number of processors the runtime takes itself to have,
+and what `Environment.ProcessorCount` reports) two CPUs run the instructions of one, seven eighths of them on one
 CPU. Without the counters, two rounds, interleaved: the boot takes 187.0 s (187–187) on one CPU, 191.5 s (187–196)
 on two (2% more in these rounds, 10% in those above) and 180.5 s (177–184) on two with the guest's .NET told of one
 (`build` 49.8, 49.6 and 46.1 s). What this workload loses on a second CPU is work the guest adds when it sees two
-processors, and without it two CPUs are a little ahead of one.
+processors (the next part), and without it two CPUs take what one takes.
 
 What a shared store could take over is the last row. Of the 21.2 G instructions the two CPUs interpreted in blocks
 that were counting, 2.4 G (11%: 19% of one CPU's and 8% of the other's) ran while the other CPU had the block
@@ -939,6 +941,45 @@ pc and contents, would lie in the kernel's shared data and be searched at each d
 when no CPU holds it. And the host's native code of a module belongs to one CPU's copy of the kernel: it reads that
 copy's function table and memory bounds from static fields, which shared code would have to find per thread.
 
+**What the guest adds on a second CPU.** A sampler in the guest (a shell loop that every 2 s reads each task's name
+and CPU time from `/proc/<pid>/task/*/stat`) says whose the third more instructions are. One boot each, two for the
+first two columns; the guest's CPU time in the SDK's processes by the last sample of each thread:
+
+| | 1 CPU | 2 CPUs | 2 CPUs, `-m:1` | 2 CPUs, .NET told of one | 2 CPUs, tiering delay 1 s | 1 CPU, tiering delay 100 ms |
+|---|---|---|---|---|---|---|
+| CPU time of the `dotnet` and `csc` processes | 168–171 s | 250–253 s | 246 s | 175 s | 177 s | 273 s |
+| – of their threads `.NET Tiered Compilation Worker` | 0.2–0.3 s | 66–68 s | 66 s | 0.3 s | 0.3 s | 79 s |
+| – – in the two `dotnet build` processes | 0.2–0.3 s | 61 s | 60 s | 0.3 s | 0.3 s | 71 s |
+| `build`, elapsed | 50–52 s | 51 s | 49 s | 43 s | 45 s | 92 s |
+| Whole boot | 185–194 s | 194–199 s | 193 s | 181 s | 182 s | 294 s |
+
+It is .NET's tiered compilation. The runtime compiles a method quickly at first and, when it has been called 30
+times, again with optimizations on a background thread. While a program starts it holds this back, and resumes when
+no method has been called for the first time for a short while (Microsoft Learn, .NET runtime tiered compilation
+events, TieredCompilationPause): 100 ms, and ten times that on a single processor (`TC_CallCountingDelayMs` and
+`TC_DelaySingleProcMultiplier` in the runtime's `clrconfigvalues.h`; Microsoft Learn names neither). A guest whose
+code runs many times slower than on the machines those 100 ms were chosen for passes 100 ms without a new method long
+before a command has started up, and the worker then compiles again what the command has just run: 30 s in each
+`dotnet build`, whose other threads take 17–18 s. MSBuild's nodes are not it (`-m:1`). In a process that ends the
+optimized code does not pay for itself: no other thread takes less CPU time for it, the compilers that the builds
+start, which share the two CPUs with the workers, take 72 s against 65 s, and kwemu compiles 7,723 modules of guest
+code where it compiles 4,803 without the workers.
+
+With the delay at 1 s on two CPUs (`DOTNET_TC_CallCountingDelayMs=3E8` in the guest's environment; the value is
+hexadecimal) the worker does nothing and the guest runs 32.0 G instructions instead of 42.5 G. Two rounds without the
+sampler, interleaved: 184.5 s (184–185), against 194.5 s (192–197) on two CPUs as they are and 182.0 s (182–182) on
+one. A second CPU then costs this workload nothing, and gives it nothing: it has little to run in parallel. On one
+CPU the runtime's own rule keeps the worker away, and that rule is worth a third of the boot: with the multiplier at
+1 the boot takes 294 s against 194 s.
+
+Nothing here is Nunkernel's or kwemu's to change: the clock is right and the guest is slow. A guest clock that runs
+slower would move every such threshold at once, and was tried: with the monotonic clock ten times slower (for the
+test, the host divided its reading and multiplied the kernel's waits) the boot takes 175–183 s on two CPUs against
+194–199 s, which is what the delay gives, and 182 s on one against 185–194 s. But every sleep and timeout in the
+guest then takes ten times as long (`dotnet new` idles 5 s more), and the guest's time falls behind the host's, whose
+timestamps it sees on every mounted file. That is not in. What is left is the guest's setting, for .NET on several
+CPUs.
+
 **A dispatch per handler.** The dispatch of an op, 16% of the loop's samples, is one indirect jump for all ops:
 kwemu's `runOps` is a loop around a `br_table` of 89 targets, and Wasm's structured control flow leaves it no other
 form (upstream tried a threaded `switch`, which becomes a `br_table` per handler in a loop seven times larger, and
@@ -962,7 +1003,11 @@ precompiled; three rounds, interleaved) the workloads take 130.3 s (129.5–132.
   with crossgen2 for linux-arm64 would remove most of it without changing what a build produces. Build servers keep
   MSBuild's and the compiler's JIT-compiled code between builds (a second build 48–62 s against 99–106 s), though
   repeated builds in the same servers were uneven. Running the built app directly (`dotnet app.dll` or its apphost,
-  1.4 s) instead of `dotnet run` (27–71 s) skips loading MSBuild to evaluate the project.
+  1.4 s) instead of `dotnet run` (27–71 s) skips loading MSBuild to evaluate the project. On several CPUs
+  (`--cpus`), `DOTNET_TC_CallCountingDelayMs=3E8` in the guest's environment: .NET's background compilation of
+  optimized code, which the runtime holds back for 100 ms without a new method and for 1 s on one processor, starts
+  in the middle of a slow guest's startup and is a quarter of the CPU time of the SDK's commands on two CPUs (5% off
+  that boot, which then takes what it takes on one CPU; What the guest adds on a second CPU).
 - The SDK on a local disk image (ext4 or erofs over kwblk) instead of 9p saves the first run's reads and 0.15 s per
   SDK command; a longer 9p `metatimeout` would save the latter too.
 - On the host's side, whatever the guest runs: large pages for the guest's memory (7% off the boot) and kwemu's
@@ -973,9 +1018,8 @@ precompiled; three rounds, interleaved) the workloads take 130.3 s (129.5–132.
   cannot spread it over the handlers, and a `switch` after each of them in the CIL makes the loop slower. Tier-1
   code for the loop sooner would give nothing: the image's code, which runs it for the first seconds of a boot, is
   as fast. Nor do reads two blocks ahead, a block table two or four times larger or a second CPU for this workload,
-  and a store of decoded and compiled code shared by the CPUs has 3% of the two-CPU boot to gain. The second CPU's
-  loss is a third more guest instructions, which the guest's .NET runs when it sees two processors: told of one
-  (`DOTNET_PROCESSOR_COUNT=1`), the boot on two CPUs is 3% shorter than on one (Attempts that are not in).
+  and a store of decoded and compiled code shared by the CPUs has 3% of the two-CPU boot to gain (Attempts that are
+  not in).
 - On the emulator's side (upstream kwemu): a faster interpreter, above all less decoding, speeds up exactly this
   kind of workload, which runs a large amount of code a few times. A nursery and block table four times larger
   together with upstream's 16,384-entry data TLBs made csc 11–13% and the builds 7–10% faster (Trying changes in

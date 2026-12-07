@@ -841,9 +841,13 @@ UP kernel (a single process 10–19% more in the short runs above). What a progr
 is the JIT per CPU. A task that moves finds none of its code compiled on the other CPU (551 moves in the
 sequence), and threads of one process on two CPUs each have theirs compiled: 8,342 modules where the UP kernel
 compiled 5,129, of which only 290 were the same bytes on both CPUs (kwemu forms its regions from what each CPU ran),
-so nothing the host could share. (What kwemu's CPUs could share among themselves was measured later with the
-repository's kernel, and is 3% of a boot of the SDK's commands; most of what they lose on a second CPU is work the
-guest's .NET adds when it sees two processors: dotnet-guest-performance.md, What two CPUs could share.) The compiler threads are not what is short: three per CPU change nothing
+so nothing the host could share. (Later measurements with the repository's kernel put the loss elsewhere. What
+kwemu's CPUs could share among themselves is 3% of a boot of the SDK's commands. What those commands lose on a second
+CPU is .NET's tiered compilation: on more than one processor the runtime resumes its background compilation of
+optimized code after 100 ms without a new method, which in a slow guest is the middle of a command's startup, and on
+one processor, or pinned to one, after 1 s. With `DOTNET_TC_CallCountingDelayMs=3E8` in the guest the commands take
+on two CPUs what they take on one: dotnet-guest-performance.md, What two CPUs could share and What the guest adds on
+a second CPU.) The compiler threads are not what is short: three per CPU change nothing
 (76, 128 and 34 s), and neither does a single one on the UP kernel (52, 175 and 22 s). Four CPUs on four cores
 leave the compiler threads no core of their own.
 
