@@ -70,7 +70,8 @@ See [docs/architecture.md](docs/architecture.md).
 The kernel is in the repository: `kernel/unkernel.wasm`, upstream unkernel's kernel built from the source pinned in
 `upstream/manifest.json` with Nunkernel's patches to its emulator (`kernel/patches/`: a larger cache of decoded
 blocks and a later compile threshold, which make .NET in the guest faster for 23 MiB of its memory, the
-interpreter's loop kept apart from its cold paths, a larger exec TLB, and the next block's table entry read ahead), and
+interpreter's loop kept apart from its cold paths, a larger exec TLB, the next block's table entry read ahead, and
+one data-TLB lookup for a block's accesses through the same base register), and
 `kernel/unkernel.cil.dll`, that kernel compiled to CIL (`kernel/unkernel.smp.cil.dll` is the same for the SMP kernel
 of the same build, which the kernel file carries as a patch and `--cpus` above 1 runs; `eng/update-kernel` saves
 both). They are GPL-2.0 (see [License](#license)).

@@ -35,7 +35,8 @@ The repository carries the kernel as `kernel/unkernel.wasm`, with its CIL (see
 [The saved kernel assembly](#the-saved-kernel-assembly)). `eng/build-kernel.sh` builds it with upstream's own
 `kernel/build.sh` from that commit and the patches in `kernel/patches/`: kwemu's nursery of decoded blocks and its
 block table four times larger, its compile threshold 2^18 instructions instead of 2^17, the interpreter's loop kept
-apart from its cold paths, an exec TLB of 4,096 sets instead of 256, and the next block's table entry read ahead
+apart from its cold paths, an exec TLB of 4,096 sets instead of 256, the next block's table entry read ahead, and
+in compiled code one data-TLB lookup for a block's accesses through the same base register
 (why: [dotnet-guest-performance.md](dotnet-guest-performance.md)). `kernel/SOURCE.md` says where the GPL source is and how
 the file is built. It has the layout of upstream's `dist/unkernel.wasm`: the UP `vmlinux32.wasm` (32-bit memory and
 table, i64 pointers in the code) with these custom sections:
@@ -1341,7 +1342,11 @@ Copying the parameters that are hardly read to the frame (a local read through i
 which the JIT keeps out of registers; `x` and `irqp` then hold no register) made the shell loop 5–8% faster and
 gzip 8–10% slower: a store per parameter at every entry and a load at every exit, which weigh more the shorter the
 entries are. Limited to the functions that call (where the parameters cannot stay in the registers they arrive
-in), it gained nothing.
+in), it gained nothing. Forming the address bases of `cpu` and `irqp` at each access instead of once at the entry
+(94% of the accesses through `cpu` are inside an `if`, and `irqp`'s base is made for about twelve accesses a
+function) takes 25 bytes off a module's frame and a sixth off its loads from the frame, for 0.7% more instructions,
+and gained nothing: 0.0 ± 0.8% in forty pairs, the shell loop and sort a little faster, md5sum and gzip a little
+slower (dotnet-guest-performance.md, Attempts that are not in).
 For the JIT's time: keeping all but the most used locals out of registers (their address taken in a block that never
 runs: 15% less JIT time at best, within the noise, and no faster code), and routing the branches to a label with many
 of them through relay blocks of sixteen each, to shorten the phi lists (no difference). For the code: starting each
@@ -1355,9 +1360,9 @@ Performance:
 
 - The registers that the modules' long-lived values hold (see the profile): kwemu's temporaries would fit in
   machine registers if the parameters, their address bases and the memory's base did not hold eight of them for a
-  whole method. The cheap ways around the JIT's choice were tried and cost elsewhere; what is left is not to have
-  those values (address bases formed where they are used when that is seldom, as `irqp`'s is), or a profile for the
-  JIT to weigh by, which methods compiled at full optimization at once do not get.
+  whole method. The cheap ways around the JIT's choice were tried and cost elsewhere, and so was not having two of
+  those values (the address bases of `cpu` and `irqp` formed where they are used: no gain); what is left is a
+  profile for the JIT to weigh by, which methods compiled at full optimization at once do not get.
 - Shorter compiles for the guest JIT. What is left outside the JIT is small: about 0.25 ms per module for its
   dynamic assembly, type and entry point (a `DynamicMethod` would be cheaper to create but has no function pointer
   for `calli`), and the emitter itself (an IL writer of its own in place of `ILGenerator` might halve that, a few

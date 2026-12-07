@@ -806,8 +806,8 @@ processor has the block's own ops to go on with. Compiling a dropped load to a p
 tried in Nunkernel's compiler for guarded memories) changed nothing, 190.7 s (183–195) against 190.0 s (188–194) in
 three rounds, and is not in.
 
-The committed kernel has the five patches. Three rounds, interleaved, of the previous section's state (its kernel,
-with dynamic PGO) and the repository as it is now, through the default path:
+The kernel committed at this point has these five patches. Three rounds, interleaved, of the previous section's
+state (its kernel, with dynamic PGO) and the repository with them, through the default path:
 
 | State | Runs | csc | `new` | `restore` | `build` | `build --no-incremental` | Whole boot |
 |---|---|---|---|---|---|---|---|
@@ -819,14 +819,16 @@ builds. The host process peaks at 1,552–1,565 MiB, against 1,550–1,570 MiB.
 
 ## Attempts that are not in
 
-Nine more attempts, on the kernel of the five patches after `main` was merged (SIMD in the guest JIT, the kernel's
-huge functions split, the SMP kernel; the boot takes what it took, 183.3 s (180–188) in the first table below):
-reads two blocks ahead, a larger block table, two CPUs, what two CPUs could share, a dispatch per handler, dispatch
-by tail calls, the previous block's note as the lookup, the truncation of addresses and what a module's code that
-does not run costs. None of them is in. Seven made neither a boot nor the interpreter faster by more than the runs
-differ among themselves; addresses that are not truncated are 6% of a boot that cannot be had safely; and the last
-is a measurement that spared a change. What the second CPU costs the SDK's commands turned out to be the guest's
-own: .NET's tiered compilation (What the guest adds on a second CPU).
+Eleven more attempts, on the kernel of the five patches after `main` was merged (SIMD in the guest JIT, the
+kernel's huge functions split, the SMP kernel; the boot takes what it took, 183.3 s (180–188) in the first table
+below): reads two blocks ahead, a larger block table, two CPUs, what two CPUs could share, a dispatch per handler,
+dispatch by tail calls, the previous block's note as the lookup, the truncation of addresses, what a module's code
+that does not run costs, address bases only where they are used often, and values of which only the lower half is
+read (the last two with sixteen modules in an assembly; Modules that share an assembly). None of them is in. Eight
+made neither a boot nor the interpreter nor the guest JIT's code faster by more than the runs differ among
+themselves; addresses that are not truncated are 6% of a boot that cannot be had safely; and two are measurements
+that spared a change. What the second CPU costs the SDK's commands turned out to be the guest's own: .NET's tiered
+compilation (What the guest adds on a second CPU).
 
 **Reading two blocks ahead.** After the fifth patch the wait for a table entry sits on the reads ahead (12.9% of
 the loop's samples). A read issued one block ahead has the time of one block to arrive: the loop's 52.1 K samples at
@@ -1099,6 +1101,34 @@ and nothing where the guest runs: the bodies off a block's path were out of the 
 save a part of the compile, which is 60–65 s of the compiler threads in a boot (5.1–5.3 K modules) and 2% of the
 boot by the calibration's measure. That is not worth the change to kwemu's translator, and it was not made.
 
+**Address bases only where they are used often.** A module's function turns a parameter that holds an address (`x`,
+the register file; `cpu`; `irqp`) into an address base once, at its entry, when it has two accesses through it or
+more, and the base then holds a register or a place in the frame for the whole method (architecture.md, Next steps).
+Of the 316,051 loads and stores in the 1,335 functions of a run's modules, 77,135 go through `x`'s base, 48,062
+through `cpu`'s (94% of them inside an `if`: the data-TLB lookups and the paths that leave) and 14,890 through
+`irqp`'s, which 1,287 functions make for about twelve accesses each. A test build forms `cpu`'s base, `irqp`'s or both
+at each access instead. Six rounds of two passes of the loop, awk, sort, md5 and gzip workloads (architecture.md) took
+0.6% longer without `cpu`'s base, 0.2% without `irqp`'s and 0.7% without both, with a standard deviation of 4 among
+the rounds. Without both, the native code of a module has 0.7% more instructions, a frame of 116 bytes instead of 141,
+and 28.3 loads from and 25.3 stores to the frame in 1,000 instructions instead of 33.9 and 29.7. Forty pairs of one
+pass, the two builds in alternating order, then took 18.99 s against 19.03 s (0.03% less, standard error 0.84): the
+loop 0.6% and sort 2.6% less, md5 3.0% and gzip 4.2% more, none of them twice its standard error. The registers that
+the two bases leave go to values that gain no more than the bases cost at their accesses, as when the parameters were
+copied to the frame (architecture.md), and less of either.
+
+**Values of which only the lower half is read.** A 64-bit local every read of which is truncated could be truncated
+once, where it is assigned. The kernel's functions read 75,855 of their i64 locals in 588,981 places; 179,899 of
+those reads are truncated at once, and 169,983 of them are the address of an access. Every read is truncated at
+once for 10,917 locals (21,923 reads, 20,772 of them addresses, 13,103 assignments), and only the lower half is
+read, following a value through sums, shifts to the left, masks and copies to other locals, for 17,443 (46,181
+reads, 26,902 addresses, 24,061 assignments): a sixth of the addresses. A 32-bit local would not do: RyuJIT extends
+it to an address at each access with the `mov` that truncates there now. A truncated copy in a 64-bit local saves a
+`mov` at each address read and costs one at each assignment, and the locals with more address reads than
+assignments are 3,665, with 15,677 address reads and 4,679 assignments, a tenth of the addresses; in the
+interpreter's loop they are 5 of 39 locals, with 27 of its 413 address reads and 13 assignments. That is the copy
+of The truncation of addresses again, for fewer locals, where it made the loop slower for more of them. It was not
+built.
+
 ## Modules that share an assembly
 
 What a module costs left one item that was Nunkernel's own choice: every module of the guest JIT was a collectible
@@ -1142,6 +1172,22 @@ back the code of fifteen released ones at most. (These boots ran a build that to
 kept an assembly per compiler thread; what is in keeps one per compiler thread and CPU, and one boot of it with its
 default took 180 s with 3.9 K mappings and 1,372 MiB.)
 
+**The compile threshold, again.** A module's assembly was a part of what a compile cost when the threshold was
+calibrated, so 2^18, 2^19 and 2^20 were run once more with sixteen modules in an assembly: the repository's kernel
+(built with 2^18) and a kernel built with 2^19, each with the host's factor of 2 and without it
+(`NUNKERNEL_JIT_COST=0`), which gives 2^19 twice. Three rounds, interleaved:
+
+| Threshold | Kernel built with | csc | `new` | `restore` | `build` | `build --no-incremental` | Whole boot | Memory mappings at their peak |
+|---|---|---|---|---|---|---|---|---|
+| 2^18 | 2^18, no factor | 10.9 s (9.9–11.9) | 29.2 s | 16.4 s | 45.8 s | 48.4 s | 178.0 s (169–185) | 6.0–6.3 K |
+| 2^19 (the default) | 2^18 | 11.6 s (10.5–14.4) | 31.0 s | 16.9 s | 46.4 s | 46.2 s | 182.7 s (169–199) | 3.7–4.0 K |
+| 2^19 | 2^19, no factor | 11.5 s (10.7–12.6) | 28.3 s | 16.9 s | 48.7 s | 47.2 s | 181.3 s (174–190) | 3.7–4.0 K |
+| 2^20 | 2^19 | 11.6 s (10.8–12.8) | 30.4 s | 17.4 s | 46.9 s | 49.2 s | 183.0 s (175–195) | 2.8–2.9 K |
+
+The four averages are within 5 s of one another and a row's own boots are 16 to 30 s apart: nothing separates the
+three thresholds now, where the calibration had 2^19 three points ahead of 2^18 with an assembly per module. The
+default stays 2^19, which is as fast with fewer modules to compile and to keep.
+
 **One CPU's modules in an assembly.** On several CPUs every CPU runs a copy of the kernel, an assembly of the same
 name as the others, and the compiler threads serve all of them. A dynamic assembly resolves a reference to another
 assembly by that assembly's name, and the first assembly it referenced under a name stands for every later one: a
@@ -1151,6 +1197,57 @@ second CPU compiled into an assembly that already held a module of the first ran
 kernel's table and globals, and the test that runs programs on two CPUs at once printed wrong results. So an
 assembly holds the modules of one CPU's host (`LinkedAssembly` refuses a module of another), and a compiler thread
 has one open for each CPU.
+
+## Accesses that share a data-TLB lookup
+
+The sixth patch (`kernel/patches/0006`) is for the code kwemu compiles, where the five before it were for its
+interpreter and its caches. Every load and store of a compiled block looks its address up in kwemu's data TLB
+inline: a dozen instructions of the host with two reads of the TLB's entry, and a branch that hands the access back
+to the interpreter on a miss. In a stats build, the compiled code of the SDK benchmark's boot ran 6.05 G accesses in
+17.1 G instructions, and 1.57 G of them come after another access of the same block through the same base register,
+not written in between, the two within 256 bytes (1.42 G within 64 bytes, 1.64 G within 4,096): the registers a
+function saves, the fields of an object.
+
+A group is loads, or stores, of general registers at a base register plus a constant, one after another in a block,
+through a base register that nothing writes in between and within 256 bytes; it ends where the interpreter runs an
+op, which may change a mapping. The group's first access looks all the group's bytes up, and the ones after it are
+at a constant from the host address it found, with no lookup. What that leaves open is a group whose bytes are on
+two pages (a frame or an object across a page end), which one lookup cannot answer. Four forms, each against the
+kernel of the five patches in pairs of one pass of the loop, awk, sort, md5 and gzip workloads (architecture.md),
+the two kernels in alternating order; ± is the standard error of the pairs' differences:
+
+| A group on two pages | Pairs | The five workloads | awk | sort | gzip | loop | md5 |
+|---|---|---|---|---|---|---|---|
+| goes to the interpreter at its first access | 40 | 7.9 ± 1.1% less | 9.7% less | 8.9% less | 3.6% less | 3.4% less | 0.1% less |
+| every access after the first tests what the first found and makes its own lookup if it has to | 40 | 2.1 ± 1.0% less | 1.5% less | 5.9% less | 0.3% more | 3.8% more | 1.5% less |
+| the same test, with the interpreter in place of the access's own lookup | 20 | 5.6 ± 0.8% less | 5.5% less | 8.9% less | 4.7% less | 0.1% less | 1.0% more |
+| the first access makes its own lookup and the block is left after it (the patch) | 40 | 7.6 ± 0.8% less | 6.8% less | 11.4% less | 6.3% less | 2.7% less | 1.5% more |
+
+(A workload's own standard error is 1.1–1.4 for awk, 1.4–2.1 for sort and 2 to 3 for gzip and the loop; md5 takes 0.45
+s and is timed in steps of 0.01 s.) The first form is the simplest, and it cannot ship: such a group stays where it is
+for as long as its frame or object does, and a loop over it would leave for the interpreter on every pass (28.1 M
+hand-backs in the SDK benchmark's boot against 21.6 M). The second is exact and loses most of the gain. Its modules
+are as large as before (8.5 KB of Wasm each), and in the native code every access after the first is a `test` and a
+`jg` over its own lookup: the JIT has no profile for a module's method and lays a path that comes back in line, where
+it moves a path that leaves the method out of the way, so the hot path takes a branch at every such access that the
+unchanged code runs straight through. The third form only measures that: the same test with the interpreter behind it,
+and most of the gain is back.
+
+The fourth needs no test. When the group's lookup fails, the first access makes its own (a miss hands it back, as
+ever); if that finds its page, the access runs and the block is left by a side exit to the next instruction, as
+after a taken branch. The rest of the block is then the block that starts there, which kwemu decodes, counts and
+compiles like any other, with groups of its own. So the accesses after the first are reached only with their bytes
+found, an access goes back to the interpreter exactly where it would alone, and a group on two pages costs a way
+out of the block: 0.07% of the groups' passes in the five workloads (0.42 M of 607 M) and 0.74% in the SDK
+benchmark's boot (6.46 M of 873 M, which have 1.54 G accesses after the first, a quarter of all accesses; 21.8 M
+hand-backs, as without the patch). A module is 6% smaller (8.0 KB of Wasm, 11.8 KB of IL).
+
+The SDK benchmark does not show the patch: three rounds, interleaved, take 193.7 s (190–200) against 191.7 s
+(179–200), csc 12.1 s against 12.0 s. Compiled code runs 54% of that boot's instructions and the interpreter takes
+most of its time; the five workloads run 98% of theirs compiled. The patch is for a guest that stays in its
+compiled code. The repository's kernel with it, through the default path, against the kernel of the five patches:
+eight pairs of the five workloads take 6.7 ± 0.9% less (15.95 s against 17.10 s, less in all eight; awk 6.4%, sort
+10.7%, gzip 4.7%, the loop 2.9% and md5 7.3% less).
 
 ## What would help
 
@@ -1169,8 +1266,10 @@ has one open for each CPU.
 - On the host's side, whatever the guest runs: large pages for the guest's memory (7% off the boot) and kwemu's
   cold paths kept out of the interpreter's loop, which upstream's build inlines into it (2–3%). Both are in (Large
   pages, and the interpreter's loop), and so are an exec TLB of 4,096 sets (7%), the host without dynamic PGO (6%)
-  and the next block's table entry read ahead (6%; The exec TLB, dynamic PGO and the next block). What the loop's
-  profile shows after them is the dispatch of an op, a sixth of the loop and one indirect jump for all ops. A jump
+  and the next block's table entry read ahead (6%; The exec TLB, dynamic PGO and the next block). For the code
+  kwemu compiles, a block's accesses through the same base register share one data-TLB lookup: 7.6% off workloads
+  that stay in their compiled code, and nothing this boot shows, more than half of whose time is the interpreter's
+  (Accesses that share a data-TLB lookup). What the interpreter's loop shows in its profile after them is the dispatch of an op, a sixth of the loop and one indirect jump for all ops. A jump
   for each handler makes the loop slower in every form tried: a `switch` after each of them in the CIL (2%), and in
   kwemu handlers that enter one another by tail calls (12–17% through Wasm's function table, more by direct calls).
   Tier-1 code for the loop sooner would give nothing: the image's code, which runs it for the first seconds of a
@@ -1195,7 +1294,9 @@ has one open for each CPU.
   (`max_cost_shift`), so Nunkernel returns 2 from `kw_host_jit_compile` (`NUNKERNEL_JIT_COST=0` returns 0 as before):
   that is 2^18 with the release's kernel (6% over the boot in four pairs of runs; 2^19 gains nothing more there) and
   2^19 with the repository's, which is built with 2^18. Together with its nursery and table that takes a tenth off
-  the boot against the release's kernel at 2^18 (The repository's own kernel).
+  the boot against the release's kernel at 2^18 (The repository's own kernel). With sixteen modules in an assembly
+  a compile costs less, and boots at 2^18, 2^19 and 2^20 are within their noise of one another; the default stays
+  2^19 (Modules that share an assembly).
 - On Nunkernel's side, the guest JIT's modules themselves (What a module costs): what is left is small. The compile
   is RyuJIT's time in proportion to the IL, and at 2^18 costs the guest about 4%; the native code is 1.28 times
   kwemu's Wasm and laid out with the exits out of the way. A collectible assembly per module was the part that was
@@ -1203,7 +1304,10 @@ has one open for each CPU.
   Linux's default limit of 65,530, and every module's code at the same offsets of blocks of its own, which costs up
   to 1.7 times in a benchmark of calls into a few dozen methods and nothing measurable with hundreds. Sixteen
   modules share an assembly now: 3% off the boot, an eighth of the mappings and 200 MiB less memory at the peak
-  (Modules that share an assembly).
+  (Modules that share an assembly). In a module's code, the address bases of `cpu` and `irqp` formed at each
+  access instead of once for the method free two places and gain nothing in forty pairs of runs; truncating a
+  value of which only the lower half is read where it is assigned would save a `mov` at a tenth of the addresses,
+  which is the copy that made the interpreter's loop slower, and was not built (Attempts that are not in).
 - Compiled code that outlives the block-table entry and the process (What a cache of translated code would take): a
   fifth of the guest's instructions are interpreted in blocks whose code had been compiled earlier in the same boot,
   and a third in blocks an earlier boot met. Keyed by the block's physical address, such a cache needs neither a hash
