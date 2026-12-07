@@ -48,6 +48,8 @@ public static partial class WasmCompiler
     public const string CompilationIdFieldName = "__compilation";
     /// <summary>The literal field of <see cref="StateTypeName"/> in a saved assembly that holds <see cref="WasmCompilerOptions.GuardedMemory"/>.</summary>
     public const string GuardedMemoryFieldName = "__guardedMemory";
+    /// <summary>The literal field of <see cref="StateTypeName"/> in a saved assembly that tells whether functions of the module are split (<see cref="WasmCompilerOptions.SplitFunctions"/>).</summary>
+    public const string SplitFunctionsFieldName = "__splitFunctions";
     /// <summary>The state class's field with the address of the function table's first entry.</summary>
     public const string TableFieldName = "Table";
     /// <summary>The state class's field with the <see cref="FunctionTable"/> itself.</summary>
@@ -78,7 +80,9 @@ public static partial class WasmCompiler
     /// Compiles a module to an assembly file instead of a dynamic assembly (<see cref="PersistedAssemblyBuilder"/>).
     /// Load the file with <see cref="Load"/>. Unlike a dynamic assembly, the file can be precompiled to native code
     /// ahead of time (ReadyToRun, by crossgen2): the runtime then neither JIT-compiles the functions nor falls back to
-    /// unoptimized code for the huge ones.
+    /// unoptimized code for the huge ones. Those are best saved whole for that, and split
+    /// (<see cref="WasmCompilerOptions.SplitFunctions"/>) in an assembly that the JIT is to compile; the assembly
+    /// records which it is (<see cref="SavedAssemblyInfo.SplitFunctions"/>).
     /// </summary>
     /// <remarks>The assembly references this assembly (<c>Nunkernel.Runtime</c>) and the running runtime's System.Private.CoreLib.</remarks>
     public static void Save(WasmModule module, Stream output, WasmCompilerOptions? options = null)
@@ -92,6 +96,9 @@ public static partial class WasmCompiler
         var guarded = emitted.State.DefineField(GuardedMemoryFieldName, typeof(bool),
             FieldAttributes.Public | FieldAttributes.Static | FieldAttributes.Literal | FieldAttributes.HasDefault);
         guarded.SetConstant(options.GuardedMemory);
+        var split = emitted.State.DefineField(SplitFunctionsFieldName, typeof(bool),
+            FieldAttributes.Public | FieldAttributes.Static | FieldAttributes.Literal | FieldAttributes.HasDefault);
+        split.SetConstant(emitted.SplitRegions > 0);
         emitted.State.CreateType();
         foreach (var c in emitted.Classes) c.CreateType();
         ab.Save(output);
@@ -363,6 +370,7 @@ public static partial class WasmCompiler
             Functions = functions,
             CanonicalTypeIds = typeIds,
             Split = split,
+            EstimateAll = true,
             GuardedMemory = host.GuardedMemory,
             HoistAddresses = true,
             RegisterHomes = registerHomes,

@@ -18,10 +18,10 @@ internal sealed class FakeRelay : ILinkSender, ILinkFrameHandler
     private readonly WireWriter _wire = new();
     private uint _commitSerial;
 
-    public FakeRelay(IBufferSource? buffers = null)
+    public FakeRelay(IBufferSource? buffers = null, IGpuSource? gpu = null)
     {
         Compositor = new WaylandCompositor { Logger = Log.Add };
-        Compositor.AttachLink(this, buffers);
+        Compositor.AttachLink(this, buffers, gpu);
     }
 
     public WaylandCompositor Compositor { get; }
@@ -29,10 +29,12 @@ internal sealed class FakeRelay : ILinkSender, ILinkFrameHandler
     public List<Event> Events { get; } = [];
     public List<(uint Conn, uint Serial)> Acks { get; } = [];
     public List<uint> Closed { get; } = [];
+    /// <summary>DMABUF_CREATED frames, each with the number of events that came before it.</summary>
+    public List<(uint Conn, uint Params, uint Buffer, int EventsBefore)> DmabufsCreated { get; } = [];
 
     // ---- ILinkSender: what the compositor sends ----
 
-    /// <summary>The engine→relay frames: WIRE, CONN_CLOSE, FDMSG, SRVOBJ, ACK.</summary>
+    /// <summary>The engine→relay frames: WIRE, CONN_CLOSE, FDMSG, SRVOBJ, ACK, DMABUF_CREATED.</summary>
     public void Send(byte[] message)
     {
         ReadOnlySpan<byte> m = message;
@@ -66,6 +68,10 @@ internal sealed class FakeRelay : ILinkSender, ILinkFrameHandler
                 case FrameType.Ack:
                     Acks.Add((U32(m, 1), U32(m, 5)));
                     m = m[9..];
+                    break;
+                case FrameType.DmabufCreated:
+                    DmabufsCreated.Add((U32(m, 1), U32(m, 5), U32(m, 9), Events.Count));
+                    m = m[13..];
                     break;
                 default:
                     throw new InvalidDataException($"frame 0x{m[0]:x2} from the compositor");
@@ -149,6 +155,48 @@ internal sealed class FakeRelay : ILinkSender, ILinkFrameHandler
         {
             m.Add(FrameType.Commit); m.U32(conn); m.U32(surface); m.U32(serial); m.U32((uint)rects.Length); m.U32(1); m.U32(24);
             m.U32(handle); m.U32(0); m.U32((uint)width); m.U32((uint)height); m.U32((uint)width * 4); m.U32(0);
+            foreach (var r in rects) { m.U32((uint)r.X); m.U32((uint)r.Y); m.U32((uint)r.W); m.U32((uint)r.H); }
+        });
+        return serial;
+    }
+
+    /// <summary>A FEATURE frame (the relay sends them first on a link).</summary>
+    public void Feature(uint feature, byte[] bytes)
+        => Message(m => { m.Add(FrameType.Feature); m.U32(feature); m.U32((uint)bytes.Length); m.AddRange(bytes); });
+
+    /// <summary>The features of a relay that names GPU clients' buffers by virtio-gpu resource: dmabuf_kind, then linux_dmabuf.</summary>
+    public void GpuFeatures(ulong device, params (uint Format, ulong Modifier)[] formats)
+    {
+        var kind = new byte[4];
+        BinaryPrimitives.WriteUInt32LittleEndian(kind, 2);
+        Feature(LinkFeature.DmabufKind, kind);
+        Feature(LinkFeature.LinuxDmabuf, FormatTable(device, formats));
+    }
+
+    /// <summary>The bytes of FEATURE linux_dmabuf: the device, then 16 bytes a format.</summary>
+    public static byte[] FormatTable(ulong device, params (uint Format, ulong Modifier)[] formats)
+    {
+        var bytes = new byte[8 + 16 * formats.Length];
+        BinaryPrimitives.WriteUInt64LittleEndian(bytes, device);
+        for (int i = 0; i < formats.Length; i++)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(8 + 16 * i), formats[i].Format);
+            BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(16 + 16 * i), formats[i].Modifier);
+        }
+        return bytes;
+    }
+
+    /// <summary>A COMMIT of virtgpu kind: the resource behind the surface's dmabuf (a ref of 36 bytes and <paramref name="more"/>).</summary>
+    public uint CommitGpu(uint conn, uint surface, uint resource, int width, int height, uint format, uint flags = 0, int more = 0, params (int X, int Y, int W, int H)[] rects)
+    {
+        uint serial = ++_commitSerial;
+        if (rects.Length == 0) rects = [(0, 0, width, height)];
+        Message(m =>
+        {
+            m.Add(FrameType.Commit); m.U32(conn); m.U32(surface); m.U32(serial); m.U32((uint)rects.Length); m.U32(2); m.U32((uint)(36 + more));
+            m.U32(resource); m.U32((uint)width); m.U32((uint)height); m.U32(format); m.U32(flags); m.U32(0); m.U32((uint)width * 4);
+            m.U32(0xffffffff); m.U32(0x00ffffff); // the implicit modifier
+            m.AddRange(new byte[more]);
             foreach (var r in rects) { m.U32((uint)r.X); m.U32((uint)r.Y); m.U32((uint)r.W); m.U32((uint)r.H); }
         });
         return serial;

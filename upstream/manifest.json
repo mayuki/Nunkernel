@@ -2,8 +2,8 @@
   "upstream": "https://github.com/pithings/unkernel",
   "kernel": {
     "file": "kernel/unkernel.wasm",
-    "sha256": "72b52645cf002903ffdb8df9328f5e7015552e1601e95544015cbcb351a200f0",
-    "description": "vmlinux32.wasm (UP, 32-bit memory and table) built by eng/build-kernel.sh from upstream at commit with kernel/patches applied, with the release bundle's base.cpio, command line and data disk template in custom sections",
+    "sha256": "0614f350bc7fd759f563f7ea9948dc1a3d1cff7be75c59941dc83df6608effeb",
+    "description": "vmlinux32.wasm (UP, 32-bit memory and table) built by eng/build-kernel.sh from upstream at commit with kernel/patches applied, with the release bundle's base.cpio, command line and data disk template and the patch to the SMP kernel of the same build in custom sections",
     "commit": "a406e9d3a6c491bafad70b48596d3ee6f66aee0e",
     "patches": "kernel/patches",
     "linuxBanner": "Linux version 7.3.4+ (unkernel@unkernel) (clang version 22.1.8 (https://github.com/llvm/llvm-project ca7933e47d3a3451d81e72ac174dcb5aa28b59d1), LLD 22.1.8 (https://github.com/llvm/llvm-project.git 95880831dcb82af0d64d441a2e50498d8c4c3271)) #415bc55aa1a6 Tue Dec  1 05:18:16 UTC 2026",

@@ -6,7 +6,7 @@ namespace Nunkernel.Wayland;
 /// <summary>One Wayland app connected through the relay (a connection of the link).</summary>
 public sealed class WaylandClient
 {
-    /// <summary>The first id of objects the compositor allocates (wl_data_offer).</summary>
+    /// <summary>The first id of objects the compositor allocates (wl_data_offer, a dmabuf's wl_buffer made by create).</summary>
     public const uint ServerIdBase = 0xff000000;
 
     private readonly Dictionary<uint, Resource> _objects = [];
@@ -49,7 +49,7 @@ public sealed class WaylandClient
     internal T Add<T>(T resource) where T : Resource
     {
         uint id = resource.Id;
-        if (id == 0 || (id >= ServerIdBase && resource is not WlDataOffer))
+        if (id == 0 || (id >= ServerIdBase && resource is not (WlDataOffer or WlBuffer { IsDmabuf: true })))
             throw new ProtocolErrorException(1, 0, $"invalid new id {id}");
         if (!_objects.TryAdd(id, resource))
             throw new ProtocolErrorException(1, 0, $"new id {id} is already in use");

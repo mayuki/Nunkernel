@@ -1,4 +1,6 @@
 using System.Reflection;
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
 using System.Text;
 using Nunkernel.Host;
 using Nunkernel.Runtime.Execution;
@@ -74,6 +76,45 @@ public class PrecompiledKernelTests
             .Select(m => m.Name).ToHashSet();
         Assert.Contains(nameof(WasmOps.SelectI64), inlinable);
         Assert.Empty(called.Where(c => c.Type == ops && inlinable.Contains(c.Method)).Select(c => c.Method).Order());
+    }
+
+    [Fact]
+    public async Task APrecompiledKernelHasItsFunctionsWhole()
+    {
+        var kernel = WasmModule.Parse(File.ReadAllBytes(KernelOrSkip()));
+        string crossgen2;
+        try
+        {
+            crossgen2 = await KernelPrecompiler.GetCrossgen2Async(cancellationToken: Token);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or PlatformNotSupportedException or FileNotFoundException)
+        {
+            Assert.Skip($"the kernel cannot be precompiled here: {ex.Message}");
+            throw;
+        }
+        string dir = Path.Combine(Path.GetTempPath(), $"nunkernel-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            // The kernel's assembly as it is saved for the JIT: with the functions that are too large for it split
+            string saved = Path.Combine(dir, "unkernel.cil.dll");
+            await KernelAssembly.SaveAsync(kernel, saved, cancellationToken: Token);
+            Assert.True(KernelAssembly.IsSplit(saved));
+
+            // crossgen2 is not given that one: it optimizes whole functions whatever their size, and a split costs calls
+            string image = await KernelPrecompiler.PrecompileAsync(kernel,
+                new KernelPrecompilerOptions { CacheDirectory = dir, Crossgen2Path = crossgen2, KernelAssemblyPath = saved }, Token);
+            Assert.False(KernelAssembly.IsSplit(image));
+            using var pe = new PEReader(File.OpenRead(image));
+            var md = pe.GetMetadataReader();
+            var names = md.MethodDefinitions.Select(h => md.GetString(md.GetMethodDefinition(h).Name)).ToHashSet();
+            Assert.Contains(".La64.decode.exec", names);
+            Assert.DoesNotContain(names, n => n.Contains("$region", StringComparison.Ordinal));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
     }
 
     [Fact]

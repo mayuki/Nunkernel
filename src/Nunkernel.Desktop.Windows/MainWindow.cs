@@ -108,7 +108,7 @@ internal sealed class MainWindow : Window
             _logFile.WriteLine($"Nunkernel Desktop {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
         }
         catch (IOException) { }
-        if (_control) new ControlPipe(Dispatcher, _host, RunAsync).Start(_closing.Token);
+        if (_control) new ControlPipe(Dispatcher, _host, RunAsync, ExecAsync, MachineCounters).Start(_closing.Token);
         Loaded += async (_, _) => await StartAsync(options);
         Closing += async (_, e) =>
         {
@@ -124,8 +124,9 @@ internal sealed class MainWindow : Window
     }
 
     /// <summary>
-    /// --distro NAME, --mem MIB, --data FILE, --no-precompile; --run CMD and --run-root CMD run commands once the guest
-    /// is up (in order, each after the last one ended; a Wayland app's command ends when the app does, so put it last).
+    /// --distro NAME, --mem MIB, --cpus N, --data FILE, --no-precompile, --no-gl (GL apps render in software); --run CMD and
+    /// --run-root CMD run commands once the guest is up (in order, each after the last one ended; a Wayland app's command
+    /// ends when the app does, so put it last).
     /// </summary>
     private SessionOptions ParseOptions(string[] args)
     {
@@ -136,8 +137,10 @@ internal sealed class MainWindow : Window
             {
                 case "--distro" when i + 1 < args.Length: o = o with { Distro = args[++i] }; break;
                 case "--mem" when i + 1 < args.Length && int.TryParse(args[i + 1], out int mem): o = o with { MemoryMiB = mem }; i++; break;
+                case "--cpus" when i + 1 < args.Length && int.TryParse(args[i + 1], out int cpus): o = o with { Cpus = Math.Clamp(cpus, 1, Nunkernel.Host.KernelHost.MaxCpus) }; i++; break;
                 case "--data" when i + 1 < args.Length: o = o with { DataDisk = args[++i] }; break;
                 case "--no-precompile": o = o with { Precompile = false }; break;
+                case "--no-gl": o = o with { Gl = false }; break;
                 case "--run" when i + 1 < args.Length: _startup.Add((args[++i], false)); break;
                 case "--run-root" when i + 1 < args.Length: _startup.Add((args[++i], true)); break;
                 case "--verbose": _host.Compositor.Verbose = true; break;
@@ -192,6 +195,37 @@ internal sealed class MainWindow : Window
         {
             Append($"[host] {command}: {ex.Message}");
         }
+    }
+
+    /// <summary>Runs a command in the guest (no Wayland session) and returns its output and exit code, for the control pipe.</summary>
+    private async Task<string> ExecAsync(string command)
+    {
+        if (_session.Machine is null) return "the guest is not running";
+        var output = new StringBuilder();
+        try
+        {
+            int code = await _session.RunAsync(command, line =>
+            {
+                lock (output) output.Append(line).Append('\n');
+            }, wayland: false);
+            return $"{output}[exit {code}]";
+        }
+        catch (Exception ex)
+        {
+            return $"{output}[failed: {ex.Message}]";
+        }
+    }
+
+    /// <summary>The machine's counters as name=value pairs, for the control pipe.</summary>
+    private string MachineCounters()
+    {
+        if (_session.Machine is not { } machine) return "";
+        var s = machine.Statistics;
+        var j = machine.JitStatistics;
+        string line = FormattableString.Invariant($"cpus={machine.Cpus} taskSwitches={s.TaskSwitches} idles={s.Idles} jitCompiled={j.Compiled} jitCompileMs={j.CompileMilliseconds:F0} jitLive={j.Live} jitFreed={j.Freed}");
+        if (machine.Gpu is not { } gpu) return line;
+        var g = gpu.Statistics;
+        return line + FormattableString.Invariant($" gpuCommands={g.Commands} gpuErrors={g.Errors} gpuSubmits={g.Submits} gpuSubmitBytes={g.SubmitBytes} gpuFences={g.Fences} gpuReadbacks={g.Readbacks}");
     }
 
     private void SetStatus(string state)

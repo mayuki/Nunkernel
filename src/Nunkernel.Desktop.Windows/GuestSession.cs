@@ -14,11 +14,22 @@ internal sealed record SessionOptions
     /// <summary>The persistent data disk (installed packages survive restarts); created when missing.</summary>
     public string DataDisk { get; init; } = Path.Combine(DistroImages.DefaultCacheDirectory, "..", "desktop", "debian-data.img");
     public bool Precompile { get; init; } = true;
+    /// <summary>
+    /// The guest's CPUs (<see cref="LinuxMachineOptions.Cpus"/>): more than one run the SMP kernel, and apps that
+    /// compute at the same time do so on as many of the host's processors.
+    /// </summary>
+    public int Cpus { get; init; } = 1;
+    /// <summary>
+    /// GL apps render on this machine's GPU: the guest gets a virtio-gpu card with 3D, when the native renderer is
+    /// there (virglrenderer; without it, or without this, there is no card and GL apps render in software).
+    /// </summary>
+    public bool Gl { get; init; } = true;
 }
 
 /// <summary>
 /// The guest: a Linux machine booted with kwshm and <c>kw.wayland=1</c>, so its relay (wlandr) serves Wayland apps
-/// and dials the host's compositor on vsock port 1023 when the first app connects.
+/// and dials the host's compositor on vsock port 1023 when the first app connects. Where the guest has a virtio-gpu
+/// render node, the relay names GL apps' buffers by GPU resource, which the compositor reads from the card's renderer.
 /// </summary>
 internal sealed class GuestSession(CompositorHost host) : IAsyncDisposable
 {
@@ -53,10 +64,13 @@ internal sealed class GuestSession(CompositorHost host) : IAsyncDisposable
         _machine = LinuxMachine.Create(new LinuxMachineOptions
         {
             MemoryMiB = options.MemoryMiB,
+            Cpus = options.Cpus,
             DistroImage = distro,
             DataDiskPath = dataDisk,
             ExtraCommandLine = "kw.wayland=1",
             EnableShm = true,
+            // 3D or no card at all: a card without it would only be a display nothing shows
+            Gpu = options.Gl ? new VirtioGpuOptions { Virgl = VirglMode.Required } : null,
             Precompile = options.Precompile,
             PrecompilerOptions = new KernelPrecompilerOptions { Progress = p => Log?.Invoke($"[host] precompile: {p.Stage}") },
             Network = _network,
@@ -71,17 +85,20 @@ internal sealed class GuestSession(CompositorHost host) : IAsyncDisposable
             Exited?.Invoke(why);
         }, TaskScheduler.Default);
 
-        Log?.Invoke($"[host] booting ({options.MemoryMiB} MiB, data disk {dataDisk})");
+        // A kernel file without an SMP kernel has one CPU whatever was asked for
+        Log?.Invoke($"[host] booting ({options.MemoryMiB} MiB, {_machine.Cpus} CPU{(_machine.Cpus == 1 ? "" : "s")}, data disk {dataDisk})");
         await _machine.StartAsync(cancellationToken).ConfigureAwait(false);
         Log?.Invoke($"[host] {_machine.Banner}");
 
         var shm = _machine.Shm ?? throw new InvalidOperationException("the kernel has no kwshm device");
         var buffers = new KwshmBufferSource(shm);
+        var gpu = _machine.Gpu is { Is3D: true } card ? new VirtioGpuSource(card) : null;
+        Log?.Invoke(gpu is null ? "[host] GL apps render in software" : $"[host] GL apps render on {_machine.Gpu!.Renderer}");
         _listener = _machine.Vsock!.Listen(WaylandPort, connection =>
         {
             Log?.Invoke("[host] the Wayland relay connected");
             var link = new StreamLinkTransport(connection.AsStream());
-            _ = host.ServeAsync(link, buffers, _cts.Token).ContinueWith(_ => Log?.Invoke("[host] the Wayland relay disconnected"), TaskScheduler.Default);
+            _ = host.ServeAsync(link, buffers, gpu, _cts.Token).ContinueWith(_ => Log?.Invoke("[host] the Wayland relay disconnected"), TaskScheduler.Default);
         });
     }
 

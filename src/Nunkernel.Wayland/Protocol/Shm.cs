@@ -69,24 +69,29 @@ internal sealed class WlShmPool(WaylandClient client, uint id, int size) : Resou
 
 /// <summary>
 /// A buffer (wl_buffer). Its pixels stay in the guest: the relay names them at each commit (COMMIT and a buffer
-/// handle in shared memory) and releases the buffer to the app itself.
+/// handle in shared memory, or the GPU resource behind a dmabuf) and releases the buffer to the app itself.
 /// </summary>
 public sealed class WlBuffer : Resource
 {
-    internal WlBuffer(WaylandClient client, uint id, int width, int height, int stride, uint format) : base(client, id, 1)
+    internal WlBuffer(WaylandClient client, uint id, int width, int height, int stride, uint format, bool dmabuf = false) : base(client, id, 1)
     {
         Width = width;
         Height = height;
         Stride = stride;
         Format = format;
+        IsDmabuf = dmabuf;
     }
 
     public override string Interface => "wl_buffer";
     public int Width { get; }
     public int Height { get; }
     public int Stride { get; }
-    /// <summary>The wl_shm format: 0 ARGB8888, 1 XRGB8888.</summary>
+    /// <summary>The wl_shm format: 0 ARGB8888, 1 XRGB8888; for a dmabuf, others are their DRM fourcc (as wl_shm has them).</summary>
     public uint Format { get; }
+    /// <summary>Made from a dmabuf (zwp_linux_buffer_params_v1): a GPU client's buffer.</summary>
+    public bool IsDmabuf { get; }
+    /// <summary>The format has no alpha.</summary>
+    public bool Opaque => Format is WlShm.FormatXrgb8888 or GpuBuffer.Xbgr8888;
 
     internal override void Dispatch(ushort opcode, ref WireReader args)
     {

@@ -75,6 +75,47 @@ public class LinkTests
     }
 
     [Fact]
+    public void AGpuCommitNamesAResourceAndItsBuffer()
+    {
+        // resource 5, 640x480 XRGB8888, y_invert, offset 0, stride 2560, the implicit modifier, and a field of a later version
+        var reference = new byte[40];
+        uint[] fields = [5, 640, 480, GpuBuffer.Xrgb8888, 1, 0, 2560, 0xffffffff, 0x00ffffff];
+        for (int i = 0; i < fields.Length; i++) System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(reference.AsSpan(i * 4), fields[i]);
+        var rect = new byte[16];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(rect.AsSpan(8), 640);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(rect.AsSpan(12), 480);
+
+        Assert.True(new CommitFrame { Kind = 2, Ref = reference, Rects = rect }.TryGetGpu(out var buffer));
+        Assert.Equal(new GpuBuffer(5, 640, 480, GpuBuffer.Xrgb8888, 1, GpuBuffer.ImplicitModifier), buffer);
+        Assert.True(buffer.YInvert);
+        Assert.True(buffer.Opaque);
+
+        // Another kind, a short ref, no damage, damage outside the buffer, no resource
+        Assert.False(new CommitFrame { Kind = 1, Ref = reference, Rects = rect }.TryGetGpu(out _));
+        Assert.False(new CommitFrame { Kind = 2, Ref = reference.AsSpan(0, 32), Rects = rect }.TryGetGpu(out _));
+        Assert.False(new CommitFrame { Kind = 2, Ref = reference, Rects = default }.TryGetGpu(out _));
+        rect[0] = 1;
+        Assert.False(new CommitFrame { Kind = 2, Ref = reference, Rects = rect }.TryGetGpu(out _));
+        rect[0] = 0;
+        reference[0] = 0;
+        Assert.False(new CommitFrame { Kind = 2, Ref = reference, Rects = rect }.TryGetGpu(out _));
+    }
+
+    [Fact]
+    public void ADmabufCreatedFrameComesBetweenAnAppsWireFrames()
+    {
+        var b = new LinkMessageBuilder();
+        b.Wire(1, new byte[8]);
+        b.DmabufCreated(1, 20, 0xff000000);
+        b.Wire(1, new byte[12]);
+        byte[] message = b.Take()!;
+        // WIRE (9 + 8 bytes), then type 0x0d, conn, params, buffer, then a WIRE frame of its own
+        Assert.Equal(17 + 13 + 21, message.Length);
+        Assert.Equal(new byte[] { 0x0d, 1, 0, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0xff }, message[17..30]);
+        Assert.Equal(FrameType.Wire, message[30]);
+    }
+
+    [Fact]
     public void Lz4BlocksDecode()
     {
         // "abcabcabcabc" + "xyz": literals "abc", a match of 9 at offset 3, then the last literals

@@ -128,6 +128,136 @@ public class RegisterHomeTests
             c.Get(4).I64(3).Op(Op.I64Mul).Tee(5).Get(3).Op(Op.I64Add);
             StoreRegister(c, 1);
         }, 0, 9));
+        // And what it stored is read without a load
+        Assert.Equal(2, Agree((c, _) =>
+        {
+            LoadRegister(c, 0);
+            LoadRegister(c, 1);
+            c.Get(4).I64(3).Op(Op.I64Mul).Tee(5).Get(5).Op(Op.I64Add).Get(3).Op(Op.I64Add);
+            StoreRegister(c, 1);
+        }, 0, 9));
+    }
+
+    [Fact]
+    public void ARegisterReadAfterItIsWrittenIsNotLoadedAgain()
+    {
+        // r1 = r0 + jl, written back; the result is r1 * 3 + r1: two reads of what the code has just stored
+        static Action<Code, int> Body(bool join) => (c, _) =>
+        {
+            LoadRegister(c, 0);
+            LoadRegister(c, 1);
+            c.Get(4).Get(3).Op(Op.I64Add).Set(5);
+            StoreRegister(c, 1);
+            if (join) c.Block().End(); // other code could come in here: not this stretch of code any more
+            c.Get(5).I64(3).Op(Op.I64Mul).Get(5).Op(Op.I64Add);
+        };
+        Assert.Equal(2, Agree(Body(join: false), 0, 5));
+        Assert.Equal(2, Agree(Body(join: true), 0, 5));
+
+        // A read from the temporary the store took its value from is one instruction; a load from the register file
+        // (the address base, the offset, the add, the load) is four
+        var host = Host();
+        int straight = WasmCompiler.CompileLinked(Module(Body(join: false)), host.Compiled, "f", registerHomes: true).Measured.Instructions;
+        int joined = WasmCompiler.CompileLinked(Module(Body(join: true)), host.Compiled, "f", registerHomes: true).Measured.Instructions;
+        Assert.Equal(2 * 3, joined - straight);
+    }
+
+    [Fact]
+    public void InAFunctionThatUsesSimdARegisterIsLoadedAgain()
+    {
+        // The same function with a vector constant made and dropped. The JIT's inlined vector code gives a method
+        // more locals than it tracks, and a temporary per register would add to them: the stores share one
+        static Action<Code, int> Body(bool join) => (c, _) =>
+        {
+            LoadRegister(c, 0);
+            LoadRegister(c, 1);
+            c.Simd(0x0C /* v128.const */).Data(new byte[16]).Drop();
+            c.Get(4).Get(3).Op(Op.I64Add).Set(5);
+            StoreRegister(c, 1);
+            if (join) c.Block().End();
+            c.Get(5).I64(3).Op(Op.I64Mul).Get(5).Op(Op.I64Add);
+        };
+        Assert.Equal(2, Agree(Body(join: false), 0, 5));
+
+        var host = Host();
+        var straight = WasmCompiler.CompileLinked(Module(Body(join: false)), host.Compiled, "f", split: FunctionSplitOptions.Never, registerHomes: true);
+        var joined = WasmCompiler.CompileLinked(Module(Body(join: true)), host.Compiled, "f", split: FunctionSplitOptions.Never, registerHomes: true);
+        Assert.Equal(joined.Measured.Instructions, straight.Measured.Instructions);
+        Assert.Equal(joined.Measured.Locals, straight.Measured.Locals);
+        // And the planner counts the loads
+        Assert.Equal(joined.Estimated.Instructions, straight.Estimated.Instructions);
+        Assert.True(straight.Estimated.Instructions >= straight.Measured.Instructions);
+    }
+
+    [Fact]
+    public void AReadWherePathsJoinLoadsTheRegister()
+    {
+        // An if without an else that may assign r1 again
+        Assert.Equal(2, Agree((c, _) =>
+        {
+            LoadRegister(c, 0);
+            LoadRegister(c, 1);
+            c.Get(4).I64(1).Op(Op.I64Add).Set(5);
+            c.Get(3).Op(Op.I64Eqz).If().Get(5).I64(2).Op(Op.I64Mul).Set(5).End();
+            StoreRegister(c, 1);
+            c.Get(5);
+        }, 0, 1));
+
+        // The arms of an if: the else arm reads what was written before the if, not what the other arm wrote
+        Assert.Equal(3, Agree((c, _) =>
+        {
+            for (int r = 0; r < 3; r++) LoadRegister(c, r);
+            c.Get(4).I64(1).Op(Op.I64Add).Set(5);
+            c.Get(3).Op(Op.I64Eqz).If().I64(77).Set(5).Else().Get(5).I64(3).Op(Op.I64Mul).Set(6).End();
+            StoreRegister(c, 1);
+            StoreRegister(c, 2);
+            c.Get(5).Get(6).Op(Op.I64Add);
+        }, 0, 1));
+
+        // A block that a branch leaves before it assigns r1 again
+        Assert.Equal(2, Agree((c, _) =>
+        {
+            LoadRegister(c, 0);
+            LoadRegister(c, 1);
+            c.Get(4).Set(5);
+            c.Block().Get(3).Op(Op.I64Eqz).BrIf(0).Get(5).I64(7).Op(Op.I64Add).Set(5).End();
+            StoreRegister(c, 1);
+            c.Get(5);
+        }, 0, 1));
+
+        // A loop: every round reads the r1 the round before wrote, not the one from before the loop
+        Assert.Equal(3, Agree((c, _) =>
+        {
+            for (int r = 0; r < 3; r++) LoadRegister(c, r);
+            c.I64(1).Set(5);
+            c.Block().Loop()
+                .Get(3).Op(Op.I64Eqz).BrIf(1)
+                .Get(6).Get(5).Op(Op.I64Add).Set(6)
+                .Get(5).I64(2).Op(Op.I64Mul).Set(5)
+                .Get(3).I64(1).Op(Op.I64Sub).Set(3)
+                .Br(0)
+            .End().End();
+            StoreRegister(c, 1);
+            StoreRegister(c, 2);
+            c.Get(6).Get(5).Op(Op.I64Add);
+        }, 0, 1, 9));
+    }
+
+    [Fact]
+    public void AReadAfterACallLoadsTheRegister()
+    {
+        // r1 += 5; the helper adds r0 + 1 to r1 in memory; the result is r1 as the helper left it
+        Assert.Equal(2, Agree((c, type) =>
+        {
+            LoadRegister(c, 0);
+            LoadRegister(c, 1);
+            c.Get(5).I64(5).Op(Op.I64Add).Set(5);
+            StoreRegister(c, 1);
+            CallHelper(c, type, slot: 1, a: 0, b: 1).Drop();
+            LoadRegister(c, 0);
+            LoadRegister(c, 1);
+            c.Get(5).Get(4).Op(Op.I64Add);
+        }));
     }
 
     [Fact]

@@ -56,6 +56,18 @@ public class SavedAssemblyTests
                     WasmCompiler.Save(module, file, new WasmCompilerOptions { AssemblyName = "Nunkernel.Test.Info", GuardedMemory = guarded });
                 Assert.Equal(new SavedAssemblyInfo(WasmCompiler.GetCompilationId(module), guarded), WasmCompiler.ReadSavedAssemblyInfo(path));
             }
+
+            // Whether functions were split is recorded: such an assembly is for the JIT, which cannot optimize them whole
+            var huge = new WasmModuleBuilder();
+            huge.Export("f", huge.Function(I32, I32, c => c.Block().Get(0).I32(1).Op(Op.I32Add).Set(0).End().Get(0)));
+            var hugeModule = WasmModule.Parse(huge.Build());
+            foreach (var split in (FunctionSplitOptions?[])[null, FunctionSplitOptions.Default, TestModule.Forced])
+            {
+                using (var file = File.Create(path))
+                    WasmCompiler.Save(hugeModule, file, new WasmCompilerOptions { AssemblyName = "Nunkernel.Test.Info", SplitFunctions = split });
+                Assert.Equal(new SavedAssemblyInfo(WasmCompiler.GetCompilationId(hugeModule), GuardedMemory: false, SplitFunctions: split == TestModule.Forced),
+                    WasmCompiler.ReadSavedAssemblyInfo(path));
+            }
             File.WriteAllText(path, "not an assembly");
             Assert.Null(WasmCompiler.ReadSavedAssemblyInfo(path));
             Assert.Null(WasmCompiler.ReadSavedAssemblyInfo(typeof(SavedAssemblyTests).Assembly.Location));

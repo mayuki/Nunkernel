@@ -6,13 +6,15 @@ namespace Nunkernel.Runtime.Compilation;
 /// <summary>What <see cref="WasmCompiler.Save"/> stored in an assembly (<see cref="WasmCompiler.ReadSavedAssemblyInfo"/>).</summary>
 /// <param name="CompilationId">The <see cref="WasmCompiler.GetCompilationId"/> of the module and compiler it was saved from.</param>
 /// <param name="GuardedMemory">Compiled for a guarded memory (<see cref="WasmCompilerOptions.GuardedMemory"/>).</param>
-public sealed record SavedAssemblyInfo(string CompilationId, bool GuardedMemory);
+/// <param name="SplitFunctions">Functions of the module are compiled in several methods (<see cref="WasmCompilerOptions.SplitFunctions"/>).</param>
+public sealed record SavedAssemblyInfo(string CompilationId, bool GuardedMemory, bool SplitFunctions = false);
 
 public static partial class WasmCompiler
 {
     /// <summary>
     /// Reads what <see cref="WasmCompiler.Save"/> stored in an assembly file without loading it: its compilation ID
-    /// (<see cref="WasmCompiler.GetCompilationId"/>) and whether it is compiled for a guarded memory.
+    /// (<see cref="WasmCompiler.GetCompilationId"/>), whether it is compiled for a guarded memory and whether
+    /// functions are split in it.
     /// </summary>
     /// <returns>Null when the file is not an assembly saved by <see cref="WasmCompiler.Save"/>.</returns>
     public static SavedAssemblyInfo? ReadSavedAssemblyInfo(string path)
@@ -31,6 +33,7 @@ public static partial class WasmCompiler
                 if (!md.StringComparer.Equals(type.Name, name) || !md.StringComparer.Equals(type.Namespace, ns)) continue;
                 string? id = null;
                 bool? guarded = null;
+                bool split = false;
                 foreach (var fieldHandle in type.GetFields())
                 {
                     var field = md.GetFieldDefinition(fieldHandle);
@@ -42,9 +45,11 @@ public static partial class WasmCompiler
                             id = blob.ReadUTF16(blob.Length);
                         else if (md.StringComparer.Equals(field.Name, GuardedMemoryFieldName) && constant.TypeCode == ConstantTypeCode.Boolean)
                             guarded = blob.ReadBoolean();
+                        else if (md.StringComparer.Equals(field.Name, SplitFunctionsFieldName) && constant.TypeCode == ConstantTypeCode.Boolean)
+                            split = blob.ReadBoolean();
                     }
                 }
-                return id is null ? null : new SavedAssemblyInfo(id, guarded ?? false);
+                return id is null ? null : new SavedAssemblyInfo(id, guarded ?? false, split);
             }
             return null;
         }

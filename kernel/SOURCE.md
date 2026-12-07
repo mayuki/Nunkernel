@@ -2,12 +2,13 @@
 
 | File | What | License |
 |---|---|---|
-| `unkernel.wasm` | The kernel Nunkernel runs: upstream unkernel's kernel, built from source with Nunkernel's changes to kwemu (`patches/`), with the base initramfs, the command line and the data disk template of an upstream release. The commits, the release and the SHA-256 are in [../upstream/manifest.json](../upstream/manifest.json) | GPL-2.0-only as a whole |
-| `unkernel.cil.dll` | `unkernel.wasm` compiled to CIL by Nunkernel's compiler (`KernelAssembly.SaveAsync`, for a guarded memory) | GPL-2.0-only |
+| `unkernel.wasm` | The kernel Nunkernel runs: upstream unkernel's kernel, built from source with Nunkernel's changes to kwemu (`patches/`), with the base initramfs, the command line and the data disk template of an upstream release, and the SMP kernel of the same build as a patch. The commits, the release and the SHA-256 are in [../upstream/manifest.json](../upstream/manifest.json) | GPL-2.0-only as a whole |
+| `unkernel.cil.dll` | `unkernel.wasm` compiled to CIL by Nunkernel's compiler (`KernelAssembly.SaveAsync`, for a guarded memory, the functions too large for the JIT split) | GPL-2.0-only |
+| `unkernel.smp.cil.dll` | The SMP kernel that `unkernel.wasm` carries as a patch (its custom section `unkernel.kernel.smp.kwpatch`, applied by `KernelPatch`), compiled to CIL the same way | GPL-2.0-only |
 | `patches/` | Nunkernel's changes to unkernel's sources, as patches to the pinned commit | GPL-2.0-or-later, as the files of unkernel they change |
 | `COPYING` | The text of the GNU General Public License, version 2 | |
 
-Both binaries are covered by the GNU General Public License, version 2 ([COPYING](COPYING)). See
+The binaries are covered by the GNU General Public License, version 2 ([COPYING](COPYING)). See
 [../THIRD-PARTY.md](../THIRD-PARTY.md) for what they contain.
 
 ## What is changed, and why
@@ -59,19 +60,23 @@ The complete corresponding source of `unkernel.wasm` is:
   1.37.0 as packaged by Alpine Linux (`busybox-static`, pinned in unkernel's `guest/base/pins.sh`):
   <https://busybox.net/> and Alpine's [aports](https://gitlab.alpinelinux.org/alpine/aports/-/tree/master/main/busybox).
 
-The corresponding source of `unkernel.cil.dll` is the source of `unkernel.wasm` above together with this repository at
-the same commit: `unkernel.cil.dll` is built from `unkernel.wasm` by `src/Nunkernel.Runtime` with
-`eng/update-kernel.sh` (or `eng/update-kernel.ps1`).
+The corresponding source of `unkernel.cil.dll` and `unkernel.smp.cil.dll` is the source of `unkernel.wasm` above
+together with this repository at the same commit: they are built from `unkernel.wasm` (the SMP kernel is the same
+source tree built with `CONFIG_SMP`, carried in the file as a patch) by `src/Nunkernel.Runtime` and
+`src/Nunkernel.Host` (`KernelPatch`) with `eng/update-kernel.sh` (or `eng/update-kernel.ps1`).
 
 ## Building
 
 `eng/build-kernel.sh` (Linux) builds `unkernel.wasm` from the above: it fetches unkernel at `kernel.commit`, applies
-`patches/*.patch`, runs unkernel's own `kernel/build.sh kernel` (the UP kernel with kwemu, lowered to a 32-bit memory
-and table), appends the release bundle's `unkernel.initrd`, `unkernel.cmdline` and `unkernel.datadisk` custom sections,
-and records the file's SHA-256 and the kernel's banner in the manifest. It needs what unkernel's `./setup.sh --check`
-lists for a kernel build (Zig 0.16, clang 21 or later with lld and the LLVM tools, cmake, ninja, gcc, make, flex,
-bison, bc, m4, perl, python3). The first run builds unkernel's patched wasm-ld, about 45 minutes on 4 cores; a run
-after that takes a few minutes.
+`patches/*.patch`, runs unkernel's own `kernel/build.sh kernel` and `kernel/build.sh smp` (the UP kernel and the SMP
+kernel with kwemu, each lowered to a 32-bit memory and table), and has unkernel's own bundler
+(`kernel/tools/bundle.mjs`) put the UP kernel together with the release bundle's base initramfs, command line and
+data disk template (the contents of its `unkernel.initrd`, `unkernel.cmdline` and `unkernel.datadisk` custom
+sections) and the patch that turns the UP kernel into the SMP one (`unkernel.kernel.smp.kwpatch`); then it records
+the file's SHA-256 and the kernel's banner in the manifest. It needs what unkernel's `./setup.sh --check` lists for
+a kernel build (Zig 0.16, clang 21 or later with lld and the LLVM tools, cmake, ninja, gcc, make, flex, bison, bc,
+m4, perl, python3) and Node.js 24 for the bundler. The first run builds unkernel's patched wasm-ld, about 45 minutes
+on 4 cores; a run after that takes a few minutes.
 
 unkernel's kernels are reproducible: the same sources built with the same toolchain give the same file. The
 toolchain names itself in the kernel's banner (`kernel.linuxBanner`: the compiler and the linker with their
@@ -79,7 +84,8 @@ revisions, the linker's being a commit of the locally patched LLVM tree), so a b
 another build of the patched wasm-ld, differs from the committed file in that string and in what follows from its
 length. The committed kernel was built with clang 22.1.8 from LLVM's release binaries, Zig 0.16.0 and Binaryen 133.
 The banner's build number is unkernel's hash of the kernel tree, the kwemu sources, the toolchain patches and the Zig
-version: it names the patched sources, and is the same in every build of them.
+version: it names the patched sources, and is the same in every build of them, the SMP kernel's included (its banner
+differs in the word SMP, which is what the bundler checks before it makes the patch).
 
 ## Updating
 
@@ -89,10 +95,11 @@ version: it names the patched sources, and is the same in every build of them.
    manifest (npm version, commit, hashes) and `DistroImages.DefaultReleaseUrl`, and update the versions above and in
    [../THIRD-PARTY.md](../THIRD-PARTY.md).
 3. Run `eng/build-kernel.sh`, then `eng/update-kernel.sh` (or `eng/update-kernel.ps1`), which saves
-   `unkernel.cil.dll` again.
+   `unkernel.cil.dll` and `unkernel.smp.cil.dll` again.
 4. Commit `kernel/` and `upstream/manifest.json`.
 
-`unkernel.cil.dll` is tied to the source of `src/Nunkernel.Runtime`: after any change to it, the file is stale and
-Nunkernel compiles the kernel at start-up as it would without it (the integration test
-`TheRepositorysKernelAssemblyIsCurrent` reports it as skipped). Save it again with `eng/update-kernel` when it should
-be current, typically for a release, rather than with every change: each version stays in the history.
+`unkernel.cil.dll` and `unkernel.smp.cil.dll` are tied to the source of `src/Nunkernel.Runtime`: after any change to
+it, the files are stale and Nunkernel compiles the kernel at start-up as it would without them (the integration tests
+`TheRepositorysKernelAssemblyIsCurrent` and `TheRepositorysSmpKernelAssemblyIsCurrent` report that as skipped). Save
+them again with `eng/update-kernel` when they should be current, typically for a release, rather than with every
+change: each version stays in the history.

@@ -27,10 +27,20 @@ namespace Nunkernel.Host;
 /// <param name="Recompiled">Modules compiled again because a method came out past the JIT's limits (<see cref="LinkedModule.Attempts"/>).</param>
 /// <param name="Unoptimized">Modules that still have a method past the JIT's limits, which runs unoptimized.</param>
 /// <param name="RegistersInMemory">Guest registers that the compiled modules use in the register file instead of loading them into a local (<see cref="LinkedModule.RegistersInMemory"/>).</param>
+/// <param name="Simd">Modules compiled that use SIMD (v128) instructions.</param>
 public sealed record JitStatistics(
     bool Enabled, bool Requested, long Compiled, int Live, int MaxLive, long Freed, long Failed, long Discarded,
     double CompileMilliseconds, double MaxCompileMilliseconds, long Bytes, long ILBytes, long Unloaded, long SplitRegions = 0, long Chained = 0,
-    long Split = 0, long Recompiled = 0, long Unoptimized = 0, long RegistersInMemory = 0);
+    long Split = 0, long Recompiled = 0, long Unoptimized = 0, long RegistersInMemory = 0, long Simd = 0)
+{
+    /// <summary>The counters of two CPUs together (each CPU of an SMP kernel has a JIT of its own).</summary>
+    public static JitStatistics operator +(JitStatistics a, JitStatistics b) => new(
+        a.Enabled || b.Enabled, a.Requested || b.Requested, a.Compiled + b.Compiled, a.Live + b.Live, a.MaxLive + b.MaxLive, a.Freed + b.Freed,
+        a.Failed + b.Failed, a.Discarded + b.Discarded, a.CompileMilliseconds + b.CompileMilliseconds,
+        Math.Max(a.MaxCompileMilliseconds, b.MaxCompileMilliseconds), a.Bytes + b.Bytes, a.ILBytes + b.ILBytes, a.Unloaded + b.Unloaded,
+        a.SplitRegions + b.SplitRegions, a.Chained + b.Chained, a.Split + b.Split, a.Recompiled + b.Recompiled, a.Unoptimized + b.Unoptimized,
+        a.RegistersInMemory + b.RegistersInMemory, a.Simd + b.Simd);
+}
 
 /// <summary>
 /// The host side of kwemu's JIT tier (upstream js/core/jit.ts; contract in src/emu/jitcore.zig). kwemu translates hot
@@ -61,21 +71,68 @@ public sealed record JitStatistics(
 /// many follow one another. A slot whose code has not arrived yet still holds its stub, which hands the block back to
 /// the interpreter as it does when the run loop enters it.
 /// </para>
+/// <para>
+/// SIMD (upstream's cap_simd and cap_fma): kwemu translates the guest's AdvSIMD, AES, SHA and PMULL instructions to
+/// Wasm SIMD, which the compiler turns into <see cref="System.Runtime.Intrinsics.Vector128{T}"/> operations; without
+/// it they run through the interpreter even inside compiled code. Its relaxed multiply-adds are always fused here
+/// (<see cref="System.Runtime.Intrinsics.Vector128.FusedMultiplyAdd(System.Runtime.Intrinsics.Vector128{double}, System.Runtime.Intrinsics.Vector128{double}, System.Runtime.Intrinsics.Vector128{double})"/>),
+/// which is what the FMA capability promises.
+/// </para>
 /// </remarks>
 internal sealed class JitHost
 {
-    private const int CapAvailable = 1, CapMem32 = 2, CapTable = 16, CapTail = 128, CapChain = 512;
+    private const int CapAvailable = 1, CapMem32 = 2, CapTable = 16, CapSimd = 32, CapFma = 64, CapTail = 128, CapChain = 512;
     private const int MaxModule = 1 << 20;
     private const int MaxLogged = 5;
 
-    private sealed record Request(int Slot, long Generation, byte[] Module)
+    internal sealed record Request(JitHost Owner, int Slot, long Generation, byte[] Module)
     {
         /// <summary>When the module was queued (<see cref="HostProfile"/>).</summary>
         public long Queued { get; } = HostProfile.Now();
     }
 
-    private readonly bool _enabled, _chaining, _registerHomes;
-    private readonly int _compilerThreads;
+    /// <summary>
+    /// The background threads that compile modules, and their queue: one set for a kernel, whose CPUs each have a
+    /// <see cref="JitHost"/> of their own (an SMP kernel's CPUs take turns being the busy one, and a thread that
+    /// belonged to an idle CPU would compile nothing).
+    /// </summary>
+    internal sealed class CompilerPool(int threads)
+    {
+        private readonly Channel<Request> _queue = Channel.CreateUnbounded<Request>();
+        private readonly Lock _lock = new();
+        private Thread[]? _compilers;
+
+        public int Threads { get; } = threads;
+
+        public void Enqueue(Request request)
+        {
+            if (_compilers is null)
+            {
+                lock (_lock)
+                {
+                    // CoreCLR's JIT runs on these threads, beside the kernel's
+                    _compilers ??= [.. Enumerable.Range(0, Threads).Select(i => new Thread(CompileLoop) { IsBackground = true, Name = $"kwemu JIT compiler {i}" })];
+                    foreach (var t in _compilers.Where(t => t.ThreadState.HasFlag(System.Threading.ThreadState.Unstarted))) t.Start();
+                }
+            }
+            _queue.Writer.TryWrite(request);
+        }
+
+        private void CompileLoop()
+        {
+            var reader = _queue.Reader;
+            while (reader.WaitToReadAsync().AsTask().GetAwaiter().GetResult())
+            {
+                while (reader.TryRead(out var request)) request.Owner.CompileInBackground(request);
+            }
+        }
+
+        public void Stop() => _queue.Writer.TryComplete();
+    }
+
+    private readonly bool _enabled, _chaining, _registerHomes, _simd;
+    private readonly CompilerPool _pool;
+    private readonly bool _ownsPool;
     private readonly Action<string> _log;
     private readonly Lock _lock = new();
     // Per slot (kwemu's view): the stub it held before its first compile, and a generation that every compile and
@@ -84,24 +141,26 @@ internal sealed class JitHost
     private readonly Dictionary<int, long> _generation = [];
     private readonly Dictionary<int, LinkedModule> _installed = [];
     private readonly List<WeakReference> _released = [];
-    private readonly Channel<Request> _queue = Channel.CreateUnbounded<Request>();
-    private Thread[]? _compilers;
     private CompiledModule? _kernel;
     private FunctionTable? _table;
     private bool _requested, _stopped;
     private long _nextGeneration, _compiled, _freed, _failed, _discarded, _bytes, _ilBytes, _splitRegions, _chained, _unloaded, _ticks, _maxTicks;
-    private long _split, _recompiled, _unoptimized, _registersInMemory;
+    private long _split, _recompiled, _unoptimized, _registersInMemory, _simdModules;
     private int _maxLive, _logged;
 
     /// <param name="chaining">Offer tail calls and chaining: compiled modules enter one another without returning to kwemu's run loop.</param>
     /// <param name="registerHomes">Compile the guest registers a module holds in locals as the register file's memory (registerHomes of <see cref="WasmCompiler.CompileLinked"/>).</param>
     /// <param name="compilerThreads">The background compiler threads; 0: as many as the machine suggests (<see cref="CompilerThreads"/>).</param>
-    public JitHost(bool enabled, bool chaining, bool registerHomes, int compilerThreads, Action<string> log)
+    /// <param name="simd">Offer SIMD and fused multiply-adds: kwemu translates the guest's vector and crypto instructions too.</param>
+    /// <param name="pool">The compiler threads to share with other CPUs' hosts; null: threads of this host's own.</param>
+    public JitHost(bool enabled, bool chaining, bool registerHomes, int compilerThreads, Action<string> log, bool simd = true, CompilerPool? pool = null)
     {
         _enabled = enabled;
+        _simd = simd;
         _chaining = chaining;
         _registerHomes = registerHomes;
-        _compilerThreads = CompilerThreads(compilerThreads, Environment.ProcessorCount);
+        _ownsPool = pool is null;
+        _pool = pool ?? new CompilerPool(CompilerThreads(compilerThreads, Environment.ProcessorCount));
         _log = log;
     }
 
@@ -125,7 +184,7 @@ internal sealed class JitHost
     public void Stop()
     {
         lock (_lock) _stopped = true;
-        _queue.Writer.TryComplete();
+        if (_ownsPool) _pool.Stop();
         _extraQueue.Writer.TryComplete();
         if (s_extraCompiles > 0)
             Console.Error.WriteLine(FormattableString.Invariant($"[host] jit extra: {Interlocked.Read(ref _extraCount)} modules compiled {s_extraCompiles} more times, {Interlocked.Read(ref _extraTicks) * 1000.0 / Stopwatch.Frequency:F0} ms"));
@@ -140,20 +199,20 @@ internal sealed class JitHost
                 SweepReleased();
                 return new(_enabled, _requested, _compiled, _installed.Count, _maxLive, _freed, _failed, _discarded,
                     _ticks * 1000.0 / Stopwatch.Frequency, _maxTicks * 1000.0 / Stopwatch.Frequency, _bytes, _ilBytes, _unloaded, _splitRegions, _chained,
-                    _split, _recompiled, _unoptimized, _registersInMemory);
+                    _split, _recompiled, _unoptimized, _registersInMemory, _simdModules);
             }
         }
     }
 
     /// <summary>
-    /// kw_host_jit_caps(): available, 32-bit memory, the kernel's table as env.table, and (with chaining) tail calls
-    /// that pay and chaining, which needs both of those. No SIMD.
+    /// kw_host_jit_caps(): available, 32-bit memory, the kernel's table as env.table, SIMD with fused multiply-adds,
+    /// and (with chaining) tail calls that pay and chaining, which needs both of those.
     /// </summary>
     public int Caps()
     {
         _requested = true;
         if (!_enabled || _table is null) return 0;
-        return CapAvailable | CapMem32 | CapTable | (_chaining ? CapTail | CapChain : 0);
+        return CapAvailable | CapMem32 | CapTable | (_simd ? CapSimd | CapFma : 0) | (_chaining ? CapTail | CapChain : 0);
     }
 
     /// <summary>
@@ -188,11 +247,10 @@ internal sealed class JitHost
                     Released(old);
                 }
                 else _saved.TryAdd(slot, _table[slot]);
-                request = new Request(slot, ++_nextGeneration, bytes);
+                request = new Request(this, slot, ++_nextGeneration, bytes);
                 _generation[slot] = request.Generation;
                 live = _saved.Count;
             }
-            StartCompiler();
             HostProfile.KwemuJitBuffer = ptr;
             if (HostProfile.Enabled)
             {
@@ -201,7 +259,8 @@ internal sealed class JitHost
                 HostProfile.JitQueued();
             }
             if (s_dumpDirectory is not null) File.WriteAllBytes(Path.Combine(s_dumpDirectory, $"{request.Generation:D6}.wasm"), bytes);
-            _queue.Writer.TryWrite(request);
+            if (s_extraCompiles > 0) StartExtraCompiler();
+            _pool.Enqueue(request);
             return s_compileResult;
         }
         catch (Exception ex)
@@ -266,29 +325,7 @@ internal sealed class JitHost
         if (HostProfile.Enabled) HostProfile.JitFreed(slot, live);
     }
 
-    private void StartCompiler()
-    {
-        if (_compilers is not null) return;
-        lock (_lock)
-        {
-            if (_compilers is not null) return;
-            // CoreCLR's JIT runs on these threads, beside the kernel's
-            _compilers = [.. Enumerable.Range(0, _compilerThreads).Select(i => new Thread(CompileLoop) { IsBackground = true, Name = $"kwemu JIT compiler {i}" })];
-            foreach (var t in _compilers) t.Start();
-            if (s_extraCompiles > 0) new Thread(ExtraCompileLoop) { IsBackground = true, Name = "kwemu JIT extra compiles" }.Start();
-        }
-    }
-
-    private void CompileLoop()
-    {
-        var reader = _queue.Reader;
-        while (reader.WaitToReadAsync().AsTask().GetAwaiter().GetResult())
-        {
-            while (reader.TryRead(out var request)) CompileInBackground(request);
-        }
-    }
-
-    private void CompileInBackground(Request request)
+    internal void CompileInBackground(Request request)
     {
         if (HostProfile.Enabled) HostProfile.JitDequeued(request.Queued);
         lock (_lock)
@@ -302,9 +339,12 @@ internal sealed class JitHost
         }
         long start = Stopwatch.GetTimestamp(), emitted;
         LinkedModule linked;
+        bool simd;
         try
         {
-            linked = WasmCompiler.CompileLinked(WasmModule.Parse(request.Module), _kernel!, "f", registerHomes: _registerHomes);
+            var module = WasmModule.Parse(request.Module);
+            simd = UsesSimd(module);
+            linked = WasmCompiler.CompileLinked(module, _kernel!, "f", registerHomes: _registerHomes);
             // The slot's stub and f must have the same type: kwemu enters it with call_indirect
             if (linked.CanonicalTypeId != _table!.TypeId(request.Slot)) throw new InvalidOperationException($"f has type {linked.Type}, not the slot's");
             emitted = Stopwatch.GetTimestamp();
@@ -337,6 +377,7 @@ internal sealed class JitHost
             if (linked.Attempts > 1) _recompiled++;
             if (linked.Measured.Load > 1) _unoptimized++;
             _registersInMemory += linked.RegistersInMemory;
+            if (simd) _simdModules++;
             if (_stopped || !_generation.TryGetValue(request.Slot, out long current) || current != request.Generation)
             {
                 _discarded++;
@@ -359,6 +400,17 @@ internal sealed class JitHost
     private static readonly int s_extraCompiles = int.TryParse(Environment.GetEnvironmentVariable("NUNKERNEL_JIT_EXTRA"), out int n) ? n : 0;
     private readonly Channel<Request> _extraQueue = Channel.CreateUnbounded<Request>();
     private long _extraTicks, _extraCount;
+    private bool _extraStarted;
+
+    private void StartExtraCompiler()
+    {
+        lock (_lock)
+        {
+            if (_extraStarted) return;
+            _extraStarted = true;
+        }
+        new Thread(ExtraCompileLoop) { IsBackground = true, Name = "kwemu JIT extra compiles" }.Start();
+    }
 
     private void ExtraCompileLoop()
     {
@@ -378,6 +430,18 @@ internal sealed class JitHost
                 Interlocked.Increment(ref _extraCount);
             }
         }
+    }
+
+    /// <summary>Whether a module has SIMD instructions (for the statistics).</summary>
+    private static bool UsesSimd(WasmModule module)
+    {
+        foreach (var body in module.Bodies)
+        {
+            var reader = new InstructionReader(body.Code.Span);
+            while (reader.Read(out var ins))
+                if (ins.IsSimd) return true;
+        }
+        return false;
     }
 
     private void Released(LinkedModule linked)

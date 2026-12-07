@@ -124,6 +124,20 @@ internal sealed class WasiHost
         imports.AddFunction(M, "proc_exit", new Action<int>(ProcExit));
     }
 
+    /// <summary>
+    /// What a secondary CPU of an SMP kernel calls: the clocks (CPU 0's), randomness, console output and panic text,
+    /// its yields and the exit. Everything else is CPU 0's.
+    /// </summary>
+    public void RegisterSecondary(WasmImports imports)
+    {
+        const string M = "wasi_snapshot_preview1";
+        imports.AddFunction(M, "clock_time_get", new Func<int, long, int, int>(ClockTimeGet));
+        imports.AddFunction(M, "random_get", new Func<int, int, int>(RandomGet));
+        imports.AddFunction(M, "fd_write", new Func<int, int, int, int, int>(FdWrite));
+        imports.AddFunction(M, "sched_yield", new Func<int>(SchedYield));
+        imports.AddFunction(M, "proc_exit", new Action<int>(ProcExit));
+    }
+
     private int ArgsSizesGet(int argc, int size)
     {
         Mem.WriteU32((uint)argc, (uint)_args.Length);

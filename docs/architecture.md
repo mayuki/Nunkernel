@@ -18,7 +18,8 @@ WasmInstance.Instantiate           … host-allocated memory, imports, table, da
   ▼
 KernelHost                         … runs _start on a dedicated thread; WASI and unkernel imports in C#
   │                                   every wasm_switch_to wakes a task thread and parks the caller
-  │                                   devices: kwblk (BlockHost), kwvsock (VsockDevice/VsockHost, P9Server), kwnet (NetDevice)
+  │                                   devices: kwblk (BlockHost), kwvsock (VsockDevice/VsockHost, P9Server), kwnet (NetDevice),
+  │                                   kwshm (ShmDevice), kwvirtio (VirtioHost) with a graphics card (VirtioGpu, VirglRenderer)
   │                                   guest JIT (JitHost): kwemu's Wasm modules → CompileLinked → the kernel's table
   ▼
 LinuxMachine / Nunkernel.Cli       … lifecycle, console, guest programs (kwtty), port forwarding, mounts, distro images
@@ -44,10 +45,12 @@ table, i64 pointers in the code) with these custom sections:
 | `unkernel.initrd` | The base initramfs (BusyBox), the release's |
 | `unkernel.cmdline` | The kernel command line, the release's |
 | `unkernel.datadisk` | The data disk template (a gzipped kwsparse image), the release's |
+| `unkernel.kernel.smp.kwpatch` | The patch to the SMP kernel of the same build (applied for more than one CPU: see Several CPUs) |
 
-Upstream's bundle has a fourth, `unkernel.kernel.smp.kwpatch`, the patch to its SMP kernel. Nunkernel does not use
-it, and the repository's kernel does not carry it (it fits only the kernel it was made from). Upstream's own bundle
-runs as well (`--kernel`; `eng/fetch-unkernel` downloads the release's).
+The release's bundle has the same four. Its patch fits only the kernel it was made from, so the repository's kernel
+carries one of its own: `eng/build-kernel.sh` builds the SMP kernel from the same patched tree, and upstream's
+bundler (`kernel/tools/bundle.mjs`) makes the patch from the two. Upstream's own bundle runs as well (`--kernel`;
+`eng/fetch-unkernel` downloads the release's).
 
 `Nunkernel.Tools.Inspect` reports 15,398 defined functions, 83 imported functions plus the memory, 369 types, a table of 8,615 elements and 7.0 MB of code.
 The code uses the MVP instructions, sign extension, non-trapping float-to-int conversions and bulk memory (`memory.copy` / `memory.fill`).
@@ -94,6 +97,27 @@ WACS and the other existing compilers were not evaluated. They remain candidates
   are implemented in `WasmOps` to match Wasm semantics.
 - Unreachable code (after `br` and similar) is not emitted; the polymorphic stack there is skipped rather than validated.
 - `memory.grow` succeeds only for 0 pages. The upstream host also gives the kernel a fixed-size memory.
+- SIMD (v128, the fixed-width SIMD proposal and relaxed SIMD; the kernel uses none, the guest JIT's modules do):
+  a v128 is a `Vector128<byte>` on the evaluation stack and in locals. Most instructions are calls of
+  `Vector128`'s own APIs (`i32x4.add` is `Vector128.Add<int>` between two `Vector128.As` reinterpretations,
+  `i32x4.extract_lane` `GetElement`, a shuffle `Vector128.Shuffle` of constant indices, the loads and stores
+  `ldobj`/`stobj`), which the JIT expands as intrinsics wherever they are; the others (the relaxed ones, extended
+  multiplications, pairwise additions, float minimum and maximum and a few more) call the `SimdOps` method named
+  after them (`i16x8.q15mulr_sat_s` is `I16x8Q15mulrSatS`, found by name through `SimdInstructions`). The JIT
+  inlines nothing into a method that has come close to the locals it tracks (`JitMaxLocalsToTrack`, 1,024; it
+  stops at 90%, its own temporaries counted), and kwemu's large modules have that many: there every helper stayed a
+  call, and so did the `Vector128` APIs that only call an operator of `Vector128<T>` (`Add`, `Xor`, `ShiftLeft`
+  and others), which the JIT expands by inlining them, so the compiler calls the operators (`op_Addition`) instead.
+  As calls, helpers and APIs made the crypto workloads up to 7 times slower (see Performance;
+  `SimdInstructions.IsDirect` says which instructions are which; `SimdConformanceTests` runs the cases in methods
+  with 1,100 more locals too). The process-wide `DOTNET_JitMaxLocalsToTrack` is read only from the environment, not
+  from runtimeconfig.json. Immediates are constants in the IL (a lane
+  index, the two halves of a `v128.const` or of a shuffle's indices), which the JIT folds. The scalar rotations
+  call `BitOperations` for the same reason. Loads and stores form their address as the scalar ones do (through a parameter's address base too); a
+  checked 16-byte access compares `ea + 8` with `MemLimit8`. The relaxed instructions take one of the results
+  their specification allows, always the same: the strict instruction's, and fused multiply-adds. Every
+  instruction is checked against V8's results (`SimdConformanceTests`: 410 functions, one per instruction, lane,
+  shuffle, constant and memory offset, on 32 inputs of special values).
 
 ### Guarded memory
 
@@ -135,16 +159,47 @@ request out. Windows has nothing like it for this memory: its large pages must b
 reserved and committed in one step, are never paged out and need the privilege to lock memory, and a guarded memory
 is committed inside a larger reservation.
 
-### Huge functions and the precompiled kernel
+### Huge functions: split for the JIT, whole for crossgen2
 
-CoreCLR's JIT compiles methods with too much IL (over 60,000 bytes), too many basic blocks or too many locals with
-MinOpts instead of optimizing them, and the release runtime offers no setting to change that. kwemu's instruction loop
-`kw_run` (107 KB of IL) and its decoder `.La64.decode.exec` (172 KB of IL) fall in this category: with the kernel
-compiled at start-up they run as unoptimized code, and they are where guest code spends its time until the guest JIT
-has compiled it (and around the compiled blocks afterwards).
+CoreCLR's JIT compiles methods with too much IL (over 60,000 bytes or 20,000 instructions), too many basic blocks or
+too many references to locals with MinOpts instead of optimizing them, and the release runtime offers no setting to
+change that. Nine functions of upstream's kernel are past these limits (`ILCost`; compiled for a guarded memory):
+kwemu's instruction loop `kw_run` (54 KB of IL, 25,600 instructions) and its decoder `.La64.decode.exec` (85 KB,
+43,900), which are where guest code spends its time until the guest JIT has compiled it (and around the compiled
+blocks afterwards), the guest JIT's own `emitOp` (174 KB, five times the limit), `emitModule` and `fpFast`, and
+`ZSTD_decompressBlock_internal`, `_start`, `dev_ioctl` and `kernel_clone`. Whole, they run as unoptimized code.
+The repository's kernel has nine too, but not the same: its instruction loop is a function of its own within the
+limits (`.La64.tier.run`, 26 KB; `kernel/patches/0003`, which leaves kwemu's functions as its source has them), and
+past them are the decoder (65 KB), `emitOp` (69 KB), the vector emitter `.La64.jit.vec.emit` (53 KB), `emitModule`,
+`fpFast` and the same four of Linux.
 
-The fix is to precompile the kernel ahead of time (ReadyToRun), which the size limits do not apply to (M8 of the design
-document, brought forward):
+Where the JIT compiles the kernel (compiled at start-up, or loaded from the saved assembly below), these functions
+are compiled in several methods (see Splitting huge functions; `KernelOptions.SplitKernelFunctions`, on by default,
+CLI `--no-kernel-split` to compare). 44 regions move out, 16 in the repository's kernel, and every method is within
+the limits. With the repository's kernel, whose loop the JIT optimized before, kwemu's interpreter takes 0.88 of
+the time (`--no-jit`: awk, a shell loop and a `dd` of 64-byte blocks, 14.4 s against 16.3 s; three rounds in
+turns). The measurements that follow were made with upstream's kernel, where the loop is among the nine:
+
+- kwemu's interpreter takes 0.56 ± 0.01 of the time (`--no-jit`: a shell loop 0.60, awk 0.49, a loop of `fork` and
+  `exec` 0.56, a `dd` of 64-byte blocks 0.23; four rounds of the three kernels in turns). The precompiled kernel
+  takes 0.53.
+- With the guest JIT, the base shell's workloads take 0.72 ± 0.01 of the time (four repeats each of a shell loop
+  0.81, awk 0.79, sort 0.81 and gzip 0.57; four rounds), where the precompiled kernel takes 0.71: 1.03 of its time.
+  Run once each right after the start (the table under Performance), they take 0.83 ± 0.02, the precompiled kernel
+  0.75.
+- The parts of a split function are compiled optimized at their first call. Left to the tiers, they ran
+  instrumented until the runtime got round to optimizing methods of this size in the background: the same
+  workloads once each took as long as with whole functions (0.99 ± 0.03), and with four repeats 0.83 ± 0.02, the
+  first of them the same or slower (a shell loop 1.05 ± 0.04 first and 0.77 ± 0.03 last). Whole, the JIT compiles
+  such a function once, unoptimized, and never again.
+- Starting takes as long as before from the saved assembly (2.3 s to the shell's prompt and off again) and 0.25 s
+  longer when the kernel is compiled at start-up (3.8 s against 3.55): the estimates of the larger functions, and
+  the plan and the liveness of nine, in code that runs for the first time.
+
+Precompiled ahead of time (ReadyToRun), the limits do not apply and the functions stay whole. A split only adds
+calls there: a split kernel precompiled ran 10% slower interpreting and 15% slower with the guest JIT than a whole
+one (four rounds in turns). Precompiling is still what makes the fastest kernel (M8 of the design document, brought
+forward):
 
 - `WasmCompiler.Save` emits the same code into a `PersistedAssemblyBuilder` (.NET 9+) and writes an assembly file. A
   literal field records `WasmCompiler.GetCompilationId` (a SHA-256 of the module and of the compiler's source, see
@@ -153,7 +208,9 @@ document, brought forward):
   running runtime's own assemblies and `Nunkernel.Runtime`, and keeps the image in the cache directory
   (`kernels/kernel-<hash>.dll`, about 28 MB, or 55 MB with bounds checks), named after the compilation ID, the build
   of `Nunkernel.Runtime` (its MVID: the image inlines its helpers), the runtime version, the platform and the
-  compiler options. When the saved kernel assembly below is current, it is the input and the save step is skipped. It takes about 11 s on 4 cores (2 s to save, 9 s for crossgen2).
+  compiler options. The assembly it compiles has every function whole (`KernelAssembly.SaveAsync` with
+  `splitFunctions: false`): the saved kernel assembly below is split for the JIT, and is the input only if it was
+  saved whole. It takes about 11 s on 4 cores (2 s to save, 9 s for crossgen2).
 - crossgen2 must be of the running runtime's version. It is the `Microsoft.NETCore.App.Crossgen2.<rid>` package: taken
   from the NuGet packages folder when restored there, else downloaded once from nuget.org (15 MB) into the cache
   (`KernelPrecompilerOptions`, `NUNKERNEL_CROSSGEN2` and `NUNKERNEL_NUGET_SOURCE` change where it comes from).
@@ -185,6 +242,16 @@ The CIL `WasmCompiler.Save` writes depends only on the kernel and on the source 
 machine, so the repository carries it: `kernel/unkernel.cil.dll`, saved by `eng/update-kernel` (CLI
 `--save-assembly`) for a guarded memory. `LinuxMachine` loads it like a precompiled image (`KernelAssembly`) and the
 runtime JIT-compiles its methods as it would a dynamic assembly's, without the 2 s of compilation at start-up.
+It holds the kernel as the JIT needs it, with the huge functions split, and says so in a literal field
+(`SavedAssemblyInfo.SplitFunctions`, `KernelAssembly.IsSplit`): the precompiler does not take such an assembly for
+its input, and a machine asked for whole functions (`SplitKernelFunctions = false`) compiles the kernel instead.
+
+The SMP kernel that the kernel file carries as a patch (see Several CPUs) is another module, so it has an assembly
+of its own beside the UP kernel's: `kernel/unkernel.smp.cil.dll` (`KernelAssembly.GetSmpPath`; `eng/update-kernel`
+saves both, the CLI with `--cpus 2 --save-assembly`). It matters more there: every CPU runs a copy of the kernel,
+so without it the kernel is compiled once per CPU at each start, and with it every copy is a load of the one file
+in a load context of its own. Booting to the shell's prompt and off again takes 2.6 s on two CPUs where it took
+5.0 s, and 4.1 s on four where it took 7.2 s (one CPU on the UP kernel: 2.3 s and 3.8 s; three runs each, 4 cores).
 
 - The compilation ID hashes `WasmCompiler.CompilerSourceHash`, a SHA-256 of `Nunkernel.Runtime`'s C# sources and
   project file computed by its build (an inline MSBuild task, line endings normalized), rather than the assembly's
@@ -277,12 +344,13 @@ and 18 µs to unwind the stack of a dead task, together a tenth of the loop's ti
 | `wasm_driver_vsock_*` | kwvsock: `VsockDevice` (below) |
 | `wasm_driver_net_*` | kwnet: `NetDevice` (below) |
 | `wasm_driver_shm_*` | kwshm: `ShmDevice` (below; offered with `EnableShm`) |
-| Other `wasm_driver_*_init` | No device (`-ENODEV`): display, input, sound, camera, serial, USB, Bluetooth, virtio |
+| `wasm_driver_virtio_*` | kwvirtio: `VirtioHost` (below; its one device is the graphics card of `Gpu`) |
+| Other `wasm_driver_*_init` | No device (`-ENODEV`): display, input, sound, camera, serial, USB, Bluetooth |
 | Everything else | Stubs that trap when called (none is called during boot) |
 
 ### IRQs and console input
 
-The kernel takes pending IRQs from a 32-bit word at `wasm_host_irqs` (bit 1 console, 2 net, 3 block, 4 sync, 6 vsock).
+The kernel takes pending IRQs from a 32-bit word at `wasm_host_irqs` (bit 1 console, 2 net, 3 block, 4 sync, 6 vsock, 7 shm, 10 virtio).
 The UP kernel reads and writes the word non-atomically, so writing it from a host thread could lose updates.
 The host keeps its own pending bits instead and copies them into the word when a kernel thread enters the host (`clock_time_get`, `sched_yield`, `poll_oneoff`).
 New input wakes a waiting `poll_oneoff` through an `AutoResetEvent`.
@@ -398,6 +466,79 @@ reaching another file. The host can also open or create files in `/dev/shm` itse
 (`wasm_driver_shm_request`) and answered (`wasm_driver_shm_reply`). No import blocks. The device is off by default
 (`EnableShm`, CLI `--shm`).
 
+### virtio devices (kwvirtio)
+
+kwvirtio (`drivers/virtio/kwvirtio.c`) is a virtio transport whose registers are host imports. The kernel asks for
+the host's devices by number (`wasm_driver_virtio_init`: a device's virtio ID, 0 past the last, so a kernel that is
+offered none registers nothing), then for a device's features, config space, status and queues, and from then on
+notifies a queue and asks for the interrupt status. `VirtioHost` (upstream js/core/virtio.ts) is the host's side:
+split virtqueues that it reads and writes in kernel memory (the kernel runs in the direct map and the transport
+offers no VIRTIO_F_ACCESS_PLATFORM, so an address in a ring or a command is an offset into the linear memory),
+VIRTIO_F_VERSION_1 and the device's own features, no indirect descriptors, no event index, no packed rings. A device
+model (`IVirtioDevice`) answers the config space and serves its queues: it takes the chains the driver made available
+(`Virtqueue.Pop`) and gives each back with its answer (`Complete`).
+
+The kernel makes every import on CPU 0, and the rings and the commands are touched only inside the imports. An answer
+given during the notification is in the used ring when the import returns. A model that answers from another thread
+has its answer kept by the transport, which raises IRQ 10 (one for all devices): the kernel's handler asks for the
+interrupt status (`wasm_driver_virtio_interrupt`), and that call writes the kept answers and their used-ring entries
+first. So the UP kernel, which has no barriers of its own, never sees a ring change under it. A malformed chain (a
+loop, a descriptor outside the table, memory the kernel does not have) stops the device until the driver resets it.
+
+### Graphics card (virtio-gpu)
+
+`VirtioGpu` (upstream js/core/virtio-gpu.ts) is a virtio-gpu device model for the kernel's stock
+`drivers/gpu/drm/virtio` driver: `/dev/dri/card0` and `renderD128` in the guest, KMS with one connector on one
+scanout. The guest gets it with `Gpu` (`VirtioGpuOptions`: the display's size and DPI, from which the EDID's one mode
+and its physical size come; CLI `--gpu`). `SetDisplaySize` tells a running driver of another size (a display event,
+which the guest sees as a hotplug).
+
+*2D.* Display info and EDID, resources of 4 bytes a pixel with their backing (guest pages the driver attached, read
+in place), SET_SCANOUT, TRANSFER_TO_HOST_2D and RESOURCE_FLUSH; the cursor queue is taken and ignored. The device
+offers no capsets, so Mesa in the guest renders in software on dumb buffers. The host keeps a copy (XRGB8888) only of
+resources that were scanned out: a transfer copies its rectangle into the copy, `Flushed` announces a frame and
+`CopyScanout` reads the copy, so a reader never sees half a transfer. Commands are answered inside the notify import.
+
+*3D.* With `Virgl` (`VirglMode.Preferred` or `Required`; CLI `--gl`) and the native
+[virglrenderer](https://gitlab.freedesktop.org/virgl/virglrenderer), the device offers VIRTIO_GPU_F_VIRGL and the
+renderer's capsets, and Mesa's virgl driver in the guest renders through it on the host's OpenGL. The commands map to
+virglrenderer's calls as in QEMU's `hw/display/virtio-gpu-virgl.c`: capsets, contexts, 3D resources, transfers to and
+from the host, and SUBMIT_3D, a context's stream of GL commands. A 3D resource's backing is given to the renderer in
+place (an iovec of the guest's pages), so a transfer copies between the guest's memory and the GPU. There is no
+VIRTIO_GPU_F_CONTEXT_INIT (with it the driver attaches a PRIME import made before a file's first 3D use to no
+context) and there are no blob resources: the guest's driver is virgl, not Venus, and it maps nothing of the host's.
+Dumb buffers stay with the 2D model.
+
+`VirglRenderer` loads the library and drives it from one thread, which owns the GL contexts and makes every call into
+it: WGL core profile contexts of the version virglrenderer asks for, all in one share group, on a window that is
+never shown. With a renderer the device only takes the commands inside the notify import; they run in order on the
+renderer's thread, and their answers go back at the kernel's next interrupt. The answer of a fenced command is its
+fence's signal, as in QEMU: it waits until the host's GPU is done with everything before it. Fences are polled
+(`virgl_renderer_poll`; virglrenderer's own thread for them needs what Windows has not) after each batch of work,
+and while one is pending the thread waits on a GL sync object, a millisecond at a time, so the GPU finishing wakes
+it. A 3D resource on the scanout is read back from the GPU at each flush. `ReadResource` reads any flat 3D resource
+back, after every command the guest sent before the call: the Wayland compositor's way to a GL app's buffer (see
+Wayland desktop).
+
+virglrenderer keeps one state a process, so a process has one renderer and one machine's card holds it at a time (a
+second machine gets the 2D card with `Preferred` and none with `Required`; disposing the first machine gives the
+renderer back, reset). Its thread and GL contexts live as long as the process.
+
+The native library is not in the repository. `eng/fetch-virglrenderer.ps1` (or `.sh`) downloads the packages pinned in
+`eng/virglrenderer.txt` (MSYS2's CLANG64 and CLANGARM64 builds of virglrenderer 1.3.0, libepoxy and winpthreads; they
+link the UCRT and need nothing else), checks each SHA-256 and puts the DLLs with their licenses into
+`artifacts/virglrenderer/win-x64` and `win-arm64`. `Nunkernel.Host`'s project copies what is there into
+`runtimes/<rid>/native` of every output. A process loads its own architecture's library: from the directory
+`VirglDirectory` names, else from the one `NUNKERNEL_VIRGLRENDERER` names, from `runtimes/<rid>/native` of the
+application directory, from the application directory, or from `artifacts/virglrenderer/<rid>` of the current or the
+application directory or one of their parents (`VirtioGpu.FindRenderer` tells which). Where there is none, or the
+host has no OpenGL the renderer can use, `Preferred` gives the 2D card and `Required` none; the log says why.
+
+Windows only so far, since the GL contexts are WGL's. On x64 it runs (tried on a Radeon 780M, OpenGL 4.6). On arm64
+nothing of it has run: the libraries are fetched and packaged as for x64 and the code has nothing specific to an
+architecture, but which OpenGL such a machine offers the renderer (its driver's, or the OpenGL Compatibility Pack's
+on Direct3D 12), and whether virglrenderer is content with it, is not known.
+
 ## Guest JIT (M6)
 
 kwemu, the aarch64 emulator inside the kernel, has a JIT tier: it translates hot blocks of guest code (regions of up
@@ -408,7 +549,7 @@ it then enters the block through `call_indirect` instead of interpreting it. The
 
 | Import | Implementation |
 |---|---|
-| `kw_host_jit_caps` | Available, 32-bit memory, the kernel's table offered as `env.table`, tail calls and chaining (no SIMD: the compiler has no v128; module format v1) |
+| `kw_host_jit_caps` | Available, 32-bit memory, the kernel's table offered as `env.table`, SIMD with fused multiply-adds, tail calls and chaining (module format v1) |
 | `kw_host_jit_compile(ptr, len, slot, flags)` | Copies the module, queues it for a background compiler thread and answers 2: "installed, and compiles are costly here", for which kwemu doubles its compile threshold (to 2^19 instructions with the repository's kernel, built with 2^18, and to 2^18 with upstream's own; `NUNKERNEL_JIT_COST` sets another answer, 0 for none) |
 | `kw_host_jit_free(slot)` | Puts the slot's stub back and drops the module (discarding a compile still in progress) |
 
@@ -442,6 +583,19 @@ slot whose code has not arrived from the background compiler still holds its stu
 interpreter exactly as it does when the run loop enters it. `EnableJitChaining` (on by default) turns it off;
 `JitStatistics.Chained` counts the modules compiled with a chained exit. In the benchmark below it takes another
 10–20% off the transfer-heavy workloads.
+
+**SIMD.** Offered SIMD (upstream's cap_simd), kwemu translates the guest's AdvSIMD instructions and its crypto
+extensions (AES, SHA1, SHA2, SHA512, PMULL) to Wasm SIMD; without it they go through the interpreter even inside
+compiled code. With cap_fma, which promises that the relaxed
+multiply-adds are fused, its fused multiply-adds use them too. `JitHost` offers both (`EnableJitSimd`, on by
+default; CLI `--no-jit-simd`), and the compiler has every SIMD instruction (see Generated code; the relaxed
+multiply-adds are `Vector128.FusedMultiplyAdd`, fused on every processor). kwemu keeps the vector registers in v128
+locals that it loads from and stores to the register file, as it does the others; the register homes are for i64
+locals only, so these stay locals (their accesses through the register file use its address base, and a vector
+store over a scalar register's home keeps that register in a local). Its translations of the crypto instructions
+work lane by lane: in OpenSSL's SHA-256, a third of the SIMD instructions are `i32x4.extract_lane`, then shifts,
+`replace_lane`, ors and shuffles; the JIT compiles each to one or two instructions (`pextrd`, `pinsrd`, `pshufb` for
+a shuffle, whose indices are constants). `JitStatistics.Simd` counts the modules that use SIMD.
 
 **Transfers inside a module.** A region is a state machine: its loop starts with a `br_table` on a local, with a
 target per member, and a member that goes on to another one assigns the local a constant and branches to the loop.
@@ -485,6 +639,16 @@ the loads and stores between the local and the register file, the prologue's and
 - The IL of a load or store through the parameter's address base is larger than a local's (2–4 instructions for
   one), and what was left out makes up for it only in part: 3% more IL over a run's modules. A function that fits
   the JIT's limits must still fit them, so near the limits the candidates that add most keep their locals.
+- A store to the register file takes its value from a temporary of that register's own, and a `local.get` of the
+  register that follows in the same straight stretch of code reads the temporary: no load, and no wait for a store
+  that has only just been issued (kwemu's code often increments a register and uses it as an address at once). A
+  stretch ends where other code can come in (a loop's start, an `else`, an `end`) and at a call, which may write
+  the register file. It costs no IL (a `ldloc` for a load). A function that uses SIMD keeps one temporary for all
+  its stores and loads as before: the JIT's inlined vector code gives its method more locals than the JIT tracks
+  (SHA-512's most), and past that number a temporary per register makes the code worse (1–3% more instructions
+  with the limit lowered to try it). Measured with `openssl speed` (5 s each, six rounds of both in turns), a
+  temporary per register in those functions made SHA-512, SHA-256 and AES-128-CBC 1.5–3% slower (± 1.4–1.8%) and
+  SHA-1 and AES-128-GCM 1–3% faster (± 2.7%), ChaCha20 the same: nothing to gain there.
 
 Of the 2,977 register locals in the 157 modules of a run, 2,350 stay in the register file (in 143 modules), and the
 methods have a third fewer locals. `EnableJitRegisterHomes` (on by default; CLI `--jit-local-registers`) turns it
@@ -536,21 +700,37 @@ Departures from upstream's host:
 
 - A region is a block or loop without parameters, or a sequence of instructions of a body between two points where
   the body's part of the operand stack is empty (statement boundaries, found by tracking the stack height).
-- The region method takes the Wasm locals it uses by reference, copies them into locals of its own at entry (so the
-  JIT keeps them in registers) and stores those it assigns back when it leaves; values on the operand stack below the
-  region stay on the caller's evaluation stack.
+- The region method has locals of its own for the Wasm locals the region uses, and its call passes only what is
+  live. A backwards pass over the function's structure (`FindLiveness`) finds the locals that are live where each
+  region starts and where it leaves for: its end, and the labels its branches go to (a loop's label is live with the
+  loop's head, so the pass repeats until those sets hold, once more per level of nested loops at most). A local
+  live at the start is an argument, by value. One that the region assigns and that is live afterwards comes back
+  through a reference to a copy the caller makes for the call. Whatever else the region uses is the region method's
+  alone. The caller's own locals never have their addresses taken, so the JIT keeps them in registers around the
+  calls; values on the operand stack below the region stay on the caller's evaluation stack.
 - It returns 0 when the region ends, or k when it leaves by a branch to a label outside it (or a return); the caller
   `switch`es on that to take the branch. The values that leave with it, and the region's results, go through
-  references to locals of the caller.
+  references to locals of the caller. With locals to give back, a region's exits share one block that stores them.
 - One scan of a function before anything is emitted (`FunctionCompiler.Scan`) estimates the IL of every Wasm
   instruction in the units of the JIT's limits. The estimate mirrors the emitter instruction for instruction and skips
   unreachable code as the emitter does (a test compiles kwemu-shaped functions and holds it to within 10% above the
   measured IL, never below; for kwemu's real modules its instruction count is exact). Only a function past 98% of a
   limit (`Threshold`) is planned at all: the planner builds a tree of the function's blocks with the cost of each, and
-  the function gives up regions until 88% remains (`Target`). Regions that contain no other candidate go first, the largest first: kwemu's members are such loops,
-  while the blocks around them hold the dispatch, which must stay in the caller so that branches between the members
-  that stay remain jumps. Each region costs a call and copies of locals per entry, and the locals it shares stay in
-  memory in the caller, so a function that fits is left whole and one that does not gives up as little as it can.
+  the function gives up regions until 88% remains (`Target`). Each region costs a call per entry, so a function that
+  fits is left whole and one that does not gives up as little as it can. Of a program's functions (not a linked
+  module's) only those are estimated whose code is large enough to reach the threshold: a byte of Wasm comes to
+  1/1500 of a limit at most, and nearly all of a kernel's 15,000 functions are far smaller.
+- The candidates move out in the order of `FunctionSplitOptions.Order`. `LeavesFirst`, for kwemu's modules: those
+  that contain no other candidate, the largest first. kwemu's members are such loops, while the blocks around them
+  hold the dispatch, which must stay in the caller so that branches between the members that stay remain jumps.
+  `OutsideLoopsFirst` (`FunctionSplitOptions.OutsideLoops`), for the kernel: those inside the fewest loops, the
+  largest first, so that a function gives up what it runs once per call, in a few large parts, and keeps its inner
+  loops whole.
+- A function that is split is compiled optimized at its first call, its regions too
+  (`MethodImplAttributes.AggressiveOptimization`; a linked module's methods all are). Whole, the JIT compiled it
+  once, without tiers and without optimizing it. Through the tiers, its parts would run instrumented until the
+  runtime gets round to optimizing methods of this size in the background, and with an interpreter's loop among
+  them that is the slowest code for seconds (see Huge functions for what it cost).
 - A block that contains a tail call is never a region: its method would have a frame of its own, and the tail call
   would replace that one, not the function's.
 - `CompileLinked` then measures the IL it produced (`ILCost.Measure`, which counts what the JIT's first pass counts)
@@ -559,14 +739,111 @@ Departures from upstream's host:
   none in the benchmark).
 - `LinkedModule.Prepare` compiles the region methods too, on the background thread.
 
-The kernel is not split (`WasmCompilerOptions.SplitFunctions` is off): LLVM's huge functions have a different shape,
-and with these heuristics `kw_run` keeps 83 KB of IL while small hot loops move out, which helps awk and slows the
-shell loop.
+The nine functions of upstream's kernel past the limits give up 44 regions (`emitOp` 29, the decoder 7, `fpFast`
+2, the others one each; in the repository's kernel 16: `emitOp` 4, the decoder 3, `fpFast` and the vector emitter
+2 each), none above 0.52 of a limit, and what remains of each is within 0.89. `kw_run` gives up one block of 0.45
+that its outer loop runs before the instruction loop (ten arguments by value, three references), and the instruction
+loop stays whole. Two things had kept the kernel whole before:
+
+- Leaves first, `kw_run` gave up twenty small blocks out of its inner loops and was still past the limits, like
+  three other functions (336 regions in the kernel). Run that way, the interpreter is no faster than whole
+  (1.03 ± 0.01 of the time).
+- A region used to take every local it used by reference, copy all of them in and store those it assigned back at
+  each of its exits. A function that gave up a single region then had those locals in memory everywhere, and with
+  the largest regions first, which fits every method, the interpreter ran 12% slower than whole and unoptimized (a
+  shell loop of 1.5 million iterations: 347 s against 309).
 
 The JIT is on by default, as upstream's (`EnableJit`, CLI `--no-jit`); `-v` prints its counters. Results match the
 interpreter's (tests compare the output of floating-point, integer and string workloads with and without the JIT, and
 with the registers in locals), and
 in a long run most released modules are unloaded (238 freed, 216 unloaded in the benchmark below).
+
+## Several CPUs (the SMP kernel)
+
+One CPU is the default, on the UP kernel. `LinuxMachineOptions.Cpus` (`KernelOptions.Cpus`, CLI `--cpus N`,
+at most 16) runs the SMP kernel instead: upstream's `CONFIG_SMP` build of the same tree, an instance of the module
+per CPU on one shared memory (upstream `.agents/kernel/smp.md`, `js/core/cpu.ts`).
+
+- **The kernel.** The kernel file carries the SMP kernel as a patch to its UP kernel (the custom section
+  `unkernel.kernel.smp.kwpatch`, format KWP1): tables that renumber the UP kernel's function, global and type
+  indices and its data addresses to the SMP kernel's, so that the two code sections are the same bytes wherever
+  they do the same, then a byte difference in the manner of bsdiff. `KernelPatch` applies it (a port of upstream's
+  `js/core/kpatch.ts` and `kremap.ts`; 0.14 s) and checks the SHA-256 of the base and of the result against the
+  patch's. The repository's file carries the SMP build of its own patched tree (`eng/build-kernel.sh`), with the
+  same changes to kwemu; kwemu's state, 32 MiB with them, is allocated per CPU.
+  The SMP kernel has 16,573 functions, imports its memory as a shared one, has four more imports
+  (`wasm_cpu_count`, `wasm_cpu_start`, `wasm_init_flag`, `wasm_stack_drop`) and exports `kw_secondary_entry`. It is
+  another module with another compilation ID, so it has a saved assembly of its own (`kernel/unkernel.smp.cil.dll`:
+  see The saved kernel assembly) and a precompiled image of its own; without either it is compiled at start-up, once
+  per CPU.
+- **Atomics.** The SMP kernel has some 14,000 atomic instructions (the threads proposal, prefix 0xFE): 2,940 loads,
+  2,935 16-bit additions (a ticket lock's unlock), the read-modify-writes of `atomic_t` and the bit operations,
+  820 compare-exchanges, eight `memory.atomic.wait32` and two `notify`. The compiler emits each as the address of a
+  plain access (checked, or unchecked on a guarded memory) and a call of a `WasmOps` helper, which checks the
+  alignment (an unaligned atomic access traps) and uses `Interlocked` or `Volatile`. Every access is sequentially
+  consistent: a store is an exchange, since a volatile write is no barrier for the reads that follow it, and what
+  `Interlocked` lacks (8- and 16-bit additions and logic, exclusive or) is a loop of compare-exchanges.
+- **Waits.** `memory.atomic.wait32` and `notify` are futexes on the memory itself on Linux (`AtomicWaiters`): the
+  system compares and sleeps as one step, and timeouts have the resolution of its timers, which matters because the
+  kernel waits for a lock's holder 100 µs at a time. Elsewhere, and for `wait64`, waiters queue in a table by address
+  (a lock per bucket; a notifier looks there only while somebody is counted as waiting, and a waiter is counted
+  before it reads the value); there a timeout is rounded up to milliseconds, as CPU 0's idle is on the UP kernel,
+  and one below a millisecond is spent yielding. A wait on a memory that is not
+  shared traps.
+- **An instance per CPU.** The kernel's globals (`current`, the stack pointer, the interrupt flag) are per instance,
+  which is how they are per CPU. Generated code keeps globals in static fields, so every CPU has a copy of the
+  compiled kernel: a load of a copy of the precompiled image in a load context of its own, or another compile, made
+  while CPU 0 boots. A copy of the file (`kernel-….2.dll`, kept in the cache), because the runtime gives an image's
+  precompiled code to one module only: a second load of the same file is compiled by the JIT again, the
+  interpreter's huge functions unoptimized (three times the code), and Chromium's compositor ran 3–4 times slower
+  on such a CPU than on CPU 0. The saved assembly of the SMP kernel is CIL only and has no such code to lose:
+  every CPU loads the one file, which the JIT compiles for each, and no copy is written next to it.
+  `wasm_cpu_start(cpu, idle)` starts the CPU's first thread
+  (`SecondaryCpu`), which checks that the word behind `wasm_init_flag` reads 2 (the start function of an instance
+  initialises the data segments unless it does), instantiates the copy on the same memory and enters
+  `kw_secondary_entry(idle)`.
+- **Tasks.** Each CPU has a `TaskSwitcher`: a task's stack is a thread that runs that CPU's copy of the code, so a
+  task stays on its CPU, as upstream's stays in the thread that holds its JSPI stack (`ARCH_TASKS_STAY_ON_CPU`). The
+  kernel moves a task only where its stack holds nothing: it starts the task afresh on the other CPU, and the old
+  CPU calls `wasm_stack_drop(task)`, at which the parked thread unwinds and takes the next new task.
+- **Interrupts and idling.** Other CPUs set their interrupts for CPU 0 in `wasm_host_irqs` and notify it. So the
+  host sets a device's bit there at once, atomically, and notifies too (for the UP kernel, which reads and writes
+  the word plainly, bits wait for a kernel thread to pass by), and CPU 0 idles in a wait on that word, which an
+  interrupt from another CPU ends as a host event does. A secondary idles in the kernel itself (`wait32` on its
+  own word, with its timer's timeout).
+- **Devices** stay with CPU 0: the kernel calls every device import there and queues what other CPUs want. A
+  secondary's host serves the clocks (CPU 0's), randomness, console and panic output (the console under a lock,
+  in the order of the kernel's calls), the yields, the exit, task switches and the guest JIT; any other import
+  there is a kernel bug and ends the session.
+- **The guest JIT** is per CPU, as upstream's: each CPU's kwemu has its own block cache and compiles into its own
+  instance's function table through a `JitHost` of its own. The hosts share the compiler threads
+  (`JitHost.CompilerPool`), and `JitStatistics` adds them up.
+
+Measured on a 4-core host with upstream's kernels, one run each: the base shell's rows with the kernel compiled at
+start-up, and `dotnet`
+10.0.404 on Debian with the SDK mounted and the kernels precompiled (`dotnet new console`,
+`dotnet build --disable-build-servers` and `dotnet run --no-build`):
+
+| | 1 CPU (UP kernel) | 2 CPUs | 2 CPUs, the work pinned to one | 4 CPUs |
+|---|---|---|---|---|
+| Two `seq \| awk` at once | 7.5 s | 3.5 s | | 3.7 s |
+| `seq 1 300000 \| awk` (two processes) | 4.5 s | 3.6 s | | 3.6 s |
+| awk alone | 3.2 s | 3.6 s | | 3.3 s |
+| `dotnet new console` | 50 s | 75 s | 50 s | 83 s |
+| `dotnet build` | 171 s | 130 s | 175 s | 153 s |
+| `dotnet run --no-build` | 21 s | 32 s | 21 s | 37 s |
+| Guest JIT modules compiled (time in the background) | 5,129 (59 s) | 8,342 (98 s) | 4,895 (54 s) | 10,576 (164 s) |
+
+Work that is parallel runs in parallel: two jobs take half the time, and the build, which has two tasks that want a
+CPU on average (23% of the samples of the UP kernel's run queue had one, 56% two, 20% more), takes 0.76 of the
+time. The SMP kernel itself costs little: pinned to one of its CPUs the whole sequence takes what it takes on the
+UP kernel (a single process 10–19% more in the short runs above). What a program that starts and stops pays for
+is the JIT per CPU. A task that moves finds none of its code compiled on the other CPU (551 moves in the
+sequence), and threads of one process on two CPUs each have theirs compiled: 8,342 modules where the UP kernel
+compiled 5,129, of which only 290 were the same bytes on both CPUs (kwemu forms its regions from what each CPU ran),
+so nothing the host could share. The compiler threads are not what is short: three per CPU change nothing
+(76, 128 and 34 s), and neither does a single one on the UP kernel (52, 175 and 22 s). Four CPUs on four cores
+leave the compiler threads no core of their own.
 
 ## .NET in the guest (M7)
 
@@ -613,7 +890,9 @@ Windows (WPF).
 ```text
 guest:  foot, GTK apps ──Wayland──▶ wlandr (the relay)  ──vsock port 1023──▶  host: WaylandCompositor ──▶ host app's windows
                                        │ keeps the fds                              ▲ reads the pixels in place
-                                       └── buffers exported through kwshm ──────────┘
+                                       ├── shm buffers exported through kwshm ──────┤
+                                       └── GL apps' buffers named by their ─────────┘ (read back from the host's GPU)
+                                           virtio-gpu resource
 ```
 
 **The guest side** is upstream's: with `kw.wayland=1` on the kernel command line, the guest's init starts wland's relay
@@ -621,7 +900,11 @@ guest:  foot, GTK apps ──Wayland──▶ wlandr (the relay)  ──vsock po
 listening on `wayland-0`. The relay accepts the apps' connections, keeps their file descriptors and streams everything
 else to the host: the Wayland wire messages as they are, the requests that carry a file descriptor with what the host
 needs of it (the size of an shm pool, the token of a pipe), and for each surface commit the buffer's pixels. With
-`--buffers kwshm` it exports each shm pool through kwshm and sends the export's id instead of the pixels.
+`--buffers kwshm` it exports each shm pool through kwshm and sends the export's id instead of the pixels. Where the
+guest has a render node (`/dev/dri/renderD128`: the graphics card with 3D, see Devices), the init adds
+`--dmabuf virtgpu:/dev/dri/renderD128 --no-fence-wait`: the relay then takes GL apps' dmabufs too, and a commit of one
+names the virtio-gpu resource behind it. It does not wait for the buffer's fence before it sends the commit: an app
+submits its rendering before it commits, and the kernel hands the host the commands before the commit's bytes.
 
 **The link** (`Nunkernel.Wayland.Link`) is wland's STREAM framing v2: records of a u32 length and a message of
 self-delimiting frames (WIRE, CONN_OPEN/CLOSE, FDMSG, HANDLE_OPEN/CLOSE, COMMIT, BUFFER, FEATURE, ...; LZ4 for the
@@ -631,7 +914,7 @@ the first app does.
 **The compositor** (`WaylandCompositor`, no UI) is the Wayland server for those apps: objects and their ids per
 connection, the registry and globals (wl_compositor 6, wl_subcompositor, wl_shm 2, wl_output 4, wl_seat 9,
 wl_data_device_manager 3, xdg_wm_base 6, zxdg_decoration_manager_v1, wp_viewporter, wp_fractional_scale_v1,
-wp_cursor_shape_v1), surfaces with double-buffered state (buffers, damage, input regions, buffer scale and transform,
+wp_cursor_shape_v1, and zwp_linux_dmabuf_v1 4 on a link whose GL buffers it can show), surfaces with double-buffered state (buffers, damage, input regions, buffer scale and transform,
 viewports, sub-surfaces with their synchronized commits), xdg-shell toplevels and popups (configure sequences,
 positioners with flip, slide and resize, popup grabs), the seat (pointer, keyboard with an xkb keymap it generates for
 the layout the host's app names, us or jp, cursor images and shapes) and the clipboard between apps (data offers,
@@ -648,11 +931,25 @@ transfers through the relay's pipes). A protocol error ends the app's connection
   surface's content (BGRA, kept per surface), then acknowledges the commit (ACK), and the relay releases the buffer to
   the app. Without kwshm the relay sends the pixels (BUFFER, RGBA). `IBufferSource` abstracts where the pixels come
   from; the Windows app's reads `ShmDevice` exports.
+- *GL apps' buffers* (linux-dmabuf). The relay says first what it takes (FEATURE frames: how its dmabuf commits
+  travel, then the DRM device and the table of formats and modifiers). The compositor offers zwp_linux_dmabuf_v1
+  only when it can show such commits: for the virtgpu kind, when the host's app gave it an `IGpuSource`; otherwise
+  the global is left out and GL apps fall back to software rendering into shm buffers. Version 4's feedback is the
+  relay's table (shipped as a memfd the relay makes) and one tranche on its device; older versions get the formats
+  as events. zwp_linux_buffer_params_v1 is checked as the protocol demands (planes, formats, sizes), while the
+  planes' fds stay with the relay; for `create`, the compositor names the new wl_buffer itself and tells the relay
+  the name (DMABUF_CREATED) before the app's `created` event. A COMMIT of the virtgpu kind names the resource, the
+  buffer's size, fourcc, flags and modifier, and the damage: the compositor has the `IGpuSource` read the whole
+  picture into the surface's content (top row first whatever `y_invert` says, BGRA premultiplied, opaque for a format
+  without alpha) and then goes on as for shm, so only the damage reaches the window. A picture that cannot be read
+  shows nothing, is logged once per link, and makes the surface's next commit a whole one.
 - *Frames.* Frame callbacks fire when the host's app ticks the compositor (the Windows app ticks with WPF's rendering,
   once per frame while an app waits for one).
 
-**The Windows desktop app** (`Nunkernel.Desktop.Windows`, WPF) boots Debian with the relay, kwshm and the network,
-listens on vsock port 1023 and shows what the compositor maps:
+**The Windows desktop app** (`Nunkernel.Desktop.Windows`, WPF) boots Debian with the relay, kwshm and the network
+(`--cpus N` on the SMP kernel: see Several CPUs) and, where the host can and `--no-gl` does not say otherwise, the
+graphics card with 3D (`VirglMode.Required`: without 3D the guest gets no card, and its init starts the relay
+without dmabufs, as before). It listens on vsock port 1023 and shows what the compositor maps:
 
 - A toplevel gets a window. An app that lets the host decorate it (xdg-decoration server side: foot, weston's clients)
   gets a normal Windows frame; the others (GTK) draw their own and get a borderless window (WindowChrome) showing their
@@ -672,14 +969,41 @@ listens on vsock port 1023 and shows what the compositor maps:
   rounded up, for GTK 3, which only knows that one: GTK 3 draws at 2 for 150% and the window scales that down, sharper
   than drawing at 1 and scaling up. Logical pixels are WPF's device-independent pixels.
 - The pixels go into a `WriteableBitmap` per surface (only the damage is written), shown with an image brush.
+- A GL app's picture comes from the graphics card (`VirtioGpuSource`, the app's `IGpuSource`): at each commit the UI
+  thread has `VirtioGpu.ReadResource` read the buffer's texture back from the host's GPU, which waits for the
+  renderer's thread to have run the commands the app submitted, and then the pixels go the same way as an shm
+  buffer's. Simple, and in order with everything else of the commit; the price is a copy of the whole picture from
+  the GPU into memory per commit, whatever its damage, and that one app's slow frame holds the UI thread, so every
+  window, for as long as the renderer takes.
 
 Verified on Windows 11 at 150% with the Debian image: weston-simple-shm (frame callbacks, shm buffers through kwshm),
 foot (server-side frame, typing through the generated keymap, the close button asking the app), gtk3-demo (its own
 header bar, the window geometry, menus and nested popups of combo boxes, picking an item, dismissing popups by
-clicking elsewhere, maximize and restore, the close button). `--control` lets scripts drive the app for such checks
-(type, click, screenshots of each window). Not done yet: the Windows clipboard (only between the guest's apps), input
+clicking elsewhere, maximize and restore, the close button). With the graphics card's 3D: weston-simple-egl (ARGB8888
+dmabufs, some 290 frames a second at 375 × 375, half a millisecond of readback each) and Debian's Chromium 156 on
+Wayland (ABGR8888 dmabufs with the linear modifier; `chrome://gpu` reports canvas, compositing, rasterization, video
+decode, WebGL and WebGPU as hardware accelerated, on `ANGLE (Mesa, virgl (AMD Radeon 780M Graphics), OpenGL ES 3.2)`).
+`--control` lets scripts drive the app for such checks (type, click, the wheel, screenshots of each window, the
+compositor's and the machine's counters). Not done yet: the Windows clipboard (only between the guest's apps), input
 methods (text-input), primary selection, xdg-activation, drag and drop, touch; and the copy of each commit's damage
-into the window's bitmap, which a shared texture could avoid.
+into the window's bitmap, and before it a GL app's whole picture out of the GPU, which presenting a texture could
+avoid.
+
+**Chromium's scrolling, measured.** Chromium 156 scrolling a long page by the wheel, thirty notches a second for ten
+seconds (`--control`: `wheel 500 300 120 300 33`, then `-120`), its buffer 1575 × 869 pixels (5.5 MB a commit). A
+Windows 11 x64 host with a Radeon 780M, reached over Remote Desktop, the kernel precompiled, two runs each on one day:
+
+| | Commits a second | What limits it |
+|---|---|---|
+| Software (`--no-gl`), 4 CPUs | 5.7, 5.8 | The guest: Chromium's compositor thread (`VizCompositorThread`) composites on the emulated CPU, busy 9.3 s of the 10 |
+| GPU, 4 CPUs | 29.8, 30.4 | The display: per commit the UI thread reads the picture back in 5 ms and then spends 20 ms in `WritePixels`, waiting for WPF's render thread, which draws in software in a Remote Desktop session (render tier 0). The guest's CPUs are two thirds idle; the renderer's thread uses 3% of a core |
+| GPU, 1 CPU | 10.9, 12.6 | The guest: its one CPU is busy throughout, shared by the browser's main thread, the compositor thread, the GPU process's main thread and the renderer's compositor |
+
+So on several CPUs Chromium scrolls five times as fast as it did, and what holds it at thirty is no longer the guest
+but this session's display path (at 11 commits a second the same `WritePixels` takes 0.4 ms: it is the wait for the
+render thread, not the copy). On a console session, where WPF renders on the GPU, the ceiling should be higher; that
+was not measured. On one CPU the GPU gains nothing (software rendering was at about 13 commits a second there on
+another day): the emulated CPU is what all of Chromium's threads wait for.
 
 ## Public API
 
@@ -692,7 +1016,10 @@ into the window's bitmap, which a shared texture could avoid.
 - `EnableJit`, `EnableJitChaining` and `EnableJitRegisterHomes` (all default true), `JitCompilerThreads`; `JitStatistics`.
 - `PlaceTasks` (default true): see Task switching. `Statistics`: task switches, tasks started and the threads they ran on, idles.
 - Console: `SendConsoleInput`, `ConsoleText`, `WaitForConsoleOutputAsync(text, timeout)`, `SkipConsoleOutput`, `ResizeConsole`.
-- Devices: `DistroImage`, `Disks`, `DataDiskPath`, `EnableVsock`, `Network` options; `EnableShm` and `Shm` (kwshm).
+- Devices: `DistroImage`, `Disks`, `DataDiskPath`, `EnableVsock`, `Network` options; `EnableShm` and `Shm` (kwshm);
+  `Gpu` (`VirtioGpuOptions`: the display, `Virgl` for 3D) and the `Gpu` property (`VirtioGpu`: `Is3D` and `Renderer`,
+  `ScanoutChanged`, `Flushed` and `CopyScanout` for the display's picture, `ReadResource` for a 3D resource's,
+  `SetDisplaySize`, `Statistics`; `VirtioGpu.FindRenderer` for the native library).
 - `ExtraCommandLine`: parameters appended to the kernel command line (`kw.wayland=1` starts the guest's Wayland relay).
 - Guest programs: `SpawnAsync`, `ExecuteAsync` (the design document's `ExecuteAsync`), `ConnectGuestAsync`, `ForwardPort`.
 - Host directories: `MountAsync` (a `GuestMount` to unmount).
@@ -718,36 +1045,69 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
   memory compute the same, results and memory (hand-written ones, and random regions with kwemu's prologue, exit and
   helper calls); a register keeps its local when a member uses it often, when it is not written back before a call
   or on some way out, when it is used after a call without being loaded again or read before it is loaded, when its
-  memory is accessed otherwise or is another local's too, and near the JIT's limits; and the planner's estimate
-  changes by exactly what the change emits and leaves out. Tail calls: five million in a row in constant stack space (direct, indirect, between linked
+  memory is accessed otherwise or is another local's too, and near the JIT's limits; a register read after it was
+  written costs one instruction, and is loaded again after an `if`, an `else`, a block that a branch leaves, a loop's
+  start and a call; and the planner's estimate changes by exactly what the change emits and leaves out. Tail calls: five million in a row in constant stack space (direct, indirect, between linked
   modules through the host's table, and in a function that is split), the table's type check, operands left below the arguments. Guarded memories: the reservation's layout (from `/proc/self/maps` on Linux), accesses up to the
   last byte and above 2 GiB, saved and linked modules, and split regions; `NUNKERNEL_TEST_GUARDED=1` runs the whole suite on code compiled
   without bounds checks (and `NUNKERNEL_TEST_SPLIT=1` or `seq` with every function split).
 - `tests/Nunkernel.Host.Test` checks that a round robin of tasks never runs two tasks at once, that stopped and re-forked tasks unwind their
-  stacks, and fatal errors; that the thread of a dead task or of a dropped stack runs the next new task, that only so many idle threads
+  stacks, and fatal errors; that the thread of a dead task or of a dropped stack (a re-forked task's, or one the kernel moved to another CPU) runs the next new task, that only so many idle threads
   are kept and that they end when the kernel stops (with the futex and with the semaphore); on Linux, that a resumed task starts on the
   processor of the task that woke it and may use all its processors afterwards; the block devices and kwsparse images; the 9p host directory backend (including that symlinks are never followed); the kwblk request protocol (synchronous and asynchronous completion,
   errors); the vsock host against a scripted guest (credit, shutdown, reset, listeners); and the network stack fed with hand-built frames
-  (ARP, DHCP, ICMP, DNS, TCP, UDP).
+  (ARP, DHCP, ICMP, DNS, TCP, UDP); and kernel patches made by hand in upstream's format (differences, copies, seeks, runs across
+  controls, renumbered indices and addresses, a bundle's SMP kernel, and damaged or foreign patches refused). The virtio
+  transport against a driver written for the tests (`VirtioDriver`: rings in a linear memory): devices by number, the
+  config space, queues that need rings inside the memory, an answer during the notification and one from another
+  thread at the interrupt, a driver that wants no interrupt, a config change, a reset, and malformed chains. The
+  graphics card through that driver: the display info and an EDID that agree, a scanned-out resource showing what was
+  transferred (also in other channel orders), errors for what the device does not know, fences, a new display size,
+  a reset. And its 3D on this machine's OpenGL, skipped where virglrenderer was not fetched or there is no OpenGL:
+  the capsets, a texture's pixels to the GPU and back, another channel order, a context's commands that clear a
+  render target with the fenced command answered when the GPU is done, that picture on the scanout read back at a
+  flush, a reset, and that one device of a process has the renderer at a time.
+- `tests/Nunkernel.Wayland.Test` runs the compositor against a scripted relay (`FakeRelay`: link frames in, the
+  events and frames that come back), without a guest: the wire and the link's frames, surfaces, xdg-shell and
+  positioners, and for linux-dmabuf that the global is offered only where its buffers can be shown, the feedback
+  (the relay's table on its device) and the events of older versions, the protocol errors of
+  zwp_linux_buffer_params_v1, a buffer made by `create` named to the relay before its `created` event, and a GPU
+  commit showing the picture read from a GPU source.
 - `tests/Nunkernel.Runtime.Test` also compiles modules linked to a host module: shared memory and table, `call_indirect`
   in both directions, separate globals, that a released module is unloaded, that the entry point of a prepared module is
   the one the runtime gives for compiled code, and that regions are compiled before the function that calls them. Every module the tests compile is also
   saved as an assembly, loaded and JIT-compiled method by method; some run from the saved assembly, and `Load` must
-  refuse assemblies of other modules. Splitting is checked by compiling modules whole and split and comparing results
+  refuse assemblies of other modules. The atomic instructions are checked at every width against plain accesses
+  (what a read-modify-write returns and leaves, compare-exchanges that store and that do not, unaligned and
+  out-of-bounds accesses, waits that find another value, time out, or are woken by a notify of as many as asked,
+  a store before a notify that no waiter misses, threads adding to one counter). Splitting is checked by compiling modules whole and split and comparing results
   and traps (branches out of regions with values, `br_table` and `return` from inside, values below a region, float
-  values, sequences, both arms of an `if`, calls, a function past the limits split by default); the whole suite also
+  values, sequences, both arms of an `if`, calls, a function past the limits split by default), by the parameters
+  of the region methods (a value for what is live at the start, a reference for what is assigned and read
+  afterwards, also where only a branch out of the region leads to the read, nothing for the rest), and with random
+  functions of nested blocks, loops and ifs with branches to the labels around them, in both orders and cut into
+  sequences (each rule of the liveness pass left out fails one of these); the whole suite also
   passes with every block and loop, or every few instructions, split off (`NUNKERNEL_TEST_SPLIT=1` or `seq`).
 - `tests/Nunkernel.Test` boots the kernel and runs `uname -a`, `cat /proc/meminfo`, `echo`, a pipe into awk, Ctrl-C (`$?` = 130) and `poweroff`
   on the console; runs guest programs (output, exit codes, stdin, signals, timeouts, streaming, guest ports); mounts host directories
   read-write and read-only; keeps a file on the data disk
   across boots; reaches a host server through the NAT; boots Alpine from its distro image; checks that a workload
-  computes the same with and without the guest JIT (with modules split), and with the kernel precompiled and compiled
-  at start-up; that the precompiled image calls none of the helpers marked for inlining (read from the image's import cells);
-  that the guest JIT computes the same with bounds checks (`GuardedMemory` off), without chaining and with the registers in locals; and that an unusable
-  precompiled image, or one for a guarded memory on a checked one, falls back to compiling. On Debian it runs the guest .NET programs:
+  computes the same with and without the guest JIT (with modules split), with the kernel precompiled and compiled
+  at start-up, and with the kernel's huge functions split and whole; that every method of the split kernel is within
+  the JIT's limits; that the saved assembly is split, and the precompiled image whole even when it is given a split
+  one; that the SMP kernel's saved assembly boots two CPUs without compiling, and that it is not the UP kernel's
+  nor the UP kernel's its (the kernel is compiled then); that the precompiled image calls none of the helpers marked for inlining (read from the image's import cells);
+  that the guest JIT computes the same with bounds checks (`GuardedMemory` off), without chaining and with the registers in locals;
+  that the bundle's patch gives the SMP kernel (its hash is the patch's), which boots on two CPUs, with and without
+  the guest JIT, where several programs at once compute what one computes and both CPUs run them; and that an unusable
+  precompiled image, or one for a guarded memory on a checked one, falls back to compiling. A guest that is offered a
+  graphics card finds it with the stock driver (`card0`, `renderD128`, the connector's mode from the host's EDID), on
+  one CPU and on two, and one that is offered none has no virtio device at all. On Debian it runs the guest .NET programs:
   the CoreCLR runtime checks (with an HTTP request to the host), the Native AOT build when eng/build-guest-aot.sh has
-  made it, Kestrel serving the host through a forwarded port, and (explicit) the SDK creating, building and running an
-  app.
+  made it, Kestrel serving the host through a forwarded port, a KMS client (a dumb buffer on the card's connector,
+  whose picture and flushed rectangle the host reads), and (explicit) the SDK creating, building and running an
+  app. Guest OpenGL has no test that boots a guest (the image has no Mesa until it is installed on a data disk): the
+  guest program's `gl` check and the apps above were run by hand.
   It is skipped when the kernel (`kernel/unkernel.wasm`) is missing (the Alpine test also when the image cannot be downloaded).
 
 ## Performance
@@ -762,24 +1122,60 @@ Indicative numbers on a 4-core Linux x64 container, .NET 11 runtime, Release bui
 
 Downloading 8 MB from the host through the NAT (`wget` in the guest) takes about 0.9 s (kernel compiled at start-up).
 
-Guest workloads in the base shell (seconds of guest time, `time` in the guest; the `--precompile` and Upstream
-columns are medians of eight runs taken in turns and the default column of four; the columns without the guest JIT
-are from an earlier session, medians of three runs or one run; this container's timings vary by ±10% from run to run
-and drift by as much within minutes, and between sessions):
+Guest SIMD (Alpine with the `openssl`, `xz` and `zstd` packages; `openssl speed -seconds 10 -bytes 16384 -evp ...`,
+warm-up included; one run each; default is the repository's saved kernel assembly JIT-compiled, upstream the npm
+package's CLI on Node.js 24.23):
+
+| Workload | `--precompile` | default | default `--no-jit-simd` (3 s) | Upstream | `--precompile` / upstream |
+|---|---|---|---|---|---|
+| AES-128-GCM | 112 MB/s | 88 MB/s | 1.9 MB/s | 128 MB/s | 0.88 |
+| AES-128-CBC (encryption) | 178 MB/s | 170 MB/s | 2.8 MB/s | 170 MB/s | 1.05 |
+| SHA-1 | 305 MB/s | 146 MB/s | 2.7 MB/s | 328 MB/s | 0.93 |
+| SHA-256 | 182 MB/s | 98 MB/s | 2.6 MB/s | 200 MB/s | 0.91 |
+| SHA-512 | 193 MB/s | 157 MB/s | 0.85 MB/s | 317 MB/s | 0.61 |
+| ChaCha20 | 403 MB/s | 185 MB/s | 0.99 MB/s | 360 MB/s | 1.12 |
+| `zstd -19` of 2.6 MB of text | 8.8 s | 10.4 s | 14.0 s | 9.8 s | 0.90 of the time |
+| `xz` of 1.3 MB of text | 4.5 s | 5.4 s | 6.4 s | 5.4 s | 0.82 of the time |
+| `md5sum` of 32 MiB (no SIMD) | 0.14 s | 0.17 s | 0.22 s | 0.20 s | |
+
+With the SIMD instructions as helper calls, and the operator APIs as calls (see Generated code), GCM ran at 13 MB/s
+and SHA-256 at 12 (3 s runs). What separates the default from `--precompile` in this table is the kernel: its
+interpreter, decoder and instruction loop were functions that the JIT compiled with MinOpts (see Huge functions), and
+guest code returns to them between compiled blocks and for what kwemu leaves to the interpreter (a quarter of the
+samples of SHA-256). With those functions split, as they are by default now, most of it is gone (a later session,
+3 s runs, two rounds of the three kernels in turns): ChaCha20 runs at 270 MB/s against the precompiled kernel's 341,
+SHA-1 at 214 against 251, SHA-512 at 206 against 222, SHA-256 at 123 against 128, GCM at 85 against 89 and CBC at
+151 against 149, where the kernel with whole functions ran them at 131, 107, 131, 73, 59 and 140 MB/s. SHA-512, the one clearly behind upstream with `--precompile`, spends its time in the compiled
+module itself (lane-by-lane translations of the SHA-512 instructions in a method of more locals than the JIT tracks;
+`DOTNET_JitMaxLocalsToTrack=4000` gains another 4%).
+
+The base shell's workloads of the table below, nine rounds of both in turns (ratio of the times within a round,
+median, measured with the SIMD helpers): awk 0.78 of the time (a third of its modules use SIMD), the shell loop
+1.04, sort 0.99, md5sum 0.89 and gzip 1.03, the last four within the runs' spread (±16%).
+
+Guest workloads in the base shell (seconds of guest time, `time` in the guest; the three columns with the guest JIT
+are medians of four runs taken in turns, Nunkernel's two without it of three; Upstream `--no-jit` is from an earlier
+session, medians of three runs or one run; this container's timings vary by ±10% from run to run and drift by as
+much within minutes, and between sessions). The default is the kernel that the JIT compiles, its huge functions
+split; whole, it took 1.29, 4.8, 2.2, 0.21 and 1.6 s with the guest JIT in the same rounds, and 4.2, 34.9, 11.8,
+1.93 and 3.4 s without:
 
 | Workload | `--precompile --no-jit` | `--precompile` | `--no-jit` | default | Upstream `--no-jit` | Upstream |
 |---|---|---|---|---|---|---|
-| A 20,000-iteration shell loop (`while [ $i -lt 20000 ]; do i=$((i+1)); done`) | 2.8 | 1.0 | 5.0 | 1.6 | 2.9 | 1.2 |
-| `seq 1 300000 \| awk '{s+=$1} END {print s}'` | 16.6 | 4.6 | 34.9 | 7.2 | 16.2 | 5.2 |
-| `seq 1 100000 \| sort -r \| tail -1` | 5.7 | 1.7 | 12.5 | 2.5 | 5.7 | 2.3 |
-| md5sum of 32 MB | 1.07 | 0.19 | 2.1 | 0.26 | 1.14 | 0.22 |
-| gzip of 1.3 MB of text | 1.7 | 0.71 | 4.1 | 2.0 | 1.8 | 1.03 |
+| A 20,000-iteration shell loop (`while [ $i -lt 20000 ]; do i=$((i+1)); done`) | 2.7 | 0.93 | 2.7 | 1.10 | 2.9 | 1.25 |
+| `seq 1 300000 \| awk '{s+=$1} END {print s}'` | 16.0 | 4.1 | 17.0 | 4.3 | 16.2 | 5.1 |
+| `seq 1 100000 \| sort -r \| tail -1` | 5.0 | 1.6 | 5.7 | 1.8 | 5.7 | 2.1 |
+| md5sum of 32 MB | 0.94 | 0.16 | 0.97 | 0.17 | 1.14 | 0.23 |
+| gzip of 1.3 MB of text | 1.5 | 0.70 | 1.7 | 1.02 | 1.8 | 1.04 |
 
-With the kernel precompiled, guest code with the guest JIT runs faster than upstream's: the shell loop takes 0.82
-of upstream's time, awk 0.90, sort 0.74, md5sum 0.86 and gzip 0.69. These short runs include the warm-up, which is
+Guest code with the guest JIT runs faster than upstream's. With the kernel precompiled, the shell loop takes 0.72
+of upstream's time, awk 0.80, sort 0.76, md5sum 0.70 and gzip 0.68 (0.77 ± 0.01 together, by the ratios within each
+round); by default 0.84, 0.85, 0.85, 0.76 and 0.99 (0.86 ± 0.01 together), where it took 1.03 ± 0.02 with the
+kernel's huge functions whole. These short runs include the warm-up, which is
 longer here (see compile latency below); with three times as much work each, the shell loop takes 2.5 s against
-upstream's 3.3, awk 14.4 against 16.1, sort 6.3 against 7.5 and gzip 2.1 against 3.2 (medians of five runs taken in
-turns, in a session in which everything ran slower than in the one of the table). kwemu's interpreter runs within 6%
+upstream's 3.3, awk 14.4 against 16.1, sort 6.3 against 7.5 and gzip 2.1 against 3.2 (with the kernel precompiled;
+medians of five runs taken in turns in an earlier session, before the last of the changes below). kwemu's
+interpreter runs within 6%
 of its speed on V8. Before the changes described above the guest JIT's runs took 2.6, 13.1, 4.1, 0.25 and 1.8 s, two
 to nearly three times upstream's:
 
@@ -806,6 +1202,14 @@ to nearly three times upstream's:
   code, the new and upstream in turns, eight rounds), those with three times the work 11.5 ± 3.1%. md5sum, whose
   working registers keep their locals, runs as before once it is warm (1.03 ± 0.06 of the time); its 0.2 s in the
   table, most of them warm-up, went from 0.17 to 0.19.
+- Reading a register that the same stretch of code has just written from the temporary the store took it from
+  instead of from the register file: about 3% (four comparisons of six or eight rounds gave 5.8 ± 1.9%,
+  2.5 ± 2.5%, and twice nothing within ± 3–6%), with the shell loop and sort ahead. In the profile below, taken
+  before it, such reads were 1.6–2.8% of the time in the modules.
+- The kernel's huge functions split where the JIT compiles the kernel, which is the default (see Huge functions;
+  the precompiled kernel keeps them whole): half the time interpreted (0.51 ± 0.01 for the table's workloads), and
+  with the guest JIT 0.83 ± 0.02 for the table's short runs and 0.72 ± 0.01 with four repeats of each, within 3% of
+  the precompiled kernel there (1.027 of its time).
 
 The first of these gains were measured with runs in a fixed order (the old code, then the new, several times). A
 later session showed that the place of a run in such a round can be worth several percent either way on this
@@ -839,20 +1243,45 @@ What remains, as far as it is understood:
   optimization would take a third of the time and give code slower than kwemu's interpreter. The registers in the
   register file leave a compile as long as it was: the methods have a third fewer locals and 3% more IL, the JIT
   takes 2–4% less, and the emitter's two passes that choose and check the registers add 15–25% to its own time.
-- The code of the modules themselves, 93% of awk's time on the processor in the steady state (kwemu's helpers for
-  exclusive loads, block validation and the instructions it does not translate have 4%, the kernel's other code 3%).
-  The profile is from before the registers stayed in the register file, and it is what led there. A sixth of the
-  time was the prologue: kwemu loads every guest register the region uses into a local at the entry (23 in awk's
-  hottest module) and stores them back at the exit, and an entry runs a block or two. Half of the time was in `mov`
-  instructions: between registers 13%, stores to the frame 12%, reloads from it 9%, constants 5%. With some forty
-  values live around the dispatch loop and fourteen machine registers, the JIT's register allocator stored more than
-  half of the guest registers to the frame as soon as they were loaded (14 of those 23) and often the temporaries of
-  an expression too (kwemu's flag computations show it most; a shift count stored and reloaded on the next line).
-  By instruction, the entry's loads with their stores to the frame and the exit's stores with their reloads had
-  8–9% of the time in the modules, other reloads from the frame 9–10% and other stores to it 8–9%. Most registers
-  are no locals now; where the time goes since has not been sampled again. The soft TLB's compares (a `cmp` with
-  memory and a `setcc` each, combined without short-circuit as in the Wasm) took about 7%, which upstream's engine
-  pays as well.
+- The code of the modules themselves: 92% of awk's time on the processor in the steady state, 98% of the shell
+  loop's, 97% of sort's and 78% of a loop of gzip runs (the rest is the kernel's own code: kwemu's helpers for
+  exclusive loads, block validation and the instructions it does not translate, and system calls). Sampled by
+  instruction, with the registers in the register file and, in the same session, in locals (in parentheses where
+  that differs by more than a point):
+
+  | Share of the time in the modules | awk | Shell loop | gzip | sort |
+  |---|---|---|---|---|
+  | Loads from and stores to the frame | 16% (26%) | 11% (24%) | 8% (25%) | 7% (32%) |
+  | Loads from and stores to the register file | 13% (6%) | 14% (5%) | 11% (12%) | 19% (3%) |
+  | Arithmetic, logic and `lea` | 20% | 23% (20%) | 20% (15%) | 21% (17%) |
+  | Compares, `setcc`, `cmov` and conditional branches | 15% | 16% | 17% (13%) | 14% (12%) |
+  | Zero and sign extensions between registers (`i32.wrap_i64` mostly) | 11% | 11% | 14% (10%) | 13% (11%) |
+  | Guest memory and kwemu's state | 6% | 6% | 6% | 8% |
+  | The soft TLB's entries (a `cmp` with one, an `add` from one) | 6% | 6% | 4% | 6% |
+  | Constants | 6% | 5% | 5% | 5% |
+  | Copies between registers | 5% | 5% | 7% | 4% |
+  | Pushes, pops and the stack pointer at the entry and the exits | 2% | 3% | 5% (3%) | 1% |
+
+  The frame and the register file together went from 29–36% to 19–29%. With the registers in locals the frame was
+  where most of them lived (more than half of them were stored there as soon as the prologue had loaded them, 14 of
+  23 in awk's hottest module), and the prologue's loads and the exit's stores came on top, 8–9% of the time. What the
+  frame holds now are kwemu's temporaries, the Wasm locals in which it computes addresses, TLB entries and flags.
+  Each is one local of the method, assigned in hundreds of places and alive in none for long, and the JIT gives such
+  a local a slot in the frame instead of a register: 72–94% of the loads from the frame read a slot that the code
+  stored within the sixty instructions before, and a method's frame is still 300–900 bytes. Of the loads from the
+  register file, a fifth to a half read a register that the code has read or written within sixty instructions. A
+  method pushes six registers at its entry as before: it still uses all there are. The soft TLB's compares (a `cmp`
+  with memory and a `setcc` each, combined without short-circuit as in the Wasm), the extensions and the constants
+  are in kwemu's code as upstream's engine compiles it too. (The profile is from before a register that was just
+  written was read from its store's temporary.)
+
+  Why the temporaries are in the frame: few of the fourteen registers do the work. In awk's hottest module (6,500
+  instructions) four registers take 4,000 of the 4,600 writes to registers; the others hold, for the whole method,
+  the memory's base, the four parameters (`x` and `irqp` are named nine and seven times, at the entry and the
+  exits), the parameters' address bases and the guest registers that keep their locals. The JIT weighs a value by
+  where it is used, and what is used at a method's entry and exits outweighs what one member of sixteen computes
+  and uses three instructions later; a higher limit on the locals it tracks changes nothing. What was tried against
+  that is below.
 
 The runtime's stubs on the kernel's side. Where the kernel's own code runs (the interpreter; system calls, `fork`
 and `exec` with the guest JIT), samples in the runtime's stubs were 1.6–2.7% of the time, of three kinds:
@@ -877,7 +1306,7 @@ For the precompiled kernel: compiling it for the x86-64-v3 instruction set (cros
 process without dynamic PGO (`DOTNET_TieredPGO=0`, which changes the code of the guest JIT's modules too, though
 they are never instrumented) was on this list while the interpreter ran from the image's code: some runs were up to
 25% faster, but not when repeated in another order, and gzip was 10% slower. With the loop in tier-1 code it is a
-gain, and gzip is no slower: see Huge functions and the precompiled kernel.
+gain, and gzip is no slower: see Huge functions: split for the JIT, whole for crossgen2.
 For the registers: loading them per member instead of per region (every member loads what it uses when it is
 entered and stores what it wrote when it leaves for another member or the exit) made the workloads 11% slower
 together, sort 33%, with 27% more IL; keeping what two members share in locals across a direct transfer between
@@ -888,6 +1317,19 @@ code, a quarter of them) gained nothing measurable (2 ± 3%): the gain comes wit
 the register file, the working registers of a long computation too, made md5sum 36% slower. Taking kwemu's word
 for what its helpers read and write instead of checking each call (a sixth more registers, those written in regions
 with a slow path for floating point) made no measurable difference.
+For the temporaries in the frame: a temporary of its own, per stretch of code, for every local that is assigned
+(`stloc` to it, `ldloc`, `stloc` to the local, and reads from it up to the next label) is 11–15% more IL, two
+instructions per assignment. Without regard for that, 40 to 55 of a run's modules passed the JIT's limit of 20,000
+instructions and were split, and sort took 15–19% and gzip 6–9% longer; applied only where a function stays within
+the limits, the temporaries for kwemu's own locals gained nothing measurable (1 ± 3%), and those for all locals
+7.6 ± 2.3% in one comparison and 1.6 ± 3.0% in the next. What gains is the part that costs no IL, the registers in
+the register file (above). Keeping the first read of a register in such a temporary too, and with that every
+register in the register file instead of the limit of sixteen uses, gained nothing (5% more IL, a module split).
+Copying the parameters that are hardly read to the frame (a local read through its address with a `volatile.` load,
+which the JIT keeps out of registers; `x` and `irqp` then hold no register) made the shell loop 5–8% faster and
+gzip 8–10% slower: a store per parameter at every entry and a load at every exit, which weigh more the shorter the
+entries are. Limited to the functions that call (where the parameters cannot stay in the registers they arrive
+in), it gained nothing.
 For the JIT's time: keeping all but the most used locals out of registers (their address taken in a block that never
 runs: 15% less JIT time at best, within the noise, and no faster code), and routing the branches to a label with many
 of them through relay blocks of sixteen each, to shorten the phi lists (no difference). For the code: starting each
@@ -899,25 +1341,45 @@ of varying size compiled first made no measurable difference).
 
 Performance:
 
-- A profile of the guest JIT's code as it is now, with the registers in the register file: what the working
-  registers that keep their locals and the temporaries of kwemu's expressions still cost.
+- The registers that the modules' long-lived values hold (see the profile): kwemu's temporaries would fit in
+  machine registers if the parameters, their address bases and the memory's base did not hold eight of them for a
+  whole method. The cheap ways around the JIT's choice were tried and cost elsewhere; what is left is not to have
+  those values (address bases formed where they are used when that is seldom, as `irqp`'s is), or a profile for the
+  JIT to weigh by, which methods compiled at full optimization at once do not get.
 - Shorter compiles for the guest JIT. What is left outside the JIT is small: about 0.25 ms per module for its
   dynamic assembly, type and entry point (a `DynamicMethod` would be cheaper to create but has no function pointer
   for `calli`), and the emitter itself (an IL writer of its own in place of `ILGenerator` might halve that, a few
   percent of a compile).
-- SIMD (v128) in the compiler, so that the host can offer kwemu's SIMD capability: guest NEON and crypto code runs
-  2–13 times slower without it by upstream's measurements (none of the workloads above uses any).
-- Split the huge kernel functions too, so that a kernel compiled at start-up (and a platform without crossgen2) is
-  fast as well: `kw_run` and the decoder need regions chosen for LLVM's shape (sequences of the big switch arms rather
-  than small loops).
+- SIMD: with `--precompile` the crypto workloads run at 0.61–1.12 of upstream's speed, and by default at 0.8–1.0
+  of the precompiled kernel's. SHA-512 is the one behind with `--precompile`:
+  its module's methods have more locals than the JIT tracks (the guest's vector registers are v128 locals, the
+  register homes being for i64 locals only), and its translations work lane by lane. The SIMD instructions that
+  still call a helper (`SimdInstructions.IsDirect`) could follow if a workload needs them.
+- What the split of the kernel's huge functions still costs. The decoder's dispatch went into a region (the first
+  of its `br_table`'s nested blocks that fits, with twenty locals to give back), so a decoded instruction is two
+  calls: regions made of the arms, with the dispatch left where it is, would be one. What the precompiled kernel
+  still has over the default is the start (no compiling, and nothing to optimize while the first programs run:
+  0.75 against 0.83 of the whole kernel's time for the table's short runs) and some 5% for the interpreter.
 - Remove old precompiled images from the cache.
+- Several CPUs: the guest JIT per CPU makes programs that start and stop slower on two CPUs than on one (see Several
+  CPUs). Sharing compiled code between CPUs is kwemu's to do: the host sees different modules. What the host could
+  still do: ending the threads of CPUs that wait in the kernel when the session ends (they stay parked until
+  the process exits), and waits on Windows by address (`WaitOnAddress`) in place of the table
+  (`NUNKERNEL_PORTABLE_WAITS=1` runs the table's waits on Linux too, which is how that path is tested).
 
 Features:
 
 - Host commands (programs of the host that the guest runs, vsock port 1020) and pty sessions (an interactive shell over vsock).
 - GUI apps: the Windows clipboard (the relay announces its selection cache), input methods (text-input), primary
   selection, xdg-activation, drag and drop; showing the apps' pixels without copying them.
+- GL apps: the readback at each commit is what there is to gain next (see Wayland desktop). In steps: read only the
+  commit's damage; read asynchronously (a pixel buffer object, or the renderer's thread delivering the picture) so
+  that a slow frame does not hold the UI thread; and present the texture itself, shared with Direct3D, in place of
+  the bitmap, which also takes WPF's software rendering in a Remote Desktop session out of the path. The frame
+  clock could then follow the display. The graphics card's 3D on arm64 Windows has to be run once, and on other
+  hosts it needs GL contexts that are not WGL's (EGL on Linux). The KMS scanout has no window of its own yet (the
+  API gives its picture), and the cursor queue is ignored.
 - Disks over HTTP (range requests) and persistent copy-on-write overlays.
-- The SMP kernel (shared memory and atomics) and the memory64 kernel.
+- The memory64 kernel.
 - Snapshots (`wasm_snapshot_point`).
 - Windows x64 / Arm64 testing and CI.

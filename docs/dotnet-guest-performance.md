@@ -697,7 +697,7 @@ The committed kernel is the second row's file. Booted once through the default p
 
 The smaller function also changes which code runs. CoreCLR recompiles hot precompiled methods at tier 1; for
 `kw_run` that compile exceeds the JIT's limits, falls back to MinOpts and is discarded, so the interpreter stays
-in the image's code (architecture.md, Huge functions and the precompiled kernel). `.La64.tier.run` is within the
+in the image's code (architecture.md, Huge functions: split for the JIT, whole for crossgen2). `.La64.tier.run` is within the
 limits: in a profile of a boot with both changes, 53.8% of the kernel thread's samples are in its tier-1 code, 0.5%
 in the instrumented code before that and 4.4% in the image's. Together with `Blocks.decode` (3.1%) and the lookup's
 miss path (1.0%), now functions of their own, that is 62.8%, where `kw_run` had 64.2%; the modules have 23.8%,

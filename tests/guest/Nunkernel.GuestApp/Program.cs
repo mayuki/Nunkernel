@@ -4,6 +4,8 @@
 //   Nunkernel.GuestApp [CHECK...] [--http URL]
 //
 // Without CHECKs every check runs; --http adds a GET of URL (a server on the host, through the guest's network).
+// The check kms runs only when it is named: it draws on the machine's display through KMS. So does gl: it renders with
+// OpenGL ES on the machine's graphics card through the guest's Mesa.
 using System.Diagnostics;
 using System.Linq.Expressions;
 using System.Net;
@@ -42,6 +44,10 @@ var checks = new List<(string Name, Func<Task<string>> Run)>
     ("sockets", Checks.Sockets),
 };
 if (httpUrl is not null) checks.Add(("http", () => Checks.Http(httpUrl)));
+// Only when it is named: it takes the display of a machine with a graphics card (/dev/dri/card0)
+if (selected.Contains("kms")) checks.Add(("kms", Checks.Kms));
+// Only when it is named: it needs Mesa in the guest and a graphics card with 3D (/dev/dri/renderD128)
+if (selected.Contains("gl")) checks.Add(("gl", GlCheck.Run));
 
 int failures = 0;
 foreach (var (name, run) in checks)
@@ -340,6 +346,265 @@ namespace Nunkernel.GuestApp
             string body = await response.Content.ReadAsStringAsync();
             return $"{(int)response.StatusCode}, {body.Length} characters: {body.Split('\n')[0]}";
         }
+
+        /// <summary>
+        /// KMS on /dev/dri/card0: a dumb buffer on the connector's preferred mode, a pattern in it (a pixel's blue is
+        /// its x, its green its y, its red the two xored), then the middle of it filled with one colour and only that
+        /// part flushed. The host reads the picture from its graphics card.
+        /// </summary>
+        public static unsafe Task<string> Kms()
+        {
+            const int O_RDWR = 2, O_CLOEXEC = 0x80000, PROT_READ = 1, PROT_WRITE = 2, MAP_SHARED = 1;
+            int fd;
+            fixed (byte* path = "/dev/dri/card0\0"u8) fd = Native.open(path, O_RDWR | O_CLOEXEC);
+            if (fd < 0) throw new InvalidOperationException($"open /dev/dri/card0: errno {Marshal.GetLastPInvokeError()}");
+            try
+            {
+                // The card's one CRTC and connector
+                var resources = new Drm.CardResources();
+                Ioctl(Drm.GetResources, &resources, "GETRESOURCES");
+                if (resources.CountCrtcs < 1 || resources.CountConnectors < 1) throw new InvalidOperationException($"{resources.CountCrtcs} CRTC(s), {resources.CountConnectors} connector(s)");
+                uint* crtcs = stackalloc uint[(int)resources.CountCrtcs], connectors = stackalloc uint[(int)resources.CountConnectors];
+                resources = new Drm.CardResources { CrtcIdPtr = (ulong)crtcs, CountCrtcs = resources.CountCrtcs, ConnectorIdPtr = (ulong)connectors, CountConnectors = resources.CountConnectors };
+                Ioctl(Drm.GetResources, &resources, "GETRESOURCES");
+
+                // Its modes: asking with no room for them probes the connector; the preferred one is first
+                var connector = new Drm.GetConnector { ConnectorId = connectors[0] };
+                Ioctl(Drm.GetConnectorRequest, &connector, "GETCONNECTOR");
+                if (connector.CountModes < 1) throw new InvalidOperationException("the connector has no mode");
+                var modes = stackalloc Drm.ModeInfo[(int)connector.CountModes];
+                connector = new Drm.GetConnector { ConnectorId = connectors[0], ModesPtr = (ulong)modes, CountModes = connector.CountModes };
+                Ioctl(Drm.GetConnectorRequest, &connector, "GETCONNECTOR");
+                int width = modes[0].HDisplay, height = modes[0].VDisplay;
+
+                var dumb = new Drm.CreateDumb { Width = (uint)width, Height = (uint)height, Bpp = 32 };
+                Ioctl(Drm.CreateDumbRequest, &dumb, "CREATE_DUMB");
+                var fb = new Drm.FbCmd { Width = (uint)width, Height = (uint)height, Pitch = dumb.Pitch, Bpp = 32, Depth = 24, Handle = dumb.Handle };
+                Ioctl(Drm.AddFb, &fb, "ADDFB");
+                var map = new Drm.MapDumb { Handle = dumb.Handle };
+                Ioctl(Drm.MapDumbRequest, &map, "MAP_DUMB");
+                void* mapped = Native.mmap(null, (nuint)dumb.Size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (long)map.Offset);
+                if ((nint)mapped == -1) throw new InvalidOperationException($"mmap of the dumb buffer: errno {Marshal.GetLastPInvokeError()}");
+                var pixels = (byte*)mapped;
+
+                for (int y = 0; y < height; y++)
+                {
+                    var row = new Span<uint>(pixels + y * dumb.Pitch, width);
+                    for (int x = 0; x < width; x++) row[x] = (uint)(((x ^ y) & 0xFF) << 16 | (y & 0xFF) << 8 | (x & 0xFF));
+                }
+                var crtc = new Drm.Crtc { SetConnectorsPtr = (ulong)connectors, CountConnectors = 1, CrtcId = crtcs[0], FbId = fb.FbId, ModeValid = 1, Mode = modes[0] };
+                Ioctl(Drm.SetCrtc, &crtc, "SETCRTC");
+                var dirty = new Drm.FbDirtyCmd { FbId = fb.FbId };
+                Ioctl(Drm.DirtyFb, &dirty, "DIRTYFB");
+
+                var clip = new Drm.ClipRect { X1 = (ushort)(width / 4), Y1 = (ushort)(height / 4), X2 = (ushort)(width / 4 + width / 2), Y2 = (ushort)(height / 4 + height / 2) };
+                for (int y = clip.Y1; y < clip.Y2; y++) new Span<uint>(pixels + y * dumb.Pitch + clip.X1 * 4, clip.X2 - clip.X1).Fill(0x00FF8040);
+                // What a client drew outside the rectangle it flushes is not shown yet
+                *(uint*)pixels = 0x00123456;
+                dirty = new Drm.FbDirtyCmd { FbId = fb.FbId, NumClips = 1, ClipsPtr = (ulong)&clip };
+                Ioctl(Drm.DirtyFb, &dirty, "DIRTYFB");
+
+                Native.munmap(mapped, (nuint)dumb.Size);
+                return Task.FromResult($"{width}x{height} on connector {connectors[0]} and CRTC {crtcs[0]}, a dumb buffer of {dumb.Size} bytes (pitch {dumb.Pitch})");
+            }
+            finally
+            {
+                // With the card closed its framebuffer goes, and the CRTC is turned off
+                Native.close(fd);
+            }
+
+            void Ioctl(uint request, void* argument, string name)
+            {
+                if (Native.ioctl(fd, request, argument) != 0) throw new InvalidOperationException($"DRM_IOCTL_MODE_{name}: errno {Marshal.GetLastPInvokeError()}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// OpenGL ES on /dev/dri/renderD128 through Mesa (GBM, EGL without a surface): a GBM buffer, as a Wayland client
+    /// has for a window, is the target of a framebuffer; it is cleared, a triangle is drawn over its half, and the
+    /// picture is read back and checked. The buffer's virtio-gpu resource is told on a line of its own
+    /// ("gl-buffer RESOURCE WIDTH HEIGHT") and kept until stdin gives a line or ends, so that the host can read the
+    /// same picture from its graphics card.
+    /// </summary>
+    internal static unsafe class GlCheck
+    {
+        private const string Gbm = "libgbm.so.1", Egl = "libEGL.so.1", Gles = "libGLESv2.so.2";
+        public const int Width = 256, Height = 192;
+        /// <summary>The clear colour and the triangle's, as red, green, blue.</summary>
+        public static readonly (byte R, byte G, byte B) Clear = (64, 128, 191), Triangle = (255, 0, 0);
+
+        public static Task<string> Run()
+        {
+            const int O_RDWR = 2, O_CLOEXEC = 0x80000;
+            const uint GBM_FORMAT_XRGB8888 = 0x34325258, GBM_BO_USE_RENDERING = 1 << 2;
+            const uint EGL_PLATFORM_GBM_KHR = 0x31D7, EGL_OPENGL_ES_API = 0x30A0, EGL_NATIVE_PIXMAP_KHR = 0x30B0;
+            const uint GL_RENDERER = 0x1F01, GL_VERSION = 0x1F02, GL_TEXTURE_2D = 0x0DE1, GL_FRAMEBUFFER = 0x8D40, GL_COLOR_ATTACHMENT0 = 0x8CE0,
+                GL_FRAMEBUFFER_COMPLETE = 0x8CD5, GL_COLOR_BUFFER_BIT = 0x4000, GL_VERTEX_SHADER = 0x8B31, GL_FRAGMENT_SHADER = 0x8B30,
+                GL_FLOAT = 0x1406, GL_TRIANGLES = 4, GL_RGBA = 0x1908, GL_UNSIGNED_BYTE = 0x1401;
+            // DRM_IOWR(DRM_COMMAND_BASE + 0x05, struct drm_virtgpu_resource_info)
+            const uint DRM_IOCTL_VIRTGPU_RESOURCE_INFO = 0xC0106445;
+
+            int fd;
+            fixed (byte* path = "/dev/dri/renderD128\0"u8) fd = Native.open(path, O_RDWR | O_CLOEXEC);
+            if (fd < 0) throw new InvalidOperationException($"open /dev/dri/renderD128: errno {Marshal.GetLastPInvokeError()}");
+            nint gbm = gbm_create_device(fd);
+            if (gbm == 0) throw new InvalidOperationException("gbm_create_device failed");
+            nint display = eglGetPlatformDisplay(EGL_PLATFORM_GBM_KHR, gbm, null);
+            int major, minor;
+            if (display == 0 || eglInitialize(display, &major, &minor) == 0) throw new InvalidOperationException($"eglInitialize: 0x{eglGetError():x}");
+            eglBindAPI(EGL_OPENGL_ES_API);
+            // No config (EGL_KHR_no_config_context) and no surface (EGL_KHR_surfaceless_context): the target is a framebuffer object
+            int* contextAttributes = stackalloc int[] { 0x3098 /* EGL_CONTEXT_CLIENT_VERSION */, 2, 0x3038 /* EGL_NONE */ };
+            nint context = eglCreateContext(display, 0, 0, contextAttributes);
+            if (context == 0 || eglMakeCurrent(display, 0, 0, context) == 0) throw new InvalidOperationException($"eglCreateContext: 0x{eglGetError():x}");
+            string renderer = Marshal.PtrToStringUTF8((nint)glGetString(GL_RENDERER)) ?? "?", version = Marshal.PtrToStringUTF8((nint)glGetString(GL_VERSION)) ?? "?";
+
+            // The buffer, and a texture that is it
+            nint bo = gbm_bo_create(gbm, Width, Height, GBM_FORMAT_XRGB8888, GBM_BO_USE_RENDERING);
+            if (bo == 0) throw new InvalidOperationException("gbm_bo_create failed");
+            nint image = eglCreateImage(display, 0, EGL_NATIVE_PIXMAP_KHR, bo, null);
+            if (image == 0) throw new InvalidOperationException($"eglCreateImage of the GBM buffer: 0x{eglGetError():x}");
+            nint imageTarget;
+            fixed (byte* name = "glEGLImageTargetTexture2DOES\0"u8) imageTarget = eglGetProcAddress(name);
+            if (imageTarget == 0) throw new InvalidOperationException("no glEGLImageTargetTexture2DOES");
+            uint texture, framebuffer;
+            glGenTextures(1, &texture);
+            glBindTexture(GL_TEXTURE_2D, texture);
+            ((delegate* unmanaged<uint, nint, void>)imageTarget)(GL_TEXTURE_2D, image);
+            glGenFramebuffers(1, &framebuffer);
+            glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+            uint status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+            if (status != GL_FRAMEBUFFER_COMPLETE) throw new InvalidOperationException($"the framebuffer is not complete: 0x{status:x}");
+
+            // The clear, then a triangle over the half nearer the origin
+            glViewport(0, 0, Width, Height);
+            glClearColor(Clear.R / 255f, Clear.G / 255f, Clear.B / 255f, 1);
+            glClear(GL_COLOR_BUFFER_BIT);
+            uint program = glCreateProgram();
+            glAttachShader(program, Shader(GL_VERTEX_SHADER, "attribute vec2 p; void main() { gl_Position = vec4(p, 0.0, 1.0); }"));
+            glAttachShader(program, Shader(GL_FRAGMENT_SHADER, "precision mediump float; void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }"));
+            fixed (byte* name = "p\0"u8) glBindAttribLocation(program, 0, name);
+            glLinkProgram(program);
+            int linked;
+            glGetProgramiv(program, 0x8B82 /* GL_LINK_STATUS */, &linked);
+            if (linked == 0) throw new InvalidOperationException("the program does not link");
+            glUseProgram(program);
+            float* vertices = stackalloc float[] { -1, -1, 1, -1, -1, 1 };
+            glVertexAttribPointer(0, 2, GL_FLOAT, 0, 0, vertices);
+            glEnableVertexAttribArray(0);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            glFinish();
+            uint error = glGetError();
+            if (error != 0) throw new InvalidOperationException($"GL error 0x{error:x}");
+
+            // Read back: row 0 is the framebuffer's y = 0, the buffer's first row
+            var pixels = new byte[Width * Height * 4];
+            fixed (byte* p = pixels) glReadPixels(0, 0, Width, Height, GL_RGBA, GL_UNSIGNED_BYTE, p);
+            int inside = 0, outside = 0;
+            for (int y = 0; y < Height; y++)
+                for (int x = 0; x < Width; x++)
+                {
+                    // The triangle's edge runs from the buffer's (Width, 0) to (0, Height); pixels near it are whichever
+                    double side = (x + 0.5) / Width + (y + 0.5) / Height - 1;
+                    if (Math.Abs(side) < 0.02) continue;
+                    var expected = side < 0 ? Triangle : Clear;
+                    int at = (y * Width + x) * 4;
+                    if (Math.Abs(pixels[at] - expected.R) > 1 || Math.Abs(pixels[at + 1] - expected.G) > 1 || Math.Abs(pixels[at + 2] - expected.B) > 1)
+                        throw new InvalidOperationException($"pixel ({x}, {y}) is {pixels[at]}, {pixels[at + 1]}, {pixels[at + 2]}, not {expected}");
+                    if (side < 0) inside++;
+                    else outside++;
+                }
+
+            // The buffer's resource of the graphics card, for the host
+            var info = stackalloc uint[4];
+            info[0] = gbm_bo_get_handle(bo).U32;
+            string resource = Native.ioctl(fd, DRM_IOCTL_VIRTGPU_RESOURCE_INFO, info) == 0 ? $"resource {info[1]}" : $"no resource (errno {Marshal.GetLastPInvokeError()})";
+            if (info[1] != 0)
+            {
+                Console.Out.WriteLine($"gl-buffer {info[1]} {Width} {Height}");
+                Console.Out.Flush();
+                Console.In.ReadLine();
+            }
+
+            eglMakeCurrent(display, 0, 0, 0);
+            eglDestroyImage(display, image);
+            gbm_bo_destroy(bo);
+            eglDestroyContext(display, context);
+            eglTerminate(display);
+            gbm_device_destroy(gbm);
+            Native.close(fd);
+            return Task.FromResult($"{renderer} ({version}), EGL {major}.{minor}; a {Width}x{Height} GBM buffer ({resource}): {inside} pixels of the triangle and {outside} of the clear are right");
+
+            static uint Shader(uint type, string source)
+            {
+                uint shader = glCreateShader(type);
+                byte[] text = Encoding.ASCII.GetBytes(source + "\0");
+                fixed (byte* p = text)
+                {
+                    byte* pointer = p;
+                    glShaderSource(shader, 1, &pointer, null);
+                }
+                glCompileShader(shader);
+                int compiled;
+                glGetShaderiv(shader, 0x8B81 /* GL_COMPILE_STATUS */, &compiled);
+                if (compiled == 0) throw new InvalidOperationException($"the shader does not compile: {source}");
+                return shader;
+            }
+        }
+
+        /// <summary>union gbm_bo_handle.</summary>
+        [StructLayout(LayoutKind.Explicit, Size = 8)]
+        private struct BoHandle
+        {
+            [FieldOffset(0)] public uint U32;
+        }
+
+        [DllImport(Gbm)] private static extern nint gbm_create_device(int fd);
+        [DllImport(Gbm)] private static extern void gbm_device_destroy(nint device);
+        [DllImport(Gbm)] private static extern nint gbm_bo_create(nint device, uint width, uint height, uint format, uint flags);
+        [DllImport(Gbm)] private static extern BoHandle gbm_bo_get_handle(nint bo);
+        [DllImport(Gbm)] private static extern void gbm_bo_destroy(nint bo);
+
+        [DllImport(Egl)] private static extern nint eglGetPlatformDisplay(uint platform, nint nativeDisplay, nint* attributes);
+        [DllImport(Egl)] private static extern int eglInitialize(nint display, int* major, int* minor);
+        [DllImport(Egl)] private static extern int eglTerminate(nint display);
+        [DllImport(Egl)] private static extern int eglBindAPI(uint api);
+        [DllImport(Egl)] private static extern nint eglCreateContext(nint display, nint config, nint share, int* attributes);
+        [DllImport(Egl)] private static extern int eglDestroyContext(nint display, nint context);
+        [DllImport(Egl)] private static extern int eglMakeCurrent(nint display, nint draw, nint read, nint context);
+        [DllImport(Egl)] private static extern nint eglCreateImage(nint display, nint context, uint target, nint buffer, nint* attributes);
+        [DllImport(Egl)] private static extern int eglDestroyImage(nint display, nint image);
+        [DllImport(Egl)] private static extern nint eglGetProcAddress(byte* name);
+        [DllImport(Egl)] private static extern int eglGetError();
+
+        [DllImport(Gles)] private static extern byte* glGetString(uint name);
+        [DllImport(Gles)] private static extern uint glGetError();
+        [DllImport(Gles)] private static extern void glGenTextures(int count, uint* textures);
+        [DllImport(Gles)] private static extern void glBindTexture(uint target, uint texture);
+        [DllImport(Gles)] private static extern void glGenFramebuffers(int count, uint* framebuffers);
+        [DllImport(Gles)] private static extern void glBindFramebuffer(uint target, uint framebuffer);
+        [DllImport(Gles)] private static extern void glFramebufferTexture2D(uint target, uint attachment, uint textureTarget, uint texture, int level);
+        [DllImport(Gles)] private static extern uint glCheckFramebufferStatus(uint target);
+        [DllImport(Gles)] private static extern void glViewport(int x, int y, int width, int height);
+        [DllImport(Gles)] private static extern void glClearColor(float red, float green, float blue, float alpha);
+        [DllImport(Gles)] private static extern void glClear(uint mask);
+        [DllImport(Gles)] private static extern uint glCreateShader(uint type);
+        [DllImport(Gles)] private static extern void glShaderSource(uint shader, int count, byte** sources, int* lengths);
+        [DllImport(Gles)] private static extern void glCompileShader(uint shader);
+        [DllImport(Gles)] private static extern void glGetShaderiv(uint shader, uint name, int* value);
+        [DllImport(Gles)] private static extern uint glCreateProgram();
+        [DllImport(Gles)] private static extern void glAttachShader(uint program, uint shader);
+        [DllImport(Gles)] private static extern void glBindAttribLocation(uint program, uint index, byte* name);
+        [DllImport(Gles)] private static extern void glLinkProgram(uint program);
+        [DllImport(Gles)] private static extern void glGetProgramiv(uint program, uint name, int* value);
+        [DllImport(Gles)] private static extern void glUseProgram(uint program);
+        [DllImport(Gles)] private static extern void glVertexAttribPointer(uint index, int size, uint type, byte normalized, int stride, void* pointer);
+        [DllImport(Gles)] private static extern void glEnableVertexAttribArray(uint index);
+        [DllImport(Gles)] private static extern void glDrawArrays(uint mode, int first, int count);
+        [DllImport(Gles)] private static extern void glFinish();
+        [DllImport(Gles)] private static extern void glReadPixels(int x, int y, int width, int height, uint format, uint type, void* pixels);
     }
 
     internal sealed class Finalizable
@@ -362,5 +627,92 @@ namespace Nunkernel.GuestApp
 
         [UnmanagedCallersOnly]
         public static int Compare(void* a, void* b) => (*(int*)a).CompareTo(*(int*)b);
+
+        [DllImport("libc", SetLastError = true)]
+        public static extern int open(byte* path, int flags);
+
+        [DllImport("libc")]
+        public static extern int close(int fd);
+
+        [DllImport("libc", SetLastError = true)]
+        public static extern int ioctl(int fd, nuint request, void* argument);
+
+        [DllImport("libc", SetLastError = true)]
+        public static extern void* mmap(void* address, nuint length, int protection, int flags, int fd, long offset);
+
+        [DllImport("libc")]
+        public static extern int munmap(void* address, nuint length);
+    }
+
+    /// <summary>The KMS ioctls of drm_mode.h and their arguments (the layouts are the kernel's).</summary>
+    internal static unsafe class Drm
+    {
+        // _IOWR('d', number, sizeof argument)
+        public const uint GetResources = 0xC04064A0, SetCrtc = 0xC06864A2, GetConnectorRequest = 0xC05064A7, AddFb = 0xC01C64AE,
+            DirtyFb = 0xC01864B1, CreateDumbRequest = 0xC02064B2, MapDumbRequest = 0xC01064B3;
+
+        /// <summary>struct drm_mode_card_res.</summary>
+        public struct CardResources
+        {
+            public ulong FbIdPtr, CrtcIdPtr, ConnectorIdPtr, EncoderIdPtr;
+            public uint CountFbs, CountCrtcs, CountConnectors, CountEncoders, MinWidth, MaxWidth, MinHeight, MaxHeight;
+        }
+
+        /// <summary>struct drm_mode_modeinfo.</summary>
+        public struct ModeInfo
+        {
+            public uint Clock;
+            public ushort HDisplay, HSyncStart, HSyncEnd, HTotal, HSkew, VDisplay, VSyncStart, VSyncEnd, VTotal, VScan;
+            public uint VRefresh, Flags, Type;
+            public fixed byte Name[32];
+        }
+
+        /// <summary>struct drm_mode_get_connector.</summary>
+        public struct GetConnector
+        {
+            public ulong EncodersPtr, ModesPtr, PropsPtr, PropValuesPtr;
+            public uint CountModes, CountProps, CountEncoders, EncoderId, ConnectorId, ConnectorType, ConnectorTypeId, Connection, MmWidth, MmHeight, Subpixel, Pad;
+        }
+
+        /// <summary>struct drm_mode_crtc.</summary>
+        public struct Crtc
+        {
+            public ulong SetConnectorsPtr;
+            public uint CountConnectors, CrtcId, FbId, X, Y, GammaSize, ModeValid;
+            public ModeInfo Mode;
+        }
+
+        /// <summary>struct drm_mode_create_dumb.</summary>
+        public struct CreateDumb
+        {
+            public uint Height, Width, Bpp, Flags, Handle, Pitch;
+            public ulong Size;
+        }
+
+        /// <summary>struct drm_mode_fb_cmd.</summary>
+        public struct FbCmd
+        {
+            public uint FbId, Width, Height, Pitch, Bpp, Depth, Handle;
+        }
+
+        /// <summary>struct drm_mode_map_dumb.</summary>
+        public struct MapDumb
+        {
+            public uint Handle, Pad;
+            public ulong Offset;
+        }
+
+        /// <summary>struct drm_mode_fb_dirty_cmd.</summary>
+        public struct FbDirtyCmd
+        {
+            public uint FbId, Flags, Color, NumClips;
+            public ulong ClipsPtr;
+        }
+
+        /// <summary>struct drm_clip_rect.</summary>
+        public struct ClipRect
+        {
+            public ushort X1, Y1, X2, Y2;
+        }
     }
 }

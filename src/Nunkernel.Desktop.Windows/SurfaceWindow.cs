@@ -101,9 +101,11 @@ internal abstract class SurfaceWindow : Window
     protected void Render()
     {
         if (RootSurface.IsDestroyed) return;
+        long start = System.Diagnostics.Stopwatch.GetTimestamp();
         View.Width = Math.Max(1, Geometry.Width);
         View.Height = Math.Max(1, Geometry.Height);
         View.Update(RootSurface, Geometry.X, Geometry.Y);
+        Host.CountRender(System.Diagnostics.Stopwatch.GetTimestamp() - start);
     }
 
     // ---- Pointer ----
@@ -167,6 +169,13 @@ internal abstract class SurfaceWindow : Window
         // No mouse capture: capturing makes WPF report where the real cursor is, which is not the point injected
         Button(button, true, p, capture: false);
         Button(button, false, p, capture: false);
+    }
+
+    /// <summary>A wheel turn at a point of the view: 120 per detent, positive down, as <see cref="WaylandCompositor.PointerAxis"/> takes it.</summary>
+    public void InjectWheel(Point p, int value120)
+    {
+        OnPointerMove(p);
+        Compositor.PointerAxis(0, value120);
     }
 
     private void Button(uint button, bool pressed, Point p, bool capture = true)

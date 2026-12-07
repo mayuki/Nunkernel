@@ -72,6 +72,13 @@ public sealed record LinuxMachineOptions
     /// </summary>
     public bool EnableShm { get; init; }
     /// <summary>
+    /// Offer a virtio-gpu device with this display (/dev/dri/card0 and renderD128 in the guest,
+    /// <see cref="LinuxMachine.Gpu"/> on the host): KMS for the guest's programs on one scanout. The guest renders in
+    /// software, or with <see cref="VirtioGpuOptions.Virgl"/>, where the host can, on the host's OpenGL. Null, the
+    /// default, for none.
+    /// </summary>
+    public VirtioGpuOptions? Gpu { get; init; }
+    /// <summary>
     /// The guest's Ethernet device, e.g. <c>new NetStack(new NetStackOptions { HostLoopback = true })</c> (a user-mode
     /// NAT: the guest is 10.0.2.15 and reaches what this process can reach). Null for no network. The caller keeps
     /// ownership and disposes it.
@@ -91,8 +98,29 @@ public sealed record LinuxMachineOptions
     /// </summary>
     public bool EnableJitRegisterHomes { get; init; } = true;
     /// <summary>
+    /// With the JIT: the guest's vector and crypto instructions (AdvSIMD, AES, SHA, PMULL) are compiled too, to
+    /// <see cref="System.Runtime.Intrinsics.Vector128{T}"/> operations; false leaves them to kwemu's interpreter. On by default.
+    /// </summary>
+    public bool EnableJitSimd { get; init; } = true;
+    /// <summary>
+    /// The kernel's functions that are too large for CoreCLR's JIT to optimize are compiled in several methods,
+    /// kwemu's interpreter among them: see <see cref="KernelOptions.SplitKernelFunctions"/>. On by default. False
+    /// runs the kernel with every function whole (to compare): a saved assembly (<see cref="UseKernelAssembly"/>) is
+    /// only used then if it was saved so. A precompiled kernel (<see cref="Precompile"/>) has whole functions
+    /// either way: crossgen2 optimizes them whatever their size.
+    /// </summary>
+    public bool SplitKernelFunctions { get; init; } = true;
+    /// <summary>
+    /// The guest's CPUs (1 to <see cref="KernelHost.MaxCpus"/>). One, the default, runs the bundle's UP kernel. More
+    /// run its SMP kernel, which the bundle carries as a patch: every CPU is an instance of that kernel on one
+    /// shared memory with threads of its own, so the guest's programs run at the same time, on as many of the
+    /// host's processors. A kernel file without the patch runs on one CPU (unless it is an SMP kernel itself).
+    /// </summary>
+    public int Cpus { get; init; } = 1;
+    /// <summary>
     /// The threads that compile the guest JIT's modules in the background (guest code runs interpreted until its
-    /// module is compiled). 0, the default: the machine's processors less one for the kernel, four at most.
+    /// module is compiled). 0, the default: the machine's processors less one for the kernel, four at most. The
+    /// CPUs of an SMP kernel share them.
     /// </summary>
     public int JitCompilerThreads { get; init; }
     /// <summary>
@@ -102,7 +130,7 @@ public sealed record LinuxMachineOptions
     public bool PlaceTasks { get; init; } = true;
     /// <summary>
     /// Run the kernel precompiled to native code (ReadyToRun, see <see cref="KernelPrecompiler"/>) instead of compiling
-    /// it to CIL at start-up: kwemu's interpreter runs about twice as fast, and the kernel starts without
+    /// it to CIL at start-up: guest code runs a few percent faster (a tenth right after the start), and the kernel starts without
     /// compiling. The image is cached; when it is missing, <see cref="LinuxMachine.StartAsync"/> builds it first (about
     /// ten seconds, and crossgen2 is downloaded the first time). If that fails, the kernel is compiled at start-up.
     /// Off by default, so that nothing is built or downloaded unasked.
@@ -110,8 +138,9 @@ public sealed record LinuxMachineOptions
     public bool Precompile { get; init; }
     /// <summary>
     /// Run the kernel's saved assembly (<see cref="KernelAssembly"/>: <c>unkernel.cil.dll</c> next to the kernel, as
-    /// the repository's <c>kernel/</c> has) instead of compiling the kernel to CIL at start-up, when it is current.
-    /// On by default.
+    /// the repository's <c>kernel/</c> has; <c>unkernel.smp.cil.dll</c> for the SMP kernel of several
+    /// <see cref="Cpus"/>, every one of which runs a copy of it) instead of compiling the kernel to CIL at start-up,
+    /// when it is current. On by default.
     /// </summary>
     public bool UseKernelAssembly { get; init; } = true;
     /// <summary>Where precompiled kernels are kept, where crossgen2 comes from, progress.</summary>
@@ -141,6 +170,9 @@ public sealed class LinuxMachine : IAsyncDisposable
 {
     private readonly LinuxMachineOptions _options;
     private readonly WasmModule _module;
+    // The module is the SMP kernel that the kernel file carries as a patch, not the file's own kernel: its saved
+    // assembly is the other one next to the file (KernelAssembly.GetSmpPath)
+    private readonly bool _patched;
     private readonly KernelHost _host;
     private readonly TaskCompletionSource<ExitResult> _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Lock _lock = new();
@@ -161,7 +193,18 @@ public sealed class LinuxMachine : IAsyncDisposable
     {
         _options = options;
         KernelPath = kernelPath;
-        var module = _module = WasmModule.Parse(File.ReadAllBytes(kernelPath));
+        byte[] kernel = File.ReadAllBytes(kernelPath);
+        if (options.Cpus > 1)
+        {
+            // The SMP kernel of the bundle: its kernel patched, with the bundle's initramfs, command line and data disk
+            if (KernelPatch.SmpKernelFromBundle(kernel) is { } smp)
+            {
+                kernel = smp;
+                _patched = true;
+            }
+            else options.Trace?.Invoke($"[host] {kernelPath} carries no SMP kernel");
+        }
+        var module = _module = WasmModule.Parse(kernel);
         var disks = new List<IBlockDevice>();
         try
         {
@@ -194,6 +237,7 @@ public sealed class LinuxMachine : IAsyncDisposable
         _host = new KernelHost(module, new KernelOptions
         {
             MemoryMiB = options.MemoryMiB,
+            Cpus = options.Cpus,
             CommandLine = options.CommandLine,
             ExtraCommandLine = options.ExtraCommandLine,
             Initrd = options.Initrd,
@@ -204,10 +248,13 @@ public sealed class LinuxMachine : IAsyncDisposable
             Disks = disks,
             EnableVsock = options.EnableVsock,
             EnableShm = options.EnableShm,
+            Gpu = options.Gpu,
             Network = options.Network,
             EnableJit = options.EnableJit,
             EnableJitChaining = options.EnableJitChaining,
             EnableJitRegisterHomes = options.EnableJitRegisterHomes,
+            EnableJitSimd = options.EnableJitSimd,
+            SplitKernelFunctions = options.SplitKernelFunctions,
             JitCompilerThreads = options.JitCompilerThreads,
             PlaceTasks = options.PlaceTasks,
             GuardedMemory = options.GuardedMemory,
@@ -271,6 +318,12 @@ public sealed class LinuxMachine : IAsyncDisposable
     /// <summary>Counters of the guest JIT.</summary>
     public JitStatistics JitStatistics => _host.JitStatistics;
 
+    /// <summary>The guest's CPUs: one unless the kernel is an SMP kernel (<see cref="LinuxMachineOptions.Cpus"/>).</summary>
+    public int Cpus => _host.Cpus;
+
+    /// <summary>The CPUs the kernel has brought up so far.</summary>
+    public int CpusStarted => _host.CpusStarted;
+
     /// <summary>Whether the started machine runs on a guarded memory, without bounds checks (<see cref="LinuxMachineOptions.GuardedMemory"/>).</summary>
     public bool GuardedMemory => _host.GuardedMemory;
 
@@ -296,9 +349,11 @@ public sealed class LinuxMachine : IAsyncDisposable
         try
         {
             // The kernel compiled to CIL ahead of time (the repository's kernel/unkernel.cil.dll), when it is current
-            string assemblyPath = KernelAssembly.GetPath(KernelPath);
+            string assemblyPath = _patched ? KernelAssembly.GetSmpPath(KernelPath) : KernelAssembly.GetPath(KernelPath);
             var assemblyStatus = _options.UseKernelAssembly ? KernelAssembly.Check(_module, assemblyPath, _options.GuardedMemory) : KernelAssemblyStatus.Missing;
-            string? precompiled = assemblyStatus == KernelAssemblyStatus.Current ? assemblyPath : null;
+            string? saved = assemblyStatus == KernelAssemblyStatus.Current ? assemblyPath : null;
+            // It runs as it was saved: with the kernel's huge functions split, normally (SplitKernelFunctions)
+            string? precompiled = saved is not null && (_options.SplitKernelFunctions || !KernelAssembly.IsSplit(saved)) ? saved : null;
             if (assemblyStatus is KernelAssemblyStatus.Stale or KernelAssemblyStatus.Invalid)
                 _options.Trace?.Invoke($"[host] {assemblyPath} is not of this kernel and compiler (eng/update-kernel saves it again); compiling the kernel");
             if (_options.Precompile)
@@ -308,7 +363,7 @@ public sealed class LinuxMachine : IAsyncDisposable
                     var precompilerOptions = (_options.PrecompilerOptions ?? new KernelPrecompilerOptions()) with
                     {
                         GuardedMemory = _options.GuardedMemory,
-                        KernelAssemblyPath = _options.PrecompilerOptions?.KernelAssemblyPath ?? precompiled,
+                        KernelAssemblyPath = _options.PrecompilerOptions?.KernelAssemblyPath ?? saved,
                     };
                     precompiled = await KernelPrecompiler.PrecompileAsync(_module, precompilerOptions, cancellationToken).ConfigureAwait(false);
                 }
@@ -391,6 +446,9 @@ public sealed class LinuxMachine : IAsyncDisposable
 
     /// <summary>The host's end of kwshm, or null when it is disabled (<see cref="LinuxMachineOptions.EnableShm"/>).</summary>
     public ShmDevice? Shm => _host.Shm;
+
+    /// <summary>The virtio-gpu device, or null when the guest is offered none (<see cref="LinuxMachineOptions.Gpu"/>).</summary>
+    public VirtioGpu? Gpu => _host.Gpu;
 
     private VsockHost RequireVsock()
         => _host.Vsock ?? throw new InvalidOperationException("guest programs need the vsock device (LinuxMachineOptions.EnableVsock)");

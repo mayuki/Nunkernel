@@ -9,7 +9,7 @@ downloads, and under which license each is.
 | `src/`, `tests/`, `eng/`, `docs/`, the build files | Nunkernel's own code, except as below | MIT ([LICENSE](LICENSE)) |
 | `src/Nunkernel.Host`, `src/Nunkernel` (the parts listed [below](#ports-of-unkernels-javascript-sdk)) | Ports of upstream unkernel's JavaScript SDK to C# | MIT: Nunkernel's and unkernel's notices ([below](#ports-of-unkernels-javascript-sdk)) |
 | `kernel/unkernel.wasm` | The upstream unkernel kernel, built from source with Nunkernel's patches to kwemu | GPL-2.0-only as a whole ([kernel/COPYING](kernel/COPYING)) |
-| `kernel/unkernel.cil.dll` | `kernel/unkernel.wasm` compiled to CIL by Nunkernel's compiler | GPL-2.0-only, as the kernel it is translated from |
+| `kernel/unkernel.cil.dll`, `kernel/unkernel.smp.cil.dll` | `kernel/unkernel.wasm`, and the SMP kernel it carries as a patch, compiled to CIL by Nunkernel's compiler | GPL-2.0-only, as the kernels they are translated from |
 | `kernel/patches/` | Nunkernel's changes to unkernel's kwemu and to the step of its build that lowers the kernel, as patches | GPL-2.0-or-later, as the files of unkernel they change |
 | `upstream/manifest.json` | The upstream commit and release the kernel is built from, and hashes | Facts about upstream; MIT as the rest |
 
@@ -20,10 +20,13 @@ The host of the kernel is a C# rewrite of the host in upstream unkernel's JavaSc
 their documentation comments:
 
 - `src/Nunkernel.Host/WasiHost.cs` (`js/core/wasi.ts`), `KernelHost.cs` and `KernelTypes.cs` (`js/core/kernel.ts`),
-  `JitHost.cs` (`js/core/jit.ts`)
+  `JitHost.cs` (`js/core/jit.ts`), `SecondaryCpu.cs` (`js/core/cpu.ts`), `KernelPatch.cs` (`js/core/kpatch.ts`,
+  `js/core/kremap.ts`)
 - `src/Nunkernel.Host/Devices/`: `BlockHost.cs` (`js/core/block.ts`), `VsockHost.cs`, `VsockDevice.cs`
   (`js/core/vsock.ts`), `P9Server.cs` (`js/core/9p.ts`), `P9FileSystem.cs` (the SDK's `node/nodefs.ts`),
-  `KwsparseImage.cs` (upstream's kwsparse format), `ShmDevice.cs` (`js/core/shm.ts`)
+  `KwsparseImage.cs` (upstream's kwsparse format), `ShmDevice.cs` (`js/core/shm.ts`), `VirtioHost.cs`
+  (`js/core/virtio.ts`), `VirtioGpu.cs` (`js/core/virtio-gpu.ts`; its 3D commands map to virglrenderer's calls as
+  QEMU's `hw/display/virtio-gpu-virgl.c` maps them, with none of QEMU's code)
 - `src/Nunkernel.Host/Networking/`: `NetStack.cs`, `INetworkBackend.cs`, `TcpConnection.cs`, `NetDevice.cs`
   (`js/core/net.ts`, `js/core/kernel.ts`), `SocketNetworkBackend.cs` (the SDK's `node/net.ts`)
 - `src/Nunkernel/GuestProcess.cs` (`js/core/tty.ts`), `DistroImages.cs` (upstream's distro release layout)
@@ -72,8 +75,9 @@ commit pinned in [upstream/manifest.json](upstream/manifest.json) with the patch
 loop kept apart from its cold paths when the kernel is lowered, a larger exec TLB, and a read ahead of the block
 that runs next), and bundled with
 the base initramfs, the command line and the data disk template of the upstream release pinned there (taken as they
-are from `dist/unkernel.wasm` of the npm package [`unkernel`](https://www.npmjs.com/package/unkernel)). It holds, as
-upstream's own THIRD-PARTY.md lists for its kernel:
+are from `dist/unkernel.wasm` of the npm package [`unkernel`](https://www.npmjs.com/package/unkernel)) and, as a
+patch to the kernel, the SMP build of the same patched source. It holds, as upstream's own THIRD-PARTY.md lists for
+its kernel:
 
 - **Linux** 7.3.4, GPL-2.0-only, with unkernel's patches (`kernel/patches/linux`, GPL-2.0-only; `arch/wasm` grew
   from [linux-wasm](https://github.com/joelseverin/linux-wasm) by Joel Severin)
@@ -84,10 +88,11 @@ upstream's own THIRD-PARTY.md lists for its kernel:
 - the kernel command line and the data disk template
 
 `kernel/unkernel.cil.dll` is that kernel compiled to CIL (a .NET assembly) by Nunkernel's Wasm-to-CIL compiler
-(`src/Nunkernel.Runtime`), so that it does not need to be compiled at every start. A mechanical translation is
-still the same work: it is under the kernel's license, GPL-2.0-only, like `unkernel.wasm`.
+(`src/Nunkernel.Runtime`), so that it does not need to be compiled at every start, and `kernel/unkernel.smp.cil.dll`
+the SMP kernel the same way. A mechanical translation is still the same work: they are under the kernel's license,
+GPL-2.0-only, like `unkernel.wasm`.
 
-Where the corresponding source of both is, and how to get it, is in [kernel/SOURCE.md](kernel/SOURCE.md).
+Where the corresponding source of all three is, and how to get it, is in [kernel/SOURCE.md](kernel/SOURCE.md).
 The GPL-2.0 text is [kernel/COPYING](kernel/COPYING).
 
 Nunkernel's position is that it runs the kernel as a separate program, as an emulator runs a guest: the host talks to
@@ -107,3 +112,11 @@ These are downloaded by Nunkernel or its scripts and are not distributed by this
 - **The .NET SDK for linux-arm64** (`eng/fetch-guest-sdk.sh`), MIT, and **Debian's arm64 packages** for the Native AOT
   sysroot (`eng/build-guest-aot.sh`), under their own licenses.
 - **NuGet packages** of the build and tests (xunit.v3, Apache-2.0, and its dependencies).
+- **virglrenderer and what it loads** (`eng/fetch-virglrenderer.ps1`, `.sh`; OpenGL for the guest on Windows):
+  [MSYS2](https://www.msys2.org)'s builds, for win-x64 and win-arm64, of
+  [virglrenderer](https://gitlab.freedesktop.org/virgl/virglrenderer) (MIT),
+  [libepoxy](https://github.com/anholt/libepoxy) (MIT) and mingw-w64's winpthreads (MIT, with parts under a 3-clause
+  BSD license), at the versions and SHA-256 pinned in `eng/virglrenderer.txt`. The script keeps each package's license
+  text beside its DLL (`artifacts/virglrenderer/<rid>/licenses`). A build copies the DLLs that were fetched into its
+  output: whoever passes such an output on passes these libraries on, under their licenses. Nunkernel calls
+  virglrenderer through its public C API (`virglrenderer.h`) and contains none of its code.

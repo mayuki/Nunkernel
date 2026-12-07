@@ -1,8 +1,10 @@
-# Saves kernel/unkernel.cil.dll again: the repository's kernel (kernel/unkernel.wasm, built by eng/build-kernel.sh)
+# Saves kernel/unkernel.cil.dll and kernel/unkernel.smp.cil.dll again: the repository's kernel (kernel/unkernel.wasm,
+# built by eng/build-kernel.sh) and the SMP kernel that file carries as a patch, which several CPUs run, each
 # compiled to CIL by this checkout's Nunkernel.Runtime, for a guarded memory. Run it after eng/build-kernel.sh, or
-# when Nunkernel.Runtime has changed and the saved assembly should be current again (the integration test
-# TheRepositorysKernelAssemblyIsCurrent reports a stale one). It refuses a kernel file that is not the one
-# upstream/manifest.json names (kernel.sha256). Commit kernel/ and upstream/manifest.json together.
+# when Nunkernel.Runtime has changed and the saved assemblies should be current again (the integration tests
+# TheRepositorysKernelAssemblyIsCurrent and TheRepositorysSmpKernelAssemblyIsCurrent report stale ones). It refuses
+# a kernel file that is not the one upstream/manifest.json names (kernel.sha256). Commit kernel/ and
+# upstream/manifest.json together.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $wasm = Join-Path $root 'kernel/unkernel.wasm'
@@ -18,6 +20,8 @@ $env:DOTNET_ROLL_FORWARD = 'Major'
 try {
     dotnet run --project (Join-Path $root 'src/Nunkernel.Cli') -c Release -- --kernel $wasm --save-assembly (Join-Path $root 'kernel/unkernel.cil.dll')
     if ($LASTEXITCODE -ne 0) { throw "saving the kernel assembly failed ($LASTEXITCODE)" }
+    dotnet run --project (Join-Path $root 'src/Nunkernel.Cli') -c Release --no-build -- --kernel $wasm --cpus 2 --save-assembly (Join-Path $root 'kernel/unkernel.smp.cil.dll')
+    if ($LASTEXITCODE -ne 0) { throw "saving the SMP kernel's assembly failed ($LASTEXITCODE)" }
 }
 finally {
     Remove-Item Env:DOTNET_ROLL_FORWARD

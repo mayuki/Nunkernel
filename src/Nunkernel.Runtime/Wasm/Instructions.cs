@@ -1,10 +1,18 @@
+using Nunkernel.Runtime.Compilation;
+
 namespace Nunkernel.Runtime.Wasm;
 
 /// <summary>
-/// One decoded instruction. Instructions with the 0xFC prefix use Opcode = 0xFC00 | sub.
+/// One decoded instruction. Instructions with the 0xFC prefix use Opcode = 0xFC00 | sub, those with the 0xFD
+/// prefix (SIMD) <see cref="SimdBase"/> | sub, and those with the 0xFE prefix (atomics) <see cref="AtomicBase"/> | sub.
 /// </summary>
 public struct Instruction
 {
+    /// <summary>The opcode of SIMD instruction 0 (0xFD 0x00, v128.load); its sub-opcodes go up to 0x113.</summary>
+    public const ushort SimdBase = 0xF000;
+    /// <summary>The opcode of atomic instruction 0 (0xFE 0x00, memory.atomic.notify); see <see cref="AtomicInstructions"/>.</summary>
+    public const ushort AtomicBase = 0xFE00;
+
     public ushort Opcode;
     /// <summary>The main immediate (constant, index, label depth, offset, ...).</summary>
     public long Imm;
@@ -16,6 +24,20 @@ public struct Instruction
     public int Offset;
     /// <summary>br_table labels (the last one is the default). The buffer is reused by InstructionReader.</summary>
     public ArraySegment<uint> Targets;
+    /// <summary>The lane index of a SIMD instruction that has one.</summary>
+    public byte Lane;
+
+    /// <summary>Whether this is a SIMD instruction (0xFD prefix).</summary>
+    public readonly bool IsSimd => Opcode is >= SimdBase and < SimdBase + 0x200;
+
+    /// <summary>The sub-opcode of a SIMD instruction.</summary>
+    public readonly int SimdOpcode => Opcode - SimdBase;
+
+    /// <summary>Whether this is an atomic instruction (0xFE prefix).</summary>
+    public readonly bool IsAtomic => Opcode is >= AtomicBase and < AtomicBase + 0x100;
+
+    /// <summary>The sub-opcode of an atomic instruction.</summary>
+    public readonly int AtomicOpcode => Opcode - AtomicBase;
 }
 
 /// <summary>Decodes the instructions of a function body in order.</summary>
@@ -73,18 +95,8 @@ public ref struct InstructionReader
                     break;
                 }
             case >= 0x28 and <= 0x3E:
-                {
-                    uint align = _r.ReadU32();
-                    if ((align & 0x40) != 0)
-                    {
-                        uint mem = _r.ReadU32();
-                        if (mem != 0) throw new WasmFormatException("multi-memory is not supported", _r.Position);
-                        align &= ~0x40u;
-                    }
-                    ins.Imm2 = align;
-                    ins.Imm = (long)_r.ReadU64();
-                    break;
-                }
+                ReadMemArg(ref ins);
+                break;
             case 0x3F or 0x40: // memory.size/grow memidx
                 if (_r.ReadU32() != 0) throw new WasmFormatException("multi-memory is not supported", _r.Position);
                 break;
@@ -115,14 +127,79 @@ public ref struct InstructionReader
                     }
                     break;
                 }
-            case 0xFD: throw new WasmFormatException("SIMD (0xFD) instructions are not supported", ins.Offset);
-            case 0xFE: throw new WasmFormatException("atomic (0xFE) instructions are not supported", ins.Offset);
+            case 0xFD:
+                {
+                    uint sub = _r.ReadU32();
+                    if (SimdInstructions.GetName((int)sub) is null) throw new WasmFormatException($"unknown SIMD (0xFD) sub-opcode 0x{sub:x}", ins.Offset);
+                    ins.Opcode = (ushort)(Instruction.SimdBase + sub);
+                    switch (SimdInstructions.GetImmediate((int)sub))
+                    {
+                        case SimdImmediate.Memory:
+                            ReadMemArg(ref ins);
+                            break;
+                        case SimdImmediate.MemoryLane:
+                            ReadMemArg(ref ins);
+                            ins.Lane = ReadLane((int)sub);
+                            break;
+                        case SimdImmediate.Lane:
+                            ins.Lane = ReadLane((int)sub);
+                            break;
+                        case SimdImmediate.Bytes16:
+                            ins.Imm = (long)_r.ReadFixedU64();
+                            ins.Imm2 = (long)_r.ReadFixedU64();
+                            if (sub == 0x0D)
+                            {
+                                // i8x16.shuffle: every lane index selects one of the 32 lanes of the two operands
+                                ulong lo = (ulong)ins.Imm, hi = (ulong)ins.Imm2;
+                                if (((lo | hi) & 0xE0E0E0E0E0E0E0E0) != 0) throw new WasmFormatException("i8x16.shuffle lane index out of range", ins.Offset);
+                            }
+                            break;
+                    }
+                    break;
+                }
+            case 0xFE:
+                {
+                    uint sub = _r.ReadU32();
+                    if (!AtomicInstructions.IsValid((int)sub)) throw new WasmFormatException($"unknown atomic (0xFE) sub-opcode 0x{sub:x}", ins.Offset);
+                    ins.Opcode = (ushort)(Instruction.AtomicBase + sub);
+                    if (sub == 3)
+                    {
+                        // atomic.fence: a reserved byte
+                        if (_r.ReadByte() != 0) throw new WasmFormatException("atomic.fence with a non-zero byte", ins.Offset);
+                        break;
+                    }
+                    ReadMemArg(ref ins);
+                    // Unlike a plain access's, an atomic access's alignment is no hint: it has to be the natural one
+                    if (1L << (int)ins.Imm2 != AtomicInstructions.Size((int)sub))
+                        throw new WasmFormatException($"{AtomicInstructions.Name((int)sub)} with an alignment that is not its size", ins.Offset);
+                    break;
+                }
             default:
                 if (!OpcodeInfo.IsKnownSimple(op))
                     throw new WasmFormatException($"unknown opcode 0x{op:x2}", ins.Offset);
                 break;
         }
         return true;
+    }
+
+    private void ReadMemArg(ref Instruction ins)
+    {
+        uint align = _r.ReadU32();
+        if ((align & 0x40) != 0)
+        {
+            uint mem = _r.ReadU32();
+            if (mem != 0) throw new WasmFormatException("multi-memory is not supported", _r.Position);
+            align &= ~0x40u;
+        }
+        ins.Imm2 = align;
+        ins.Imm = (long)_r.ReadU64();
+    }
+
+    private byte ReadLane(int sub)
+    {
+        byte lane = _r.ReadByte();
+        if (lane >= SimdInstructions.LaneCount(sub)) throw new WasmFormatException($"lane index {lane} out of range", _r.Position - 1);
+        return lane;
     }
 }
 
@@ -141,6 +218,9 @@ public static class OpcodeInfo
 
     public static string GetName(ushort opcode)
     {
+        if (opcode is >= Instruction.SimdBase and < Instruction.SimdBase + 0x200)
+            return SimdInstructions.GetName(opcode - Instruction.SimdBase) ?? $"0xfd {opcode - Instruction.SimdBase}";
+        if (opcode >= Instruction.AtomicBase) return AtomicInstructions.Name(opcode - Instruction.AtomicBase);
         if (opcode >= 0xFC00)
         {
             return (opcode & 0xFF) switch

@@ -17,12 +17,21 @@ if (kernelPath is null || !File.Exists(kernelPath))
     return 2;
 }
 
-// --save-assembly PATH: compile the kernel to CIL, save it (the repository's kernel/unkernel.cil.dll) and exit
+// --save-assembly PATH: compile the kernel to CIL, save it (the repository's kernel/unkernel.cil.dll) and exit. With
+// --cpus above 1: the SMP kernel that the kernel file carries (kernel/unkernel.smp.cil.dll)
 if (opts.SaveAssembly is not null)
 {
     var saveTime = Stopwatch.StartNew();
-    var kernel = Nunkernel.Runtime.Wasm.WasmModule.Parse(File.ReadAllBytes(kernelPath));
-    await KernelAssembly.SaveAsync(kernel, opts.SaveAssembly, guardedMemory: !opts.CheckedMemory);
+    byte[] bytes = File.ReadAllBytes(kernelPath);
+    if (opts.Cpus > 1 && Nunkernel.Host.KernelPatch.SmpKernelFromBundle(bytes) is { } smp) bytes = smp;
+    var kernel = Nunkernel.Runtime.Wasm.WasmModule.Parse(bytes);
+    if (opts.Cpus > 1 && !kernel.Imports.Any(i => i.Module == "unkernel" && i.Name == "wasm_cpu_start"))
+    {
+        // Neither a bundle with the SMP kernel as a patch nor an SMP kernel itself
+        Console.Error.WriteLine($"[host] {kernelPath} has no SMP kernel to save an assembly of");
+        return 1;
+    }
+    await KernelAssembly.SaveAsync(kernel, opts.SaveAssembly, guardedMemory: !opts.CheckedMemory, splitFunctions: !opts.NoKernelSplit);
     Console.Error.WriteLine($"[host] saved {opts.SaveAssembly} ({new FileInfo(opts.SaveAssembly).Length / 1048576.0:F1} MiB, {saveTime.Elapsed.TotalSeconds:F1} s)");
     return 0;
 }
@@ -134,9 +143,13 @@ await using var machine = LinuxMachine.Create(new LinuxMachineOptions
     },
     EnableVsock = !opts.NoVsock,
     EnableShm = opts.Shm,
+    Gpu = opts.Gl ? new VirtioGpuOptions { Virgl = VirglMode.Preferred } : opts.Gpu ? new VirtioGpuOptions() : null,
     EnableJit = !opts.NoJit,
     JitCompilerThreads = opts.JitThreads,
+    Cpus = opts.Cpus,
     EnableJitRegisterHomes = !opts.JitLocalRegisters,
+    EnableJitSimd = !opts.NoJitSimd,
+    SplitKernelFunctions = !opts.NoKernelSplit,
     Precompile = opts.Precompile,
     PrecompilerOptions = new KernelPrecompilerOptions { Progress = PrecompileProgress() },
     GuardedMemory = !opts.CheckedMemory,
@@ -280,10 +293,11 @@ return code;
 static void PrintStatistics(LinuxMachine machine, Stopwatch sw)
 {
     var st = machine.Statistics;
-    Console.Error.WriteLine($"[host] {sw.Elapsed.TotalSeconds:F2} s, {st.TaskSwitches} task switches, {st.TasksStarted} tasks on {st.TaskThreads} threads, {st.Idles} idles");
+    Console.Error.WriteLine($"[host] {sw.Elapsed.TotalSeconds:F2} s, {st.TaskSwitches} task switches, {st.TasksStarted} tasks on {st.TaskThreads} threads, {st.Idles} idles"
+        + (machine.Cpus > 1 ? $", {machine.CpusStarted} of {machine.Cpus} CPUs" : ""));
     var j = machine.JitStatistics;
     if (j.Requested)
-        Console.Error.WriteLine($"[host] jit: {j.Compiled} compiled ({j.Bytes / 1024} KiB of Wasm, {j.ILBytes / 1024} KiB of IL, {j.Split} split into {j.SplitRegions} regions, {j.Recompiled} recompiled, {j.Unoptimized} unoptimized, {j.Chained} chained, {j.RegistersInMemory} registers in memory, {j.CompileMilliseconds:F0} ms in the background, max {j.MaxCompileMilliseconds:F1} ms), " +
+        Console.Error.WriteLine($"[host] jit: {j.Compiled} compiled ({j.Bytes / 1024} KiB of Wasm, {j.ILBytes / 1024} KiB of IL, {j.Split} split into {j.SplitRegions} regions, {j.Recompiled} recompiled, {j.Unoptimized} unoptimized, {j.Chained} chained, {j.Simd} with SIMD, {j.RegistersInMemory} registers in memory, {j.CompileMilliseconds:F0} ms in the background, max {j.MaxCompileMilliseconds:F1} ms), " +
             $"{j.Live} live (max {j.MaxLive}), {j.Freed} freed, {j.Discarded} discarded, {j.Unloaded} unloaded, {j.Failed} failed");
 }
 
@@ -344,10 +358,15 @@ internal sealed record CliOptions
     public string? User { get; init; }
     public bool NoVsock { get; init; }
     public bool Shm { get; init; }
+    public bool Gpu { get; init; }
+    public bool Gl { get; init; }
     public bool NoNet { get; init; }
     public bool NoJit { get; init; }
     public int JitThreads { get; init; }
+    public int Cpus { get; init; } = 1;
     public bool JitLocalRegisters { get; init; }
+    public bool NoJitSimd { get; init; }
+    public bool NoKernelSplit { get; init; }
     public bool Precompile { get; init; }
     public bool CheckedMemory { get; init; }
     public int? NetMtu { get; init; }
@@ -373,13 +392,24 @@ internal sealed record CliOptions
           --user NAME        the guest user --exec runs as (default: the distro's, root in the base shell)
           --no-vsock         do not offer the vsock device
           --shm              offer kwshm (/dev/kwshm: guest shmem files the host reads in place)
+          --gpu              offer a virtio-gpu device (/dev/dri/card0 and renderD128; the guest renders in software)
+          --gl               that device with 3D: the guest's Mesa (its virtio_gpu driver) renders on the host's
+                             OpenGL through virglrenderer (Windows; eng/fetch-virglrenderer gets the native library).
+                             Without it, or without OpenGL, the device is as with --gpu
           --no-jit           interpret guest code only (by default kwemu's JIT tier compiles hot code)
+          --cpus N           the guest's CPUs (default 1; at most 16). More than one run the bundle's SMP kernel, a
+                             CPU on threads of its own each: guest programs run at the same time
           --jit-threads N    background threads compiling the guest JIT's code (default: the processors less one,
                              four at most)
           --jit-local-registers
                              compiled guest code copies the guest's registers into locals when it is entered and
                              back when it is left, as kwemu emits it (slower; by default it works on kwemu's
                              register file directly)
+          --no-jit-simd      the guest's vector and crypto instructions (AdvSIMD, AES, SHA) run through kwemu's
+                             interpreter, as without SIMD in the host (by default they are compiled too)
+          --no-kernel-split  compile every function of the kernel in one method: the JIT then leaves the largest
+                             unoptimized, kwemu's interpreter among them (by default they are split; a precompiled
+                             kernel has them whole either way, crossgen2 optimizes them whatever their size)
           --precompile       run the kernel precompiled to native code by crossgen2 (faster guest code and boot;
                              the first run builds the image, about 10 s, and downloads crossgen2 once; the image
                              is cached per kernel)
@@ -400,7 +430,9 @@ internal sealed record CliOptions
           -v, --verbose      timings and statistics
           --save-assembly PATH
                              compile the kernel to CIL, save it as an assembly and exit (kernel/unkernel.cil.dll:
-                             eng/update-kernel does it); with --checked-memory, for checked memory
+                             eng/update-kernel does it); with --checked-memory, for checked memory; with
+                             --no-kernel-split, with every function whole; with --cpus above 1, the SMP kernel
+                             (kernel/unkernel.smp.cil.dll)
         Interactive when stdin is a terminal; Ctrl-] quits.
         Exit codes: 0 power off, 1 halt, 2 restart, 124 timeout, 253 panic, 254 trap, 255 fatal.
         """;
@@ -431,10 +463,15 @@ internal sealed record CliOptions
                     "--user" => o with { User = Next() },
                     "--no-vsock" => o with { NoVsock = true },
                     "--shm" => o with { Shm = true },
+                    "--gpu" => o with { Gpu = true },
+                    "--gl" => o with { Gl = true },
                     "--no-net" => o with { NoNet = true },
                     "--no-jit" => o with { NoJit = true },
                     "--jit-threads" => o with { JitThreads = int.Parse(Next()) },
+                    "--cpus" => o with { Cpus = int.Parse(Next()) },
                     "--jit-local-registers" => o with { JitLocalRegisters = true },
+                    "--no-jit-simd" => o with { NoJitSimd = true },
+                    "--no-kernel-split" => o with { NoKernelSplit = true },
                     "--precompile" => o with { Precompile = true },
                     "--checked-memory" => o with { CheckedMemory = true },
                     "--net-mtu" => o with { NetMtu = int.Parse(Next()) },

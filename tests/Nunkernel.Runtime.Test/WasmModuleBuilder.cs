@@ -13,7 +13,7 @@ internal sealed class WasmModuleBuilder
     private readonly List<byte[]> _imports = [];
     private int _importedFunctions;
     private readonly List<(int Type, ValType[] Locals, Action<Code> Body)> _functions = [];
-    private (uint Min, uint? Max)? _memory;
+    private (uint Min, uint? Max, bool Shared)? _memory;
     private (uint Min, uint? Max)? _table;
     private readonly List<byte[]> _globals = [];
     private readonly List<byte[]> _exports = [];
@@ -38,9 +38,10 @@ internal sealed class WasmModuleBuilder
         return _importedFunctions++;
     }
 
-    public WasmModuleBuilder ImportMemory(string module, string name, uint min, uint? max = null)
+    /// <param name="shared">A memory that several threads may use (the threads proposal); it needs a maximum.</param>
+    public WasmModuleBuilder ImportMemory(string module, string name, uint min, uint? max = null, bool shared = false)
     {
-        _imports.Add(new Bytes().Name(module).Name(name).Byte(0x02).Limits(min, max).ToArray());
+        _imports.Add(new Bytes().Name(module).Name(name).Byte(0x02).Limits(min, max, shared).ToArray());
         return this;
     }
 
@@ -50,9 +51,9 @@ internal sealed class WasmModuleBuilder
         return this;
     }
 
-    public WasmModuleBuilder Memory(uint min, uint? max = null)
+    public WasmModuleBuilder Memory(uint min, uint? max = null, bool shared = false)
     {
-        _memory = (min, max);
+        _memory = (min, max, shared);
         return this;
     }
 
@@ -139,7 +140,7 @@ internal sealed class WasmModuleBuilder
         Section(m, 2, _imports);
         Section(m, 3, _functions.Select(f => new Bytes().U32((uint)f.Type).ToArray()).ToList());
         if (_table is { } table) Section(m, 4, [new Bytes().Byte(0x70).Limits(table.Min, table.Max).ToArray()]);
-        if (_memory is { } memory) Section(m, 5, [new Bytes().Limits(memory.Min, memory.Max).ToArray()]);
+        if (_memory is { } memory) Section(m, 5, [new Bytes().Limits(memory.Min, memory.Max, memory.Shared).ToArray()]);
         Section(m, 6, _globals);
         Section(m, 7, _exports);
         if (_start is { } start) RawSection(m, 8, new Bytes().U32((uint)start).ToArray());
@@ -208,8 +209,8 @@ internal class Bytes
         return U32((uint)utf8.Length).Raw(utf8);
     }
 
-    public Bytes Limits(uint min, uint? max)
-        => max is { } m ? Byte(0x01).U32(min).U32(m) : Byte(0x00).U32(min);
+    public Bytes Limits(uint min, uint? max, bool shared = false)
+        => max is { } m ? Byte((byte)(shared ? 0x03 : 0x01)).U32(min).U32(m) : Byte(0x00).U32(min);
 
     public byte[] ToArray() => [.. _bytes];
 }
@@ -274,6 +275,32 @@ internal sealed class Code : Bytes
         return this;
     }
 
+    /// <summary>An atomic instruction (0xFE prefix) with its memory argument; atomic.fence has a zero byte instead.</summary>
+    public Code Atomic(int sub, int offset = 0)
+    {
+        Byte(0xFE);
+        U32((uint)sub);
+        if (sub == Test.Atomic.Fence) return (Code)Byte(0x00);
+        U32((uint)Test.Atomic.AlignLog2(sub));
+        U32((uint)offset);
+        return this;
+    }
+
+    /// <summary>Immediate bytes as they are (a v128.const's, a shuffle's lanes).</summary>
+    public Code Data(ReadOnlySpan<byte> bytes)
+    {
+        Raw(bytes);
+        return this;
+    }
+
+    /// <summary>A SIMD instruction (0xFD prefix), without its immediates.</summary>
+    public Code Simd(int sub)
+    {
+        Byte(0xFD);
+        U32((uint)sub);
+        return this;
+    }
+
     private Code Imm(byte opcode, int index) { Byte(opcode); U32((uint)index); return this; }
 
     private Code Structured(byte opcode, ValType[] results)
@@ -313,4 +340,28 @@ internal static class Op
     public const byte I32Load = 0x28, I64Load = 0x29, I32Load8S = 0x2C, I32Load8U = 0x2D, I32Load16U = 0x2F, I64Load32U = 0x35;
     public const byte I32Store = 0x36, I64Store = 0x37, I32Store8 = 0x3A, I32Store16 = 0x3B;
     public const byte MemorySize = 0x3F;
+}
+
+/// <summary>The atomic instructions' sub-opcodes (the threads proposal).</summary>
+internal static class Atomic
+{
+    public const int Notify = 0x00, Wait32 = 0x01, Wait64 = 0x02, Fence = 0x03;
+    public const int I32Load = 0x10, I64Load = 0x11, I32Load8U = 0x12, I32Load16U = 0x13, I64Load8U = 0x14, I64Load16U = 0x15, I64Load32U = 0x16;
+    public const int I32Store = 0x17, I64Store = 0x18, I32Store8 = 0x19, I32Store16 = 0x1A, I64Store8 = 0x1B, I64Store16 = 0x1C, I64Store32 = 0x1D;
+    /// <summary>The first of each group of seven read-modify-write instructions: i32, i64, i32 8 and 16 bits, i64 8, 16 and 32 bits.</summary>
+    public const int Add = 0x1E, Sub = 0x25, And = 0x2C, Or = 0x33, Xor = 0x3A, Exchange = 0x41, CompareExchange = 0x48;
+
+    /// <summary>The bytes an instruction accesses, in the order of a group: every instruction but fence has that alignment.</summary>
+    private static readonly int[] s_group = [4, 8, 1, 2, 1, 2, 4];
+
+    public static int Size(int sub) => sub switch
+    {
+        Notify or Wait32 => 4,
+        Wait64 => 8,
+        >= I32Load and < I32Store => s_group[sub - I32Load],
+        >= I32Store and < Add => s_group[sub - I32Store],
+        _ => s_group[(sub - Add) % 7],
+    };
+
+    public static int AlignLog2(int sub) => System.Numerics.BitOperations.Log2((uint)Size(sub));
 }

@@ -1,13 +1,14 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using Nunkernel.Devices;
 using Nunkernel.Networking;
 
 namespace Nunkernel.Test;
 
 /// <summary>
-/// The Debian distro image with networking and the guest programs of tests/guest (built into artifacts/guest by the
-/// solution) mounted at /guest. Debian has what CoreCLR needs (glibc, libstdc++, libgcc_s, OpenSSL); the programs run
+/// The Debian distro image with networking, a graphics card and the guest programs of tests/guest (built into
+/// artifacts/guest by the solution) mounted at /guest. Debian has what CoreCLR needs (glibc, libstdc++, libgcc_s, OpenSSL); the programs run
 /// without ICU (invariant globalization).
 /// </summary>
 public sealed class DebianDotNetMachine : IAsyncLifetime
@@ -57,6 +58,7 @@ public sealed class DebianDotNetMachine : IAsyncLifetime
             DistroImage = debian,
             MemoryMiB = 1024,
             Network = _network,
+            Gpu = new VirtioGpuOptions { Width = 640, Height = 400 },
         });
         await _machine.StartAsync(TestContext.Current.CancellationToken);
         await _machine.MountAsync(apps, GuestApps, readOnly: true, TestContext.Current.CancellationToken);
@@ -148,6 +150,65 @@ public class GuestDotNetTests(DebianDotNetMachine debian) : IClassFixture<Debian
         Assert.Equal(0, status.ExitCode);
     }
 
+    /// <summary>
+    /// A KMS client on the virtio-gpu card (the guest program's kms check): what it draws into a dumb buffer and
+    /// flushes is the picture the host reads, and nothing of it stays once the client is gone.
+    /// </summary>
+    [Fact]
+    public async Task AKmsClientsPictureReachesTheHost()
+    {
+        var machine = Machine;
+        var gpu = machine.Gpu!;
+        var (width, height, _) = gpu.DisplaySize;
+        byte[]? picture = null;
+        var flushed = new List<GpuRectangle>();
+        // On a kernel thread, with the picture as the guest has just flushed it
+        void OnFlushed(GpuRectangle rectangle)
+        {
+            var copy = new byte[width * height * 4];
+            if (!gpu.CopyScanout(copy)) return;
+            lock (flushed)
+            {
+                picture = copy;
+                flushed.Add(rectangle);
+            }
+        }
+
+        gpu.Flushed += OnFlushed;
+        try
+        {
+            var r = await machine.ExecuteAsync($"{DebianDotNetMachine.GuestApps}/Nunkernel.GuestApp/Nunkernel.GuestApp", ["kms"], Long with { User = "root" }, Token);
+            Assert.True(r.ExitCode == 0, $"exit code {r.ExitCode}:\n{r.StandardOutput}{r.StandardError}");
+            Assert.Contains($"ok   kms ", r.StandardOutput);
+            Assert.Contains($": {width}x{height} on connector ", r.StandardOutput);
+            // The card closed, the driver turns the CRTC off and gives the buffer's resource back
+            Assert.True(SpinWait.SpinUntil(() => gpu.ScanoutSize is null, TimeSpan.FromSeconds(30)), "the scanout is still set");
+        }
+        finally
+        {
+            gpu.Flushed -= OnFlushed;
+        }
+
+        lock (flushed)
+        {
+            // The whole picture when the mode was set, then only the rectangle the client flushed
+            Assert.True(flushed.Count >= 2, $"{flushed.Count} flush(es)");
+            var middle = new GpuRectangle(width / 4, height / 4, width / 2, height / 2);
+            Assert.Equal(middle, flushed[^1]);
+            Assert.NotNull(picture);
+            for (int y = 0; y < height; y++)
+                for (int x = 0; x < width; x++)
+                {
+                    bool inside = x >= middle.X && x < middle.X + middle.Width && y >= middle.Y && y < middle.Y + middle.Height;
+                    (byte Blue, byte Green, byte Red) expected = inside ? ((byte)0x40, (byte)0x80, (byte)0xFF) : ((byte)x, (byte)y, (byte)(x ^ y));
+                    int at = (y * width + x) * 4;
+                    if ((picture[at], picture[at + 1], picture[at + 2]) != expected)
+                        Assert.Fail($"the pixel at {x},{y} is {picture[at + 2]:x2}{picture[at + 1]:x2}{picture[at]:x2}, not {expected.Red:x2}{expected.Green:x2}{expected.Blue:x2}");
+                }
+        }
+        var statistics = gpu.Statistics;
+        Assert.True(statistics.Transfers >= 2 && statistics.Errors == 0, statistics.ToString());
+    }
     /// <summary>Answers one HTTP request with <paramref name="body"/>.</summary>
     private static async Task ServeOnceAsync(TcpListener listener, string body)
     {
@@ -193,11 +254,11 @@ public class GuestSdkTests
         });
         await machine.StartAsync(token);
         await using var mount = await machine.MountAsync(sdk!, "/sdk", readOnly: true, token);
-        var r = await machine.ExecuteAsync("sh", ["-c", """
+        var r = await machine.ExecuteAsync("sh", ["-c", BootedMachine.Script("""
             export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 PATH=/sdk:$PATH
             cd /tmp && dotnet new console -o hello >/dev/null 2>&1 && cd hello &&
             dotnet build --disable-build-servers -v:q -nologo && dotnet run --no-build
-            """], new GuestProcessOptions { Timeout = TimeSpan.FromMinutes(40), ConnectTimeout = TimeSpan.FromMinutes(3) }, token);
+            """)], new GuestProcessOptions { Timeout = TimeSpan.FromMinutes(40), ConnectTimeout = TimeSpan.FromMinutes(3) }, token);
 
         Assert.True(r.ExitCode == 0, $"exit code {r.ExitCode}:\n{r.StandardOutput}{r.StandardError}");
         Assert.EndsWith("Hello, World!\n", r.StandardOutput);

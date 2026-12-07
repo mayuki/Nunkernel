@@ -51,6 +51,281 @@ public class FunctionSplittingTests
         }
     }
 
+    /// <summary>The parameters of the region methods split off f: "int" for a value, "int&amp;" for a reference.</summary>
+    private static string[][] RegionParameters(WasmInstance split)
+    {
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public
+            | System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.DeclaredOnly;
+        return [.. split.Compiled.FunctionClasses.SelectMany(t => t.GetMethods(flags)).Where(m => m.Name.Contains("$region")).OrderBy(m => m.Name)
+            .Select(m => m.GetParameters().Select(p => p.ParameterType.IsByRef ? p.ParameterType.GetElementType()!.Name + "&" : p.ParameterType.Name).ToArray())];
+    }
+
+    [Fact]
+    public void ARegionTakesWhatIsLiveAndGivesBackWhatIsReadAfterIt()
+    {
+        var b = new WasmModuleBuilder();
+        // block [ t1 = x * 3; t2 = t1 + 7; t3 = t2 ^ t1; r = t3 ]; t1 = 5; r + t1 + x
+        // x is read in the block: passed by value. r is read after it: passed by reference. t2 and t3 live in the
+        // block only, and t1 is assigned again before it is read: they are the region method's own
+        b.Export("f", b.Function(I32, I32, c => c
+            .Block()
+                .Get(0).I32(3).Op(Op.I32Mul).Set(1)
+                .Get(1).I32(7).Op(Op.I32Add).Set(2)
+                .Get(2).Get(1).Op(Op.I32Xor).Set(3)
+                .Get(3).Set(4)
+            .End()
+            .I32(5).Set(1)
+            .Get(4).Get(1).Op(Op.I32Add).Get(0).Op(Op.I32Add),
+            ValType.I32, ValType.I32, ValType.I32, ValType.I32));
+        var m = Both(b);
+        Agree<int, int>(m, 0, 1, -4, 1000);
+        Assert.Equal([["Int32", "Int32&"]], RegionParameters(m.Split));
+    }
+
+    [Fact]
+    public void ALocalThatGoesRoundALoopIsPassedBothWays()
+    {
+        var b = new WasmModuleBuilder();
+        // acc = 0; i = 0; loop [ block [ acc = acc + i * x ]; i = i + 1; br_if (i < 10) ]; acc
+        b.Export("f", b.Function(I32, I32, c => c
+            .Loop()
+                .Block()
+                    .Get(1).Get(2).Get(0).Op(Op.I32Mul).Op(Op.I32Add).Set(1)
+                .End()
+                .Get(2).I32(1).Op(Op.I32Add).Tee(2).I32(10).Op(Op.I32LtS).BrIf(0)
+            .End()
+            .Get(1),
+            ValType.I32, ValType.I32));
+        var m = Both(b);
+        Agree<int, int>(m, 0, 1, 7, -3);
+        Assert.Equal(45 * 7, m.Split.GetFunction<Func<int, int>>("f")(7));
+        // The block: x and i by value, acc by reference
+        Assert.Contains(RegionParameters(m.Split), p => p.SequenceEqual(["Int32", "Int32", "Int32&"]));
+    }
+
+    [Fact]
+    public void ALocalAssignedOnOnePathOfARegionKeepsItsValueOnTheOthers()
+    {
+        var b = new WasmModuleBuilder();
+        // r = 100; block [ br_if (x == 0) 0; r = x * 2 ]; r
+        b.Export("f", b.Function(I32, I32, c => c
+            .I32(100).Set(1)
+            .Block()
+                .Get(0).Op(Op.I32Eqz).BrIf(0)
+                .Get(0).I32(2).Op(Op.I32Mul).Set(1)
+            .End()
+            .Get(1),
+            ValType.I32));
+        var m = Both(b);
+        Agree<int, int>(m, 0, 5, -1);
+        Assert.Equal(100, m.Split.GetFunction<Func<int, int>>("f")(0));
+        Assert.Equal(10, m.Split.GetFunction<Func<int, int>>("f")(5));
+    }
+
+    [Fact]
+    public void ALocalReadOnlyWhereABranchOutOfARegionGoesComesBack()
+    {
+        var b = new WasmModuleBuilder();
+        // block [ block [ r = x * 2; br_if (x & 1) 1 ]; r = 7 ]; r: after the inner block r is assigned before it is
+        // read, but not where its branch goes
+        b.Export("f", b.Function(I32, I32, c => c
+            .Block()
+                .Block()
+                    .Get(0).I32(2).Op(Op.I32Mul).Set(1)
+                    .Get(0).I32(1).Op(Op.I32And).BrIf(1)
+                .End()
+                .I32(7).Set(1)
+            .End()
+            .Get(1),
+            ValType.I32));
+        var m = Both(b);
+        Agree<int, int>(m, 0, 1, 4, 5);
+        Assert.Equal(7, m.Split.GetFunction<Func<int, int>>("f")(4));
+        Assert.Equal(10, m.Split.GetFunction<Func<int, int>>("f")(5));
+        Assert.Equal([["Int32", "Int32&"]], RegionParameters(m.Split));
+    }
+
+    [Fact]
+    public void ALocalNeverAssignedIsZeroInARegion()
+    {
+        var b = new WasmModuleBuilder();
+        // block [ r = t + x ] with t never assigned; then loops and branches that leave t alone: r + t
+        b.Export("f", b.Function(I32, I32, c => c
+            .Block()
+                .Get(2).Get(0).Op(Op.I32Add).Set(1)
+            .End()
+            .Get(1).Get(2).Op(Op.I32Add),
+            ValType.I32, ValType.I32));
+        var m = Both(b);
+        Agree<int, int>(m, 0, 9);
+        Assert.Equal(9, m.Split.GetFunction<Func<int, int>>("f")(9));
+    }
+
+    [Fact]
+    public void WhatARegionAssignsBeforeItReturnsFromTheFunctionIsNotStoredBack()
+    {
+        var b = new WasmModuleBuilder();
+        // block [ t = x + 1; if (t > 10) return t * 2; r = t ]; r + 1: the return needs nothing of the caller's locals
+        b.Export("f", b.Function(I32, I32, c => c
+            .Block()
+                .Get(0).I32(1).Op(Op.I32Add).Set(1)
+                .Get(1).I32(10).Op(Op.I32GtS).If().Get(1).I32(2).Op(Op.I32Mul).Return().End()
+                .Get(1).Set(2)
+            .End()
+            .Get(2).I32(1).Op(Op.I32Add),
+            ValType.I32, ValType.I32));
+        var m = Both(b);
+        Agree<int, int>(m, 0, 9, 10, 50);
+        // x by value, r by reference, and the slot of the value the return carries
+        Assert.Equal([["Int32", "Int32&", "Int32&"]], RegionParameters(m.Split));
+    }
+
+    [Fact]
+    public void OutsideLoopsFirstMovesALoopWholeWhereLeavesFirstMovesTheBlockInIt()
+    {
+        var b = new WasmModuleBuilder();
+        // loop [ block [ r = r + x ]; i = i + 1; br_if (i < 4) ]; r
+        b.Export("f", b.Function(I32, I32, c => c
+            .Loop()
+                .Block()
+                    .Get(1).Get(0).Op(Op.I32Add).Set(1)
+                .End()
+                .Get(2).I32(1).Op(Op.I32Add).Tee(2).I32(4).Op(Op.I32LtS).BrIf(0)
+            .End()
+            .Get(1),
+            ValType.I32, ValType.I32));
+        // The block in the loop: x, and r by reference
+        var leaves = Both(b, Forced);
+        Agree<int, int>(leaves, 0, 1, -9);
+        Assert.Equal([["Int32", "Int32&"]], RegionParameters(leaves.Split));
+        // The loop: x and i, and r by reference
+        var loops = Both(b, Forced with { Order = SplitOrder.OutsideLoopsFirst });
+        Agree<int, int>(loops, 0, 1, -9);
+        Assert.Equal([["Int32", "Int32", "Int32&"]], RegionParameters(loops.Split));
+    }
+
+    /// <summary>
+    /// Random functions of nested blocks, loops and ifs over a few locals, with branches to the labels around them and
+    /// returns: whatever moves into methods of its own, what is live has to reach it and come back.
+    /// </summary>
+    [Theory]
+    [InlineData(0), InlineData(1), InlineData(2)]
+    public void RandomFunctionsComputeTheSameSplit(int how)
+    {
+        var options = how switch
+        {
+            0 => Forced,
+            1 => Sequences,
+            _ => Forced with { MaxRegion = 0.004, Order = SplitOrder.OutsideLoopsFirst },
+        };
+        int split = 0;
+        for (int seed = 1; seed <= 150; seed++)
+        {
+            var b = new WasmModuleBuilder();
+            b.Export("f", b.Function(I32, I32, c => RandomBody.Emit(c, new Random(seed)), [.. Enumerable.Repeat(ValType.I32, RandomBody.Locals)]));
+            var module = WasmModule.Parse(b.Build());
+            var whole = WasmInstance.Instantiate(WasmCompiler.Compile(module, new WasmCompilerOptions { AssemblyName = $"Nunkernel.Test.Whole{Guid.NewGuid():N}", Collectible = true }), new WasmImports());
+            var compiled = WasmCompiler.Compile(module, new WasmCompilerOptions { AssemblyName = $"Nunkernel.Test.Split{Guid.NewGuid():N}", Collectible = true, SplitFunctions = options });
+            split += compiled.SplitRegions;
+            var parts = WasmInstance.Instantiate(compiled, new WasmImports());
+            var f = whole.GetFunction<Func<int, int>>("f");
+            var g = parts.GetFunction<Func<int, int>>("f");
+            foreach (int x in (int[])[0, 1, 2, 3, 7, -5, 1000])
+                Assert.True(f(x) == g(x), $"seed {seed}, x = {x}: {f(x)} whole, {g(x)} split");
+        }
+        Assert.True(split >= 300, $"{split} regions");
+    }
+
+    private static class RandomBody
+    {
+        /// <summary>The locals after the parameter x: six values and the count of loop iterations left.</summary>
+        public const int Locals = 7;
+        private const int Values = 7, Fuel = 7;
+
+        public static void Emit(Code c, Random rng)
+        {
+            c.I32(60).Set(Fuel);
+            Statements(c, rng, labels: 0, depth: 0, count: 6);
+            // Every local counts
+            c.Get(0);
+            for (int l = 1; l < Values; l++) c.I32(31).Op(Op.I32Mul).Get(l).Op(Op.I32Add);
+        }
+
+        private static void Statements(Code c, Random rng, int labels, int depth, int count)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                int kind = rng.Next(100);
+                if (kind < 45 || depth >= 4)
+                {
+                    Assign(c, rng);
+                }
+                else if (kind < 57)
+                {
+                    c.Block();
+                    Statements(c, rng, labels + 1, depth + 1, rng.Next(1, 5));
+                    c.End();
+                }
+                else if (kind < 67)
+                {
+                    // Every way round the loop passes the count at its head; without any left, the loop is left
+                    c.Block().Loop();
+                    c.Get(Fuel).I32(1).Op(Op.I32Sub).Tee(Fuel).I32(0).Op(Op.I32LeS).BrIf(1);
+                    Statements(c, rng, labels + 2, depth + 1, rng.Next(1, 5));
+                    if (rng.Next(2) == 0) Condition(c, rng).BrIf(0);
+                    c.End().End();
+                }
+                else if (kind < 79)
+                {
+                    Condition(c, rng).If();
+                    Statements(c, rng, labels + 1, depth + 1, rng.Next(1, 4));
+                    if (rng.Next(2) == 0)
+                    {
+                        c.Else();
+                        Statements(c, rng, labels + 1, depth + 1, rng.Next(1, 4));
+                    }
+                    c.End();
+                }
+                else if (kind < 89 && labels > 0)
+                {
+                    Condition(c, rng).BrIf(rng.Next(labels));
+                }
+                else if (kind < 93 && labels > 0)
+                {
+                    c.Get(rng.Next(Values)).I32(3).Op(Op.I32And).BrTable([rng.Next(labels), rng.Next(labels), rng.Next(labels)], rng.Next(labels));
+                    return; // what would follow is never reached
+                }
+                else if (kind < 96 && labels > 0)
+                {
+                    c.Br(rng.Next(labels));
+                    return;
+                }
+                else if (kind < 98)
+                {
+                    Condition(c, rng).If().Get(rng.Next(Values)).Return().End();
+                }
+                else
+                {
+                    Assign(c, rng);
+                }
+            }
+        }
+
+        private static void Assign(Code c, Random rng)
+        {
+            c.Get(rng.Next(Values));
+            if (rng.Next(2) == 0) c.Get(rng.Next(Values));
+            else c.I32(rng.Next(-3, 40));
+            c.Op(rng.Next(4) switch { 0 => Op.I32Add, 1 => Op.I32Sub, 2 => Op.I32Xor, _ => Op.I32Mul });
+            // The parameter is assigned as well, now and then; a tee leaves the value for another local
+            if (rng.Next(6) == 0) c.Tee(rng.Next(Values));
+            c.Set(rng.Next(8) == 0 ? 0 : rng.Next(1, Values));
+        }
+
+        private static Code Condition(Code c, Random rng)
+            => c.Get(rng.Next(Values)).I32(rng.Next(1, 8)).Op(Op.I32And).Op(rng.Next(2) == 0 ? Op.I32Eqz : Op.I32Popcnt);
+    }
+
     [Fact]
     public void BranchesOutOfARegionCarryTheirValues()
     {
@@ -274,6 +549,41 @@ public class FunctionSplittingTests
         }));
         var m = Both(b, FunctionSplitOptions.Default);
         Agree<int, long>(m, 3);
+    }
+
+    [Fact]
+    public void ASplitFunctionsMethodsAreOptimizedAtTheirFirstCall()
+    {
+        var b = new WasmModuleBuilder();
+        // Past the limits whole, the JIT would not have optimized f at any tier: split, it does not wait for one.
+        // g fits, and goes through the tiers as usual
+        b.Export("f", b.Function(I32, I32, c =>
+        {
+            c.Block();
+            for (int i = 0; i < 2500; i++) c.Get(0).I32(i).Op(Op.I32Add).I32(3).Op(Op.I32Mul).Set(0);
+            c.End();
+            for (int i = 0; i < 2500; i++) c.Get(0).I32(i).Op(Op.I32Xor).I32(5).Op(Op.I32Add).Set(0);
+            c.Get(0);
+        }));
+        b.Export("g", b.Function(I32, I32, c => c.Get(0).I32(1).Op(Op.I32Add)));
+        var compiled = WasmCompiler.Compile(WasmModule.Parse(b.Build()), new WasmCompilerOptions
+        {
+            AssemblyName = $"Nunkernel.Test.Split{Guid.NewGuid():N}",
+            Collectible = true,
+            SplitFunctions = FunctionSplitOptions.OutsideLoops,
+        });
+        Assert.True(compiled.SplitRegions > 0, "nothing was split");
+
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public
+            | System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.DeclaredOnly;
+        var methods = compiled.FunctionClasses.SelectMany(t => t.GetMethods(flags)).ToArray();
+        static bool Optimized(System.Reflection.MethodInfo m) => m.MethodImplementationFlags.HasFlag(System.Reflection.MethodImplAttributes.AggressiveOptimization);
+        // Without a name section the functions are func0 (f) and func1 (g)
+        var parts = methods.Where(m => m.Name == "func0" || m.Name.StartsWith("func0$region", StringComparison.Ordinal)).ToArray();
+        Assert.True(parts.Length >= 2);
+        Assert.Equal([], parts.Where(m => !Optimized(m)).Select(m => m.Name));
+        Assert.False(Optimized(methods.Single(m => m.Name == "func1")));
+        Assert.All(parts, m => Assert.True(ILCost.Measure(m).Load <= 1, m.Name));
     }
 
     [Fact]
