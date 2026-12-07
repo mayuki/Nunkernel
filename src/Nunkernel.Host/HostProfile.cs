@@ -17,52 +17,62 @@ internal static class HostProfile
 {
     public static readonly bool Enabled;
 
-    /// <summary>The last emit buffer kwemu passed to kw_host_jit_compile (how a stats kernel's cpu is found).</summary>
-    public static long KwemuJitBuffer;
-
     /// <summary>
     /// <c>NUNKERNEL_KWSTATS=1</c> with a kernel whose kwemu was built with <c>-Dkwemu-stats</c>: prints its block-cache
     /// counters at exit, read as upstream's host does (js/core/jit.ts, kwemuStats): kw_debug_stats copies them into
-    /// the emit buffer, which is free outside a compile.
+    /// an emit buffer, which is free outside a compile. <paramref name="buffers"/>: each CPU's emit buffer (0: that
+    /// CPU compiled nothing), which is how its struct kw_cpu is found; the first one takes every CPU's copy.
     /// </summary>
-    public static void KwemuStats(WasmInstance instance, LinearMemory memory)
+    public static void KwemuStats(WasmInstance instance, LinearMemory memory, long[] buffers)
     {
         if (Environment.GetEnvironmentVariable("NUNKERNEL_KWSTATS") != "1") return;
-        if (KwemuJitBuffer == 0 || !instance.HasExport("kw_debug_stats") || !instance.HasExport("kw_debug_cpu_of_jit_buf"))
+        long scratch = buffers.FirstOrDefault(b => b != 0);
+        if (scratch == 0 || !instance.HasExport("kw_debug_stats") || !instance.HasExport("kw_debug_cpu_of_jit_buf"))
         {
             Console.Error.WriteLine("[kwstats] no counters (not a -Dkwemu-stats kernel, or nothing was compiled)");
             return;
         }
-        long cpu = instance.GetFunction<Func<long, long>>("kw_debug_cpu_of_jit_buf")(KwemuJitBuffer);
-        instance.GetFunction<Action<long, long>>("kw_debug_stats")(cpu, KwemuJitBuffer);
-        ulong W(int i) => memory.ReadU64((ulong)KwemuJitBuffer + (ulong)(8 * i));
+        var cpuOf = instance.GetFunction<Func<long, long>>("kw_debug_cpu_of_jit_buf");
+        var copy = instance.GetFunction<Action<long, long>>("kw_debug_stats");
+        for (int n = 0; n < buffers.Length; n++)
+        {
+            if (buffers[n] == 0) continue;
+            long cpu = cpuOf(buffers[n]);
+            copy(cpu, scratch);
+            KwemuStats(memory, cpu, scratch, buffers.Length > 1 ? $"[kwstats cpu{n}]" : "[kwstats]");
+        }
+    }
+
+    private static void KwemuStats(LinearMemory memory, long cpu, long buffer, string tag)
+    {
+        ulong W(int i) => memory.ReadU64((ulong)buffer + (ulong)(8 * i));
         const int Ar = 11 + 150; // tier.zig Ar, in the tail of op_hist
         ulong icount = memory.ReadU64((ulong)cpu + 32), jitInsns = W(11 + 192), decoded = W(2), blockInsns = W(5);
         var ic = CultureInfo.InvariantCulture;
         Console.Error.WriteLine(string.Create(ic,
-            $"[kwstats] instructions {icount:N0}: compiled {jitInsns:N0} ({jitInsns * 100.0 / Math.Max(icount, 1):F1}%), interpreted blocks {W(4):N0} with {blockInsns:N0} instructions"));
+            $"{tag} instructions {icount:N0}: compiled {jitInsns:N0} ({jitInsns * 100.0 / Math.Max(icount, 1):F1}%), interpreted blocks {W(4):N0} with {blockInsns:N0} instructions"));
         Console.Error.WriteLine(string.Create(ic,
-            $"[kwstats] decodes {decoded:N0} (one per {icount / Math.Max(decoded, 1):N0} instructions), op slots {W(Ar + 11):N0}; nursery resets {W(Ar + 0):N0}, tenured resets {W(Ar + 5):N0}"));
+            $"{tag} decodes {decoded:N0} (one per {icount / Math.Max(decoded, 1):N0} instructions), op slots {W(Ar + 11):N0}; nursery resets {W(Ar + 0):N0}, tenured resets {W(Ar + 5):N0}"));
         Console.Error.WriteLine(string.Create(ic,
-            $"[kwstats] decodes by what the table held: discarded by a reset {W(Ar + 6):N0}, changed {W(Ar + 7):N0}, other host {W(Ar + 8):N0}, another block {W(Ar + 9):N0}, empty {W(Ar + 10):N0}"));
+            $"{tag} decodes by what the table held: discarded by a reset {W(Ar + 6):N0}, changed {W(Ar + 7):N0}, other host {W(Ar + 8):N0}, another block {W(Ar + 9):N0}, empty {W(Ar + 10):N0}"));
         Console.Error.WriteLine(string.Create(ic,
-            $"[kwstats] slow lookups {W(0):N0}, revalidated {W(1):N0}, single steps {W(6):N0}, walks r/w/x {W(7):N0}/{W(8):N0}/{W(9):N0}, hand-backs {W(11 + 193):N0}; compiled blocks {W(Ar + 13):N0}, tenured evicted {W(Ar + 14):N0} ({W(Ar + 15):N0} compiled)"));
+            $"{tag} slow lookups {W(0):N0}, revalidated {W(1):N0}, single steps {W(6):N0}, walks r/w/x {W(7):N0}/{W(8):N0}/{W(9):N0}, hand-backs {W(11 + 193):N0}; compiled blocks {W(Ar + 13):N0}, tenured evicted {W(Ar + 14):N0} ({W(Ar + 15):N0} compiled)"));
         // Raw arrays, named offline: hand-backs per op kind (ops.H), why instructions ran outside compiled code and
         // the JIT core's counters (tier.zig Ax, 0..18), entries and exits of compiled code (jitcore.zig Jx).
         const int Hb = 11 + 192 + 2, Ax = Hb + 192, Jx = Ax + 40;
-        // 0..89: hand-backs per op kind; 100..134: kwemu.zig Gx (code stores, marks, victims); 160..: jitcore.zig Cx.
-        Console.Error.WriteLine("[kwstats] hb " + string.Join(' ', Enumerable.Range(0, 192).Where(i => W(Hb + i) != 0)
+        // 0..89: hand-backs per op kind; 100..: kwemu.zig Gx (code stores, marks, victims, other CPUs); 160..: jitcore.zig Cx.
+        Console.Error.WriteLine($"{tag} hb " + string.Join(' ', Enumerable.Range(0, 192).Where(i => W(Hb + i) != 0)
             .Select(i => string.Create(ic, $"{i}={W(Hb + i)}"))));
-        Console.Error.WriteLine("[kwstats] ax " + string.Join(' ', Enumerable.Range(0, 29).Select(i => string.Create(ic, $"{i}={W(Ax + i)}"))));
-        Console.Error.WriteLine("[kwstats] jx " + string.Join(' ', Enumerable.Range(0, 64).Where(i => W(Jx + i) != 0).Select(i => string.Create(ic, $"{i}={W(Jx + i)}"))));
+        Console.Error.WriteLine($"{tag} ax " + string.Join(' ', Enumerable.Range(0, 29).Select(i => string.Create(ic, $"{i}={W(Ax + i)}"))));
+        Console.Error.WriteLine($"{tag} jx " + string.Join(' ', Enumerable.Range(0, 64).Where(i => W(Jx + i) != 0).Select(i => string.Create(ic, $"{i}={W(Jx + i)}"))));
         // hb[170..176]: counters added to kwemu for this investigation (not upstream's): calls that ended in a slot's stub;
         // calls into a slot kwemu had freed, or whose member list does not name the entered block
         ulong stub = W(Hb + 170), all = W(11 + 193);
         if (stub + W(Hb + 173) + W(Hb + 174) > 0)
             Console.Error.WriteLine(string.Create(ic,
-                $"[kwstats] calls into compiled code {W(Jx + 0):N0}; hand-backs {all:N0}: {stub:N0} ({stub * 100.0 / Math.Max(all, 1):F1}%) from a stub, the code not in its slot yet ({W(Hb + 172):N0} of them reached by chaining; their blocks hold {W(Hb + 171):N0} instructions), {W(Hb + 173):N0} real ones at op 0, {W(Hb + 174):N0} at a later op"));
+                $"{tag} calls into compiled code {W(Jx + 0):N0}; hand-backs {all:N0}: {stub:N0} ({stub * 100.0 / Math.Max(all, 1):F1}%) from a stub, the code not in its slot yet ({W(Hb + 172):N0} of them reached by chaining; their blocks hold {W(Hb + 171):N0} instructions), {W(Hb + 173):N0} real ones at op 0, {W(Hb + 174):N0} at a later op"));
         Console.Error.WriteLine(string.Create(ic,
-            $"[kwstats] calls into a slot kwemu had freed {W(Hb + 175):N0}, into a slot whose member list does not name the block {W(Hb + 176):N0}; kwemu's compiles {W(Ax + 10):N0}, frees {W(Ax + 15):N0}"));
+            $"{tag} calls into a slot kwemu had freed {W(Hb + 175):N0}, into a slot whose member list does not name the block {W(Hb + 176):N0}; kwemu's compiles {W(Ax + 10):N0}, frees {W(Ax + 15):N0}"));
     }
     private static readonly int s_interval;
 

@@ -205,6 +205,12 @@ internal sealed class JitHost
     }
 
     /// <summary>
+    /// The emit buffer kwemu passed to kw_host_jit_compile last; 0: none yet. It lies inside this CPU's struct kw_cpu,
+    /// which is how a stats kernel's counters are found (<see cref="HostProfile.KwemuStats"/>).
+    /// </summary>
+    public long EmitBuffer { get; private set; }
+
+    /// <summary>
     /// kw_host_jit_caps(): available, 32-bit memory, the kernel's table as env.table, SIMD with fused multiply-adds,
     /// and (with chaining) tail calls that pay and chaining, which needs both of those.
     /// </summary>
@@ -251,7 +257,7 @@ internal sealed class JitHost
                 _generation[slot] = request.Generation;
                 live = _saved.Count;
             }
-            HostProfile.KwemuJitBuffer = ptr;
+            EmitBuffer = ptr;
             if (HostProfile.Enabled)
             {
                 HostProfile.JitTaken(slot, replaced, live, bytes);

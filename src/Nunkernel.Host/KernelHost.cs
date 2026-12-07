@@ -395,7 +395,7 @@ public sealed class KernelHost : IDisposable
         _net.Close();
         _shm.Close();
         _wake.Set();
-        if (_instance is not null && _memory is not null) HostProfile.KwemuStats(_instance, _memory);
+        if (_instance is not null && _memory is not null) HostProfile.KwemuStats(_instance, _memory, [_jit.EmitBuffer, .. Secondaries.Select(cpu => cpu.Jit.EmitBuffer)]);
         if (_memory is not null) KwCacheProfile.Report(_memory);
         HostProfile.Report();
         _exited.TrySetResult(result);

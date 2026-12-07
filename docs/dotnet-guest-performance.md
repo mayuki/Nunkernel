@@ -819,10 +819,10 @@ builds. The host process peaks at 1,552–1,565 MiB, against 1,550–1,570 MiB.
 
 ## Attempts that are not in
 
-Four more attempts, on the kernel of the five patches after `main` was merged (SIMD in the guest JIT, the kernel's
+Five more attempts, on the kernel of the five patches after `main` was merged (SIMD in the guest JIT, the kernel's
 huge functions split, the SMP kernel; the boot takes what it took, 183.3 s (180–188) in the first table below):
-reads two blocks ahead, a larger block table, two CPUs and a dispatch per handler. None of them made a boot or the
-interpreter faster by more than the runs differ among themselves, and none is in.
+reads two blocks ahead, a larger block table, two CPUs, what two CPUs could share and a dispatch per handler. None of
+them made a boot or the interpreter faster by more than the runs differ among themselves, and none is in.
 
 **Reading two blocks ahead.** After the fifth patch the wait for a table entry sits on the reads ahead (12.9% of
 the loop's samples). A read issued one block ahead has the time of one block to arrive: the loop's 52.1 K samples at
@@ -891,6 +891,54 @@ Every step is slower on two CPUs, the boot by 10%. The SDK's commands are what a
 kernel to cost: programs that start, JIT-compile and stop, while each CPU's kwemu decodes and compiles what it runs
 for itself.
 
+**What two CPUs could share.** Each CPU's kwemu decodes and compiles for itself, and architecture.md puts the cost
+of a second CPU for programs like these there. A store of decoded blocks and compiled modules for all CPUs is a large
+change to kwemu and to the host (below), so what it could yield was measured first. A kernel with counters
+(`-Dkwemu-stats`; `NUNKERNEL_KWSTATS=1` prints every CPU's) looks, at each decode and at each pass through a block
+that is still counting towards its compile, whether the other CPU's block table holds the same block (the same pc
+and the same host address of its page) and whether it is compiled there. One boot of the benchmark each:
+
+| | 1 CPU | 2 CPUs | 2 CPUs, the guest's .NET told of one | 2 CPUs, compiling sooner what the other has compiled |
+|---|---|---|---|---|
+| Guest instructions | 31.6 G | 42.5 G (13.3 + 29.2) | 31.6 G (3.8 + 27.8) | 43.0 G (13.6 + 29.4) |
+| – run from compiled code | 55.9% | 49.4% | 51.7% | 52.9% |
+| Decodes | 12.3 M | 24.0 M | 14.4 M | 24.5 M |
+| – of a block the other CPU held | | 12.8 M | 5.3 M | 11.8 M |
+| Modules compiled | 5,530 | 7,723 | 5,316 | 14,673 |
+| Instructions interpreted in a block the other CPU had compiled | | 2.4 G | 1.3 G | 1.2 G |
+
+On two CPUs the guest runs a third more instructions for the same commands, and that is the guest's doing, not
+kwemu's: with `DOTNET_PROCESSOR_COUNT=1` in the guest (it sets what `Environment.ProcessorCount` reports, by which
+the runtime and MSBuild size their parallelism) two CPUs run the instructions of one, seven eighths of them on one
+CPU. Without the counters, two rounds, interleaved: the boot takes 187.0 s (187–187) on one CPU, 191.5 s (187–196)
+on two (2% more in these rounds, 10% in those above) and 180.5 s (177–184) on two with the guest's .NET told of one
+(`build` 49.8, 49.6 and 46.1 s). What this workload loses on a second CPU is work the guest adds when it sees two
+processors, and without it two CPUs are a little ahead of one.
+
+What a shared store could take over is the last row. Of the 21.2 G instructions the two CPUs interpreted in blocks
+that were counting, 2.4 G (11%: 19% of one CPU's and 8% of the other's) ran while the other CPU had the block
+compiled; another two thirds ran in blocks the other CPU had decoded and not compiled, which the store does not
+change. At the 2.5 ns that compiled code gains on an interpreted instruction when the decode is not spared (What a
+cache of translated code would take; a block is still decoded here) 2.4 G instructions are 6 s of the two kernel
+threads, and at the 9.4 ns between the averages of the two (13.6 and 4.2 ns) 23 s: 3% of a boot of 197 s if all of
+it fell where the boot waits, 12% at the very most, before what the store itself costs. Of the decodes half repeat a
+block the other CPU holds, and 12.8 M decodes are 3% of one kernel thread's time (A larger block table).
+
+Compiling sooner is the cheap form of the same thing, and it loses. In the last column a block that the other CPU
+has compiled starts counting at an eighth of the threshold (a build option of kwemu, for the test): 3.5 points more
+of the instructions run from compiled code, for twice the compiles. Without the counters, three rounds on two CPUs,
+interleaved, the boot takes 206.0 s (198–213) against 198.0 s (195–202) and `build` 58.1 s against 52.8 s. Upstream
+found as much with a heat table keyed by host address (a64/performance.md, Rejected designs: more compiled, twice the
+compiles, the time equal at best), and a larger ring did the same on one CPU (Calibrating the cache): on this host
+more compiled code is not a faster boot.
+
+So the store was not built. It needs three things, and each has its price on every CPU. kwemu's region modules belong
+to the CPU that compiled them: each member's position in that CPU's block table and its op number are constants in the
+code, which checks them on entry, and a shared module would read them from a list per CPU. The store, live modules by
+pc and contents, would lie in the kernel's shared data and be searched at each decode, and a module could be freed only
+when no CPU holds it. And the host's native code of a module belongs to one CPU's copy of the kernel: it reads that
+copy's function table and memory bounds from static fields, which shared code would have to find per thread.
+
 **A dispatch per handler.** The dispatch of an op, 16% of the loop's samples, is one indirect jump for all ops:
 kwemu's `runOps` is a loop around a `br_table` of 89 targets, and Wasm's structured control flow leaves it no other
 form (upstream tried a threaded `switch`, which becomes a `br_table` per handler in a loop seven times larger, and
@@ -924,8 +972,10 @@ precompiled; three rounds, interleaved) the workloads take 130.3 s (129.5–132.
   profile shows after them is the dispatch of an op, a sixth of the loop and one indirect jump for all ops: Wasm
   cannot spread it over the handlers, and a `switch` after each of them in the CIL makes the loop slower. Tier-1
   code for the loop sooner would give nothing: the image's code, which runs it for the first seconds of a boot, is
-  as fast. Nor do reads two blocks ahead, a block table two or four times larger or a second CPU for this workload
-  (Attempts that are not in).
+  as fast. Nor do reads two blocks ahead, a block table two or four times larger or a second CPU for this workload,
+  and a store of decoded and compiled code shared by the CPUs has 3% of the two-CPU boot to gain. The second CPU's
+  loss is a third more guest instructions, which the guest's .NET runs when it sees two processors: told of one
+  (`DOTNET_PROCESSOR_COUNT=1`), the boot on two CPUs is 3% shorter than on one (Attempts that are not in).
 - On the emulator's side (upstream kwemu): a faster interpreter, above all less decoding, speeds up exactly this
   kind of workload, which runs a large amount of code a few times. A nursery and block table four times larger
   together with upstream's 16,384-entry data TLBs made csc 11–13% and the builds 7–10% faster (Trying changes in
