@@ -819,13 +819,14 @@ builds. The host process peaks at 1,552–1,565 MiB, against 1,550–1,570 MiB.
 
 ## Attempts that are not in
 
-Eight more attempts, on the kernel of the five patches after `main` was merged (SIMD in the guest JIT, the kernel's
+Nine more attempts, on the kernel of the five patches after `main` was merged (SIMD in the guest JIT, the kernel's
 huge functions split, the SMP kernel; the boot takes what it took, 183.3 s (180–188) in the first table below):
 reads two blocks ahead, a larger block table, two CPUs, what two CPUs could share, a dispatch per handler, dispatch
-by tail calls, the previous block's note as the lookup and the truncation of addresses. None of them is in. Seven
-made neither a boot nor the interpreter faster by more than the runs differ among themselves; the eighth, addresses
-that are not truncated, is 6% of a boot that cannot be had safely. What the second CPU costs the SDK's commands
-turned out to be the guest's own: .NET's tiered compilation (What the guest adds on a second CPU).
+by tail calls, the previous block's note as the lookup, the truncation of addresses and what a module's code that
+does not run costs. None of them is in. Seven made neither a boot nor the interpreter faster by more than the runs
+differ among themselves; addresses that are not truncated are 6% of a boot that cannot be had safely; and the last
+is a measurement that spared a change. What the second CPU costs the SDK's commands turned out to be the guest's
+own: .NET's tiered compilation (What the guest adds on a second CPU).
 
 **Reading two blocks ahead.** After the fifth patch the wait for a table entry sits on the reads ahead (12.9% of
 the loop's samples). A read issued one block ahead has the time of one block to arrive: the loop's 52.1 K samples at
@@ -1078,6 +1079,26 @@ which the unchanged build's runs were 8 s apart; the five rounds that followed f
 second was left at that. Loads from and stores to the frame are 14% of the loop's instructions as it is; what was
 tried against that earlier is in architecture.md.
 
+**A module's code that does not run.** Two fifths of a module's Wasm are the bodies that leave a block's straight
+path (What a module costs), and kwemu could share them among a module's blocks, at the price of a change where a
+guest's faults and hand-backs have to be exact. What there is to gain was measured the other way round first: every
+module got methods of its own that are never called (stores, one after another), 40% and 100% of the size of its
+code (108% in a short run's list of the JIT: 1.19 MB beside the 1.10 MB of 133 modules), compiled before the
+module's own code into the same assembly, so that they lie between one module's code and the next. Three rounds,
+interleaved:
+
+| Code that never runs | csc | `new` | `restore` | `build` | `build --no-incremental` | Whole boot | The compile of a module | The process's memory at its peak |
+|---|---|---|---|---|---|---|---|---|
+| None | 12.8 s (11.7–13.6) | 33.4 s | 19.2 s | 52.8 s | 53.6 s | 204.3 s (191–216) | 12.2 ms (11.6–12.7) | 1,333–1,336 MiB |
+| 40% | 12.4 s (11.2–14.0) | 32.6 s | 18.1 s | 54.7 s | 52.3 s | 200.7 s (195–211) | 13.5 ms (13.3–13.7) | 1,360–1,367 MiB |
+| 100% | 13.1 s (12.1–14.1) | 31.9 s | 18.7 s | 49.1 s | 51.5 s | 195.7 s (190–201) | 14.8 ms (14.1–15.3) | 1,376–1,415 MiB |
+
+The host was uneven (the boots of a round: 216, 211 and 190 s, 191, 195 and 196 s, 206, 196 and 201 s), and no row
+is slower than the one above it. As much code again beside every module costs a fifth more compile and 40 to 80 MiB
+and nothing where the guest runs: the bodies off a block's path were out of the way already. Sharing them would
+save a part of the compile, which is 60–65 s of the compiler threads in a boot (5.1–5.3 K modules) and 2% of the
+boot by the calibration's measure. That is not worth the change to kwemu's translator, and it was not made.
+
 ## Modules that share an assembly
 
 What a module costs left one item that was Nunkernel's own choice: every module of the guest JIT was a collectible
@@ -1157,8 +1178,10 @@ has one open for each CPU.
   answers five lookups of six and saves no time), a block table two or four times larger or a second CPU for this
   workload, and a store of decoded and compiled code shared by the CPUs has 3% of the two-CPU boot to gain. The
   truncation of the kernel's 64-bit addresses to its 32-bit memory costs 6% of a boot and stays: it is what keeps
-  the kernel inside its memory, and truncating once for several accesses made the loop slower or changed nothing
-  (Attempts that are not in).
+  the kernel inside its memory, and truncating once for several accesses made the loop slower or changed nothing.
+  The size of a module's code that is not run costs nothing either: as much again beside every module changes no
+  boot, so sharing the bodies that leave a block's path would save a part of the compile and no more (Attempts that
+  are not in).
 - On the emulator's side (upstream kwemu): a faster interpreter, above all less decoding, speeds up exactly this
   kind of workload, which runs a large amount of code a few times. A nursery and block table four times larger
   together with upstream's 16,384-entry data TLBs made csc 11–13% and the builds 7–10% faster (Trying changes in
