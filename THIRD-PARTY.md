@@ -68,8 +68,9 @@ Pooya Parsa) and the Wayland protocols, and copies no code of wland's compositor
 
 `kernel/unkernel.wasm` is upstream unkernel's kernel, built by `eng/build-kernel.sh` from unkernel's source at the
 commit pinned in [upstream/manifest.json](upstream/manifest.json) with the patches in `kernel/patches/` applied
-(Nunkernel's changes to kwemu: a larger nursery and block table, a later compile threshold, and the interpreter's
-loop kept apart from its cold paths when the kernel is lowered), and bundled with
+(Nunkernel's changes to kwemu: a larger nursery and block table, a later compile threshold, the interpreter's
+loop kept apart from its cold paths when the kernel is lowered, a larger exec TLB, and a read ahead of the block
+that runs next), and bundled with
 the base initramfs, the command line and the data disk template of the upstream release pinned there (taken as they
 are from `dist/unkernel.wasm` of the npm package [`unkernel`](https://www.npmjs.com/package/unkernel)). It holds, as
 upstream's own THIRD-PARTY.md lists for its kernel:

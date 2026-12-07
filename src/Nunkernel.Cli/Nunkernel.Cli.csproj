@@ -3,6 +3,10 @@
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <ServerGarbageCollection>false</ServerGarbageCollection>
+    <!-- No dynamic PGO: the interpreter's loop of the precompiled kernel is compiled twice with it, and the second
+         time into slower code (docs/architecture.md, Huge functions and the precompiled kernel). DOTNET_TieredPGO=1
+         in the environment turns it on again. -->
+    <TieredPGO>false</TieredPGO>
   </PropertyGroup>
 
   <ItemGroup>

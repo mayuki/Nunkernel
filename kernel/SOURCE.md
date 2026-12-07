@@ -12,7 +12,7 @@ Both binaries are covered by the GNU General Public License, version 2 ([COPYING
 
 ## What is changed, and why
 
-The kernel is upstream's except for kwemu, the aarch64 emulator linked into it, which `patches/` changes in three
+The kernel is upstream's except for kwemu, the aarch64 emulator linked into it, which `patches/` changes in five
 ways (each patch says what it does and what was measured):
 
 - `0001`: the nursery of decoded blocks and the block table are four times larger (`KW_CPU_SIZE` grows from 9 to
@@ -25,14 +25,22 @@ ways (each patch says what it does and what was measured):
   lookup's miss path and the JIT's bookkeeping into `kw_run`; the patch tells Binaryen to leave kwemu's functions as
   Zig compiled them, and makes the two that belong in the loop (`runOps`, `jitcore.enter`) `inline` in the source.
   The patch changes which functions the code is in, not what it does.
+- `0004`: the exec TLB has 4,096 sets instead of 256. A decoded block is trusted while its page's exec-TLB entry is
+  the one it was checked under, and a program that runs code from more pages than the TLB holds has its blocks
+  checked against the guest's memory again and again. The walks over the table that this would make longer visit
+  the sets in use (a log of them, as upstream keeps for the data TLBs). 248 KiB of the nursery go to the table.
+- `0005`: every block notes which block ran after it, and when it runs again the interpreter reads that block's
+  table entry and first op ahead of time, so that the lookup at the block's end finds them in the host's cache. A
+  table entry is 64 bytes for it, a line of the cache, and 1 MiB of the nursery goes to the table.
 
 The first two are for workloads that run a large amount of code a few times, the .NET SDK above all, on a host where
 each of kwemu's compiles is a RyuJIT compile: a boot that creates and builds a .NET project is a tenth shorter than
 with the release's kernel ([../docs/dotnet-guest-performance.md](../docs/dotnet-guest-performance.md), The
 repository's own kernel). The third is for CoreCLR's compilers, which do better with the smaller function (2% off
-the same boot; Large pages, and the interpreter's loop). Linux, the base initramfs and everything else are as
-upstream has them. Upstream's own kernel runs too: `eng/fetch-unkernel.sh` fetches the release's and `--kernel` takes
-it.
+the same boot; Large pages, and the interpreter's loop). The last two are for the interpreter whatever it runs on,
+and were measured with the same boot (7% and 6% off it; The exec TLB, dynamic PGO and the next block). Linux, the
+base initramfs and everything else are as upstream has them. Upstream's own kernel runs too:
+`eng/fetch-unkernel.sh` fetches the release's and `--kernel` takes it.
 
 ## Corresponding source
 

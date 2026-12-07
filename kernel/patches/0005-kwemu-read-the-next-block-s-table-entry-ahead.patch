@@ -1,0 +1,176 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 6 Dec 2026 23:43:20 +0000
+Subject: [PATCH] kwemu: read the next block's table entry ahead
+
+Nunkernel's change to kwemu, for the kernel Nunkernel carries.
+
+At the end of every block the interpreter looks the next one up in the
+block table: 131,072 entries (7.3 MB with the first patch), found by a
+hash of the pc. A boot that creates and builds a .NET project under
+Nunkernel interprets 1.8 G blocks of 16 instructions, most of them a
+few times each, and the first read of the table's entry is the
+costliest instruction of the loop: a ninth of the loop's samples in
+the host's profile wait for it.
+
+A block now notes which block ran after it and where that one's ops
+are (Block.succ, succ_op), and when it runs again, run reads that
+entry (and the first way of its set, which the lookup compares first)
+and that first op before the block's own ops run. Wasm has no prefetch:
+these are loads whose values are dropped, and the host's processor goes
+on with the block while they are under way.
+
+An entry has 64 bytes for it (56 before), and the table is the first
+member of the private state, on a multiple of 64 from the start of
+struct kw_cpu, which Linux aligns to 64 bytes: an entry is one line of
+the host's cache. The megabyte comes out of the nursery (64K ops of
+1,229K); KW_CPU_SIZE stays.
+
+Three rounds, interleaved, of the same boot: 183.7 s (181-187) against
+195.3 s (192-201), each boot 6 to 20 s shorter than the one before it;
+in the host's profile the loop has 52.1 K samples where it had 56.3 K
+(docs/dotnet-guest-performance.md in Nunkernel, The exec TLB, dynamic
+PGO and the next block).
+---
+ src/a64/tier.zig  |  7 +++++++
+ src/emu/kwemu.zig | 39 +++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 44 insertions(+), 2 deletions(-)
+
+diff --git a/src/a64/tier.zig b/src/a64/tier.zig
+index 358d03e..30c9d41 100644
+--- a/src/a64/tier.zig
++++ b/src/a64/tier.zig
+@@ -287,6 +287,10 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
+     // from which block, for jit.C.countNext.
+     var xk: u32 = 0;
+     var xb: *const Block = undefined;
++    // The block that ran last, for the note of what follows it
++    // (kwemu.Cpu.chain); a scratch one until one has run.
++    var scratch: Block = undefined;
++    var prev: *Block = &scratch;
+     while (true) {
+         if (left == 0) return stopEvent(cpu, .budget, .budget, 0);
+         const b = cpu.lookupIn(Blocks, regs.pc) catch |e| return switch (e) {
+@@ -329,6 +333,7 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
+         kwemu.count(cpu, "blocks", 1);
+         kwemu.count(cpu, "block_insns", b.ninsn);
+         left -= b.ninsn;
++        cpu.chain(prev, b);
+         var blk = b;
+         var first: [*]const Op = arena + cpu.opIndex(blk.op);
+         var o = first;
+@@ -364,6 +369,7 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
+                     left_region = true;
+                     if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .compiled, blk.pc);
+                     _ = epochCheck(cpu);
++                    prev = blk;
+                     continue;
+                 }
+                 // Handed back before op `code`: the ops finish the pass.
+@@ -396,6 +402,7 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
+             }
+             if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .decoded, blk.pc);
+             _ = epochCheck(cpu);
++            prev = blk;
+             continue;
+         }
+         // Left the block early: k instructions before r.op retired.
+diff --git a/src/emu/kwemu.zig b/src/emu/kwemu.zig
+index 3f4750a..7f51f9c 100644
+--- a/src/emu/kwemu.zig
++++ b/src/emu/kwemu.zig
+@@ -156,7 +156,10 @@ const nblocks = 2 * nsets;
+ /// a .NET build decodes more code than the smaller nursery and table keep,
+ /// and every block they drop starts its compile countdown again, on a host
+ /// where a compile is costly. KW_CPU_SIZE grows from 9 to 32 MiB for it.
+-const nops = 1408 * 1024 - dtlb_extra_ops - xtlb_extra_ops;
++const nops = 1408 * 1024 - dtlb_extra_ops - xtlb_extra_ops - succ_extra_ops;
++/// Ops given up for what a block notes about the one after it (Block.succ
++/// and succ_op, 1 MiB): 64K. The nursery shrinks by as much.
++const succ_extra_ops = nblocks * 8 / @sizeOf(Slot);
+ /// Ops given up for the exec TLB beyond 256 sets and its log (248 KiB), in
+ /// steps of 1024 ops: 16K.
+ const xtlb_extra_ops = blk: {
+@@ -218,6 +221,11 @@ pub const Block = extern struct {
+     /// JIT tier (-Dkwemu-jit): compile countdown / compiled slot (see
+     /// jitcore.zig); empty otherwise.
+     jx: jc.BlockState = .{},
++    /// What ran after this block the last time (`chain`): that block's index
++    /// and the arena index of its first op. Hints: either may be stale, and
++    /// both are always inside their arrays.
++    succ: u32 = 0,
++    succ_op: u32 = 0,
+ };
+ 
+ const Mark = extern struct { key: u64, mask: u64 };
+@@ -341,6 +349,10 @@ pub inline fn gx(cpu: *Cpu, i: usize, n: u64) void {
+ 
+ /// Emulator-private part of struct kw_cpu.
+ const Priv = extern struct {
++    /// First, and `priv` on a multiple of 64 (`Cpu._align`): Linux aligns
++    /// the cpu block to 64 bytes, and a block of the table is then one line
++    /// of the host's cache (`chain` reads one line per block).
++    blocks: [nblocks]Block,
+     hart: core.Hart,
+     fault_addr: u64,
+     fault_access: u32,
+@@ -369,7 +381,6 @@ const Priv = extern struct {
+     /// otherwise).
+     retired: u64,
+     marks: [nmarks]Mark,
+-    blocks: [nblocks]Block,
+     /// Per set: the way the next new block replaces.
+     victim: [nsets]u8,
+     ops: [nops]Slot,
+@@ -410,6 +421,8 @@ pub const Cpu = extern struct {
+     /// `flush_all` instead of waiting for this one's flush.
+     jit_busy: u32,
+     flush_all: u32,
++    /// `priv`, and the block table at its start, on a multiple of 64.
++    _align: [(64 - @sizeOf(c.struct_kw_cpu) % 64) % 64]u8,
+     priv: Priv,
+ 
+     // ---- TLB ------------------------------------------------------------------
+@@ -908,6 +921,8 @@ pub const Cpu = extern struct {
+         for (0..nblocks) |i| {
+             bs[i].pc = std.math.maxInt(u64);
+             bs[i].tgen = no_tgen;
++            bs[i].succ = 0;
++            bs[i].succ_op = 0;
+         }
+         self.clearMarks();
+         self.priv.ops_used = 0;
+@@ -982,6 +997,24 @@ pub const Cpu = extern struct {
+         return self.priv.ten_head >= ten_renumber;
+     }
+ 
++    /// `b` runs after `prev`: note it there, and read what followed `b` the
++    /// last time, its entry of the table (and the first way of its set,
++    /// which the lookup compares first) and its first op, so that they are
++    /// on their way into the host's cache while `b` runs. The table has
++    /// 8 MiB, and a block that runs is one line of it somewhere: the
++    /// lookup's first read was the costliest instruction of the interpreter,
++    /// a ninth of the loop's time under Nunkernel. Wasm has no prefetch;
++    /// these are loads whose values nothing waits for.
++    pub inline fn chain(self: *Cpu, prev: *Block, b: *const Block) void {
++        prev.succ = @intCast((@intFromPtr(b) - @intFromPtr(&self.priv.blocks)) / @sizeOf(Block));
++        prev.succ_op = @intCast(self.opIndex(b.op));
++        const bs: [*]const volatile Block = &self.priv.blocks;
++        _ = bs[b.succ & ~@as(u32, 1)].pc;
++        _ = bs[b.succ].pc;
++        const os: [*]const volatile Slot = &self.priv.ops;
++        _ = os[b.succ_op].lo;
++    }
++
+     /// Arena index of the op numbered `op` (Block.op + k).
+     pub inline fn opIndex(self: *const Cpu, op: u64) usize {
+         const n = self.priv.nursery;
+@@ -1224,6 +1257,8 @@ comptime {
+     std.debug.assert(cpu_size == c.KW_CPU_SIZE);
+     std.debug.assert(abi_version == c.KW_ABI_VERSION);
+     std.debug.assert(@alignOf(Cpu) == 8);
++    std.debug.assert(@offsetOf(Cpu, "priv") % 64 == 0 and @offsetOf(Priv, "blocks") == 0);
++    if (jc.enabled) std.debug.assert(@sizeOf(Block) == 64);
+     std.debug.assert(@sizeOf(Slot) == 16);
+     for (.{ "phys_base", "pgd", "irq_pending", "budget", "icount", "ev", "jit_busy", "flush_all" }) |f|
+         std.debug.assert(@offsetOf(Cpu, f) == @offsetOf(c.struct_kw_cpu, f));

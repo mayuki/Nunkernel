@@ -22,7 +22,7 @@ emulator linked into the kernel.
 
 Milestones M0–M7 of the design document work, and the precompiled kernel of M8:
 
-- The whole kernel (15,396 functions, 7 MB of code) is compiled to CIL and runs on CoreCLR. The repository carries it
+- The whole kernel (15,398 functions, 7 MB of code) is compiled to CIL and runs on CoreCLR. The repository carries it
   compiled (`kernel/unkernel.cil.dll`), so it starts without compiling; when that is stale, it is compiled at start-up
   (about 2 s).
   Optionally (`--precompile`) it is precompiled to native code once (ReadyToRun, with crossgen2; about 11 s, then
@@ -58,8 +58,8 @@ See [docs/architecture.md](docs/architecture.md).
 
 The kernel is in the repository: `kernel/unkernel.wasm`, upstream unkernel's kernel built from the source pinned in
 `upstream/manifest.json` with Nunkernel's patches to its emulator (`kernel/patches/`: a larger cache of decoded
-blocks and a later compile threshold, which make .NET in the guest faster for 23 MiB of its memory, and the
-interpreter's loop kept apart from its cold paths), and
+blocks and a later compile threshold, which make .NET in the guest faster for 23 MiB of its memory, the
+interpreter's loop kept apart from its cold paths, a larger exec TLB, and the next block's table entry read ahead), and
 `kernel/unkernel.cil.dll`, that kernel compiled to CIL. Both are GPL-2.0 (see [License](#license)).
 `eng/build-kernel.sh` builds the kernel from source (Linux; see [kernel/SOURCE.md](kernel/SOURCE.md)). Upstream's own
 kernel runs too: `eng/fetch-unkernel.sh` (or `.ps1`) downloads the release's to `artifacts/upstream/unkernel.wasm`,
@@ -210,6 +210,9 @@ memory accesses need no bounds checks. `GuardedMemory = false` checks every acce
 then ends the machine with a trap rather than the process with an access violation.
 On Linux that memory asks for large pages (transparent huge pages; 7% off the boot of the .NET SDK benchmark where the
 system gives them on request); `NUNKERNEL_HUGEPAGES=0` in the environment leaves the request out.
+The repository's apps are built without dynamic PGO (`<TieredPGO>false</TieredPGO>` in the project file), which the
+runtime's compile of kwemu's interpreter does better without (6% off the same boot with `Precompile`); a host of
+your own gets that by setting the property in its project.
 Disks are `IBlockDevice`s: `FileBlockDevice`, `MemoryBlockDevice` (also a copy-on-write overlay over another device) or your own.
 The console API (`SendConsoleInput`, `WaitForConsoleOutputAsync`) automates the console expect-style.
 
