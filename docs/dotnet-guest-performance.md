@@ -819,12 +819,13 @@ builds. The host process peaks at 1,552–1,565 MiB, against 1,550–1,570 MiB.
 
 ## Attempts that are not in
 
-Seven more attempts, on the kernel of the five patches after `main` was merged (SIMD in the guest JIT, the kernel's
+Eight more attempts, on the kernel of the five patches after `main` was merged (SIMD in the guest JIT, the kernel's
 huge functions split, the SMP kernel; the boot takes what it took, 183.3 s (180–188) in the first table below):
 reads two blocks ahead, a larger block table, two CPUs, what two CPUs could share, a dispatch per handler, dispatch
-by tail calls and the previous block's note as the lookup. None of them made a boot or the interpreter faster by
-more than the runs differ among themselves, and none is in. What the second CPU costs the SDK's commands turned out to be the guest's own: .NET's
-tiered compilation (What the guest adds on a second CPU).
+by tail calls, the previous block's note as the lookup and the truncation of addresses. None of them is in. Seven
+made neither a boot nor the interpreter faster by more than the runs differ among themselves; the eighth, addresses
+that are not truncated, is 6% of a boot that cannot be had safely. What the second CPU costs the SDK's commands
+turned out to be the guest's own: .NET's tiered compilation (What the guest adds on a second CPU).
 
 **Reading two blocks ahead.** After the fifth patch the wait for a table entry sits on the reads ahead (12.9% of
 the loop's samples). A read issued one block ahead has the time of one block to arrive: the loop's 52.1 K samples at
@@ -1042,6 +1043,41 @@ and the entry's address stored to the frame and read back for each compare (the 
 the sixth of the lookups the note does not answer run both. What the lookup cost was the wait for the entry, which
 the reads ahead took away; what is left of it is as short with the hash as without.
 
+**The truncation of addresses.** The kernel's pointers are 64-bit values and its memory is 32-bit (Binaryen lowers
+it), so the address of every load and store is an `i32.wrap_i64`: 360,214 of the kernel's 379,688 wraps, 95%, are
+that. In the compiled code a wrap of a sum is a 32-bit add and costs nothing, and a wrap of a value that is in a
+register is a `mov` of its lower half to a register: 414 of the 5,476 instructions of the loop's tier-1 code, 8%,
+one for every second of its 763 accesses to the kernel's memory.
+
+What they cost was measured by leaving them out, in a build for the test only: an address keeps its upper half, so
+one past 4 GiB would reach outside the memory's reservation, and that build cannot ship. The image is 0.92 MB
+smaller (27.36 MB), and the loop has 4,801 instructions, 88 moves between 32-bit registers where it had 502, 634
+loads from and stores to the frame where it had 762, and a frame of 984 bytes where it had 1,224: a truncated
+address is one more value in a register. Interpreting only, the workloads of the dispatch per handler take 136.6 s (131.9–137.3) against 142.0 s
+(136.5–145.7) in three rounds, interleaved, and 126.9 s (126.7–127.1) against 130.9 s (129.8–130.9) in three more
+on a quieter host: 2.2% to 6.2% less in a round, 3% in the quiet ones. The SDK benchmark's boot takes 180.0 s
+(175–185) against 192.0 s (190–195), round by round 10%, 2.6% and 5.8% less, csc 11.6 s against 12.2 s, `new`
+29.1 s against 31.5 s, `restore` 16.8 s against 17.8 s and the builds 47.5 s and 47.0 s against 49.2 s and 49.3 s.
+So the truncations cost 3% of the interpreter's time and about 6% of a boot, which is what keeping a kernel of
+64-bit pointers inside its memory costs here.
+
+Three ways to truncate less often without leaving anything out, each interpreting only:
+
+| | Accesses it covers | Rounds | The workloads together | Round by round |
+|---|---|---|---|---|
+| A truncated copy of a local, made at each assignment, for the 12,008 locals that are the address of more accesses than they have assignments (20,727 assignments) | 98,633 | 3 | 134.1 s (133.2–134.6) against 130.9 s (129.8–130.9) | 2.6%, 2.8%, 2.4% more |
+| The same for the 4,223 locals with four more accesses than assignments (8,571 assignments) | 74,391 | 3 | 134.6 s (134.0–135.7) against 136.3 s (133.6–141.5) | 0.7% more, 4.1% and 1.7% less |
+| An address base for a parameter that is never assigned, as the guest JIT's modules have it | 28,348 | 3 | 131.8 s (130.9–136.6) against the same 136.3 s | 2.0% and 6.9% less, 0.2% more |
+| | | 5 | 136.1 s (133.6–136.6) against 134.0 s (132.3–137.8) | 1.7% more, 0.5% and 0.9% less, 0.2% and 1.5% more |
+
+Of the kernel's wraps before an access, 169,983 wrap a local that is read there, and a copy at each assignment
+covers three fifths of those. It makes the loop slower in every round: its tier-1 code has 65 fewer of the `mov`s
+and 122 more loads from and stores to the frame (884), because a copy is a second value to keep for a local whose
+own value is still used, and the loop has no register for it. The second and third rows are from a session in
+which the unchanged build's runs were 8 s apart; the five rounds that followed for the third show nothing, and the
+second was left at that. Loads from and stores to the frame are 14% of the loop's instructions as it is; what was
+tried against that earlier is in architecture.md.
+
 ## Modules that share an assembly
 
 What a module costs left one item that was Nunkernel's own choice: every module of the guest JIT was a collectible
@@ -1119,8 +1155,10 @@ has one open for each CPU.
   Tier-1 code for the loop sooner would give nothing: the image's code, which runs it for the first seconds of a
   boot, is as fast. Nor do reads two blocks ahead, the previous block's note in place of the lookup's hash (it
   answers five lookups of six and saves no time), a block table two or four times larger or a second CPU for this
-  workload, and a store of decoded and compiled code shared by the CPUs has 3% of the two-CPU boot to gain (Attempts
-  that are not in).
+  workload, and a store of decoded and compiled code shared by the CPUs has 3% of the two-CPU boot to gain. The
+  truncation of the kernel's 64-bit addresses to its 32-bit memory costs 6% of a boot and stays: it is what keeps
+  the kernel inside its memory, and truncating once for several accesses made the loop slower or changed nothing
+  (Attempts that are not in).
 - On the emulator's side (upstream kwemu): a faster interpreter, above all less decoding, speeds up exactly this
   kind of workload, which runs a large amount of code a few times. A nursery and block table four times larger
   together with upstream's 16,384-entry data TLBs made csc 11–13% and the builds 7–10% faster (Trying changes in
