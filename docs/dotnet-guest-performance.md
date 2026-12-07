@@ -819,11 +819,11 @@ builds. The host process peaks at 1,552–1,565 MiB, against 1,550–1,570 MiB.
 
 ## Attempts that are not in
 
-Six more attempts, on the kernel of the five patches after `main` was merged (SIMD in the guest JIT, the kernel's
+Seven more attempts, on the kernel of the five patches after `main` was merged (SIMD in the guest JIT, the kernel's
 huge functions split, the SMP kernel; the boot takes what it took, 183.3 s (180–188) in the first table below):
-reads two blocks ahead, a larger block table, two CPUs, what two CPUs could share, a dispatch per handler and
-dispatch by tail calls. None of them made a boot or the interpreter faster by more than the runs differ among
-themselves, and none is in. What the second CPU costs the SDK's commands turned out to be the guest's own: .NET's
+reads two blocks ahead, a larger block table, two CPUs, what two CPUs could share, a dispatch per handler, dispatch
+by tail calls and the previous block's note as the lookup. None of them made a boot or the interpreter faster by
+more than the runs differ among themselves, and none is in. What the second CPU costs the SDK's commands turned out to be the guest's own: .NET's
 tiered compilation (What the guest adds on a second CPU).
 
 **Reading two blocks ahead.** After the fifth patch the wait for a table entry sits on the reads ahead (12.9% of
@@ -1026,6 +1026,22 @@ of them 153 KB), keeps three registers besides the frame pointer and restores th
 through the callee's slot. What a jump per handler may gain in prediction, which this host has no counters for, is
 less than either form adds.
 
+**The previous block's note as the lookup.** Since the fifth patch a block notes which entry of the table ran after
+it, for the reads ahead; the lookup still hashes the pc. The note can answer the lookup: an entry that holds the pc
+under a generation of the pc's exec-TLB set is the block the lookup finds (a block is only in the set of its pc), so
+`run` compared the noted entry first and looked up the others as before. Counted in a boot (a stats build), the note
+answers 83.0% of the 1.84 G lookups, half of those in the second way of their set, where it also saves the first
+way's compare; in 16.9% it names a block of another pc and in 0.1% one whose generation is retired. It saves no
+time. The boot takes 192.3 s (190–194) against 192.7 s (190–198) in three rounds, interleaved, csc 12.2 s against
+12.1 s and the builds 51.8 s and 51.4 s against 51.6 s and 51.6 s; interpreting only, the workloads of the dispatch
+per handler take 139.5 s (133.8–146.3) against 136.5 s (134.4–141.3), round by round 3.5% and 2.2% more and 0.4%
+less. The loop's tier-1 code shows what there was to save: a lookup that hits the first way is 26 instructions, the
+two generations and the entry's pc and generation compared, and the hash is four of them, on registers. With the note
+it is 24, and where the hash was are the previous block's address read from the frame, its note read from the table,
+and the entry's address stored to the frame and read back for each compare (the loop has no register left for it);
+the sixth of the lookups the note does not answer run both. What the lookup cost was the wait for the entry, which
+the reads ahead took away; what is left of it is as short with the hash as without.
+
 ## What would help
 
 - Less JIT work in the guest: the analyzers and source generators are the largest single item (removing them takes
@@ -1048,7 +1064,8 @@ less than either form adds.
   for each handler makes the loop slower in every form tried: a `switch` after each of them in the CIL (2%), and in
   kwemu handlers that enter one another by tail calls (12–17% through Wasm's function table, more by direct calls).
   Tier-1 code for the loop sooner would give nothing: the image's code, which runs it for the first seconds of a
-  boot, is as fast. Nor do reads two blocks ahead, a block table two or four times larger or a second CPU for this
+  boot, is as fast. Nor do reads two blocks ahead, the previous block's note in place of the lookup's hash (it
+  answers five lookups of six and saves no time), a block table two or four times larger or a second CPU for this
   workload, and a store of decoded and compiled code shared by the CPUs has 3% of the two-CPU boot to gain (Attempts
   that are not in).
 - On the emulator's side (upstream kwemu): a faster interpreter, above all less decoding, speeds up exactly this
