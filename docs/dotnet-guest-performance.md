@@ -819,12 +819,12 @@ builds. The host process peaks at 1,552–1,565 MiB, against 1,550–1,570 MiB.
 
 ## Attempts that are not in
 
-Five more attempts, on the kernel of the five patches after `main` was merged (SIMD in the guest JIT, the kernel's
+Six more attempts, on the kernel of the five patches after `main` was merged (SIMD in the guest JIT, the kernel's
 huge functions split, the SMP kernel; the boot takes what it took, 183.3 s (180–188) in the first table below):
-reads two blocks ahead, a larger block table, two CPUs, what two CPUs could share and a dispatch per handler. None of
-them made a boot or the interpreter faster by more than the runs differ among themselves, and none is in. What the
-second CPU costs the SDK's commands turned out to be the guest's own: .NET's tiered compilation (What the guest adds
-on a second CPU).
+reads two blocks ahead, a larger block table, two CPUs, what two CPUs could share, a dispatch per handler and
+dispatch by tail calls. None of them made a boot or the interpreter faster by more than the runs differ among
+themselves, and none is in. What the second CPU costs the SDK's commands turned out to be the guest's own: .NET's
+tiered compilation (What the guest adds on a second CPU).
 
 **Reading two blocks ahead.** After the fifth patch the wait for a table entry sits on the reads ahead (12.9% of
 the loop's samples). A read issued one block ahead has the time of one block to arrive: the loop's 52.1 K samples at
@@ -996,6 +996,36 @@ precompiled; three rounds, interleaved) the workloads take 130.3 s (129.5–132.
 (127.1–127.7): 2% slower, the shell loop 5%. With 10 and with 30 copies, in two rounds, 134.6 s and 132.2 s against
 133.0 s (132.0–134.0).
 
+**Dispatch by tail calls.** The other form that gives every handler a jump of its own is one upstream rejected under
+V8 (a `return_call_indirect` chain, about 2x slower; kwemu.md, Rejected designs): every op kind is a function of the
+five values the ops share (the op's first word, its address, the registers, the CPU and the block's fall-through),
+and an op that continues fetches the next op's word and enters the function of its kind by a tail call. Under RyuJIT
+the five arrive in the same argument registers at every handler, which is what the copies of the dispatch lacked.
+kwemu was built with it as an option, in two forms: the function is taken from a table of 256 by the op's first byte
+(81 `return_call_indirect`), or a `switch` over the kind has direct tail calls for arms (a `br_table` in each
+function, 6,645 `return_call`). The Wasm tail-call feature goes through wasm-ld and Binaryen's lowering as the build
+has them, Nunkernel compiles both instructions already (the guest JIT's modules enter one another by them: `tail.`
+before a `calli` or a `call`), crossgen2 precompiles the functions and they reach tier 1; kwemu's unit tests pass
+with both forms. Interpreting only (the workloads and rounds of the dispatch per handler), with the table the
+workloads take 150.2 s (148.9–150.6) against 130.6 s (130.6–132.6): 15% slower, each of them by 9–16%. In three more
+rounds, during which the host's speed moved by an eighth, the table is 12–17% slower round by round and the direct
+calls 18–27% (152.8 s and 140.9 s against 125.9 s).
+
+The JIT's listing of the tier-1 code shows what a tail call is here. The registers are as hoped and the functions
+small (the 70 that reach tier 1 are 19.7 KB together, the loop is 23.5 KB), but a tail call through Wasm's table is
+not a jump. The function of `nop`, which does nothing else, is 20 instructions: the frame pointer pushed and popped,
+the memory's base (a static field, which the loop holds in a register), the next op's word, the function's index
+from kwemu's table, the function table's address (another static field), the index against the table's length, the
+entry's type against the callee's, the entry point, the jump. And the entry point is what `ldftn` gives, a stub that
+jumps through a slot to the method's current code (`jmp [rip+…]` at an address that is the same before and after the
+method reaches tier 1, as a program of a few lines shows). That is seven loads, two compares and two indirect jumps
+per op. The loop's dispatch is as many instructions (19, and the jump from the handler's end) with two loads besides
+a spilled copy of the op's address, one compare, and a direct and an indirect jump. With direct calls LLVM makes each
+function a loop for runs of its own kind and puts the ops that end a block into the arms: a function is 2.3 KB (67
+of them 153 KB), keeps three registers besides the frame pointer and restores them in each arm before the jump
+through the callee's slot. What a jump per handler may gain in prediction, which this host has no counters for, is
+less than either form adds.
+
 ## What would help
 
 - Less JIT work in the guest: the analyzers and source generators are the largest single item (removing them takes
@@ -1014,12 +1044,13 @@ precompiled; three rounds, interleaved) the workloads take 130.3 s (129.5–132.
   cold paths kept out of the interpreter's loop, which upstream's build inlines into it (2–3%). Both are in (Large
   pages, and the interpreter's loop), and so are an exec TLB of 4,096 sets (7%), the host without dynamic PGO (6%)
   and the next block's table entry read ahead (6%; The exec TLB, dynamic PGO and the next block). What the loop's
-  profile shows after them is the dispatch of an op, a sixth of the loop and one indirect jump for all ops: Wasm
-  cannot spread it over the handlers, and a `switch` after each of them in the CIL makes the loop slower. Tier-1
-  code for the loop sooner would give nothing: the image's code, which runs it for the first seconds of a boot, is
-  as fast. Nor do reads two blocks ahead, a block table two or four times larger or a second CPU for this workload,
-  and a store of decoded and compiled code shared by the CPUs has 3% of the two-CPU boot to gain (Attempts that are
-  not in).
+  profile shows after them is the dispatch of an op, a sixth of the loop and one indirect jump for all ops. A jump
+  for each handler makes the loop slower in every form tried: a `switch` after each of them in the CIL (2%), and in
+  kwemu handlers that enter one another by tail calls (12–17% through Wasm's function table, more by direct calls).
+  Tier-1 code for the loop sooner would give nothing: the image's code, which runs it for the first seconds of a
+  boot, is as fast. Nor do reads two blocks ahead, a block table two or four times larger or a second CPU for this
+  workload, and a store of decoded and compiled code shared by the CPUs has 3% of the two-CPU boot to gain (Attempts
+  that are not in).
 - On the emulator's side (upstream kwemu): a faster interpreter, above all less decoding, speeds up exactly this
   kind of workload, which runs a large amount of code a few times. A nursery and block table four times larger
   together with upstream's 16,384-entry data TLBs made csc 11–13% and the builds 7–10% faster (Trying changes in
