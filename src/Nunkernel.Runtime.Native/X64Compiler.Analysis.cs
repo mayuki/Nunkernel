@@ -77,7 +77,7 @@ internal sealed partial class X64Compiler
                     break;
                 case 0x02 or 0x03 or 0x04:
                     if (ins.BlockType >= 0) throw Unsupported("a block type given by type index");
-                    if (ins.Opcode == 0x03) weightNow = 1L << (2 * Math.Min(++loops, 3));
+                    if (ins.Opcode == 0x03) weightNow = 1L << (_options.LoopWeightShift * Math.Min(++loops, 3));
                     ctrl.Add((ins.Opcode == 0x04 ? (byte)0x04 : (byte)ins.Opcode, null, ins.Opcode == 0x04 ? (ulong[])state.Clone() : null, null));
                     break;
                 case 0x05:
@@ -92,7 +92,7 @@ internal sealed partial class X64Compiler
                     {
                         var c = ctrl[^1];
                         ctrl.RemoveAt(ctrl.Count - 1);
-                        if (c.Kind == 0x03) weightNow = 1L << (2 * Math.Min(--loops, 3));
+                        if (c.Kind == 0x03) weightNow = 1L << (_options.LoopWeightShift * Math.Min(--loops, 3));
                         if (c.Kind == 0x04)
                         {
                             Intersect(state, c.Then ?? c.Entry!);
@@ -188,7 +188,7 @@ internal sealed partial class X64Compiler
         {
             int p = viewOf[v];
             // The view of a parameter that registers stay behind addresses them: it must have a register
-            weight[n + v] = homesOf[p] ? long.MaxValue / 2 : wrapUses[p];
+            weight[n + v] = homesOf[p] ? long.MaxValue / 2 : wrapUses[p] * _options.ViewWeight;
             weight[p] = uses[p] - wrapUses[p];
         }
 

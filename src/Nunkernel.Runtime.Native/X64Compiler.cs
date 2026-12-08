@@ -33,6 +33,12 @@ internal sealed record X64CompilerOptions
     /// <summary>A local.get right after a local.set of a local in memory takes the register the store took the value from.</summary>
     public bool ForwardStores { get; init; } = true;
 
+    /// <summary>Caches of locals and known constants carry over labels that only forward branches reach (ifs, blocks).</summary>
+    public bool MergeCaches { get; init; } = true;
+    /// <summary>How much more a use inside a loop weighs, per level: 1 &lt;&lt; this.</summary>
+    public int LoopWeightShift { get; init; } = 2;
+    /// <summary>How much more a use of a parameter's view (an address into the register file or the CPU's state) weighs.</summary>
+    public int ViewWeight { get; init; } = 1;
     /// <summary>An i64 operation masked to 32 bits right after is compiled as a 32-bit operation.</summary>
     public bool Fuse32 { get; init; } = true;
     /// <summary>Constants stored to a local weigh as one use, wherever they are (the registers go to locals that are read).</summary>
@@ -56,6 +62,9 @@ internal sealed record X64CompilerOptions
                 "nodispatch" => o with { DirectDispatch = false },
                 "noconst" => o with { LightConstantStores = false },
                 "nofuse" => o with { Fuse32 = false },
+                "nomerge" => o with { MergeCaches = false },
+                _ when item.StartsWith("loop=") => o with { LoopWeightShift = int.Parse(item[5..]) },
+                _ when item.StartsWith("view=") => o with { ViewWeight = int.Parse(item[5..]) },
                 _ => throw new ArgumentException($"unknown native compiler option {item}"),
             };
         }
@@ -594,8 +603,55 @@ internal sealed partial class X64Compiler
         public bool Branched;            // a branch goes to the label (the end of a block or if)
         // kwemu's dispatch loop: the local whose value the br_table at its head dispatches on, and its targets
         public int DispatchLocal = -1;
-        public Label[]? DispatchTargets;
-        public Label? DispatchDefault;
+        public Ctrl[]? DispatchTargets;
+        public Ctrl? DispatchDefault;
+        // What every branch to the label brings (the caches and constants all of them agree on), and an if's false
+        // branch: the state at its start
+        public MergeState? Merge;
+        public MergeState? ElseState;
+    }
+
+    /// <summary>Caches of locals (per register) and constants known of locals, at a branch: what a label may assume.</summary>
+    private sealed record MergeState(int[] CacheOf, Dictionary<int, long> Known);
+
+    private MergeState Capture()
+    {
+        if (_dirty != 0) throw new InvalidOperationException("a dirty cached local at a branch");
+        return new([.. _cacheOf], new Dictionary<int, long>(_known));
+    }
+
+    /// <summary>What two states agree on (null: no state yet).</summary>
+    private static MergeState? Meet(MergeState? a, MergeState? b)
+    {
+        if (a is null) return b;
+        if (b is null) return a;
+        var cache = new int[16];
+        for (int r = 0; r < 16; r++) cache[r] = a.CacheOf[r] == b.CacheOf[r] ? a.CacheOf[r] : -1;
+        var known = new Dictionary<int, long>();
+        foreach (var (l, v) in a.Known)
+            if (b.Known.TryGetValue(l, out long w) && w == v) known[l] = v;
+        return new(cache, known);
+    }
+
+    /// <summary>A branch to the label of <paramref name="c"/>, about to be emitted: what the label may assume meets this state.</summary>
+    private void RecordBranch(Ctrl c)
+    {
+        if (c.Kind is CtrlKind.Loop or CtrlKind.Function || !_options.MergeCaches) return;
+        c.Merge = Meet(c.Merge, Capture());
+    }
+
+    /// <summary>At a label (after ResetRegisters): the caches and constants that hold on every way in.</summary>
+    private void Apply(MergeState? state)
+    {
+        if (state is null || !_options.MergeCaches) return;
+        for (int r = 0; r < 16; r++)
+        {
+            int l = state.CacheOf[r];
+            if (l < 0 || _gprOwner[r] != Free) continue;
+            _cacheOf[r] = l;
+            _cachedIn[l] = r;
+        }
+        foreach (var (l, v) in state.Known) _known[l] = v;
     }
 
     private readonly List<Ctrl> _ctrl = [];
@@ -791,6 +847,7 @@ internal sealed partial class X64Compiler
         var c = new Ctrl { Kind = CtrlKind.If, Label = new Label(), Else = new Label(), Base = _sp, Result = BlockResult(ins.BlockType) };
         _ctrl.Add(c);
         BranchUnless(ref cond, c.Else);
+        c.ElseState = _options.MergeCaches ? Capture() : null;
     }
 
     /// <summary>Branches to the label when the condition is zero (false).</summary>
@@ -830,6 +887,7 @@ internal sealed partial class X64Compiler
         if (!_unreachable)
         {
             MoveResult(c.Result, keep: false);
+            RecordBranch(c);
             _a.Jmp(c.Label);
             c.Branched = true;
         }
@@ -837,6 +895,8 @@ internal sealed partial class X64Compiler
         c.ElseBound = true;
         _sp = c.Base;
         ResetRegisters();
+        Apply(c.ElseState); // the false branch starts where the if was
+        c.ElseState = null;
         _unreachable = false;
     }
 
@@ -856,10 +916,13 @@ internal sealed partial class X64Compiler
             // The end is reached by falling through only (or not at all): the state goes on as it is
             return;
         }
+        var state = c.Merge;
+        if (c.Kind == CtrlKind.If && !c.ElseBound) state = Meet(state, c.ElseState ?? new MergeState(new int[16].Select(_ => -1).ToArray(), []));
         if (!_unreachable)
         {
             MaterializeFlags();
             MoveResult(c.Result, keep: false);
+            state = _options.MergeCaches ? Meet(state, Capture()) : null;
         }
         if (c.Kind == CtrlKind.If && !c.ElseBound) _a.Bind(c.Else!);
         _a.Bind(c.Label);
@@ -878,16 +941,20 @@ internal sealed partial class X64Compiler
                 Push(Val.InReg(t, Reg.Rax));
             }
         }
+        Apply(state);
         _unreachable = false;
     }
 
     /// <summary>The label a branch to <paramref name="c"/> goes to: a dispatch loop's member when the index is a known constant.</summary>
-    private Label BranchLabel(Ctrl c)
+    private Label BranchLabel(Ctrl c) => BranchTarget(c).Label;
+
+    /// <summary>The block a branch to <paramref name="c"/> goes to (a dispatch loop's member, see <see cref="BranchLabel"/>), marked as branched to.</summary>
+    private Ctrl BranchTarget(Ctrl c)
     {
         if (c.Kind == CtrlKind.Loop && c.DispatchLocal >= 0 && _options.DirectDispatch && _known.TryGetValue(c.DispatchLocal, out long index))
             return (uint)index < (uint)c.DispatchTargets!.Length ? c.DispatchTargets[(uint)index] : c.DispatchDefault!;
         if (c.Kind != CtrlKind.Loop) c.Branched = true;
-        return c.Label;
+        return c;
     }
 
     private static ValType? Arity(Ctrl c) => c.Kind == CtrlKind.Loop ? null : c.Result;
@@ -902,7 +969,9 @@ internal sealed partial class X64Compiler
             return;
         }
         MoveResult(Arity(c), keep: false);
-        _a.Jmp(BranchLabel(c));
+        var target = BranchTarget(c);
+        RecordBranch(target);
+        _a.Jmp(target.Label);
         _unreachable = true;
     }
 
@@ -927,12 +996,10 @@ internal sealed partial class X64Compiler
             // The value stays on the stack when the branch is not taken: put it into the result register first
             MoveResult(t, keep: true);
         }
-        if (cond.Kind == K.Flags) _a.Jcc(cond.Cc, BranchLabel(c));
-        else
-        {
-            var cc = TestCondition(ref cond);
-            _a.Jcc(cc, BranchLabel(c));
-        }
+        var cc = cond.Kind == K.Flags ? cond.Cc : TestCondition(ref cond);
+        var target = BranchTarget(c);
+        RecordBranch(target);
+        _a.Jcc(cc, target.Label);
     }
 
     private void EmitBrTable(in Instruction ins)
@@ -946,9 +1013,9 @@ internal sealed partial class X64Compiler
             && _ctrl[^1].Kind == CtrlKind.Block)
         {
             loop.DispatchLocal = _headLocal;
-            loop.DispatchTargets = new Label[targets.Length - 1];
-            for (int k = 0; k < targets.Length - 1; k++) loop.DispatchTargets[k] = Target(targets[k]).Label;
-            loop.DispatchDefault = Target(targets[^1]).Label;
+            loop.DispatchTargets = new Ctrl[targets.Length - 1];
+            for (int k = 0; k < targets.Length - 1; k++) loop.DispatchTargets[k] = Target(targets[k]);
+            loop.DispatchDefault = Target(targets[^1]);
         }
         _headLoop = null;
 
@@ -967,11 +1034,13 @@ internal sealed partial class X64Compiler
             _gprOwner[(int)Reg.Rax] = Temp;
         }
         var labels = new Label[targets.Length];
+        var targetCtrls = new Ctrl[targets.Length];
         for (int k = 0; k < targets.Length; k++)
         {
             var c = Target(targets[k]);
             if (c.Kind == CtrlKind.Function) throw Unsupported("a br_table to the function's label");
-            labels[k] = BranchLabel(c);
+            targetCtrls[k] = BranchTarget(c);
+            labels[k] = targetCtrls[k].Label;
         }
         int n = targets.Length - 1;
         if (index.IsConst)
@@ -993,6 +1062,8 @@ internal sealed partial class X64Compiler
             _jumpTables.Add((table, labels[..n]));
             Release(index);
         }
+        // The state after the registers the jump took (a subset of the one at the default's branch, before them)
+        foreach (var target in targetCtrls.Distinct()) RecordBranch(target);
         if (_gprOwner[(int)Reg.Rax] == Temp) _gprOwner[(int)Reg.Rax] = Free;
         _unreachable = true;
     }
