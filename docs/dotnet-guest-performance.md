@@ -1265,6 +1265,43 @@ compiled code. The repository's kernel with it, through the default path, agains
 eight pairs of the five workloads take 6.7 ± 0.9% less (15.95 s against 17.10 s, less in all eight; awk 6.4%, sort
 10.7%, gzip 4.7%, the loop 2.9% and md5 7.3% less).
 
+## Another workload: a browser
+
+A browser is a workload of another kind: JavaScript that V8 compiles inside the guest, then the DOM, style, layout and
+painting, in a browser process, a renderer and a GPU process (software). Chromium 156 (Debian's `chromium`, headless)
+ran Speedometer at 693a8c6 (its main, version 4.0.0-alpha, with the 20 default suites, Speedometer 3's by name) in the
+Debian image on one guest CPU with `--mem 2048`. Chromium is installed (apt over the guest's network) on a data disk
+attached with `--snapshot`, so every run starts from the same disk; the Speedometer tree is mounted over 9p and served
+on the guest's loopback by a Python script, which adds to `index.html` a script that starts the benchmark once the
+page is ready and posts its metrics back (what Speedometer's own end-to-end test reads through WebDriver). A run is
+one iteration (`iterationCount=1`); the hosts ran in a rotating order, three rounds. The score is 1000 divided by the
+geometric mean of the suites' times in ms; Speedometer's own ten iterations would narrow the spread, and only the
+ratios are compared. The hosts: Nunkernel at 7a2105e (the repository's kernel, 8a09fc1 with the six patches);
+Nunkernel's main at 87d46c3 (the release 0.3.0-261202's kernel, unmodified); upstream's npm CLI 0.3.0-261207-8a09fc1
+on Node.js 24.22 with its own kernel (8a09fc1 as released); and the same CLI with the repository's kernel
+(`--kernel`).
+
+| Host | Runs | Score | Against the branch | To the page ready | A run, boot included | Host's peak RSS |
+|---|---|---|---|---|---|---|
+| Nunkernel (this branch) | 3 | 0.132 (0.127–0.138) | 1 | 25.9 s | 387 s | 1,298 MiB |
+| Nunkernel's main | 3 | 0.076 (0.073–0.081) | 0.57 | 46.9 s | 666 s | 1,241 MiB |
+| Upstream on Node.js, its kernel | 3 | 0.095 (0.091–0.098) | 0.72 | 36.6 s | 526 s | 1,096 MiB |
+| Upstream on Node.js, the repository's kernel | 3 | 0.114 (0.112–0.118) | 0.86 | 32.7 s | 452 s | 1,090 MiB |
+| Chromium 158 on the container itself (Playwright's x64 build) | 1 | 11.26 | 85 | 0.4 s | 5 s | |
+
+"To the page ready" is from Chromium's start to Speedometer's ready event. Within each round, the ratios of the
+scores: the branch against main 1.75 (1.58–1.88), against upstream on Node.js 1.39 (1.34–1.43); the six patches on
+Node.js 1.20 (1.14–1.29); the branch against Node.js with the same kernel 1.16 (1.11–1.23), which is the two hosts
+alone. By suite, the branch is 1.32 (Charts-chartjs) to 2.10 times (TodoMVC-WebComponents, TodoMVC-React-Redux) as
+fast as main, the patches make Node.js 1.07 (TodoMVC-React-Complex-DOM) to 1.39 times (Perf-Dashboard) as fast, and
+Nunkernel is 0.99 (TodoMVC-Preact-Complex-DOM) to 1.35 times (TodoMVC-Vue) as fast as Node.js on the same kernel.
+
+What main lacks is everything this branch has since 87d46c3: the kernel's update and its six patches, and on the
+host's side twice kwemu's compile threshold, large pages for the guest's memory, the runtime without dynamic PGO and
+the shared assemblies. The patches are worth a fifth of the score on V8 too, all twenty suites gaining, so they are
+not tied to RyuJIT. The guest's memory is most of the host's here, and Nunkernel's peak is 18% above Node.js's.
+Emulated, the browser runs at about an 85th of its speed on the container itself (a 120th on upstream as released).
+
 ## What would help
 
 - Less JIT work in the guest: the analyzers and source generators are the largest single item (removing them takes
