@@ -125,7 +125,9 @@ internal sealed partial class X64Compiler
                 case 0x21 or 0x22:
                     {
                         int l = (int)ins.Imm;
-                        uses[l] += weightNow;
+                        // A constant stored is one instruction to memory as to a register (kwemu's exits set their
+                        // pc and status so, inside its loop): it does not weigh as a use in the loop does
+                        uses[l] += _options.LightConstantStores && i > 0 && _code[i - 1].Opcode is 0x41 or 0x42 ? 1 : weightNow;
                         _assigned[l] = true;
                         state[l / 64] |= 1UL << l;
                         break;
@@ -198,6 +200,8 @@ internal sealed partial class X64Compiler
             .Take(Math.Min(_options.LocalRegisters, s_localPool.Length))
             .ToArray();
         for (int k = 0; k < candidates.Length; k++) _localReg[candidates[k]] = s_localPool[k];
+        if (Diagnose) AllocationDiagnostics = string.Join(" ", Enumerable.Range(0, _nAll).Where(l => weight[l] > 0).OrderByDescending(l => weight[l]).Take(16)
+            .Select(l => $"{(l >= n ? "v" + _viewParam[l - n] : l.ToString())}:{(weight[l] > 1L << 40 ? "max" : weight[l].ToString())}{(_localReg[l] != Reg.None ? "*" : "")}"));
 
         // Frame slots: the parameters live in the header, scalars take 8 bytes, vectors 16 (aligned)
         _localSlot = new int[_nAll];
@@ -225,6 +229,9 @@ internal sealed partial class X64Compiler
         _spillBase = (offset + 15) & ~15;
         if (_spillBase > NativeRuntime.FrameSize - 256) throw Unsupported($"a frame of {_spillBase} bytes for the locals");
     }
+
+    /// <summary>Diagnostics: the most used locals and their weights (* got a register).</summary>
+    internal string AllocationDiagnostics { get; private set; } = "";
 
     private static bool IsSupported(ushort op) => op switch
     {

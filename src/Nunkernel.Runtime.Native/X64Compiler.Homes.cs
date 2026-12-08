@@ -25,6 +25,11 @@ internal sealed partial class X64Compiler
     private int[] _homeOf = [];   // per local: -1, or parameter << 16 | offset
     private bool[] _omit = [];    // per instruction: part of a load or store of a local that stays in memory
 
+    /// <summary>Diagnostics: what became of the candidates.</summary>
+    internal string HomeDiagnostics { get; private set; } = "no candidates";
+    /// <summary>Diagnostics on (tests and tools): <see cref="HomeDiagnostics"/> and <see cref="AllocationDiagnostics"/> are filled in.</summary>
+    internal static bool Diagnose { get; set; }
+
     /// <summary>Statistics: locals that stay in memory.</summary>
     public int RegistersInMemory { get; private set; }
 
@@ -322,10 +327,13 @@ internal sealed partial class X64Compiler
             bool shared = home.Shared || (touched[home.Parameter * (HomeSlots / 64) + slot / 64] >> (slot % 64) & 1) != 0;
             if (!shared) eligible |= 1UL << h;
         }
+        if (Diagnose) HomeDiagnostics = $"{count} candidates, {BitOperations.PopCount(eligible)} not shared";
         if (eligible == 0) return;
 
         // 2. The check
-        _keptHomes = eligible & ~CheckHomes(homeOf, accesses, loopWrites);
+        ulong failed = CheckHomes(homeOf, accesses, loopWrites);
+        _keptHomes = eligible & ~failed;
+        if (Diagnose) HomeDiagnostics += $", {BitOperations.PopCount(_keptHomes)} pass the check";
         _candidates = homes[..count].ToArray();
         _homeAccesses = accesses;
 
@@ -409,7 +417,7 @@ internal sealed partial class X64Compiler
                     {
                         if (depth == 0)
                         {
-                            if (reachable) failed |= ~memory; // the function's end returns
+                            if (reachable) Fail(~memory, i, "end"); // the function's end returns
                             return failed;
                         }
                         ref var f = ref frames[--depth];
@@ -444,11 +452,11 @@ internal sealed partial class X64Compiler
                     reachable = false;
                     break;
                 case 0x0F or 0x13:
-                    failed |= ~memory;
+                    Fail(~memory, i, "return");
                     reachable = false;
                     break;
                 case 0x11:
-                    failed |= ~memory;
+                    Fail(~memory, i, "call");
                     local = 0;
                     break;
                 case 0x20:
@@ -464,7 +472,7 @@ internal sealed partial class X64Compiler
                         }
                         else if (ins.Imm < homeOf.Length && homeOf[ins.Imm] is >= 0 and var h)
                         {
-                            failed |= ~local & (1UL << h);
+                            Fail(~local & (1UL << h), i, "get");
                         }
                         break;
                     }
@@ -479,15 +487,22 @@ internal sealed partial class X64Compiler
         }
         return ulong.MaxValue; // the code did not end
 
+        void Fail(ulong bits, int at, string why)
+        {
+            ulong fresh = bits & ~failed;
+            failed |= bits;
+            if (fresh != 0 && Diagnose) HomeDiagnostics += $"; {fresh:x} at {at} ({why})";
+        }
+
         void Branch(int label)
         {
             if (label >= depth)
             {
-                failed |= ~memory; // to the function's label: a return
+                Fail(~memory, -1, "br to function"); // to the function's label: a return
                 return;
             }
             ref var f = ref frames[depth - 1 - label];
-            if (f.Kind == 0x03) failed |= (f.Local & ~local) | (f.Memory & ~memory);
+            if (f.Kind == 0x03) Fail((f.Local & ~local) | (f.Memory & ~memory), -1, $"br to loop (local {f.Local & ~local:x}, memory {f.Memory & ~memory:x})");
             else
             {
                 f.Local &= local;

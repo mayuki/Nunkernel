@@ -159,6 +159,7 @@ internal sealed class JitHost
     private long _split, _recompiled, _unoptimized, _registersInMemory, _simdModules;
     private int _maxLive, _logged;
     private static int s_dumped;
+    private static readonly Lock s_dumpLock = new();
     private static readonly string? DumpDirectory = Environment.GetEnvironmentVariable("NUNKERNEL_JIT_DUMP") is { Length: > 0 } d ? Directory.CreateDirectory(d).FullName : null;
 
     /// <param name="chaining">Offer tail calls and chaining: compiled modules enter one another without returning to kwemu's run loop.</param>
@@ -382,6 +383,13 @@ internal sealed class JitHost
             // The slot's stub and f must have the same type: kwemu enters it with call_indirect
             if (linked.CanonicalTypeId != _table!.TypeId(request.Slot)) throw new InvalidOperationException($"f has type {linked.Type}, not the slot's");
             linked.Prepare(); // compile the code here (the regions split off f too), not at the first call on a kernel thread
+            if (DumpDirectory is { } dump)
+            {
+                // Which assembly holds which module (for comparing with the native compiler's code)
+                lock (s_dumpLock)
+                    File.AppendAllText(Path.Combine(dump, "il.txt"),
+                        $"{Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(request.Module))} {linked.ILSize} {linked.Function.Module.Assembly.GetName().Name}\n");
+            }
         }
         catch (Exception ex)
         {

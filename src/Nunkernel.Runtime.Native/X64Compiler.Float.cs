@@ -65,7 +65,7 @@ internal sealed partial class X64Compiler
                 else _a.LoadXmm(x, Constant(v.Imm, v.Type == ValType.V128 ? v.Imm2 : 0), size);
                 break;
             case K.Local:
-                if (_localReg[v.R] != Reg.None) _a.MovqToXmm(x, _localReg[v.R], w: size == 8);
+                if ((_localReg[v.R] != Reg.None ? _localReg[v.R] : Cached(v.R)) is var r and not Reg.None) _a.MovqToXmm(x, r, w: size == 8);
                 else _a.LoadXmm(x, LocalSlot(v.R), size);
                 break;
             case K.Stack:

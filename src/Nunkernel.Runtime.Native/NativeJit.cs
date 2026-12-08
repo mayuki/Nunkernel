@@ -16,7 +16,14 @@ namespace Nunkernel.Runtime.Native;
 /// <param name="TailCalls">Its return_call_indirect instructions.</param>
 /// <param name="LocalsInRegisters">Locals that live in machine registers.</param>
 /// <param name="Simd">It uses SIMD instructions.</param>
-public sealed record NativeModule(nint Entry, nint Chain, int CodeSize, int Calls, int TailCalls, int LocalsInRegisters, bool Simd);
+public sealed record NativeModule(nint Entry, nint Chain, int CodeSize, int Calls, int TailCalls, int LocalsInRegisters, bool Simd)
+{
+    /// <summary>The machine code, kept for <see cref="NativeJit"/>'s map (diagnostics) only.</summary>
+    internal byte[]? Code { get; init; }
+
+    /// <summary>Statistics: locals that stay in kwemu's register file.</summary>
+    public int RegistersInMemory { get; init; }
+}
 
 /// <summary>
 /// kwemu's JIT modules compiled straight to x64 machine code, for one kernel instance (its memory and function
@@ -80,7 +87,7 @@ public sealed unsafe class NativeJit
     public static NativeJit For(WasmInstance instance) => s_jits.GetValue(instance.Table, _ => new NativeJit(instance));
 
     /// <summary>Compiler options (to compare).</summary>
-    internal X64CompilerOptions Options { get; set; } = X64CompilerOptions.Default;
+    internal X64CompilerOptions Options { get; set; } = X64CompilerOptions.Parse(Environment.GetEnvironmentVariable("NUNKERNEL_JIT_NATIVE_OPTS"));
 
     /// <summary>
     /// Compiles a module of kwemu's (imports env.memory and env.table, exports f(x, cpu, irqp, jl)). Throws
@@ -99,7 +106,8 @@ public sealed unsafe class NativeJit
         byte[] code = compiler.Compile();
         nint entry = ExecutableMemory.Allocate(code);
         return new NativeModule(entry, entry + compiler.ChainOffset, code.Length, compiler.Calls, compiler.TailCalls,
-            compiler.LocalsInRegisters, compiler.UsesSimd);
+            compiler.LocalsInRegisters, compiler.UsesSimd)
+        { Code = s_mapDirectory is not null ? code : null, RegistersInMemory = compiler.RegistersInMemory };
     }
 
     /// <summary>
@@ -111,6 +119,7 @@ public sealed unsafe class NativeJit
         if (_instance.Compiled.TypeRegistry.GetId(new FuncType([ValType.I64, ValType.I64, ValType.I64, ValType.I64], [ValType.I64])) != _instance.Table.TypeId(slot))
             throw new InvalidOperationException($"slot {slot} has another type than (i64, i64, i64, i64) -> i64");
         nint trampoline = Trampoline(slot);
+        if (s_mapDirectory is not null && module.Code is { } code) Map(slot, module, code);
         Volatile.Write(ref _records[2 * slot], module.Entry);
         Volatile.Write(ref _records[2 * slot + 1], module.Chain);
         Volatile.Write(ref _instance.Table[slot], trampoline);
@@ -125,6 +134,22 @@ public sealed unsafe class NativeJit
 
     /// <summary>The slot's native code, if any (its entry point).</summary>
     public nint Installed(int slot) => (nint)_records[2 * slot];
+
+    // Diagnostics (NUNKERNEL_JIT_NATIVE_MAP=directory): a perf map of the native code (/tmp/perf-native-PID.map, in
+    // the format of the runtime's /tmp/perf-PID.map) and its bytes, a file per module named after its address
+    private static readonly string? s_mapDirectory = Environment.GetEnvironmentVariable("NUNKERNEL_JIT_NATIVE_MAP") is { Length: > 0 } d
+        ? Directory.CreateDirectory(d).FullName : null;
+    private static int s_mapped;
+
+    private static void Map(int slot, NativeModule module, byte[] code)
+    {
+        lock (s_emitLock)
+        {
+            int n = ++s_mapped;
+            File.AppendAllText($"/tmp/perf-native-{Environment.ProcessId}.map", $"{module.Entry:x} {code.Length:x} native:{n}:slot{slot}\n");
+            File.WriteAllBytes(Path.Combine(s_mapDirectory!, $"{n}.bin"), code);
+        }
+    }
 
     /// <summary>Bytes of machine code of all instances so far.</summary>
     public static long CodeBytes => ExecutableMemory.Used;

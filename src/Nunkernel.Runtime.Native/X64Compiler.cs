@@ -30,8 +30,37 @@ internal sealed record X64CompilerOptions
     public bool DirectDispatch { get; init; } = true;
     /// <summary>Locals that mirror kwemu's register file stay in it (see X64Compiler.Homes).</summary>
     public bool RegisterHomes { get; init; } = true;
+    /// <summary>A local.get right after a local.set of a local in memory takes the register the store took the value from.</summary>
+    public bool ForwardStores { get; init; } = true;
+
+    /// <summary>An i64 operation masked to 32 bits right after is compiled as a 32-bit operation.</summary>
+    public bool Fuse32 { get; init; } = true;
+    /// <summary>Constants stored to a local weigh as one use, wherever they are (the registers go to locals that are read).</summary>
+    public bool LightConstantStores { get; init; } = true;
 
     public static X64CompilerOptions Default { get; } = new();
+
+    /// <summary>
+    /// Options from a list such as "regs=9,nohomes,noforward,nodispatch,noconst" (diagnostics: NUNKERNEL_JIT_NATIVE_OPTS).
+    /// </summary>
+    public static X64CompilerOptions Parse(string? text)
+    {
+        var o = Default;
+        foreach (var item in (text ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            o = item switch
+            {
+                _ when item.StartsWith("regs=") => o with { LocalRegisters = int.Parse(item[5..]) },
+                "nohomes" => o with { RegisterHomes = false },
+                "noforward" => o with { ForwardStores = false },
+                "nodispatch" => o with { DirectDispatch = false },
+                "noconst" => o with { LightConstantStores = false },
+                "nofuse" => o with { Fuse32 = false },
+                _ => throw new ArgumentException($"unknown native compiler option {item}"),
+            };
+        }
+        return o;
+    }
 }
 
 /// <summary>
@@ -49,7 +78,7 @@ internal sealed record X64CompilerOptions
 internal sealed partial class X64Compiler
 {
     // The registers locals may get (in this order), and the scratch registers of the operand stack
-    private static readonly Reg[] s_localPool = [Reg.Rbx, Reg.R12, Reg.R13, Reg.R14, Reg.Rsi, Reg.Rdi, Reg.R8, Reg.R9];
+    private static readonly Reg[] s_localPool = [Reg.Rbx, Reg.R12, Reg.R13, Reg.R14, Reg.Rsi, Reg.Rdi, Reg.R8, Reg.R9, Reg.R11, Reg.R10];
     private static readonly Reg[] s_scratchOrder = [Reg.Rax, Reg.Rcx, Reg.Rdx, Reg.R10, Reg.R11, Reg.R9, Reg.R8, Reg.Rdi, Reg.Rsi, Reg.R14, Reg.R13, Reg.R12, Reg.Rbx];
     private const Reg MemBase = Reg.R15, Frame = Reg.Rbp;
 
@@ -104,6 +133,8 @@ internal sealed partial class X64Compiler
         Analyze();
         Array.Fill(_gprOwner, Free);
         Array.Fill(_xmmOwner, Free);
+        _cachedIn = new int[_nAll];
+        UncacheAll();
         foreach (var r in (ReadOnlySpan<Reg>)[Reg.Rsp, Frame, MemBase]) _gprOwner[(int)r] = Fixed;
         foreach (var r in _localReg) if (r != Reg.None) _gprOwner[(int)r] = Fixed;
 
@@ -152,6 +183,90 @@ internal sealed partial class X64Compiler
     }
 
     private const int Free = -1, Temp = -2, Fixed = -3;
+
+    // Values of locals in memory (a home or a frame slot) that a free scratch register holds: the register a
+    // local.set took the value from. Reads of the local take the register (no load that would wait for the store
+    // just issued), and the store itself waits (write-back, "dirty"): until the register is wanted for something else,
+    // or the code reaches a label, a branch, a call or a way out (FlushDirty), where memory must hold every local.
+    // A straight stretch of code that works on a few of kwemu's registers (md5's rounds) then keeps them in machine
+    // registers and stores each once. A cached register is free: taking it stores its value if it is dirty.
+    private readonly int[] _cacheOf = new int[16];   // per register: the local whose value it holds, or -1
+    private int[] _cachedIn = [];                   // per local: the register that holds its value, or -1
+
+    private int _dirty; // cached registers whose value memory does not hold yet
+
+    /// <summary>The register is wanted for something else: its value goes to memory first if it is dirty.</summary>
+    private void Uncache(Reg r)
+    {
+        int l = _cacheOf[(int)r];
+        if (l < 0) return;
+        if ((_dirty >> (int)r & 1) != 0)
+        {
+            _a.Store(LocalSlot(l), r, 8);
+            _dirty &= ~(1 << (int)r);
+        }
+        _cachedIn[l] = -1;
+        _cacheOf[(int)r] = -1;
+    }
+
+    /// <summary>The local gets a new value: what a register caches of it is dead (not stored).</summary>
+    private void UncacheLocal(int local)
+    {
+        int r = _cachedIn[local];
+        if (r < 0) return;
+        _dirty &= ~(1 << r);
+        _cacheOf[r] = -1;
+        _cachedIn[local] = -1;
+    }
+
+    /// <summary>Stores every dirty value (labels, branches, calls and ways out need memory to hold every local). Changes no flags.</summary>
+    private void FlushDirty()
+    {
+        for (int r = 0; _dirty != 0 && r < 16; r++)
+        {
+            if ((_dirty >> r & 1) == 0) continue;
+            _a.Store(LocalSlot(_cacheOf[r]), (Reg)r, 8);
+            _dirty &= ~(1 << r);
+        }
+    }
+
+    /// <summary>Forgets every cache (at a label, after a call): nothing may be dirty there.</summary>
+    private void UncacheAll()
+    {
+        if (_dirty != 0) throw new InvalidOperationException("a dirty cached local at a label");
+        Array.Fill(_cacheOf, -1);
+        Array.Fill(_cachedIn, -1);
+    }
+
+    /// <summary>The code becomes unreachable at a trap: what is cached is dead.</summary>
+    private void DropCaches()
+    {
+        _dirty = 0;
+        Array.Fill(_cacheOf, -1);
+        Array.Fill(_cachedIn, -1);
+    }
+
+    // Cached registers that the current instruction reads (an operand it has been handed): not allocated until it ends
+    private int _pinned;
+
+    /// <summary>The register that holds the local's value, if any, pinned for the current instruction (read only).</summary>
+    private Reg Cached(int local)
+    {
+        if (local >= _cachedIn.Length || _cachedIn[local] is not (>= 0 and var r)) return Reg.None;
+        Debug.Assert(_gprOwner[r] == Free);
+        _pinned |= 1 << r;
+        return (Reg)r;
+    }
+
+    /// <summary>After a local.set from a free register: remember that it holds the local's value, which memory does not (yet).</summary>
+    private void Cache(int local, Reg r)
+    {
+        UncacheLocal(local);
+        Uncache(r);
+        _cacheOf[(int)r] = local;
+        _cachedIn[local] = (int)r;
+        _dirty |= 1 << (int)r;
+    }
     private Val[] _stack = new Val[64];
     private int _sp;
     private readonly int[] _gprOwner = new int[16];
@@ -199,8 +314,17 @@ internal sealed partial class X64Compiler
     {
         foreach (var r in s_scratchOrder)
         {
-            if (_gprOwner[(int)r] == Free && r != avoid)
+            if (_gprOwner[(int)r] == Free && r != avoid && _cacheOf[(int)r] < 0)
             {
+                _gprOwner[(int)r] = Temp;
+                return r;
+            }
+        }
+        foreach (var r in s_scratchOrder)
+        {
+            if (_gprOwner[(int)r] == Free && r != avoid && (_pinned >> (int)r & 1) == 0)
+            {
+                Uncache(r);
                 _gprOwner[(int)r] = Temp;
                 return r;
             }
@@ -244,6 +368,7 @@ internal sealed partial class X64Compiler
     /// <summary>Makes a specific register free (for shifts by cl and divisions), moving or spilling the value in it.</summary>
     private void Evict(Reg r)
     {
+        Uncache(r);
         int owner = _gprOwner[(int)r];
         if (owner == Free) return;
         if (owner == Temp || owner == Fixed) throw new InvalidOperationException($"{r} cannot be evicted");
@@ -366,10 +491,13 @@ internal sealed partial class X64Compiler
                 _a.MovImm(r, v.Type == ValType.I32 ? (uint)v.Imm : v.Imm);
                 break;
             case K.Local:
-                r = AllocGpr(avoid);
-                if (_localReg[v.R] != Reg.None) _a.Mov(r, _localReg[v.R], w: Wide(v.Type));
-                else _a.Load(r, LocalSlot(v.R), Wide(v.Type) ? 8 : 4);
-                break;
+                {
+                    var cached = _localReg[v.R] != Reg.None ? _localReg[v.R] : Cached(v.R);
+                    r = AllocGpr(avoid);
+                    if (cached != Reg.None) _a.Mov(r, cached, w: Wide(v.Type));
+                    else _a.Load(r, LocalSlot(v.R), Wide(v.Type) ? 8 : 4);
+                    break;
+                }
             case K.Stack:
                 r = AllocGpr(avoid);
                 _a.Load(r, SpillSlot(v.R), Wide(v.Type) ? 8 : 4);
@@ -394,6 +522,7 @@ internal sealed partial class X64Compiler
     {
         if (v.Kind == K.Reg) return v.Gpr;
         if (v.Kind == K.Local && _localReg[v.R] != Reg.None) return _localReg[v.R];
+        if (v.Kind == K.Local && Cached(v.R) is var cached and not Reg.None) return cached;
         return ToReg(ref v);
     }
 
@@ -401,6 +530,7 @@ internal sealed partial class X64Compiler
     private Reg CleanReg(ref Val v)
     {
         if (v.Kind == K.Local && _localReg[v.R] != Reg.None && (Wide(v.Type) || !v.Dirty)) return _localReg[v.R];
+        if (v.Kind == K.Local && (Wide(v.Type) || !v.Dirty) && Cached(v.R) is var cached and not Reg.None) return cached;
         return ToReg(ref v);
     }
 
@@ -425,7 +555,8 @@ internal sealed partial class X64Compiler
     {
         K.Const => new Opnd(v.Imm),
         K.Reg => new Opnd(v.Gpr),
-        K.Local => _localReg[v.R] != Reg.None ? new Opnd(_localReg[v.R]) : new Opnd(LocalSlot(v.R)),
+        K.Local => _localReg[v.R] != Reg.None ? new Opnd(_localReg[v.R])
+            : Cached(v.R) is var cached and not Reg.None ? new Opnd(cached) : new Opnd(LocalSlot(v.R)),
         K.Stack => new Opnd(SpillSlot(v.R)),
         _ => throw new InvalidOperationException($"{v.Kind} is not an operand"),
     };
@@ -577,6 +708,7 @@ internal sealed partial class X64Compiler
             Debug.Assert(_stack[i].Kind is not K.Flags and not K.Local);
         }
         _known.Clear();
+        UncacheAll();
     }
 
     /// <summary>The result of a block into its register (rax, or xmm0), from the top of the stack.</summary>
@@ -598,6 +730,7 @@ internal sealed partial class X64Compiler
         {
             if (v.Kind != K.Reg || v.Gpr != Reg.Rax || v.Dirty)
             {
+                Uncache(Reg.Rax);
                 if (_gprOwner[(int)Reg.Rax] >= 0) Evict(Reg.Rax);
                 var o = Operand(v.Kind == K.Flags ? default : v);
                 if (v.Kind == K.Flags)
@@ -957,6 +1090,9 @@ internal sealed partial class X64Compiler
 
         // Resumed by NativeRuntime.ResumeStub: the result in rax, every register but rbp and r15 to be reloaded
         _a.Bind(resume);
+        UncacheAll();
+        // The callee may have written the register file: the constants known of locals that stay there are not
+        foreach (int l in _known.Keys.Where(IsHome).ToArray()) _known.Remove(l);
         for (int r = 0; r < 16; r++)
             if (_gprOwner[r] != Fixed) _gprOwner[r] = Free;
         Array.Fill(_xmmOwner, Free);
@@ -1035,7 +1171,8 @@ internal sealed partial class X64Compiler
         {
             ToReg(ref v);
         }
-        var r = v.Kind == K.Reg ? v.Gpr : v.Kind == K.Local && _localReg[v.R] != Reg.None ? _localReg[v.R] : ToReg(ref v);
+        var r = v.Kind == K.Reg ? v.Gpr : v.Kind == K.Local && _localReg[v.R] != Reg.None ? _localReg[v.R]
+            : v.Kind == K.Local && Cached(v.R) is var cached and not Reg.None ? cached : ToReg(ref v);
         if (size == 8 && v.Type == ValType.I32 && v.Dirty) { r = ToReg(ref v); }
         _a.Store(m, r, size);
     }
@@ -1066,6 +1203,9 @@ internal sealed partial class X64Compiler
     private void EmitInstruction(ref Instruction ins)
     {
         ushort op = ins.Opcode;
+        _pinned = 0;
+        // Labels, branches, calls and ways out: memory holds every local there
+        if (op is 0x03 or 0x04 or 0x05 or (>= 0x0B and <= 0x0F) or 0x11 or 0x13) FlushDirty();
         // A pending comparison is consumed by the instruction right after it, or becomes a value
         if (_flagsAt >= 0 && !ConsumesFlags(op)) MaterializeFlags();
         // Tracking kwemu's dispatch head: blocks, the index local's low half, the br_table
@@ -1079,6 +1219,7 @@ internal sealed partial class X64Compiler
         {
             case 0x00:
                 _a.Jmp(TrapLabel(NativeRuntime.TrapUnreachable));
+                DropCaches();
                 _unreachable = true;
                 break;
             case 0x01: break;
@@ -1131,6 +1272,14 @@ internal sealed partial class X64Compiler
 
     private void EmitLocalGet(int local)
     {
+        // A local that holds a known constant (kwemu builds constants with a mov and movks into a register)
+        if (_options.ForwardStores && _known.TryGetValue(local, out long constant))
+        {
+            Push(Val.Constant(_localTypes[local], constant));
+            return;
+        }
+        // A local in memory whose value a register caches is read from that register where it is used (Operand,
+        // ReadReg, ToReg), as long as the cache lasts
         Push(Val.OfLocal(_localTypes[local], local));
     }
 
@@ -1140,6 +1289,7 @@ internal sealed partial class X64Compiler
         var type = _localTypes[local];
         if (v.Kind == K.Flags) { ToReg(ref v); }
         DetachLocal(local);
+        UncacheLocal(local);
         if (v.IsConst && type is ValType.I32 or ValType.I64) _known[local] = v.Imm;
         else _known.Remove(local);
 
@@ -1170,7 +1320,29 @@ internal sealed partial class X64Compiler
         }
         else
         {
-            StoreTo(LocalSlot(local), ref v, Wide(type) ? 8 : type == ValType.I32 ? 8 : 8);
+            if (_options.ForwardStores && v.Kind == K.Reg && _gprOwner[v.R] == Temp)
+            {
+                if (v.Dirty)
+                {
+                    _a.Mov(v.Gpr, v.Gpr, w: false);
+                    v.Dirty = false;
+                }
+                if (!tee)
+                {
+                    Release(v);
+                    Cache(local, v.Gpr);
+                    return;
+                }
+                // The value stays on the stack: a copy in a register that nothing else wants, if there is one
+                if (FreeUncached() is var copy and not Reg.None)
+                {
+                    _a.Mov(copy, v.Gpr);
+                    Cache(local, copy);
+                    Push(v);
+                    return;
+                }
+            }
+            StoreTo(LocalSlot(local), ref v, 8);
         }
         if (tee)
         {
@@ -1182,6 +1354,14 @@ internal sealed partial class X64Compiler
             }
         }
         else Release(v);
+    }
+
+    /// <summary>A free scratch register that caches nothing, or none (nothing is spilled for it).</summary>
+    private Reg FreeUncached()
+    {
+        foreach (var r in s_scratchOrder)
+            if (_gprOwner[(int)r] == Free && _cacheOf[(int)r] < 0) return r;
+        return Reg.None;
     }
 
     private void EmitSelect()
@@ -1328,7 +1508,7 @@ internal sealed partial class X64Compiler
             // The value first (it may need a register), then the address
             if (!(value.IsConst && (size < 8 || Fits32(value.Imm))) && value.Kind != K.Reg)
             {
-                if (!(value.Kind == K.Local && _localReg[value.R] != Reg.None)) ToReg(ref value);
+                if (!(value.Kind == K.Local && (_localReg[value.R] != Reg.None || Cached(value.R) != Reg.None))) ToReg(ref value);
             }
             var m = Address(ref addr, offset, out var reuse);
             StoreTo(m, ref value, size);
@@ -1452,24 +1632,53 @@ internal sealed partial class X64Compiler
             return;
         }
 
+        // An i64 operation whose result is masked to its low half (kwemu's 32-bit operations) is a 32-bit operation,
+        // which clears the high half itself: the mask's two instructions are taken with it
+        bool fused = FusesMask32(kind, type);
+        if (fused) _pc += 2;
+        var opType = fused ? ValType.I32 : type;
         var b = Pop();
         var a = Pop();
         if (a.IsConst && b.IsConst && kind is not (6 or 7 or 8 or 9))
         {
-            Push(Val.Constant(type, Fold(kind, a.Imm, b.Imm, w)));
+            long folded = Fold(kind, a.Imm, b.Imm, w && !fused);
+            Push(Val.Constant(type, fused ? (uint)folded : folded));
             return;
         }
         switch (kind)
         {
-            case 3: EmitAdd(ref a, ref b, type); break;
-            case 4: EmitSimpleAlu(Alu.Sub, ref a, ref b, type, commutative: false); break;
-            case 5: EmitMul(ref a, ref b, type); break;
+            case 3: EmitAdd(ref a, ref b, opType); break;
+            case 4: EmitSimpleAlu(Alu.Sub, ref a, ref b, opType, commutative: false); break;
+            case 5: EmitMul(ref a, ref b, opType); break;
             case 6 or 7 or 8 or 9: EmitDivRem(ref a, ref b, type, signed: kind is 6 or 8, rem: kind >= 8); break;
-            case 10: EmitSimpleAlu(Alu.And, ref a, ref b, type, commutative: true); break;
-            case 11: EmitSimpleAlu(Alu.Or, ref a, ref b, type, commutative: true); break;
-            case 12: EmitSimpleAlu(Alu.Xor, ref a, ref b, type, commutative: true); break;
-            default: EmitShift(kind, ref a, ref b, type); break;
+            case 10: EmitSimpleAlu(Alu.And, ref a, ref b, opType, commutative: true); break;
+            case 11: EmitSimpleAlu(Alu.Or, ref a, ref b, opType, commutative: true); break;
+            case 12: EmitSimpleAlu(Alu.Xor, ref a, ref b, opType, commutative: true); break;
+            default: EmitShift(kind, ref a, ref b, opType); break;
         }
+        if (fused)
+        {
+            if (Top.Kind == K.Reg && Top.Type == ValType.I32 && !Top.Dirty) Top.Type = ValType.I64; // computed in 32 bits: clean
+            else
+            {
+                // An operand passed through (x + 0): the mask itself
+                var v = Pop();
+                v.Type = ValType.I64;
+                var mask = Val.Constant(ValType.I64, 0xFFFFFFFF);
+                EmitSimpleAlu(Alu.And, ref v, ref mask, ValType.I64, commutative: true);
+            }
+        }
+    }
+
+    /// <summary>Whether the i64 operation is followed by i64.const 0xFFFFFFFF, i64.and (and is one whose low half depends on its operands' low halves only).</summary>
+    private bool FusesMask32(int kind, ValType type)
+    {
+        if (type != ValType.I64 || !_options.Fuse32 || kind is not (3 or 4 or 5 or 10 or 11 or 12 or 13)) return false;
+        if (_pc + 2 >= _codeCount || _omit[_pc + 1] || _omit[_pc + 2]) return false;
+        ref var c = ref _code[_pc + 1];
+        if (c.Opcode != 0x42 || c.Imm != 0xFFFFFFFF || _code[_pc + 2].Opcode != 0x83) return false;
+        // A left shift keeps the low half's meaning only by a constant below 32
+        return kind != 13 || (Top.IsConst && (Top.Imm & 63) < 32);
     }
 
     private static long Fold(int kind, long a, long b, bool w)
@@ -1511,10 +1720,11 @@ internal sealed partial class X64Compiler
         bool w = Wide(type);
         if (a.IsConst) (a, b) = (b, a);
         // reg + constant into a new register: lea
-        if (b.IsConst && Fits32(w ? b.Imm : (int)b.Imm) && !IsScratch(a, _gprOwner) && a.Kind is K.Local && _localReg[a.R] != Reg.None && !(a.Dirty))
+        if (b.IsConst && Fits32(w ? b.Imm : (int)b.Imm) && a.Kind is K.Local && !a.Dirty
+            && (_localReg[a.R] != Reg.None ? _localReg[a.R] : Cached(a.R)) is var src and not Reg.None)
         {
             var dst = AllocGpr();
-            _a.Lea(dst, new Mem(_localReg[a.R], w ? (int)b.Imm : (int)b.Imm), w);
+            _a.Lea(dst, new Mem(src, (int)b.Imm), w);
             Push(Val.InReg(type, dst));
             return;
         }
@@ -1530,6 +1740,24 @@ internal sealed partial class X64Compiler
             long imm = w ? b.Imm : (int)b.Imm;
             if (op is Alu.Add or Alu.Sub or Alu.Or or Alu.Xor && imm == 0) { Push(a); return; }
             if (op == Alu.And && imm == -1) { Push(a); return; }
+            if (op == Alu.And && imm is 0xFF or 0xFFFF or 0xFFFFFFFF && !(a.Dirty && imm == 0xFFFFFFFF && !w))
+            {
+                // A zero extension: movzx or a 32-bit move, into any register (kwemu's 32-bit operations end so)
+                var src = ReadReg(ref a);
+                var zx = IsScratch(a, _gprOwner) ? a.Gpr : AllocGpr();
+                if (imm == 0xFFFFFFFF) _a.Mov(zx, src, w: false);
+                else _a.Extend(zx, src, imm == 0xFF ? 1 : 2, signed: false, w: false);
+                if (zx != src) Release(a);
+                Push(Val.InReg(type, zx));
+                return;
+            }
+            if (op == Alu.Xor && imm == -1)
+            {
+                var d = Destination(ref a);
+                _a.Not(d, w);
+                Push(Val.InReg(type, d, dirty: a.Dirty && !w));
+                return;
+            }
         }
         var dst = Destination(ref a, b.Kind == K.Reg ? b.Gpr : Reg.None);
         AluWith(op, dst, ref b, w);
@@ -1624,6 +1852,8 @@ internal sealed partial class X64Compiler
                 Release(b);
             }
         }
+        Uncache(Reg.Rax);
+        Uncache(Reg.Rdx);
         if (!(a.Kind == K.Reg && a.Gpr == Reg.Rax))
         {
             if (_gprOwner[(int)Reg.Rax] >= 0) Evict(Reg.Rax);
@@ -1637,6 +1867,7 @@ internal sealed partial class X64Compiler
         if (_gprOwner[(int)Reg.Rdx] >= 0) Evict(Reg.Rdx);
         _gprOwner[(int)Reg.Rdx] = Temp;
 
+        var t = signed && !rem ? AllocGpr() : Reg.None; // before the branches: an allocation may spill
         _a.Test(div, div, w);
         _a.Jcc(Cond.E, TrapLabel(NativeRuntime.TrapDivideByZero));
         var done = new Label();
@@ -1653,10 +1884,8 @@ internal sealed partial class X64Compiler
             }
             else
             {
-                var t = AllocGpr();
                 _a.MovImm(t, w ? long.MinValue : int.MinValue);
                 _a.Op(Alu.Cmp, Reg.Rax, t, w);
-                _gprOwner[(int)t] = Free;
                 _a.Jcc(Cond.E, TrapLabel(NativeRuntime.TrapOverflow));
             }
             _a.Bind(normal);
@@ -1665,6 +1894,7 @@ internal sealed partial class X64Compiler
         else _a.MovImm(Reg.Rdx, 0);
         _a.Div(div, signed, w);
         _a.Bind(done);
+        if (t != Reg.None) _gprOwner[(int)t] = Free;
         _gprOwner[(int)div] = Free;
         var result = rem ? Reg.Rdx : Reg.Rax;
         _gprOwner[(int)(rem ? Reg.Rax : Reg.Rdx)] = Free;
