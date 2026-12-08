@@ -46,7 +46,7 @@ public static class DistroImages
     /// The upstream release pinned in upstream/manifest.json (release): the one whose base initramfs the repository's
     /// kernel carries, which is what the images go with.
     /// </summary>
-    public const string DefaultReleaseUrl = "https://github.com/pithings/unkernel/releases/download/v0.3.0-261202-b033dc7/";
+    public const string DefaultReleaseUrl = "https://github.com/pithings/unkernel/releases/download/v0.3.0-261207-8a09fc1/";
 
     /// <summary>NUNKERNEL_CACHE_DIR, else the user's cache directory (XDG_CACHE_HOME or ~/.cache, %LOCALAPPDATA% on Windows).</summary>
     public static string DefaultCacheDirectory

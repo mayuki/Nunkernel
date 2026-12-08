@@ -2,26 +2,26 @@
   "upstream": "https://github.com/pithings/unkernel",
   "kernel": {
     "file": "kernel/unkernel.wasm",
-    "sha256": "c6b9263a1edd25025ec567465570c464a03a660f7baa47392b124b0f9c62cf00",
+    "sha256": "1be08f6860038deff3d07a642e704251a715b6707c950664a4025fec3ad0d74a",
     "description": "vmlinux32.wasm (UP, 32-bit memory and table) built by eng/build-kernel.sh from upstream at commit with kernel/patches applied, with the release bundle's base.cpio, command line and data disk template and the patch to the SMP kernel of the same build in custom sections",
-    "commit": "a406e9d3a6c491bafad70b48596d3ee6f66aee0e",
+    "commit": "8a09fc177abc18a8b5b92dba0ddb2f1ee2a0ae2f",
     "patches": "kernel/patches",
-    "linuxBanner": "Linux version 7.3.4+ (unkernel@unkernel) (clang version 22.1.8 (https://github.com/llvm/llvm-project ca7933e47d3a3451d81e72ac174dcb5aa28b59d1), LLD 22.1.8 (https://github.com/llvm/llvm-project.git 95880831dcb82af0d64d441a2e50498d8c4c3271)) #5a5b661a6ebe Tue Dec  1 05:18:16 UTC 2026",
+    "linuxBanner": "Linux version 7.3.8+ (unkernel@unkernel) (clang version 22.1.8 (https://github.com/llvm/llvm-project ca7933e47d3a3451d81e72ac174dcb5aa28b59d1), LLD 22.1.8 (https://github.com/llvm/llvm-project.git 95880831dcb82af0d64d441a2e50498d8c4c3271)) #409300322fcb Sun Dec  6 00:19:17 UTC 2026",
     "kwAbiVersion": 4,
     "targetFeatures": ["mutable-globals", "nontrapping-fptoint", "bulk-memory", "sign-ext", "reference-types", "multivalue", "bulk-memory-opt", "call-indirect-overlong"]
   },
   "release": {
     "description": "The upstream release whose base initramfs, command line and data disk template the kernel file carries, and whose distro images go with them",
     "npmPackage": "unkernel",
-    "npmVersion": "0.3.0-261202-b033dc7",
-    "commit": "b033dc7b5026b31c3eb8491ccb36559e5f2fc306",
+    "npmVersion": "0.3.0-261207-8a09fc1",
+    "commit": "8a09fc177abc18a8b5b92dba0ddb2f1ee2a0ae2f",
     "tarball": {
-      "url": "https://registry.npmjs.org/unkernel/-/unkernel-0.3.0-261202-b033dc7.tgz",
-      "sha256": "8d080d9446794c444e5a86704781d23e7ce33638c795d2293338a728977a91c3"
+      "url": "https://registry.npmjs.org/unkernel/-/unkernel-0.3.0-261207-8a09fc1.tgz",
+      "sha256": "806ee3e1d92a95da24193bdebb097b69653c4abd7c55bb5a89264a9a8b623920"
     },
     "bundle": {
       "pathInTarball": "package/dist/unkernel.wasm",
-      "sha256": "afc466ff6a95373c20806ca3f78def37481f80556c396cddfec0cf6cd9e80fae"
+      "sha256": "92a6bf27864d8658244f9be19dfd7733546e94f26b80f0cd2191fc506ee1d423"
     }
   }
 }

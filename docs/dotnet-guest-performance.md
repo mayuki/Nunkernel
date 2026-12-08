@@ -624,12 +624,28 @@ build, within 2% for Node and Bun). The release's initramfs, which this kernel c
 parameter `norandmaps` turns it off (`randomize_va_space` then reads 0 in the guest). On this workload nothing
 holds: csc is faster in each of the three pairs (2–14%), but the builds are 2–10% slower with the release's kernel
 and with the repository's, and faster only with upstream's main, which also moves the mmap area for this case
-(7c927da); the boots are 291 against 291 s, 266 against 262 s and 260 against 275 s. It stays on, as Linux has it.
+(7c927da); the boots are 291 against 291 s, 266 against 262 s and 260 against 275 s. It stayed on, as Linux has it,
+until the kernel moved to the next release, whose initramfs turns it off (below).
 
 **Upstream's main** (329c3e2: more FP, AdvSIMD, CRC32 and SHA3 forms translated inline, direct exits at SVC, code
 marks dropped with their pages) is not faster here than a406e9d: 275 s against 262 s with randomisation, 260 s
 against 266 s without, in overlapping ranges. The kernel is pinned to a406e9d, the commit the kwemu measurements
 above were made on. The patches apply to both unchanged.
+
+**Upstream's release 0.3.0-261207 (8a09fc1).** The kernel is built from it now, with the same release's base
+initramfs, command line and data disk template, and the distro images are that release's (the Debian image is the
+same file as before). Since a406e9d upstream moved Linux to 7.3.8, brings the other CPUs up after boot instead of
+in `smp_init()` (the first time CPU 0 idles for 20 ms once init runs; `kw.smp=boot` as before), has the commits of
+329c3e2 above, keeps a fork child's affinity in a cpuset, and its `/init` turns the guest's address-space
+randomisation off (`kw.aslr=1` turns it on; Nunkernel's `--append` replaces the bundled command line, so
+`--append "console=hvc0 rdinit=/init kw.aslr=1"`). The six patches apply as they are, and the sixth now also leaves
+a group open across a CRC32 op translated inline, as across a vector op (Accesses that share a data-TLB lookup);
+kwemu's unit tests pass in all six configurations (183 each). Against the kernel before it (a406e9d with the six
+patches), the two in alternating order: eight pairs of the loop, awk, sort, md5 and gzip workloads took 5.3 ± 1.5%
+less (gzip 12.5% and sort 8.7% less, the others within their noise), and three rounds of the SDK benchmark took
+220.3 s (217–222) against 230.7 s (217–248): csc 14.0 s against 15.1 s, the commands 2–5% shorter, all within the
+ranges. The randomisation is not where that comes from: with `kw.aslr=1` the eight pairs took 0.1 ± 2.3% longer,
+and two rounds of the SDK benchmark 233.0 s (232–234) against 229.0 s (226–232).
 
 ## Large pages, and the interpreter's loop
 

@@ -43,10 +43,10 @@ index 7db6791..709ca57 100644
  /*
   * Only the leading fields are public. The rest of the KW_CPU_SIZE bytes
 diff --git a/src/a64/tier_tests.zig b/src/a64/tier_tests.zig
-index 893486f..fab53e9 100644
+index 91c4105..add042f 100644
 --- a/src/a64/tier_tests.zig
 +++ b/src/a64/tier_tests.zig
-@@ -633,11 +633,12 @@ test "a64 tier: an interrupt stop inside a compiled region names the member that
+@@ -884,11 +884,12 @@ test "a64 tier: an interrupt stop inside a compiled region names the member that
  }
  
  test "a64 tier: arena resets keep running the right code" {
@@ -64,10 +64,10 @@ index 893486f..fab53e9 100644
      for (0..40) |i| words[i] = A.addi(0, 0, 1);
      words[40] = A.b(@intCast((4096 - 160) / 4));
 diff --git a/src/emu/jitcore.zig b/src/emu/jitcore.zig
-index d632b76..3dbc7b3 100644
+index 38cefbd..d2212dd 100644
 --- a/src/emu/jitcore.zig
 +++ b/src/emu/jitcore.zig
-@@ -240,7 +240,8 @@ pub const State = if (enabled) extern struct {
+@@ -246,7 +246,8 @@ pub const State = if (enabled) extern struct {
      /// Per pool entry: block index + 1 of each region member (0: none).
      /// A member that was re-decoded since is dead: its `st` no longer
      /// names this entry, and the region's code never enters it again.
@@ -77,7 +77,7 @@ index d632b76..3dbc7b3 100644
      /// Per pool entry: the low 16 bits of each member's `op` when it was
      /// compiled (its code is that decode; see `noteHot`).
      member_op: [npool][max_members]u16,
-@@ -347,7 +348,7 @@ pub fn forgetHost(cpu: *Cpu) void {
+@@ -365,7 +366,7 @@ pub fn forgetHost(cpu: *Cpu) void {
      const st = &cpu.priv.jit;
      // Volatile stores: no memset import in the wasm object.
      const owner: *volatile [npool]u32 = &st.owner;
@@ -86,7 +86,7 @@ index d632b76..3dbc7b3 100644
      for (0..npool) |i| {
          owner[i] = 0;
          for (0..max_members) |j| members[i][j] = 0;
-@@ -473,7 +474,7 @@ pub fn evict(cpu: *Cpu, b: *Block) void {
+@@ -503,7 +504,7 @@ pub fn evict(cpu: *Cpu, b: *Block) void {
  
  noinline fn dropMember(cpu: *Cpu, b: *Block, why: Why) void {
      const i = b.jx.st & slot_mask;
@@ -96,7 +96,7 @@ index d632b76..3dbc7b3 100644
      for (cpu.priv.jit.members[i]) |m| {
          if (m != 0 and m != me and slotOf(&cpu.priv.blocks[m - 1]) == i + 1) return;
 diff --git a/src/emu/kwemu.zig b/src/emu/kwemu.zig
-index c3436df..f6a2223 100644
+index 52ec469..5a581bc 100644
 --- a/src/emu/kwemu.zig
 +++ b/src/emu/kwemu.zig
 @@ -23,7 +23,7 @@ const core = @import("../cpu/core.zig");
@@ -108,7 +108,7 @@ index c3436df..f6a2223 100644
  
  pub const Event = extern struct {
      kind: u32 = 0,
-@@ -127,7 +127,8 @@ const ppn_mask: u64 = (1 << 44) - 1;
+@@ -130,7 +130,8 @@ const ppn_mask: u64 = (1 << 44) - 1;
  
  /// Block table: 2-way set associative (a pair of hot blocks whose pcs
  /// collide must not evict each other forever).
@@ -118,7 +118,7 @@ index c3436df..f6a2223 100644
  const nblocks = 2 * nsets;
  /// Op arena (16 bytes per op, 6.45 MiB). With 128K ops, node's startup
  /// filled it every ~2M instructions (about 270 resets per `npx --version`,
-@@ -137,7 +138,12 @@ const nblocks = 2 * nsets;
+@@ -140,7 +141,12 @@ const nblocks = 2 * nsets;
  /// compiled (`tenure`). A full nursery is reset without touching compiled
  /// code (`resetNursery`); the tenured part is a ring whose oldest blocks
  /// make room (their code is dropped).

@@ -59,7 +59,7 @@ The complete corresponding source of `unkernel.wasm` is:
   (`kernel/build.sh`).
 - **Nunkernel's patches** to that commit, [patches/](patches/), applied in the order of their names, and the script
   that builds the file from all of this, [../eng/build-kernel.sh](../eng/build-kernel.sh).
-- **Linux** 7.3.4, the stable release from <https://www.kernel.org/>, to which unkernel's patches apply.
+- **Linux** 7.3.8, the stable release from <https://www.kernel.org/>, to which unkernel's patches apply.
 - For the base initramfs, the command line and the data disk template, which are taken as they are from
   `dist/unkernel.wasm` of the upstream release `release` of the manifest (the npm package `unkernel`): **unkernel** at
   that release's commit (`release.commit`; the guest tools and the base initramfs are in `guest/`), and **BusyBox**

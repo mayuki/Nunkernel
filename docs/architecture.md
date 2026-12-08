@@ -28,9 +28,9 @@ LinuxMachine / Nunkernel.Cli       … lifecycle, console, guest programs (kwtty
 ## Upstream artifacts
 
 `upstream/manifest.json` pins two things, with their SHA-256: the upstream commit the kernel is built from
-(`kernel.commit`, `a406e9d`), and the upstream release whose base initramfs, command line and data disk template the
+(`kernel.commit`, `8a09fc1`), and the upstream release whose base initramfs, command line and data disk template the
 kernel file carries and whose distro images go with them (`release`: the npm package
-`unkernel@0.3.0-261202-b033dc7`, upstream commit `b033dc7`).
+`unkernel@0.3.0-261207-8a09fc1`, upstream commit `8a09fc1`, the same).
 The repository carries the kernel as `kernel/unkernel.wasm`, with its CIL (see
 [The saved kernel assembly](#the-saved-kernel-assembly)). `eng/build-kernel.sh` builds it with upstream's own
 `kernel/build.sh` from that commit and the patches in `kernel/patches/`: kwemu's nursery of decoded blocks and its
@@ -808,7 +808,9 @@ per CPU on one shared memory (upstream `.agents/kernel/smp.md`, `js/core/cpu.ts`
   `wasm_cpu_start(cpu, idle)` starts the CPU's first thread
   (`SecondaryCpu`), which checks that the word behind `wasm_init_flag` reads 2 (the start function of an instance
   initialises the data segments unless it does), instantiates the copy on the same memory and enters
-  `kw_secondary_entry(idle)`.
+  `kw_secondary_entry(idle)`. The kernel asks for the other CPUs after boot, the first time CPU 0 idles for 20 ms
+  once init runs (`kw.smp=boot`: in `smp_init()`), and `kwtty serve` listens only once every CPU is online, so a
+  guest program sees all of them.
 - **Tasks.** Each CPU has a `TaskSwitcher`: a task's stack is a thread that runs that CPU's copy of the code, so a
   task stays on its CPU, as upstream's stays in the thread that holds its JSPI stack (`ARCH_TASKS_STAY_ON_CPU`). The
   kernel moves a task only where its stack holds nothing: it starts the task afresh on the other CPU, and the old

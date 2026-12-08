@@ -38,7 +38,7 @@ dynamic PGO and the next block).
  1 file changed, 110 insertions(+), 18 deletions(-)
 
 diff --git a/src/emu/kwemu.zig b/src/emu/kwemu.zig
-index f6a2223..3f4750a 100644
+index 5a581bc..f0025cd 100644
 --- a/src/emu/kwemu.zig
 +++ b/src/emu/kwemu.zig
 @@ -36,8 +36,21 @@ const page_shift = 12;
@@ -64,7 +64,7 @@ index f6a2223..3f4750a 100644
  /// Data TLB entries (read and write each). The JIT derives its index mask
  /// from the array length.
  const dtlb_bits = 14;
-@@ -143,7 +156,13 @@ const nblocks = 2 * nsets;
+@@ -146,7 +159,13 @@ const nblocks = 2 * nsets;
  /// a .NET build decodes more code than the smaller nursery and table keep,
  /// and every block they drop starts its compile countdown again, on a host
  /// where a compile is costly. KW_CPU_SIZE grows from 9 to 32 MiB for it.
@@ -79,7 +79,7 @@ index f6a2223..3f4750a 100644
  /// Ops given up for the data TLBs beyond 1024 entries each, the fill log and
  /// the write-TLB reverse map (544.5 KiB), in steps of 1024 ops: 35K, so that
  /// KW_CPU_SIZE stays. The nursery shrinks by as much.
-@@ -171,6 +190,8 @@ pub const op_gone: u32 = std.math.maxInt(u32);
+@@ -174,6 +193,8 @@ pub const op_gone: u32 = std.math.maxInt(u32);
  pub const nmarks = 4096;
  pub const mark_ways = 8;
  const no_tgen = std.math.maxInt(u64);
@@ -88,7 +88,7 @@ index f6a2223..3f4750a 100644
  
  const a64_state = @import("../a64/state.zig");
  const a64_tier = @import("../a64/tier.zig");
-@@ -342,6 +363,11 @@ const Priv = extern struct {
+@@ -361,6 +382,11 @@ const Priv = extern struct {
      dlog: DLog,
      wrmap: WRmap,
      tlb_x: [2 * tlb_n]XTlb,
@@ -100,7 +100,7 @@ index f6a2223..3f4750a 100644
      marks: [nmarks]Mark,
      blocks: [nblocks]Block,
      /// Per set: the way the next new block replaces.
-@@ -413,10 +439,20 @@ pub const Cpu = extern struct {
+@@ -432,10 +458,20 @@ pub const Cpu = extern struct {
          }
          d.n = 0;
          const x: [*]volatile XTlb = &self.priv.tlb_x;
@@ -122,7 +122,7 @@ index f6a2223..3f4750a 100644
          if (rmap_check) self.rmapCheck();
      }
  
-@@ -424,7 +460,7 @@ pub const Cpu = extern struct {
+@@ -443,7 +479,7 @@ pub const Cpu = extern struct {
          if (end <= start) return;
          const first = start >> page_shift;
          const last = (end - 1) >> page_shift;
@@ -131,7 +131,7 @@ index f6a2223..3f4750a 100644
          var vpn = first;
          while (true) : (vpn += 1) {
              const i: usize = @intCast(vpn & (tlb_n - 1));
-@@ -451,9 +487,68 @@ pub const Cpu = extern struct {
+@@ -470,9 +506,68 @@ pub const Cpu = extern struct {
      /// of their raw words.
      pub fn retireAll(self: *Cpu) void {
          gx(self, Gx.retire_all, 1);
@@ -202,7 +202,7 @@ index f6a2223..3f4750a 100644
      }
  
      /// A64 IC IVAU (by VA, to the point of unification; the I-cache is PIPT
-@@ -471,11 +566,7 @@ pub const Cpu = extern struct {
+@@ -490,11 +585,7 @@ pub const Cpu = extern struct {
              if (e.tag == vpn and e.gen != 0) e.gen = self.newGen();
          }
          if (self.hostPageOf(va)) |page| {
@@ -215,7 +215,7 @@ index f6a2223..3f4750a 100644
          }
          self.priv.smc = 1;
      }
-@@ -588,7 +679,9 @@ pub const Cpu = extern struct {
+@@ -607,7 +698,9 @@ pub const Cpu = extern struct {
              },
              .exec => {
                  const x = self.priv.tlb_x[2 * i ..][0..2];
@@ -226,7 +226,7 @@ index f6a2223..3f4750a 100644
                  x[0] = .{ .tag = vpn, .add = add, .gen = self.newGen() };
              },
          }
-@@ -784,12 +877,7 @@ pub const Cpu = extern struct {
+@@ -805,12 +898,7 @@ pub const Cpu = extern struct {
      /// Retire the exec-TLB generations of every mapping of host `page`: its
      /// blocks are revalidated (same raw words) before they run again.
      fn unmarkPage(self: *Cpu, page: u64) void {
@@ -240,7 +240,7 @@ index f6a2223..3f4750a 100644
      }
  
      /// A store of `len` bytes at host address `host` (in a code-flagged
-@@ -1080,6 +1168,7 @@ pub const Cpu = extern struct {
+@@ -1141,6 +1229,7 @@ pub const Cpu = extern struct {
          try D.check(pc);
          const host = try self.execHost(pc);
          const gen = self.execGen(pc);
@@ -248,7 +248,7 @@ index f6a2223..3f4750a 100644
          for (self.priv.blocks[set..][0..2]) |*b| {
              if (b.pc == pc and b.host == host and b.op != op_gone and D.validate(self, b)) {
                  b.tgen = gen;
-@@ -1128,6 +1217,7 @@ comptime {
+@@ -1189,6 +1278,7 @@ comptime {
      // DLog: 15-bit indices; WRmap: 1 + slot in a u16.
      std.debug.assert(dtlb_bits >= 10 and dtlb_bits <= 14);
      std.debug.assert(dlog_len < 1 << 16);
@@ -256,7 +256,7 @@ index f6a2223..3f4750a 100644
      // harness.zig reads this layout
      std.debug.assert(@sizeOf(Stats) == (11 + 192 + (if (stats_on) 2 + 192 + 40 + 64 + 3 * gen_words_n else 0)) * 8);
      if (stats_on) std.debug.assert(jc.Jx.end <= 64);
-@@ -1160,6 +1250,8 @@ pub fn cpuInit(cpu: *Cpu) void {
+@@ -1221,6 +1311,8 @@ pub fn cpuInit(cpu: *Cpu) void {
      cpu.priv.nursery = nops - ten_default;
      cpu.priv.ten_mask = ten_default - 1;
      cpu.priv.dlog.n = dlog_len + 1; // every entry may hold anything

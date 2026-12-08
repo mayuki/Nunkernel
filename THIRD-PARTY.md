@@ -79,7 +79,7 @@ are from `dist/unkernel.wasm` of the npm package [`unkernel`](https://www.npmjs.
 patch to the kernel, the SMP build of the same patched source. It holds, as upstream's own THIRD-PARTY.md lists for
 its kernel:
 
-- **Linux** 7.3.4, GPL-2.0-only, with unkernel's patches (`kernel/patches/linux`, GPL-2.0-only; `arch/wasm` grew
+- **Linux** 7.3.8, GPL-2.0-only, with unkernel's patches (`kernel/patches/linux`, GPL-2.0-only; `arch/wasm` grew
   from [linux-wasm](https://github.com/joelseverin/linux-wasm) by Joel Severin)
 - **kwemu**, unkernel's aarch64 user-mode emulator and its JIT, linked into the kernel, GPL-2.0-or-later, with
   Nunkernel's patches (`kernel/patches/`, GPL-2.0-or-later)

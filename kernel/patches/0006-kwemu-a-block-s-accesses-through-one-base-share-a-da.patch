@@ -48,16 +48,16 @@ module and keeps a path that comes back in line, so the hot path jumps
 over every fallback (docs/dotnet-guest-performance.md in Nunkernel,
 Accesses that share a data-TLB lookup).
 ---
- src/a64/jit/emit.zig | 116 +++++++++++++++++
+ src/a64/jit/emit.zig | 117 +++++++++++++++++
  src/a64/jit/mem.zig  | 300 +++++++++++++++++++++++++++++++++++++------
  src/emu/jitcore.zig  |  17 ++-
- 3 files changed, 391 insertions(+), 42 deletions(-)
+ 3 files changed, 392 insertions(+), 42 deletions(-)
 
 diff --git a/src/a64/jit/emit.zig b/src/a64/jit/emit.zig
-index 9b2554d..7d6b4d3 100644
+index c9ab91d..67324b1 100644
 --- a/src/a64/jit/emit.zig
 +++ b/src/a64/jit/emit.zig
-@@ -167,6 +167,122 @@ pub fn usage(o: Op) Use {
+@@ -169,6 +169,123 @@ pub fn usage(o: Op) Use {
      };
  }
  
@@ -128,6 +128,7 @@ index 9b2554d..7d6b4d3 100644
 +    if (atomic.decode(o.aux()) != null) return true;
 +    if (xzrLoad(o) != null) return false;
 +    if (vec.decode(o.aux())) |v| return !vec.enabled(e, v);
++    if (crc.decode(o.aux())) |c| return !crc.enabled(e, c);
 +    return true;
 +}
 +
@@ -517,10 +518,10 @@ index 3d8d456..eaeaad4 100644
 +    try kt.kind(.stp64, groupGen, .{ .rounds = 400, .budget = 3000, .seed = 7 });
 +}
 diff --git a/src/emu/jitcore.zig b/src/emu/jitcore.zig
-index 5bba421..df48b41 100644
+index 384d18a..60acec7 100644
 --- a/src/emu/jitcore.zig
 +++ b/src/emu/jitcore.zig
-@@ -1284,6 +1284,16 @@ pub fn Jit(comptime I: type) type {
+@@ -1314,6 +1314,16 @@ pub fn Jit(comptime I: type) type {
              /// (same test as Cpu.load/storeChk: tag == vpn of the last byte).
              /// `tlb_off`: tlb_r_off or tlb_w_off.
              pub fn tlbCheck(e: *Emit, k: usize, pc: u64, tlb_off: u64, size: u64) void {
@@ -537,7 +538,7 @@ index 5bba421..df48b41 100644
                  e.get(l_cpu);
                  e.get(I.l_va);
                  e.k64(8);
-@@ -1302,9 +1312,10 @@ pub fn Jit(comptime I: type) type {
+@@ -1332,9 +1342,10 @@ pub fn Jit(comptime I: type) type {
                  e.k64(12);
                  e.op(W.i64_shr_u);
                  e.op(W.i64_ne);

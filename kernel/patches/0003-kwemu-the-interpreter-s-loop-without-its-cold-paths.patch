@@ -38,10 +38,10 @@ interpreter's loop).
  3 files changed, 17 insertions(+), 5 deletions(-)
 
 diff --git a/kernel/build.sh b/kernel/build.sh
-index 238035d..2b62745 100755
+index 30df569..3f0282a 100755
 --- a/kernel/build.sh
 +++ b/kernel/build.sh
-@@ -418,7 +418,16 @@ lower_kernel() {
+@@ -442,7 +442,16 @@ lower_kernel() {
  	# covers releases where they were separate passes. -O2 then optimizes
  	# the lowered module (about 4% smaller and as much faster on shell
  	# commands; -O3 was no faster).
@@ -60,10 +60,10 @@ index 238035d..2b62745 100755
  	echo "kernel (32-bit memory): $k/vmlinux32.wasm ($("$wasm_opt" --version))"
  }
 diff --git a/src/a64/opexec.zig b/src/a64/opexec.zig
-index f130ee2..288d029 100644
+index 1f25340..3700e08 100644
 --- a/src/a64/opexec.zig
 +++ b/src/a64/opexec.zig
-@@ -655,7 +655,9 @@ inline fn word(o: [*]const Op) u64 {
+@@ -698,7 +698,9 @@ inline fn word(o: [*]const Op) u64 {
  /// interrupt is pending and no other CPU invalidated code (the poll at
  /// every block end); anything that could invalidate the block itself (a
  /// store into decoded code, IC IVAU) ends it with .stop.
@@ -75,10 +75,10 @@ index f130ee2..288d029 100644
      var left = left0;
      var o = o0;
 diff --git a/src/emu/jitcore.zig b/src/emu/jitcore.zig
-index 3dbc7b3..5bba421 100644
+index d2212dd..384d18a 100644
 --- a/src/emu/jitcore.zig
 +++ b/src/emu/jitcore.zig
-@@ -568,11 +568,12 @@ pub inline fn loopDone(b: *Block, n: u64) void {
+@@ -598,11 +598,12 @@ pub inline fn loopDone(b: *Block, n: u64) void {
  }
  
  /// Run `b`'s compiled code (`ready` returned .compiled) with `jl` extra
