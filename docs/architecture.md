@@ -704,6 +704,115 @@ interpreter's (tests compare the output of floating-point, integer and string wo
 with the registers in locals), and
 in a long run most released modules are unloaded (238 freed, 216 unloaded in the benchmark below).
 
+### Native compilation (a spike)
+
+`--jit-native` (`KernelOptions.EnableJitNative`, `LinuxMachineOptions.EnableJitNative`; off by default) compiles
+kwemu's modules straight to x64 machine code instead of to CIL for CoreCLR's JIT: `Nunkernel.Runtime.Native`, a
+project of its own so that the compiler source hash of `Nunkernel.Runtime`, and with it the saved kernel assembly,
+stays as it is. The question was whether skipping Wasm → CIL → RyuJIT makes the guest faster. The answer of the
+spike: it makes compiling more than ten times faster, so that a module is installed inside `kw_host_jit_compile`
+itself, but the code runs 7–20% slower than RyuJIT's once warm, and the guest workloads are no faster at any point.
+
+**Entering native code from CoreCLR.** A native module never calls managed code, so it needs no GC transition and no
+unwinding through it:
+
+- Every table slot that holds native code holds a trampoline of its own instead (`NativeJit`): a RefEmit method
+  `long Enter(long, long, long, long)`, compiled optimized at once, that calls the code through a
+  `delegate* unmanaged[SuppressGCTransition]` (`NativeRuntime.Run`, inlined into it) with a 3 KiB frame buffer of its
+  own (`NativeRuntime.FrameBuffer`, an inline array, not zeroed) for the native code's locals and spills. Compiled
+  kernel code and other modules call the slot like any function. Measured in a prototype, entering native code so
+  costs 1.4 ns more than a managed `calli` (3.1 ns against 1.7); a normal P/Invoke transition costs 5–7 ns, a reverse
+  P/Invoke into managed code more.
+- A `call_indirect` (kwemu's helpers) stores the target and the arguments in the frame's header, saves the locals that
+  live in registers and returns to the trampoline with status 1; the trampoline makes the call as managed code and
+  resumes the native code through a shared stub (`NativeRuntime.ResumeStub`) at the address the header holds. No
+  native frame is on the stack while managed code runs: a GC, an exception and a task switch inside a helper see a
+  managed stack only. In return a GC waits until native code returns to its trampoline; kwemu bounds that, since every
+  block of a region counts `jl` down and checks `irqp`.
+- A `return_call_indirect` checks the table entry as the CIL does, then looks at the slot's record in a table of the
+  JIT's own (16 bytes per table entry: the native entry point and the chained entry, or zeros): native code there is
+  entered by a jump to its chained entry, which takes its parameters from the frame's header (the frame and the
+  callee-saved registers stay); anything else (a stub, a module compiled to CIL) is called by the trampoline (status
+  2), so that a chain into CIL code keeps the trampoline's frame until it returns.
+- A trap returns status 3 and its kind; the trampoline throws the same `WasmTrapException` as the CIL code.
+- Machine code goes into executable chunks that are never freed (a parked kernel task may return into a module that
+  was freed); the trampolines, one per slot, stay too. Linux x64 only (the System V calling convention), with SSE4.1,
+  SSSE3, POPCNT, LZCNT and BMI1, FMA for the relaxed multiply-adds, and a guarded memory.
+
+**The compiler** (`X64Compiler`) takes one function in one pass over its instructions, after an analysis pass:
+
+- The operand stack is lazy: constants, locals and comparisons become code only where an instruction uses them, so
+  most operands are immediates, registers or memory operands of that instruction, and a comparison feeds the `if`,
+  `br_if` or `select` after it through the flags (`cmov` for a `select`).
+- The eight most used locals (uses weighted by loop depth) live in callee-saved registers for the whole function; a
+  parameter that is never assigned and used as an address gets a register for its low half (a "view"). The other
+  locals live in the frame.
+- The CIL backend's register homes (above), with its check ported (`X64Compiler.Homes`): a register's home in kwemu's
+  register file, addressed as `[membase + view + offset]`, is as cheap as a frame slot, so a local that passes the
+  check simply lives there and its loads and stores in the prologue, the exits and around calls are left out. The
+  locals that get machine registers keep their loads and stores.
+- A local in memory (a home or a frame slot) that a `local.set` takes from a scratch register stays cached in it:
+  reads take the register, and the store waits until the register is wanted or the code reaches a branch, a label,
+  a call or a way out (write-back). Labels that only forward branches reach keep what every branch to them agrees on
+  (kwemu's side exits, `if ... br exit end`, are everywhere); a loop's head forgets all. A local that holds a known
+  constant is that constant (kwemu builds constants with `mov` and `movk`), so they fold.
+- An i64 operation followed by `i64.const 0xFFFFFFFF; i64.and` (kwemu's 32-bit operations) is one 32-bit operation;
+  the mask alone is a 32-bit move. The dispatch of a region's loop becomes direct branches after a constant
+  transition, as in the CIL backend.
+- Floats in xmm registers with Wasm's semantics (NaN and -0 in `min` and `max`, trapping truncations), and the SIMD
+  instructions kwemu emits (v128 loads and stores, `load32_zero` and `load64_zero`, `i64x2` lanes and splats,
+  shuffles and swizzles with `pshufb`, `i32x4.eq` and `max_u`, `i64x2.add` and `sub`, the bitwise operations, the fused
+  `relaxed_madd`). A module with anything else (another SIMD instruction, `i64.trunc_f*_u`, a call type other than
+  kwemu's, a table other than table 0) throws `NotSupportedException`, and `JitHost` compiles it to CIL as before.
+
+Of the 485 modules of a recorded run (`NUNKERNEL_JIT_DUMP`), all compile, in 0.6–0.8 ms each on average (0.12 ms per
+KiB of Wasm), to 1.5 times their bytes; RyuJIT takes about 1.3 ms per KiB. In a run of the workloads below, the CIL
+backend compiled about 395 modules in 2.8–3.3 s of background time (7–8 ms each, at most 67–114 ms); the native one
+compiled them in 0.42–0.44 s on the kernel's thread, at most 37 ms, which is its first module: the compiler is itself
+managed code that the JIT compiles in tiers.
+
+**Speed.** The base shell's workloads (the table under Performance; seconds of guest time):
+
+| | shell loop | awk | sort | md5sum |
+|---|---|---|---|---|
+| CIL, first run after the start (two runs) | 0.82–0.84 | 3.33–3.39 | 1.46–1.48 | 0.17–0.19 |
+| native, first run after the start (two runs) | 1.05–1.18 | 4.19–4.35 | 1.75–1.80 | 0.17–0.21 |
+| CIL, best of three in one session | 0.81 | 3.39 | 1.44 | 0.15 |
+| native, best of three in one session | 0.88 | 4.05 | 1.68 | 0.16 |
+
+The native code was up to 50% slower than the CIL at first (awk 5.4 s against 3.8, the shell loop 1.25 against
+0.85), and a sampling profile guided what followed. With no
+`perf` in the container, a script of a few dozen lines opened a software CPU-clock event per thread of the process
+(`perf_event_open`, user space only) and attributed the samples through the runtime's perf map (`DOTNET_PerfMapEnabled`)
+and one the native JIT writes of its own code (`NUNKERNEL_JIT_NATIVE_MAP`). What it showed:
+
+- Native code ran 85% of the guest thread's time, the kernel's CIL 6%. Counters in the code
+  (`NUNKERNEL_JIT_NATIVE_COUNT`) put 149 million chained entries against 4.5 million entries from managed code and
+  0.38 million helper calls in a run of the four workloads: the trampolines and the call protocol cost nothing that
+  shows; the chains and the modules' prologues and exits are the work.
+- Without register homes every chained entry copied the region's registers from the register file and back. With
+  them (single runs): the shell loop 1.25 → 1.09 s, awk 5.42 → 4.98, sort 2.20 → 1.80. Of the 5,960 candidates of
+  the 485 recorded modules, 5,580 pass the check and 4,983 stay in memory (the others get machine registers).
+- A home or a frame slot loaded right after it was stored (kwemu increments a register and uses it at once) waited
+  for the store: caching the stored value took awk 4.59 → 4.20 s, md5sum 0.30 → 0.22, the shell loop 1.13 → 1.03.
+- kwemu's 32-bit operations cost an extra zero extension each on md5's dependency chains: fusing the mask took
+  md5sum from 0.21 to 0.15–0.16 s, as fast as the CIL.
+- What did not show above the runs' spread (±5–10%): write-back in place of writing through, keeping the caches
+  over labels, constant stores weighing less when the registers are handed out, nine or ten locals in registers
+  instead of eight, other loop weights, a higher weight for the views.
+
+For the same modules, the native code has 12–30% more instructions than RyuJIT's and about as many memory accesses
+(compared on the JIT's disassembly, `DOTNET_JitDisasm`, of eight hot modules). The difference is the register
+allocator: one set of registers for a whole function against RyuJIT's allocation by live ranges, in functions with 40
+to 80 locals and sixteen members. That is the next step if the work goes on: registers per member of a region, with
+the locals written back where the member leaves (the write-back cache already does that for scratch registers, for
+straight stretches). A compiler that compiles fast and installs at once is also a natural first tier: native code at
+once, and the CIL backend in the background for the modules that turn out hot, swapped in as now.
+
+`tests/Nunkernel.Runtime.Native.Test` compiles every module both ways and runs both from the same table slot of a
+kernel-like host (see Verification). `NUNKERNEL_JIT_NATIVE_OPTS` turns the optimizations off one by one (`nohomes`,
+`noforward`, `nomerge`, `nofuse`, `nodispatch`, `regs=N`) and `-v` prints the native JIT's counters.
+
 ## Several CPUs (the SMP kernel)
 
 One CPU is the default, on the bundle's UP kernel. `LinuxMachineOptions.Cpus` (`KernelOptions.Cpus`, CLI `--cpus N`,
@@ -994,6 +1103,17 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
   modules through the host's table, and in a function that is split), the table's type check, operands left below the arguments. Guarded memories: the reservation's layout (from `/proc/self/maps` on Linux), accesses up to the
   last byte and above 2 GiB, saved and linked modules, and split regions; `NUNKERNEL_TEST_GUARDED=1` runs the whole suite on code compiled
   without bounds checks (and `NUNKERNEL_TEST_SPLIT=1` or `seq` with every function split).
+- `tests/Nunkernel.Runtime.Native.Test` compiles every module with the native compiler and with the CIL backend,
+  installs both in turn in the same table slot of a kernel-like host (a guarded memory, helpers in the table that
+  read and write the register file) and enters them through the table: results, memory and traps must agree.
+  Random regions shaped like kwemu's (with every optimization and with none; their computed accesses to the
+  register file break the promise register homes rest on, so homes are off in both backends there), chains between
+  native modules and from native code into CIL code, helper calls around which the registers are written back and
+  loaded again, traps in helpers and indirect calls to empty entries and past the table, every integer operation
+  (registers, immediates, constants first, masked to 32 bits), comparisons as values, branches and selects, memory
+  accesses of every size, f32 and f64 arithmetic, comparisons and conversions (NaNs compared as NaNs), the SIMD
+  instructions kwemu emits at unaligned addresses, and the modules the native compiler leaves to the CIL backend.
+  `NUNKERNEL_JIT_CORPUS` compiles a directory of modules recorded with `NUNKERNEL_JIT_DUMP`.
 - `tests/Nunkernel.Host.Test` checks that a round robin of tasks never runs two tasks at once, that stopped and re-forked tasks unwind their
   stacks, and fatal errors; that the thread of a dead task or of a dropped stack (a re-forked task's, or one the kernel moved to another CPU) runs the next new task, that only so many idle threads
   are kept and that they end when the kernel stops (with the futex and with the semaphore); on Linux, that a resumed task starts on the
@@ -1288,6 +1408,10 @@ Performance:
   whole method. The cheap ways around the JIT's choice were tried and cost elsewhere; what is left is not to have
   those values (address bases formed where they are used when that is seldom, as `irqp`'s is), or a profile for the
   JIT to weigh by, which methods compiled at full optimization at once do not get.
+- The native compiler (see Native compilation): it compiles more than ten times faster than RyuJIT but its code
+  runs 7–20% slower, for want of a register allocator by live ranges (registers per member of a region would be the
+  first step). As a first tier ahead of the CIL backend it would install code at once and leave the hot modules to
+  RyuJIT. It frees no code yet, and runs on x64 Linux only.
 - Shorter compiles for the guest JIT. What is left outside the JIT is small: about 0.25 ms per module for its
   dynamic assembly, type and entry point (a `DynamicMethod` would be cheaper to create but has no function pointer
   for `calli`), and the emitter itself (an IL writer of its own in place of `ILGenerator` might halve that, a few
