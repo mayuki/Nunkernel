@@ -103,6 +103,11 @@ public sealed record LinuxMachineOptions
     /// </summary>
     public bool EnableJitSimd { get; init; } = true;
     /// <summary>
+    /// With the JIT (a spike, off by default): the guest's hot code is compiled straight to x64 machine code where the
+    /// native compiler can, instead of to CIL: see <see cref="KernelOptions.EnableJitNative"/>.
+    /// </summary>
+    public bool EnableJitNative { get; init; }
+    /// <summary>
     /// The kernel's functions that are too large for CoreCLR's JIT to optimize are compiled in several methods,
     /// kwemu's interpreter among them: see <see cref="KernelOptions.SplitKernelFunctions"/>. On by default. False
     /// runs the kernel with every function whole (to compare): a saved assembly (<see cref="UseKernelAssembly"/>) is
@@ -254,6 +259,7 @@ public sealed class LinuxMachine : IAsyncDisposable
             EnableJitChaining = options.EnableJitChaining,
             EnableJitRegisterHomes = options.EnableJitRegisterHomes,
             EnableJitSimd = options.EnableJitSimd,
+            EnableJitNative = options.EnableJitNative,
             SplitKernelFunctions = options.SplitKernelFunctions,
             JitCompilerThreads = options.JitCompilerThreads,
             PlaceTasks = options.PlaceTasks,

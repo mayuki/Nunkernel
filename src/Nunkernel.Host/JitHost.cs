@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Threading.Channels;
 using Nunkernel.Runtime.Compilation;
 using Nunkernel.Runtime.Execution;
+using Nunkernel.Runtime.Native;
 using Nunkernel.Runtime.Wasm;
 
 namespace Nunkernel.Host;
@@ -27,10 +28,16 @@ namespace Nunkernel.Host;
 /// <param name="Unoptimized">Modules that still have a method past the JIT's limits, which runs unoptimized.</param>
 /// <param name="RegistersInMemory">Guest registers that the compiled modules use in the register file instead of loading them into a local (<see cref="LinkedModule.RegistersInMemory"/>).</param>
 /// <param name="Simd">Modules compiled that use SIMD (v128) instructions.</param>
+/// <param name="NativeCompiled">Modules compiled straight to machine code (<see cref="NativeJit"/>), on the kernel's thread.</param>
+/// <param name="NativeFallbacks">Modules the native compiler does not handle, compiled to CIL instead.</param>
+/// <param name="NativeMilliseconds">Time spent compiling to machine code (on the kernel's thread).</param>
+/// <param name="MaxNativeMilliseconds">Longest single native compile.</param>
+/// <param name="NativeCodeBytes">Machine code generated.</param>
 public sealed record JitStatistics(
     bool Enabled, bool Requested, long Compiled, int Live, int MaxLive, long Freed, long Failed, long Discarded,
     double CompileMilliseconds, double MaxCompileMilliseconds, long Bytes, long ILBytes, long Unloaded, long SplitRegions = 0, long Chained = 0,
-    long Split = 0, long Recompiled = 0, long Unoptimized = 0, long RegistersInMemory = 0, long Simd = 0)
+    long Split = 0, long Recompiled = 0, long Unoptimized = 0, long RegistersInMemory = 0, long Simd = 0,
+    long NativeCompiled = 0, long NativeFallbacks = 0, double NativeMilliseconds = 0, double MaxNativeMilliseconds = 0, long NativeCodeBytes = 0)
 {
     /// <summary>The counters of two CPUs together (each CPU of an SMP kernel has a JIT of its own).</summary>
     public static JitStatistics operator +(JitStatistics a, JitStatistics b) => new(
@@ -38,7 +45,8 @@ public sealed record JitStatistics(
         a.Failed + b.Failed, a.Discarded + b.Discarded, a.CompileMilliseconds + b.CompileMilliseconds,
         Math.Max(a.MaxCompileMilliseconds, b.MaxCompileMilliseconds), a.Bytes + b.Bytes, a.ILBytes + b.ILBytes, a.Unloaded + b.Unloaded,
         a.SplitRegions + b.SplitRegions, a.Chained + b.Chained, a.Split + b.Split, a.Recompiled + b.Recompiled, a.Unoptimized + b.Unoptimized,
-        a.RegistersInMemory + b.RegistersInMemory, a.Simd + b.Simd);
+        a.RegistersInMemory + b.RegistersInMemory, a.Simd + b.Simd, a.NativeCompiled + b.NativeCompiled, a.NativeFallbacks + b.NativeFallbacks,
+        a.NativeMilliseconds + b.NativeMilliseconds, Math.Max(a.MaxNativeMilliseconds, b.MaxNativeMilliseconds), a.NativeCodeBytes + b.NativeCodeBytes);
 }
 
 /// <summary>
@@ -76,6 +84,11 @@ public sealed record JitStatistics(
 /// it they run through the interpreter even inside compiled code. Its relaxed multiply-adds are always fused here
 /// (<see cref="System.Runtime.Intrinsics.Vector128.FusedMultiplyAdd(System.Runtime.Intrinsics.Vector128{double}, System.Runtime.Intrinsics.Vector128{double}, System.Runtime.Intrinsics.Vector128{double})"/>),
 /// which is what the FMA capability promises.
+/// </para>
+/// <para>
+/// Native (a spike, off by default): with <c>native</c>, a module is first compiled straight to x64 machine code by
+/// <see cref="NativeJit"/>, which is fast enough to do inside kw_host_jit_compile: the code is installed before the
+/// call returns. A module it does not handle goes the way above.
 /// </para>
 /// </remarks>
 internal sealed class JitHost
@@ -125,7 +138,10 @@ internal sealed class JitHost
         public void Stop() => _queue.Writer.TryComplete();
     }
 
-    private readonly bool _enabled, _chaining, _registerHomes, _simd;
+    private readonly bool _enabled, _chaining, _registerHomes, _simd, _nativeRequested;
+    private NativeJit? _native;
+    private readonly HashSet<int> _nativeSlots = [];
+    private long _nativeCompiled, _nativeFallbacks, _nativeTicks, _maxNativeTicks, _nativeCodeBytes;
     private readonly CompilerPool _pool;
     private readonly bool _ownsPool;
     private readonly Action<string> _log;
@@ -142,15 +158,19 @@ internal sealed class JitHost
     private long _nextGeneration, _compiled, _freed, _failed, _discarded, _bytes, _ilBytes, _splitRegions, _chained, _unloaded, _ticks, _maxTicks;
     private long _split, _recompiled, _unoptimized, _registersInMemory, _simdModules;
     private int _maxLive, _logged;
+    private static int s_dumped;
+    private static readonly string? DumpDirectory = Environment.GetEnvironmentVariable("NUNKERNEL_JIT_DUMP") is { Length: > 0 } d ? Directory.CreateDirectory(d).FullName : null;
 
     /// <param name="chaining">Offer tail calls and chaining: compiled modules enter one another without returning to kwemu's run loop.</param>
     /// <param name="registerHomes">Compile the guest registers a module holds in locals as the register file's memory (registerHomes of <see cref="WasmCompiler.CompileLinked"/>).</param>
     /// <param name="compilerThreads">The background compiler threads; 0: as many as the machine suggests (<see cref="CompilerThreads"/>).</param>
     /// <param name="simd">Offer SIMD and fused multiply-adds: kwemu translates the guest's vector and crypto instructions too.</param>
     /// <param name="pool">The compiler threads to share with other CPUs' hosts; null: threads of this host's own.</param>
-    public JitHost(bool enabled, bool chaining, bool registerHomes, int compilerThreads, Action<string> log, bool simd = true, CompilerPool? pool = null)
+    /// <param name="native">Compile modules straight to machine code where the native compiler can (<see cref="NativeJit"/>).</param>
+    public JitHost(bool enabled, bool chaining, bool registerHomes, int compilerThreads, Action<string> log, bool simd = true, CompilerPool? pool = null, bool native = false)
     {
         _enabled = enabled;
+        _nativeRequested = native;
         _simd = simd;
         _chaining = chaining;
         _registerHomes = registerHomes;
@@ -173,11 +193,22 @@ internal sealed class JitHost
     {
         _kernel = kernel.Compiled;
         _table = kernel.Table;
+        if (_nativeRequested && _enabled)
+        {
+            if (!NativeJit.IsSupported) _log("[jit] native compilation needs x64 Linux with SSE4.1, SSSE3, POPCNT, LZCNT and BMI1: compiling to CIL");
+            else if (!kernel.Memory.IsGuarded || !kernel.Compiled.GuardedMemory) _log("[jit] native compilation needs a guarded memory: compiling to CIL");
+            else _native = NativeJit.For(kernel);
+        }
     }
 
     /// <summary>The kernel exited: stop compiling.</summary>
     public void Stop()
     {
+        if (_native is not null && NativeRuntime.Counting)
+        {
+            var c = NativeRuntime.Counts;
+            _log($"[jit] native: {c.Entries} entries, {c.Chained} chained entries, {c.Calls} calls, {c.ManagedTailCalls} tail calls into managed code");
+        }
         lock (_lock) _stopped = true;
         if (_ownsPool) _pool.Stop();
     }
@@ -189,9 +220,10 @@ internal sealed class JitHost
             lock (_lock)
             {
                 SweepReleased();
-                return new(_enabled, _requested, _compiled, _installed.Count, _maxLive, _freed, _failed, _discarded,
+                return new(_enabled, _requested, _compiled, _installed.Count + _nativeSlots.Count, _maxLive, _freed, _failed, _discarded,
                     _ticks * 1000.0 / Stopwatch.Frequency, _maxTicks * 1000.0 / Stopwatch.Frequency, _bytes, _ilBytes, _unloaded, _splitRegions, _chained,
-                    _split, _recompiled, _unoptimized, _registersInMemory, _simdModules);
+                    _split, _recompiled, _unoptimized, _registersInMemory, _simdModules, _nativeCompiled, _nativeFallbacks,
+                    _nativeTicks * 1000.0 / Stopwatch.Frequency, _maxNativeTicks * 1000.0 / Stopwatch.Frequency, _nativeCodeBytes);
             }
         }
     }
@@ -218,18 +250,14 @@ internal sealed class JitHost
             if (!_enabled || _table is null) throw new InvalidOperationException("the JIT is not enabled");
             if (length <= 0 || length > MaxModule) throw new ArgumentException($"bad module size {length}");
             var bytes = memory.GetSpan((ulong)ptr, (int)length).ToArray(); // kwemu reuses its emit buffer
+            if (DumpDirectory is { } dump) File.WriteAllBytes(Path.Combine(dump, $"{Interlocked.Increment(ref s_dumped):D5}-slot{slot}-flags{flags}.wasm"), bytes);
+            if (_native is not null && TryCompileNative(slot, bytes)) return 0;
             Request request;
             lock (_lock)
             {
                 if (_stopped) throw new InvalidOperationException("the kernel exited");
                 if (!ValidSlot(slot)) throw new ArgumentException($"bad slot {slot}");
-                // A compile into an installed slot (after a second kw_cpu_init) replaces it and keeps the original stub
-                if (_installed.Remove(slot, out var old))
-                {
-                    _table[slot] = _saved[slot];
-                    Released(old);
-                }
-                else _saved.TryAdd(slot, _table[slot]);
+                ReleaseSlot(slot);
                 request = new Request(this, slot, ++_nextGeneration, bytes);
                 _generation[slot] = request.Generation;
             }
@@ -242,6 +270,75 @@ internal sealed class JitHost
             Warn($"compile into slot {slot} refused: {ex.Message}");
             return -1;
         }
+    }
+
+    /// <summary>
+    /// A compile into a slot that holds compiled code (after a second kw_cpu_init) replaces it and keeps the original
+    /// stub; a first compile saves the stub (under the lock).
+    /// </summary>
+    private void ReleaseSlot(int slot)
+    {
+        if (_installed.Remove(slot, out var old))
+        {
+            _table![slot] = _saved[slot];
+            Released(old);
+        }
+        else if (_nativeSlots.Remove(slot))
+        {
+            _table![slot] = _saved[slot];
+            _native!.Uninstall(slot);
+        }
+        else _saved.TryAdd(slot, _table![slot]);
+    }
+
+    /// <summary>
+    /// Compiles the module to machine code and installs it at once (on the kernel's thread: it takes a fraction of a
+    /// millisecond). False for a module the native compiler does not handle.
+    /// </summary>
+    private bool TryCompileNative(int slot, byte[] bytes)
+    {
+        long start = Stopwatch.GetTimestamp();
+        NativeModule code;
+        bool simd;
+        try
+        {
+            var module = WasmModule.Parse(bytes);
+            simd = UsesSimd(module);
+            code = _native!.Compile(module);
+        }
+        catch (NotSupportedException ex)
+        {
+            Interlocked.Increment(ref _nativeFallbacks);
+            if (Environment.GetEnvironmentVariable("NUNKERNEL_JIT_NATIVE_VERBOSE") is not null) _log($"[jit] slot {slot} compiled to CIL: {ex.Message}");
+            return false;
+        }
+        catch (Exception ex) when (ex is not WasmFormatException)
+        {
+            // A failure of the native compiler (a spike): the module goes to CIL like one it does not handle
+            Interlocked.Increment(ref _nativeFallbacks);
+            Warn($"native compile into slot {slot} failed, compiling to CIL: {ex.GetType().Name}: {ex.Message}");
+            return false;
+        }
+        long ticks = Stopwatch.GetTimestamp() - start;
+        lock (_lock)
+        {
+            if (_stopped) throw new InvalidOperationException("the kernel exited");
+            if (!ValidSlot(slot)) throw new ArgumentException($"bad slot {slot}");
+            ReleaseSlot(slot);
+            _generation[slot] = ++_nextGeneration; // a background compile for the slot is now out of date
+            _native!.Install(slot, code);
+            _nativeSlots.Add(slot);
+            _nativeCompiled++;
+            _nativeTicks += ticks;
+            _maxNativeTicks = Math.Max(_maxNativeTicks, ticks);
+            _nativeCodeBytes += code.CodeSize;
+            _bytes += bytes.Length;
+            if (code.TailCalls > 0) _chained++;
+            if (simd) _simdModules++;
+            _compiled++;
+            _maxLive = Math.Max(_maxLive, _installed.Count + _nativeSlots.Count);
+        }
+        return true;
     }
 
     /// <summary>kw_host_jit_free(slot): puts the slot's original function back (and discards a compile in progress).</summary>
@@ -259,6 +356,7 @@ internal sealed class JitHost
             _table[slot] = stub;
             _freed++;
             if (_installed.Remove(slot, out var linked)) Released(linked);
+            if (_nativeSlots.Remove(slot)) _native!.Uninstall(slot);
         }
     }
 

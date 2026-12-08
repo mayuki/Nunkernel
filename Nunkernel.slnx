@@ -2,6 +2,7 @@
   <Folder Name="/src/">
     <Project Path="src/Nunkernel/Nunkernel.csproj" />
     <Project Path="src/Nunkernel.Runtime/Nunkernel.Runtime.csproj" />
+    <Project Path="src/Nunkernel.Runtime.Native/Nunkernel.Runtime.Native.csproj" />
     <Project Path="src/Nunkernel.Host/Nunkernel.Host.csproj" />
     <Project Path="src/Nunkernel.Cli/Nunkernel.Cli.csproj" />
     <Project Path="src/Nunkernel.Wayland/Nunkernel.Wayland.csproj" />

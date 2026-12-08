@@ -93,6 +93,12 @@ public sealed record KernelOptions
     /// </summary>
     public bool EnableJitSimd { get; init; } = true;
     /// <summary>
+    /// With the JIT (a spike, off by default): compile the guest JIT's modules straight to x64 machine code where the
+    /// native compiler can (<see cref="Nunkernel.Runtime.Native.NativeJit"/>), on the kernel's thread when kwemu asks,
+    /// instead of to CIL for CoreCLR's JIT in the background. x64 Linux with a guarded memory only.
+    /// </summary>
+    public bool EnableJitNative { get; init; }
+    /// <summary>
     /// The threads that compile the guest JIT's modules in the background (code runs interpreted until its module is
     /// compiled). 0: the machine's processors less one for the kernel, four at most.
     /// </summary>
@@ -188,7 +194,7 @@ public sealed class KernelHost : IDisposable
     }
 
     private JitHost NewJitHost()
-        => new(_options.EnableJit, _options.EnableJitChaining, _options.EnableJitRegisterHomes, _options.JitCompilerThreads, Log, _options.EnableJitSimd, _jitCompilers);
+        => new(_options.EnableJit, _options.EnableJitChaining, _options.EnableJitRegisterHomes, _options.JitCompilerThreads, Log, _options.EnableJitSimd, _jitCompilers, _options.EnableJitNative);
 
     /// <summary>The CPUs the kernel is offered: one unless it is an SMP kernel (<see cref="KernelOptions.Cpus"/>).</summary>
     public int Cpus { get; }

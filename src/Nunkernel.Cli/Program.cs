@@ -149,6 +149,7 @@ await using var machine = LinuxMachine.Create(new LinuxMachineOptions
     Cpus = opts.Cpus,
     EnableJitRegisterHomes = !opts.JitLocalRegisters,
     EnableJitSimd = !opts.NoJitSimd,
+    EnableJitNative = opts.JitNative,
     SplitKernelFunctions = !opts.NoKernelSplit,
     Precompile = opts.Precompile,
     PrecompilerOptions = new KernelPrecompilerOptions { Progress = PrecompileProgress() },
@@ -299,6 +300,8 @@ static void PrintStatistics(LinuxMachine machine, Stopwatch sw)
     if (j.Requested)
         Console.Error.WriteLine($"[host] jit: {j.Compiled} compiled ({j.Bytes / 1024} KiB of Wasm, {j.ILBytes / 1024} KiB of IL, {j.Split} split into {j.SplitRegions} regions, {j.Recompiled} recompiled, {j.Unoptimized} unoptimized, {j.Chained} chained, {j.Simd} with SIMD, {j.RegistersInMemory} registers in memory, {j.CompileMilliseconds:F0} ms in the background, max {j.MaxCompileMilliseconds:F1} ms), " +
             $"{j.Live} live (max {j.MaxLive}), {j.Freed} freed, {j.Discarded} discarded, {j.Unloaded} unloaded, {j.Failed} failed");
+    if (j.NativeCompiled + j.NativeFallbacks > 0)
+        Console.Error.WriteLine($"[host] jit: {j.NativeCompiled} compiled to machine code ({j.NativeCodeBytes / 1024} KiB, {j.NativeMilliseconds:F0} ms on the kernel's thread, max {j.MaxNativeMilliseconds:F2} ms), {j.NativeFallbacks} to CIL");
 }
 
 static Action<KernelPrecompileProgress> PrecompileProgress()
@@ -366,6 +369,7 @@ internal sealed record CliOptions
     public int Cpus { get; init; } = 1;
     public bool JitLocalRegisters { get; init; }
     public bool NoJitSimd { get; init; }
+    public bool JitNative { get; init; }
     public bool NoKernelSplit { get; init; }
     public bool Precompile { get; init; }
     public bool CheckedMemory { get; init; }
@@ -407,6 +411,8 @@ internal sealed record CliOptions
                              register file directly)
           --no-jit-simd      the guest's vector and crypto instructions (AdvSIMD, AES, SHA) run through kwemu's
                              interpreter, as without SIMD in the host (by default they are compiled too)
+          --jit-native       compile the guest JIT's code straight to x64 machine code, on the kernel's thread
+                             (a spike; x64 Linux only; by default it is compiled to CIL in the background)
           --no-kernel-split  compile every function of the kernel in one method: the JIT then leaves the largest
                              unoptimized, kwemu's interpreter among them (by default they are split; a precompiled
                              kernel has them whole either way, crossgen2 optimizes them whatever their size)
@@ -471,6 +477,7 @@ internal sealed record CliOptions
                     "--cpus" => o with { Cpus = int.Parse(Next()) },
                     "--jit-local-registers" => o with { JitLocalRegisters = true },
                     "--no-jit-simd" => o with { NoJitSimd = true },
+                    "--jit-native" => o with { JitNative = true },
                     "--no-kernel-split" => o with { NoKernelSplit = true },
                     "--precompile" => o with { Precompile = true },
                     "--checked-memory" => o with { CheckedMemory = true },
