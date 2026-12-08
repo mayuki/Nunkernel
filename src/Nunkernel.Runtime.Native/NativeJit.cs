@@ -23,6 +23,12 @@ public sealed record NativeModule(nint Entry, nint Chain, int CodeSize, int Call
 
     /// <summary>Statistics: locals that stay in kwemu's register file.</summary>
     public int RegistersInMemory { get; init; }
+
+    /// <summary>The code's entry counter (see <see cref="NativeJit.Compile"/>), or 0.</summary>
+    public nint Counter { get; init; }
+
+    /// <summary>How many times the code has been entered so far (chained entries included).</summary>
+    public unsafe long Entries => Counter == 0 ? 0 : Volatile.Read(ref *(long*)Counter);
 }
 
 /// <summary>
@@ -94,7 +100,8 @@ public sealed unsafe class NativeJit
     /// <see cref="NotSupportedException"/> for a module the native compiler does not handle; the caller compiles it to
     /// CIL instead.
     /// </summary>
-    public NativeModule Compile(WasmModule module)
+    /// <param name="countEntries">The code counts its entries (<see cref="NativeModule.Entries"/>), for a host that promotes the hot ones.</param>
+    public NativeModule Compile(WasmModule module, bool countEntries = false)
     {
         if (module.ImportedFunctionCount != 0 || module.Globals.Count != 0 || module.ImportedGlobalCount != 0
             || module.Data.Count != 0 || module.Elements.Count != 0 || module.StartFunction is not null || module.Bodies.Count != 1
@@ -102,12 +109,32 @@ public sealed unsafe class NativeJit
             throw new NotSupportedException("the native compiler takes only kwemu's modules: one function, the kernel's memory and table");
         var f = module.Exports.FirstOrDefault(e => e.Name == "f" && e.Kind == ExternalKind.Function)
             ?? throw new NotSupportedException("the module exports no function f");
-        var compiler = new X64Compiler(module, f.Index, _target, Options);
+        nint counter = countEntries ? AllocateCounter() : 0;
+        var compiler = new X64Compiler(module, f.Index, _target, counter != 0 ? Options with { EntryCounter = counter } : Options);
         byte[] code = compiler.Compile();
         nint entry = ExecutableMemory.Allocate(code);
         return new NativeModule(entry, entry + compiler.ChainOffset, code.Length, compiler.Calls, compiler.TailCalls,
             compiler.LocalsInRegisters, compiler.UsesSimd)
-        { Code = s_mapDirectory is not null ? code : null, RegistersInMemory = compiler.RegistersInMemory };
+        { Code = s_mapDirectory is not null ? code : null, RegistersInMemory = compiler.RegistersInMemory, Counter = counter };
+    }
+
+    // Entry counters: cells of 8 bytes in blocks that are never freed, like the code that increments them (and apart
+    // from it: a store into a line of code that runs would cost a pipeline flush)
+    private static readonly Lock s_counterLock = new();
+    private static long* s_nextCounter, s_endCounter;
+
+    private static nint AllocateCounter()
+    {
+        lock (s_counterLock)
+        {
+            if (s_nextCounter == s_endCounter)
+            {
+                const int Cells = 8192;
+                s_nextCounter = (long*)NativeMemory.AllocZeroed(Cells * sizeof(long));
+                s_endCounter = s_nextCounter + Cells;
+            }
+            return (nint)s_nextCounter++;
+        }
     }
 
     /// <summary>

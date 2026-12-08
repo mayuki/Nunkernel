@@ -33,6 +33,8 @@ internal sealed record X64CompilerOptions
     /// <summary>A local.get right after a local.set of a local in memory takes the register the store took the value from.</summary>
     public bool ForwardStores { get; init; } = true;
 
+    /// <summary>A 64-bit cell that every entry into the code increments (0: none).</summary>
+    public nint EntryCounter { get; init; }
     /// <summary>Caches of locals and known constants carry over labels that only forward branches reach (ifs, blocks).</summary>
     public bool MergeCaches { get; init; } = true;
     /// <summary>How much more a use inside a loop weighs, per level: 1 &lt;&lt; this.</summary>
@@ -702,6 +704,12 @@ internal sealed partial class X64Compiler
         ChainOffset = _a.Position;
         EmitCount(NativeRuntime.CountChained);
         _a.Bind(chained);
+        if (_options.EntryCounter != 0)
+        {
+            // Every entry, chained or not, counts (a tiered host promotes the modules that run most)
+            _a.MovImm(Reg.R11, _options.EntryCounter);
+            _a.OpImm(Alu.Add, new Mem(Reg.R11, 0), 1, true);
+        }
         LoadLocalRegisters(includeAll: false);
     }
 
