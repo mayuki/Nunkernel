@@ -829,8 +829,9 @@ unwinding through it:
 Of the 485 modules of a recorded run (`NUNKERNEL_JIT_DUMP`), all compile, in 0.6–0.8 ms each on average (0.12 ms per
 KiB of Wasm), to 1.5 times their bytes; RyuJIT takes about 1.3 ms per KiB. In a run of the workloads below, the CIL
 backend compiled about 395 modules in 2.8–3.3 s of background time (7–8 ms each, at most 67–114 ms); the native one
-compiled them in 0.42–0.44 s on the kernel's thread, at most 37 ms, which is its first module: the compiler is itself
-managed code that the JIT compiles in tiers.
+compiled them in 0.42–0.44 s inside `kw_host_jit_compile` (now `NUNKERNEL_JIT_NATIVE_SYNC=1`; by default native
+compiles run on a thread of their own), at most 37 ms, which is its first module: the compiler is itself managed code
+that the JIT compiles in tiers.
 
 **Speed.** The base shell's workloads (the table under Performance; seconds of guest time):
 
@@ -869,6 +870,18 @@ to 80 locals and sixteen members. That is the next step if the work goes on: reg
 the locals written back where the member leaves (the write-back cache already does that for scratch registers, for
 straight stretches). A compiler that compiles fast and installs at once is also a natural first tier: native code at
 once, and the CIL backend in the background for the modules that turn out hot, swapped in as now.
+
+**Tiered: native code first** (`--jit-tiered`, `KernelOptions.EnableJitTiered`). Native compiles run on a thread of
+their own (`NUNKERNEL_JIT_NATIVE_SYNC=1` compiles inside `kw_host_jit_compile` instead), so a slot holds its stub for
+about a millisecond instead of the CIL compilers' 13–19 ms, and the kernel's thread does not wait. The native code
+counts its entries (chained ones too) in a cell of its own; every 10 ms the native JIT's thread sends the modules past
+`NUNKERNEL_JIT_PROMOTE` entries (100,000 by default; 0 sends every module) to the CIL compilers, and the CIL code
+replaces the native code as the slot's function: kwemu's run loop and the CIL modules enter it. Native modules still
+chain to the native code, whose record stays: a chain from native code into managed code is a call from the
+trampoline, which keeps its 3 KiB frame until the call returns, and native and CIL modules alternating along one
+chain would pile those frames up. On the .NET SDK workload of docs/dotnet-guest-performance.md the tier does not pay
+(see "A native first tier" there): what it can take away, the wait for a compiler and the compilers' work, is a few
+percent of that boot by now, and native code costs about as much while it runs.
 
 `tests/Nunkernel.Runtime.Native.Test` compiles every module both ways and runs both from the same table slot of a
 kernel-like host (see Verification). `NUNKERNEL_JIT_NATIVE_OPTS` turns the optimizations off one by one (`nohomes`,

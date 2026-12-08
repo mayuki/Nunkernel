@@ -413,7 +413,7 @@ internal sealed record CliOptions
                              register file directly)
           --no-jit-simd      the guest's vector and crypto instructions (AdvSIMD, AES, SHA) run through kwemu's
                              interpreter, as without SIMD in the host (by default they are compiled too)
-          --jit-native       compile the guest JIT's code straight to x64 machine code, on the kernel's thread
+          --jit-native       compile the guest JIT's code straight to x64 machine code, on a thread of its own
                              (a spike; x64 Linux only; by default it is compiled to CIL in the background)
           --jit-tiered       the guest JIT's code runs as machine code first, and its hot modules are compiled to
                              CIL in the background (a spike; x64 Linux only)
