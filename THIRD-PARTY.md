@@ -8,9 +8,10 @@ downloads, and under which license each is.
 |---|---|---|
 | `src/`, `tests/`, `eng/`, `docs/`, the build files | Nunkernel's own code, except as below | MIT ([LICENSE](LICENSE)) |
 | `src/Nunkernel.Host`, `src/Nunkernel` (the parts listed [below](#ports-of-unkernels-javascript-sdk)) | Ports of upstream unkernel's JavaScript SDK to C# | MIT: Nunkernel's and unkernel's notices ([below](#ports-of-unkernels-javascript-sdk)) |
-| `kernel/unkernel.wasm` | The upstream unkernel kernel, unmodified | GPL-2.0-only as a whole ([kernel/COPYING](kernel/COPYING)) |
-| `kernel/unkernel.cil.dll` | `kernel/unkernel.wasm` compiled to CIL by Nunkernel's compiler | GPL-2.0-only, as the kernel it is translated from |
-| `upstream/manifest.json` | Version and hashes of the upstream kernel | Facts about upstream; MIT as the rest |
+| `kernel/unkernel.wasm` | The upstream unkernel kernel, built from source with Nunkernel's patches to kwemu | GPL-2.0-only as a whole ([kernel/COPYING](kernel/COPYING)) |
+| `kernel/unkernel.cil.dll`, `kernel/unkernel.smp.cil.dll` | `kernel/unkernel.wasm`, and the SMP kernel it carries as a patch, compiled to CIL by Nunkernel's compiler | GPL-2.0-only, as the kernels they are translated from |
+| `kernel/patches/` | Nunkernel's changes to unkernel's kwemu and to the step of its build that lowers the kernel, as patches | GPL-2.0-or-later, as the files of unkernel they change |
+| `upstream/manifest.json` | The upstream commit and release the kernel is built from, and hashes | Facts about upstream; MIT as the rest |
 
 ## Ports of unkernel's JavaScript SDK
 
@@ -68,22 +69,30 @@ Pooya Parsa) and the Wayland protocols, and copies no code of wland's compositor
 
 ## The kernel (`kernel/`)
 
-`kernel/unkernel.wasm` is `dist/unkernel.wasm` of the npm package
-[`unkernel`](https://www.npmjs.com/package/unkernel), at the version and SHA-256 pinned in
-[upstream/manifest.json](upstream/manifest.json), unmodified. It holds, as upstream's own THIRD-PARTY.md lists:
+`kernel/unkernel.wasm` is upstream unkernel's kernel, built by `eng/build-kernel.sh` from unkernel's source at the
+commit pinned in [upstream/manifest.json](upstream/manifest.json) with the patches in `kernel/patches/` applied
+(Nunkernel's changes to kwemu: a larger nursery and block table, a later compile threshold, the interpreter's
+loop kept apart from its cold paths when the kernel is lowered, a larger exec TLB, and a read ahead of the block
+that runs next), and bundled with
+the base initramfs, the command line and the data disk template of the upstream release pinned there (taken as they
+are from `dist/unkernel.wasm` of the npm package [`unkernel`](https://www.npmjs.com/package/unkernel)) and, as a
+patch to the kernel, the SMP build of the same patched source. It holds, as upstream's own THIRD-PARTY.md lists for
+its kernel:
 
-- **Linux** 7.3.4, GPL-2.0-only, with unkernel's patches (`kernel/patches/linux`, GPL-2.0-only; `arch/wasm` grew
+- **Linux** 7.3.8, GPL-2.0-only, with unkernel's patches (`kernel/patches/linux`, GPL-2.0-only; `arch/wasm` grew
   from [linux-wasm](https://github.com/joelseverin/linux-wasm) by Joel Severin)
-- **kwemu**, unkernel's aarch64 user-mode emulator and its JIT, linked into the kernel, GPL-2.0-or-later
+- **kwemu**, unkernel's aarch64 user-mode emulator and its JIT, linked into the kernel, GPL-2.0-or-later, with
+  Nunkernel's patches (`kernel/patches/`, GPL-2.0-or-later)
 - the base initramfs: **BusyBox** 1.37.0 (Alpine Linux's `busybox-static`), GPL-2.0, and unkernel's own guest tools,
   GPL-2.0-or-later
 - the kernel command line and the data disk template
 
 `kernel/unkernel.cil.dll` is that kernel compiled to CIL (a .NET assembly) by Nunkernel's Wasm-to-CIL compiler
-(`src/Nunkernel.Runtime`), so that it does not need to be compiled at every start. A mechanical translation is
-still the same work: it is under the kernel's license, GPL-2.0-only, like `unkernel.wasm`.
+(`src/Nunkernel.Runtime`), so that it does not need to be compiled at every start, and `kernel/unkernel.smp.cil.dll`
+the SMP kernel the same way. A mechanical translation is still the same work: they are under the kernel's license,
+GPL-2.0-only, like `unkernel.wasm`.
 
-Where the corresponding source of both is, and how to get it, is in [kernel/SOURCE.md](kernel/SOURCE.md).
+Where the corresponding source of all three is, and how to get it, is in [kernel/SOURCE.md](kernel/SOURCE.md).
 The GPL-2.0 text is [kernel/COPYING](kernel/COPYING).
 
 Nunkernel's position is that it runs the kernel as a separate program, as an emulator runs a guest: the host talks to

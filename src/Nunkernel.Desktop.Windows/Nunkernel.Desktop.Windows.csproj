@@ -6,6 +6,8 @@
     <UseWPF>true</UseWPF>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ServerGarbageCollection>false</ServerGarbageCollection>
+    <!-- No dynamic PGO, as in Nunkernel.Cli. -->
+    <TieredPGO>false</TieredPGO>
     <Description>Linux GUI apps of a Nunkernel guest as Windows windows: a WPF host for the Wayland compositor.</Description>
   </PropertyGroup>
 

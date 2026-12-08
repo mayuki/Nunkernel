@@ -268,6 +268,8 @@ public static partial class WasmCompiler
     /// (call_indirect checks agree in both directions) and keeps only its globals of its own. It goes into a
     /// collectible assembly with every function marked for full optimization: once nothing
     /// references the result's <see cref="LinkedModule.KeepAlive"/> and no thread runs its code, it is unloaded.
+    /// With <paramref name="assembly"/> it goes into that one, beside the modules compiled into it before for the
+    /// same host, and is unloaded with them (<see cref="LinkedAssembly"/>).
     /// </summary>
     /// <remarks>
     /// The JIT does not optimize methods past its size limits (<see cref="ILCost"/>), AggressiveOptimization or not, so
@@ -288,8 +290,9 @@ public static partial class WasmCompiler
     /// </para>
     /// </remarks>
     /// <exception cref="NotSupportedException">The module imports anything but a memory and a table, or has its own memory, table, segments or start function.</exception>
+    /// <exception cref="ArgumentException"><paramref name="assembly"/> holds modules of another host.</exception>
     public static LinkedModule CompileLinked(WasmModule module, CompiledModule host, string export, string? assemblyName = null, bool optimize = true,
-        FunctionSplitOptions? split = null, bool registerHomes = false)
+        FunctionSplitOptions? split = null, bool registerHomes = false, LinkedAssembly? assembly = null)
     {
         foreach (var imp in module.Imports)
         {
@@ -311,7 +314,8 @@ public static partial class WasmCompiler
         var options = split ?? FunctionSplitOptions.Default;
         for (int attempt = 1; ; attempt++)
         {
-            var linked = CompileLinkedOnce(module, host, exp, assemblyName, optimize, options, registerHomes, attempt);
+            // An assembly of its own for each attempt, unless the caller shares one among modules
+            var linked = CompileLinkedOnce(module, host, exp, assembly ?? new LinkedAssembly(assemblyName), optimize, options, registerHomes, attempt);
             if (linked.Measured.Load <= 1 || attempt == maxAttempts || double.IsPositiveInfinity(options.Threshold)) return linked;
 
             // The estimate was too low somewhere. Plan again as if the limits were that much lower: the function is
@@ -328,18 +332,15 @@ public static partial class WasmCompiler
         }
     }
 
-    private static LinkedModule CompileLinkedOnce(WasmModule module, CompiledModule host, Export exp, string? assemblyName, bool optimize,
+    private static LinkedModule CompileLinkedOnce(WasmModule module, CompiledModule host, Export exp, LinkedAssembly assembly, bool optimize,
         FunctionSplitOptions split, bool registerHomes, int attempt)
     {
-        string name = assemblyName ?? $"Nunkernel.Linked.{Guid.NewGuid():N}";
-        var ab = AssemblyBuilder.DefineDynamicAssembly(new AssemblyName(name), AssemblyBuilderAccess.RunAndCollect);
-        var mb = ab.DefineDynamicModule(name);
         const TypeAttributes classAttrs = TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed
             | TypeAttributes.Class | TypeAttributes.BeforeFieldInit;
         const FieldAttributes staticField = FieldAttributes.Public | FieldAttributes.Static;
         const MethodAttributes staticMethod = MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig;
 
-        var state = mb.DefineType(StateTypeName, classAttrs);
+        var (state, code) = assembly.DefineTypes(host, classAttrs);
         var globals = new FieldBuilder[module.TotalGlobalCount];
         for (int g = 0; g < globals.Length; g++)
             globals[g] = state.DefineField($"G{g}", CompilationContext.ClrType(module.GetGlobalType(g).Type), staticField);
@@ -347,7 +348,6 @@ public static partial class WasmCompiler
 
         var names = new FunctionNames(module);
         var functions = new MethodBuilder[module.TotalFunctionCount];
-        var code = mb.DefineType("Wasm.F0", classAttrs);
         for (int i = 0; i < module.FunctionTypeIndices.Count; i++)
         {
             var ft = module.Types[module.FunctionTypeIndices[i]];
@@ -445,6 +445,43 @@ public static partial class WasmCompiler
             il.Emit(OpCodes.Stelem_I);
         }
         il.Emit(OpCodes.Ret);
+    }
+}
+
+/// <summary>
+/// A collectible assembly that <see cref="WasmCompiler.CompileLinked"/> compiles modules into, one after another and
+/// from one thread at a time. The runtime gives every collectible assembly heaps, a block of code and memory mappings
+/// of its own and unloads it as a whole: modules that share one share those, and their code is unloaded together,
+/// once nothing references this object or the <see cref="LinkedModule.KeepAlive"/> of any of them and no thread runs
+/// their code. Each module keeps globals of its own.
+/// </summary>
+/// <remarks>
+/// All its modules are compiled against one host. A dynamic assembly resolves its references to another assembly by
+/// that assembly's name, and the first one referenced under a name stands for every later one: the copies of a kernel
+/// that several CPUs run are assemblies of one name, and a module for the second CPU, compiled beside one for the
+/// first, would use the first CPU's memory, table and globals.
+/// </remarks>
+public sealed class LinkedAssembly
+{
+    private readonly ModuleBuilder _module;
+    private CompiledModule? _host;
+
+    public LinkedAssembly(string? name = null)
+    {
+        name ??= $"Nunkernel.Linked.{Guid.NewGuid():N}";
+        _module = AssemblyBuilder.DefineDynamicAssembly(new AssemblyName(name), AssemblyBuilderAccess.RunAndCollect).DefineDynamicModule(name);
+    }
+
+    /// <summary>The modules compiled into it so far (a module compiled again for the JIT's limits counts each time: <see cref="LinkedModule.Attempts"/>).</summary>
+    public int Modules { get; private set; }
+
+    /// <summary>The types of the next module: its globals and its code (the first module's as they are named in an assembly of its own).</summary>
+    internal (TypeBuilder State, TypeBuilder Code) DefineTypes(CompiledModule host, TypeAttributes attributes)
+    {
+        if (!ReferenceEquals(_host ??= host, host)) throw new ArgumentException("The assembly holds modules of another host.", "assembly");
+        int n = Modules++;
+        return (_module.DefineType(n == 0 ? WasmCompiler.StateTypeName : $"{WasmCompiler.StateTypeName}{n}", attributes),
+            _module.DefineType($"Wasm.F{n}", attributes));
     }
 }
 

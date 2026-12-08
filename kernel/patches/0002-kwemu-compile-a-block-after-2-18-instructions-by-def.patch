@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 6 Dec 2026 15:24:54 +0000
+Subject: [PATCH] kwemu: compile a block after 2^18 instructions by default
+
+Nunkernel's change to kwemu, for the kernel Nunkernel carries.
+
+-Dkwemu-jit-threshold defaults to 262144 instead of 131072. Nunkernel
+answers kw_host_jit_compile with 2 ("installed, and compiles are costly
+here"), which doubles the threshold (costShift, bounded by
+max_cost_shift), so its guests compile at 2^19. Its compiles are
+RyuJIT's, 12 ms of a thread each: with the larger nursery and block
+table of the previous patch, a boot that builds a .NET project was 10%
+faster at 2^19 than at 2^17 (7% at 2^18, nothing more at 2^20;
+docs/dotnet-guest-performance.md in Nunkernel, Calibrating the cache).
+---
+ build.zig | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/build.zig b/build.zig
+index 9b89262..c458d35 100644
+--- a/build.zig
++++ b/build.zig
+@@ -40,7 +40,7 @@ pub fn build(b: *std.Build) void {
+     // only; off by default (the object then has no `unkernel` imports). The
+     // tests build a JIT-enabled harness and unit-test module regardless.
+     const jit = b.option(bool, "kwemu-jit", "kwemu: wasm JIT tier, needs the unkernel.kw_host_jit_* host imports (default: false)") orelse false;
+-    const jit_threshold = b.option(u32, "kwemu-jit-threshold", "kwemu: retired instructions in a block before it is compiled (default: 131072)") orelse 1 << 17;
++    const jit_threshold = b.option(u32, "kwemu-jit-threshold", "kwemu: retired instructions in a block before it is compiled (default: 262144)") orelse 1 << 18;
+     const jit_grow = b.option(u32, "kwemu-jit-grow", "kwemu: exits from a region towards a compiled block before it joins the region (default: 32768 per KiB of the region's module; 0 = never)") orelse 32768;
+     const jit_chain_grow_shift = b.option(u32, "kwemu-jit-chain-grow-shift", "kwemu: exits that stay in compiled code count 2^-N towards region growth (default 0)") orelse 0;
+     // wasm atomics in the wasm64 objects, so that a kernel linked with

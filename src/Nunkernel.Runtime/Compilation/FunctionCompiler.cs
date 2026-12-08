@@ -105,8 +105,12 @@ internal sealed partial class FunctionCompiler
         PlanHomes();
         var code = _body.Code.Span;
         var reader = new InstructionReader(code);
+        // Diagnostics: NUNKERNEL_ILMAP (a regex of function names) and NUNKERNEL_ILMAP_DIR write, for each IL offset where
+        // a Wasm instruction's IL starts, that instruction's offset in the module (to map a profile back to the Wasm)
+        var ilMap = s_ilMapFunctions is not null && s_ilMapFunctions.IsMatch(_name) ? new System.Text.StringBuilder() : null;
         while (reader.Read(out var ins))
         {
+            ilMap?.Append(System.Globalization.CultureInfo.InvariantCulture, $"{_il.ILOffset:x} {_body.CodeOffset + ins.Offset:x}\n");
             if (ins.Offset <= _skipUntil) continue; // inside a region compiled into a method of its own
             if (IsOmitted(ins.Offset)) continue;    // a load or store of a local that stays in memory
             _nextOpcode = reader.EndOfCode ? -1 : code[reader.Position];
@@ -136,7 +140,16 @@ internal sealed partial class FunctionCompiler
             if (_ctrl.Count == 0) break;
         }
         if (_ctrl.Count != 0) throw new WasmCompileException($"{_name}: function body did not end properly");
+        if (ilMap is not null)
+        {
+            string file = Path.Combine(Environment.GetEnvironmentVariable("NUNKERNEL_ILMAP_DIR") ?? ".",
+                string.Concat(_name.Split(Path.GetInvalidFileNameChars())) + ".ilmap");
+            File.WriteAllText(file, ilMap.ToString());
+        }
     }
+
+    private static readonly System.Text.RegularExpressions.Regex? s_ilMapFunctions =
+        Environment.GetEnvironmentVariable("NUNKERNEL_ILMAP") is { Length: > 0 } pattern ? new(pattern) : null;
 
     // ---- Stack tracking ----
 

@@ -17,7 +17,7 @@ public class KernelAssemblyTests
     private static string KernelOrSkip()
     {
         string? kernel = LinuxMachine.FindKernel();
-        Assert.SkipWhen(kernel is null, "unkernel.wasm was not found (kernel/unkernel.wasm, or run eng/fetch-unkernel)");
+        Assert.SkipWhen(kernel is null, "unkernel.wasm was not found (the repository's kernel/unkernel.wasm)");
         return kernel;
     }
 
@@ -47,7 +47,7 @@ public class KernelAssemblyTests
             using (var pe = new PEReader(File.OpenRead(assembly)))
             {
                 var md = pe.GetMetadataReader();
-                Assert.Contains(md.MethodDefinitions, h => md.GetString(md.GetMethodDefinition(h).Name).StartsWith("kw_run$region", StringComparison.Ordinal));
+                Assert.Contains(md.MethodDefinitions, h => md.GetString(md.GetMethodDefinition(h).Name).StartsWith(".La64.decode.exec$region", StringComparison.Ordinal));
             }
 
             await using var m = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = kernelPath, MemoryMiB = 128, EnableJit = false });

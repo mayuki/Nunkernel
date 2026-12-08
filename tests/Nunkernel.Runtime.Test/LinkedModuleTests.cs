@@ -149,6 +149,98 @@ public class LinkedModuleTests
         Assert.Throws<NotSupportedException>(() => WasmCompiler.CompileLinked(JitModule(), host.Compiled, "missing"));
     }
 
+    [Fact]
+    public void ModulesThatShareAnAssemblyKeepGlobalsOfTheirOwn()
+    {
+        var host = Host();
+        var assembly = new LinkedAssembly();
+        var a = WasmCompiler.CompileLinked(JitModule(), host.Compiled, "f", assembly: assembly);
+        var b = WasmCompiler.CompileLinked(JitModule(), host.Compiled, "f", assembly: assembly);
+        Assert.Equal(2, assembly.Modules);
+        Assert.Same(a.Function.Module, b.Function.Module);
+        Assert.NotSame(a.Function.DeclaringType, b.Function.DeclaringType);
+
+        var run = host.GetFunction<Func<long, long, long>>("run");
+        host.Table[1] = a.EntryPoint;
+        run(1, 0);
+        Assert.Equal(1000 + 2, run(1, 0));
+        host.Table[1] = b.EntryPoint;
+        Assert.Equal(1000 + 1, run(1, 0)); // b's own count
+        host.Table[1] = a.EntryPoint;
+        Assert.Equal(1000 + 3, run(1, 0));
+        GC.KeepAlive(a);
+        GC.KeepAlive(b);
+    }
+
+    [Fact]
+    public void AnAssemblyHoldsTheModulesOfOneHost()
+    {
+        // Refused whatever the hosts are called: when they are assemblies of one name, as the copies of a kernel that
+        // two CPUs run, the runtime binds the second module to the first host's memory, table and globals
+        var first = Host();
+        var second = Host();
+        var assembly = new LinkedAssembly();
+        WasmCompiler.CompileLinked(JitModule(), first.Compiled, "f", assembly: assembly);
+        Assert.Throws<ArgumentException>(() => WasmCompiler.CompileLinked(JitModule(), second.Compiled, "f", assembly: assembly));
+        Assert.Equal(1, assembly.Modules);
+
+        // An assembly each: every module stores to its own host's memory
+        var a = WasmCompiler.CompileLinked(JitModule(), first.Compiled, "f");
+        var b = WasmCompiler.CompileLinked(JitModule(), second.Compiled, "f");
+        first.Table[1] = a.EntryPoint;
+        second.Table[1] = b.EntryPoint;
+        first.GetFunction<Func<long, long, long>>("run")(1, 7);
+        second.GetFunction<Func<long, long, long>>("run")(1, 9);
+        Assert.Equal(7, first.GetFunction<Func<int, long>>("load64")(64));
+        Assert.Equal(9, second.GetFunction<Func<int, long>>("load64")(64));
+        GC.KeepAlive(a);
+        GC.KeepAlive(b);
+    }
+
+    /// <summary>Two modules in one assembly, both run, of which only the second stays referenced (in <paramref name="installed"/>).</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (WeakReference First, WeakReference Second) InstallTwoAndReleaseOne(WasmInstance host, LinkedModule?[] installed)
+    {
+        var assembly = new LinkedAssembly();
+        var first = WasmCompiler.CompileLinked(JitModule(), host.Compiled, "f", assembly: assembly);
+        var second = WasmCompiler.CompileLinked(JitModule(), host.Compiled, "f", assembly: assembly);
+        var run = host.GetFunction<Func<long, long, long>>("run");
+        host.Table[1] = first.EntryPoint;
+        Assert.Equal(1000 + 1, run(1, 0));
+        host.Table[1] = second.EntryPoint;
+        Assert.Equal(1000 + 1, run(1, 0));
+        installed[0] = second;
+        return (new WeakReference(first.KeepAlive[^1]), new WeakReference(second.KeepAlive[^1]));
+    }
+
+    [Fact]
+    public void ModulesThatShareAnAssemblyAreUnloadedTogether()
+    {
+        var host = Host();
+        var run = host.GetFunction<Func<long, long, long>>("run");
+        nint stub = host.Table[1];
+        var installed = new LinkedModule?[1];
+        var (first, second) = InstallTwoAndReleaseOne(host, installed);
+        for (int i = 0; i < 5; i++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+        Assert.True(first.IsAlive); // released, but the module that is installed holds the assembly
+        Assert.Equal(1000 + 2, run(1, 0));
+
+        host.Table[1] = stub;
+        installed[0] = null;
+        for (int i = 0; i < 20 && (first.IsAlive || second.IsAlive); i++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+        Assert.False(first.IsAlive);
+        Assert.False(second.IsAlive);
+        Assert.Equal(-1, run(1, 0));
+    }
+
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static WeakReference InstallAndRelease(WasmInstance host)
     {

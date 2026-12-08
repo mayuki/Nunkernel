@@ -13,6 +13,7 @@ internal static unsafe partial class VirtualMemory
     private const int MapPrivate = 0x02;
     private const int MapAnonymousLinux = 0x20, MapNoReserveLinux = 0x4000;
     private const int MapAnonymousBsd = 0x1000; // macOS and the BSDs
+    private const int MadvHugePage = 14; // Linux
     // VirtualAlloc and VirtualFree
     private const uint MemCommit = 0x1000, MemReserve = 0x2000, MemRelease = 0x8000;
     private const uint PageNoAccess = 0x01, PageReadWrite = 0x04;
@@ -32,6 +33,16 @@ internal static unsafe partial class VirtualMemory
             ? VirtualAlloc(address, (nuint)size, MemCommit, PageReadWrite) != null
             : mprotect((nint)address, (nuint)size, ProtRead | ProtWrite) == 0;
 
+    /// <summary>
+    /// Asks the operating system to back a committed range with large pages where it can. Only Linux has such a
+    /// request (transparent huge pages, which many distributions give only to memory that asks for them: "madvise" in
+    /// /sys/kernel/mm/transparent_hugepage/enabled). It is advice: where it is refused, the range keeps its pages.
+    /// </summary>
+    public static void PreferLargePages(byte* address, ulong size)
+    {
+        if (OperatingSystem.IsLinux()) _ = madvise((nint)address, (nuint)size, MadvHugePage);
+    }
+
     /// <summary>Gives a whole reservation back.</summary>
     public static void Release(byte* address, ulong size)
     {
@@ -48,6 +59,9 @@ internal static unsafe partial class VirtualMemory
 
     [LibraryImport("libc", SetLastError = true)]
     private static partial int munmap(nint address, nuint length);
+
+    [LibraryImport("libc", SetLastError = true)]
+    private static partial int madvise(nint address, nuint length, int advice);
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
     private static partial void* VirtualAlloc(void* address, nuint size, uint allocationType, uint protection);

@@ -2,7 +2,7 @@ namespace Nunkernel.Test;
 
 /// <summary>
 /// A machine booted to the shell prompt. Compiling and booting takes seconds, so a test class shares one.
-/// Tests are skipped when unkernel.wasm is missing (eng/fetch-unkernel was not run).
+/// Tests are skipped when unkernel.wasm is missing (outside the repository, which carries it in kernel/).
 /// </summary>
 public sealed class BootedMachine : IAsyncLifetime
 {
@@ -17,7 +17,7 @@ public sealed class BootedMachine : IAsyncLifetime
     public static LinuxMachine CreateOrSkip(Func<LinuxMachineOptions, LinuxMachineOptions>? configure = null)
     {
         string? kernel = LinuxMachine.FindKernel();
-        Assert.SkipWhen(kernel is null, "artifacts/unkernel.wasm was not found (run eng/fetch-unkernel.sh or eng/fetch-unkernel.ps1)");
+        Assert.SkipWhen(kernel is null, "unkernel.wasm was not found (the repository's kernel/unkernel.wasm)");
         var options = new LinuxMachineOptions { KernelPath = kernel, MemoryMiB = 128 };
         return LinuxMachine.Create(configure?.Invoke(options) ?? options);
     }
