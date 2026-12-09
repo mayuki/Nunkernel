@@ -83,6 +83,10 @@ internal sealed unsafe class FuzzCases : IGuestPages, IDisposable
         (0x0D408000, 2), (0x4D40C400, 2), (0x4D008400, 2), (0xD50B7520, 0),                                                    // LD1 of an element, LD1R, ST1; IC IVAU
         (0xD53B4200, 1), (0xD51B4200, 1), (0xD53B4420, 1),                                                                     // MRS and MSR of NZCV, MRS of FPSR
         (0x4E002000, 3), (0x0E002000, 3), (0x4E000000, 3),                                                                     // TBL of two registers, and of one
+        (0xCE608000, 3), (0xCE608400, 3), (0xCE608800, 3), (0xCEC08000, 2),                                                    // SHA512H, SHA512H2, SHA512SU1, SHA512SU0
+        (0xCE608C00, 3), (0xCE000000, 4), (0xCE200000, 4), (0xCE800000, 5),                                                    // RAX1, EOR3, BCAX, XAR
+        (0x1E780000, 2), (0x9E780000, 2), (0x1E790000, 2), (0x9E790000, 2), (0x1E380000, 2), (0x9E390000, 2),                  // FCVTZS, FCVTZU
+        (0x1E600000, 2), (0x9E680000, 2), (0x1E710000, 2), (0x5EE1B800, 2), (0x7EE1B800, 2), (0x5EA1B800, 2),                  // FCVTNS, FCVTPS, FCVTMU; in the register
     ];
 
     private ulong Pointer()
@@ -155,7 +159,15 @@ internal sealed unsafe class FuzzCases : IGuestPages, IDisposable
             {
                 // Instructions that random words rarely are: the crypto extensions, the element forms of LD1
                 var (template, registers) = s_rare[_rng.Next(s_rare.Length)];
-                w = template | (uint)_rng.Next(32) | (registers == 1 ? 0 : (uint)_rng.Next(32) << 5) | (registers == 3 ? (uint)_rng.Next(32) << 16 : 0);
+                w = template | (uint)_rng.Next(32) | (registers == 1 ? 0 : (uint)_rng.Next(32) << 5) | (registers >= 3 ? (uint)_rng.Next(32) << 16 : 0);
+                if (registers >= 4) w |= (uint)_rng.Next(registers == 4 ? 32 : 64) << 10; // a fourth register, or six bits of a count
+            }
+            else if (_rng.Next(40) == 0)
+            {
+                // LD2.. ST4: of every size, half of them with a post-index (a register's, or the bytes moved)
+                w = 0x0C000000 | (uint)_rng.Next(2) << 30 | (uint)_rng.Next(2) << 22 | (uint)_rng.Next(3) << 14 | (uint)_rng.Next(4) << 10
+                    | (uint)_rng.Next(32) << 5 | (uint)_rng.Next(32);
+                if (_rng.Next(2) == 0) w |= 1u << 23 | (uint)(_rng.Next(3) == 0 ? 31 : _rng.Next(32)) << 16;
             }
             else
             {

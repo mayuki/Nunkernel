@@ -286,6 +286,9 @@ internal unsafe sealed class Asm
 
     public void VMFlags(int pp, int map, int op, int reg, int bas, int disp) { VM(pp, map, op, reg, 0, bas, -1, disp); FlagsDirty = true; }
 
+    /// <summary>vzeroupper: the upper halves of the YMM registers cleared, and the CPU told that they are.</summary>
+    public void Vzeroupper() { B(0xC5); B(0xF8); B(0x77); }
+
     public static void Patch32(byte* at, byte* target) => *(int*)at = checked((int)(target - (at + 4)));
     public void Here8(byte* at) => *at = checked((byte)(sbyte)(P - (at + 1)));
 }

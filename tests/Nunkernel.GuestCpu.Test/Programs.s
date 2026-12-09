@@ -1,7 +1,7 @@
 // The programs of EngineTests. Each ends at an undefined word (udf #0), where the engine has nothing to run.
 // Programs.cs is made from this file: see eng/a64x/gen-programs.py.
         .text
-        .arch armv8.2-a+lse
+        .arch armv8.2-a+lse+sha3
 
 Sum:    // x0 = 1 + 2 + ... + x1
         mov     x0, #0
@@ -187,6 +187,58 @@ Status: // NZCV and the FP status as registers: x0 = NZCV after a compare of x1 
         mrs     x7, fpsr
         msr     fpcr, x8
         mrs     x9, fpcr
+        udf     #0
+
+Convert: // FP values converted that the integer cannot hold: w0 and x1 = d0 toward zero, w2 and x3 = d1 without a sign, w4 = d2,
+        // x5 = d3 to the nearest, w6 = d4 without a sign; x7 = FPSR
+        fcvtzs  w0, d0
+        fcvtzs  x1, d0
+        fcvtzu  w2, d1
+        fcvtzu  x3, d1
+        fcvtzs  w4, d2
+        fcvtns  x5, d3
+        fcvtzu  w6, d4
+        mrs     x7, fpsr
+        udf     #0
+
+InTurn: // the bytes at x0 into registers, element by element in turn, and back to memory at x1: by two, three and four, of
+        // several sizes, whole registers and halves; x0 and x1 move as the instructions say (x2 for the last)
+        ld2     {v0.16b, v1.16b}, [x0]
+        st2     {v0.16b, v1.16b}, [x1], #32
+        ld3     {v2.8h, v3.8h, v4.8h}, [x0]
+        st3     {v2.8h, v3.8h, v4.8h}, [x1], #48
+        ld4     {v5.4s, v6.4s, v7.4s, v8.4s}, [x0]
+        st4     {v5.4s, v6.4s, v7.4s, v8.4s}, [x1], #64
+        ld4     {v9.16b, v10.16b, v11.16b, v12.16b}, [x0], #64
+        st4     {v9.8b, v10.8b, v11.8b, v12.8b}, [x1], #32
+        ld2     {v13.2d, v14.2d}, [x0], x2
+        ld3     {v15.8b, v16.8b, v17.8b}, [x0]
+        st2     {v13.2d, v14.2d}, [x1]
+        udf     #0
+
+Sha512: // SHA-512's two halves of a round and its schedule's two steps on v0.. v4, then SHA-3's four operations on the results
+        sha512h   q0, q1, v2.2d
+        sha512h2  q3, q1, v0.2d
+        sha512su0 v4.2d, v1.2d
+        sha512su1 v4.2d, v2.2d, v3.2d
+        eor3      v5.16b, v0.16b, v3.16b, v4.16b
+        rax1      v6.2d, v5.2d, v4.2d
+        xar       v7.2d, v6.2d, v5.2d, #13
+        bcax      v8.16b, v7.16b, v6.16b, v5.16b
+        udf     #0
+
+Poly:   // multiplications by an element, with sums, as a MAC's inner loop has them; bits shifted into a register, as a cipher's rotation
+        umull   v2.2d, v0.2s, v1.s[1]
+        umlal2  v2.2d, v0.4s, v1.s[2]
+        umlal   v2.2d, v0.2s, v1.2s
+        mul     v3.4s, v0.4s, v1.s[3]
+        shl     v4.4s, v0.4s, #12
+        sri     v4.4s, v0.4s, #20
+        ushr    v5.4s, v0.4s, #25
+        sli     v5.4s, v0.4s, #7
+        urshr   v6.16b, v0.16b, #3
+        ssra    v6.8h, v1.8h, #2
+        rshrn   v7.8b, v0.8h, #4
         udf     #0
 
 CallFar: // x0 = what the function at x10's page start + 0x100 leaves there, called by a branch across pages

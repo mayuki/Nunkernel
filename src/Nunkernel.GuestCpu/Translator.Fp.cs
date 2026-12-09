@@ -5,9 +5,10 @@ namespace Nunkernel.GuestCpu;
 // Scalar floating point. The registers are in the register file; XMM0..XMM3 carry what an instruction works on.
 //
 // x64 and A64 agree on IEEE 754 arithmetic where no NaN is involved and FPCR is zero (round to nearest, no flushing,
-// no default NaN): so generated code checks FPCR once a block, and an operation whose result is a NaN, or a
-// conversion out of the integer's range, hands the instruction back to the interpreter, which knows A64's rules for
-// those. The cumulative exception flags come from the host's MXCSR (CpuEngine.Run).
+// no default NaN): so generated code checks FPCR once a block, and an operation whose result is a NaN hands the
+// instruction back to the interpreter, which knows A64's rules for those. (A conversion to an integer that cannot
+// hold the value does not: a guest's JIT makes many, and A64's result is simple.) The cumulative exception flags
+// come from the host's MXCSR (CpuEngine.Run).
 internal unsafe sealed partial class Translator
 {
     private const int X0 = 0, X1 = 1, X2 = 2, X3 = 3;
@@ -303,7 +304,7 @@ internal unsafe sealed partial class Translator
             if (!emit) return Fc.Clob;
             GuardFpcr(pc);
             LdLow(X0, rn, dbl);
-            FpToInteger((int)rmode, opcode == 1, sf, dbl, pc);
+            FpToInteger((int)rmode, opcode == 1, sf, dbl);
             SetReg(rd, RAX);
             return Fc.Clob;
         }
@@ -322,21 +323,22 @@ internal unsafe sealed partial class Translator
     }
 
     /// <summary>
-    /// RAX = the FP value in XMM0 as an integer, rounded as rmode says (0 nearest, 1 up, 2 down, 3 toward zero). A
-    /// value that may not fit (or a NaN) is the interpreter's, and it is found by comparing first, which raises
-    /// nothing: the host's conversion would call such a value invalid, and the rounding before it inexact, where
-    /// A64 has its own rules. Inside the range: round as asked (raising inexact), then convert.
+    /// RAX = the FP value in XMM0 as an integer, rounded as rmode says (0 nearest, 1 up, 2 down, 3 toward zero).
+    /// Inside the integer's range: round as asked (raising inexact), then convert. Whether the value is inside is
+    /// found by comparing first, which raises nothing: the host's conversion would call a value outside invalid, and
+    /// the rounding before it inexact, where A64 has its own rules. Those are, for a value that rounds to something
+    /// outside, the range's end and "invalid" alone, and zero for a NaN. They are made here too, away from the
+    /// blocks, since a guest's JIT converts what it has and looks at the result afterwards. The first comparison
+    /// leaves a margin at both ends, where the rounding decides; what turns out to be inside after all goes back.
     /// </summary>
-    private void FpToInteger(int rmode, bool unsigned, bool sf, bool dbl, ulong pc)
+    private void FpToInteger(int rmode, bool unsigned, bool sf, bool dbl)
     {
         int pp = dbl ? PF2 : PF3, cmp = dbl ? P66 : P0;
-        if (unsigned) { Zero(X1); a.VFlags(cmp, M0F, 0x2E, X0, X1); HandBackIf(CcB, pc); }
-        else
-        {
-            // above -2^31 or -2^63
-            a.VMFlags(cmp, M0F, 0x2E, X0, R13, _e.Constant(dbl ? (sf ? 0xC3E0000000000000UL : 0xC1E0000000000000UL) : sf ? 0xDF000000UL : 0xCF000000UL, 0));
-            HandBackIf(CcBE, pc);
-        }
+        // the smallest value of the integer: -2^31 or -2^63, or zero
+        int lowest = unsigned ? -1 : _e.Constant(dbl ? (sf ? 0xC3E0000000000000UL : 0xC1E0000000000000UL) : sf ? 0xDF000000UL : 0xCF000000UL, 0);
+        byte* low;
+        if (unsigned) { Zero(X1); a.VFlags(cmp, M0F, 0x2E, X0, X1); low = a.Jcc(CcB); }
+        else { a.VMFlags(cmp, M0F, 0x2E, X0, R13, lowest); low = a.Jcc(CcBE); }
         // below the largest value of the integer (the nearest FP number below it that leaves room to round up)
         ulong high = (unsigned, sf, dbl) switch
         {
@@ -346,7 +348,8 @@ internal unsafe sealed partial class Translator
             (true, true, true) => 0x43F0000000000000, _ => 0x5F800000,
         };
         a.VMFlags(cmp, M0F, 0x2E, X0, R13, _e.Constant(high, 0));
-        HandBackIf(CcAE, pc);
+        byte* above = a.Jcc(CcAE);
+        byte* inside = a.P;
         if (rmode != 3) a.VI(P66, M3A, dbl ? 0x0B : 0x0A, X0, X0, X0, rmode switch { 0 => 0, 1 => 2, _ => 1 });
         if (unsigned && sf)
         {
@@ -364,5 +367,40 @@ internal unsafe sealed partial class Translator
             a.Here8(done);
         }
         else a.V(pp, M0F, 0x2C, RAX, 0, X0, w: sf || unsigned);
+
+        byte* back = a.P;
+        byte* hot = ToCold();
+        Patch32(low, a.P); Patch32(above, a.P);
+        ulong least = unsigned ? 0 : sf ? 1UL << 63 : 0x80000000, most = (unsigned, sf) switch
+        {
+            (false, false) => 0x7FFFFFFF, (false, true) => long.MaxValue, (true, false) => uint.MaxValue, _ => ulong.MaxValue,
+        };
+        // the first value past the integer's largest: 2^31, 2^63, 2^32, 2^64
+        ulong past = (unsigned, sf, dbl) switch
+        {
+            (false, false, true) => 0x41E0000000000000, (false, false, false) => 0x4F000000,
+            (false, true, true) => 0x43E0000000000000, (false, true, false) => 0x5F000000,
+            (true, false, true) => 0x41F0000000000000, (true, false, false) => 0x4F800000,
+            (true, true, true) => 0x43F0000000000000, _ => 0x5F800000,
+        };
+        a.VFlags(cmp, M0F, 0x2E, X0, X0);
+        byte* nan = a.Jcc8(CcP);
+        a.VI(P66, M3A, dbl ? 0x0B : 0x0A, X1, X0, X0, 8 | rmode switch { 0 => 0, 1 => 2, 2 => 1, _ => 3 }); // rounded, and nothing raised
+        if (unsigned) { Zero(X2); a.VFlags(cmp, M0F, 0x2E, X1, X2); }
+        else a.VMFlags(cmp, M0F, 0x2E, X1, R13, lowest);
+        byte* below = a.Jcc8(CcB);
+        a.VMFlags(cmp, M0F, 0x2E, X1, R13, _e.Constant(past, 0));
+        a.JccTo(CcB, inside);
+        a.MovRI(RAX, most);
+        byte* invalid = a.Jmp8();
+        a.Here8(nan);
+        a.MovRI(RAX, 0);
+        byte* invalid2 = a.Jmp8();
+        a.Here8(below);
+        a.MovRI(RAX, least);
+        a.Here8(invalid); a.Here8(invalid2);
+        a.AluMI(OR, false, R14, CpuEngine.OffFpsr, CpuEngine.FpsrIoc);
+        a.JmpTo(back);
+        ToHot(hot);
     }
 }

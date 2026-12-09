@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+using System.Numerics;
 namespace Nunkernel.GuestCpu.Test;
 
 /// <summary>The engine on small programs (Programs.s): what they compute, and what the engine says where it stops.</summary>
@@ -156,6 +158,140 @@ public unsafe class EngineTests
         Assert.Equal(0x0800_0082UL, m.X(7)); // QC and IDC as set, and DZC of the division
         Assert.Equal(0x0800_0082u, m.Fpsr);
         Assert.Equal(0x0040_0000UL, m.X(9));
+    }
+
+    [Fact]
+    public void AValueOutsideTheIntegerIsTheRangesEndAndInvalid()
+    {
+        using var m = NewMachine();
+        m.D(0) = 1e30; m.D(1) = -5.0; m.D(2) = double.NaN; m.D(3) = double.NegativeInfinity; m.D(4) = 5e9;
+        m.RunToEnd(Programs.Convert); // (machine code all the way: an instruction handed back would end the run)
+        Assert.Equal(0x7FFF_FFFFUL, m.X(0));
+        Assert.Equal((ulong)long.MaxValue, m.X(1));
+        Assert.Equal(0UL, m.X(2));
+        Assert.Equal(0UL, m.X(3));
+        Assert.Equal(0UL, m.X(4));
+        Assert.Equal(1UL << 63, m.X(5));
+        Assert.Equal(0xFFFF_FFFFUL, m.X(6));
+        Assert.Equal(1UL, m.X(7)); // invalid, and nothing else: not inexact
+        Assert.Equal(1u, m.Fpsr);
+    }
+
+    [Fact]
+    public void AValueInsideTheIntegerIsConvertedAsBefore()
+    {
+        using var m = NewMachine();
+        m.D(0) = -2.75; m.D(1) = 3.5; m.D(2) = 7.0; m.D(3) = -2.5; m.D(4) = 4294967295.0;
+        m.RunToEnd(Programs.Convert);
+        Assert.Equal(0xFFFF_FFFEUL, m.X(0));
+        Assert.Equal(unchecked((ulong)-2L), m.X(1));
+        Assert.Equal(3UL, m.X(2));
+        Assert.Equal(3UL, m.X(3));
+        Assert.Equal(7UL, m.X(4));
+        Assert.Equal(unchecked((ulong)-2L), m.X(5)); // to the nearest, a tie to the even one
+        Assert.Equal(0xFFFF_FFFFUL, m.X(6));
+        Assert.Equal(0x10UL, m.X(7)); // inexact
+    }
+
+    [Fact]
+    public void RegistersLoadAndStoreTheirElementsInTurn()
+    {
+        using var m = NewMachine();
+        byte* from = m.At(TestMachine.DataAt), to = m.At(TestMachine.DataAt + 0x800);
+        for (int i = 0; i < 256; i++) from[i] = (byte)(i * 7 + 3);
+        m.X(0) = TestMachine.DataAt; m.X(1) = TestMachine.DataAt + 0x800; m.X(2) = 40;
+        m.RunToEnd(Programs.InTurn);
+        var source = new ReadOnlySpan<byte>(from, 256);
+        // Taken apart and put together again: the same bytes
+        Assert.True(source[..32].SequenceEqual(new ReadOnlySpan<byte>(to, 32)));
+        Assert.True(source[..48].SequenceEqual(new ReadOnlySpan<byte>(to + 32, 48)));
+        Assert.True(source[..64].SequenceEqual(new ReadOnlySpan<byte>(to + 80, 64)));
+        Assert.True(source[..32].SequenceEqual(new ReadOnlySpan<byte>(to + 144, 32)));
+        Assert.True(source.Slice(64, 32).SequenceEqual(new ReadOnlySpan<byte>(to + 176, 32)));
+        // And apart, each register has every second, third or fourth element
+        for (int i = 0; i < 16; i++)
+        {
+            Assert.Equal(source[2 * i], m.VBytes(0)[i]);
+            Assert.Equal(source[2 * i + 1], m.VBytes(1)[i]);
+            Assert.Equal(source[6 * (i / 2) + i % 2 + 4], m.VBytes(4)[i]);
+            Assert.Equal(source[16 * (i / 4) + i % 4 + 8], m.VBytes(7)[i]);
+            Assert.Equal(source[4 * i + 3], m.VBytes(12)[i]);
+            Assert.Equal(i < 8 ? source[64 + 40 + 3 * i + 1] : 0, m.VBytes(16)[i]);
+        }
+        Assert.Equal(TestMachine.DataAt + 64 + 40, m.X(0));
+        Assert.Equal(TestMachine.DataAt + 0x800 + 176, m.X(1));
+    }
+
+    [Fact]
+    public void Sha512AndSha3AreComputedWithoutInstructionsForThem()
+    {
+        using var m = NewMachine();
+        var rng = new Random(512);
+        ulong[][] v = new ulong[9][];
+        for (int i = 0; i < 9; i++) { v[i] = [(ulong)rng.NextInt64(long.MinValue, long.MaxValue), (ulong)rng.NextInt64(long.MinValue, long.MaxValue)]; m.V(i) = v[i][0]; m.V(i, 1) = v[i][1]; }
+        m.RunToEnd(Programs.Sha512);
+
+        // The same, as the architecture's description has it
+        static ulong R(ulong x, int n) => BitOperations.RotateRight(x, n);
+        static ulong Big1(ulong x) => R(x, 14) ^ R(x, 18) ^ R(x, 41);
+        static ulong Big0(ulong x) => R(x, 28) ^ R(x, 34) ^ R(x, 39);
+        {
+            ulong[] x = v[1], y = v[2], w = v[0];
+            ulong high = ((y[1] & x[0]) ^ (~y[1] & x[1])) + Big1(y[1]) + w[1];
+            ulong t = high + y[0];
+            v[0] = [((t & y[1]) ^ (~t & x[0])) + Big1(t) + w[0], high];
+        }
+        {
+            ulong[] x = v[1], y = v[0], w = v[3];
+            ulong high = ((x[0] & y[1]) ^ (x[0] & y[0]) ^ (y[1] & y[0])) + Big0(y[0]) + w[1];
+            v[3] = [((high & y[0]) ^ (high & y[1]) ^ (y[1] & y[0])) + Big0(high) + w[0], high];
+        }
+        {
+            static ulong Small0(ulong x) => R(x, 1) ^ R(x, 8) ^ (x >> 7);
+            v[4] = [v[4][0] + Small0(v[4][1]), v[4][1] + Small0(v[1][0])];
+            static ulong Small1(ulong x) => R(x, 19) ^ R(x, 61) ^ (x >> 6);
+            v[4] = [v[4][0] + Small1(v[2][0]) + v[3][0], v[4][1] + Small1(v[2][1]) + v[3][1]];
+        }
+        v[5] = [v[0][0] ^ v[3][0] ^ v[4][0], v[0][1] ^ v[3][1] ^ v[4][1]];
+        v[6] = [v[5][0] ^ BitOperations.RotateLeft(v[4][0], 1), v[5][1] ^ BitOperations.RotateLeft(v[4][1], 1)];
+        v[7] = [R(v[6][0] ^ v[5][0], 13), R(v[6][1] ^ v[5][1], 13)];
+        v[8] = [v[7][0] ^ (v[6][0] & ~v[5][0]), v[7][1] ^ (v[6][1] & ~v[5][1])];
+        for (int i = 0; i < 9; i++)
+        {
+            Assert.Equal(v[i][0], m.V(i));
+            Assert.Equal(v[i][1], m.V(i, 1));
+        }
+    }
+
+    [Fact]
+    public void AMultiplicationByAnElementAndAShiftIntoARegister()
+    {
+        using var m = NewMachine();
+        uint[] a = [0xFFFF_FFF1, 0x8000_0003, 0x1234_5678, 0x9ABC_DEF0], b = [7, 0xFFFF_FFFF, 0x1_0001, 0x8000_0001];
+        m.V(0) = a[0] | (ulong)a[1] << 32; m.V(0, 1) = a[2] | (ulong)a[3] << 32;
+        m.V(1) = b[0] | (ulong)b[1] << 32; m.V(1, 1) = b[2] | (ulong)b[3] << 32;
+        m.V(6) = 0x0101_0101_0101_0101; m.V(6, 1) = 0x0202_0202_0202_0202;
+        m.RunToEnd(Programs.Poly);
+        // The lower two by an element, the upper two by another added, and the lower two by the lower two
+        Assert.Equal((ulong)a[0] * b[1] + (ulong)a[2] * b[2] + (ulong)a[0] * b[0], m.V(2));
+        Assert.Equal((ulong)a[1] * b[1] + (ulong)a[3] * b[2] + (ulong)a[1] * b[1], m.V(2, 1));
+        for (int i = 0; i < 4; i++)
+        {
+            Assert.Equal(a[i] * b[3], MemoryMarshal.Cast<byte, uint>(m.VBytes(3))[i]);
+            Assert.Equal(BitOperations.RotateLeft(a[i], 12), MemoryMarshal.Cast<byte, uint>(m.VBytes(4))[i]);
+            Assert.Equal(BitOperations.RotateLeft(a[i], 7), MemoryMarshal.Cast<byte, uint>(m.VBytes(5))[i]);
+        }
+        Span<byte> bytes = stackalloc byte[16];
+        MemoryMarshal.Cast<uint, byte>(a).CopyTo(bytes);
+        Span<byte> rounded = stackalloc byte[16];
+        for (int i = 0; i < 16; i++) rounded[i] = (byte)((bytes[i] + 4) >> 3);
+        // (the rounded bytes, as words, plus the words of v1 shifted with their signs)
+        var words = MemoryMarshal.Cast<byte, ushort>(rounded);
+        var others = MemoryMarshal.Cast<uint, short>(b);
+        for (int i = 0; i < 8; i++) Assert.Equal((ushort)(words[i] + (others[i] >> 2)), MemoryMarshal.Cast<byte, ushort>(m.VBytes(6))[i]);
+        var wide = MemoryMarshal.Cast<uint, ushort>(a);
+        for (int i = 0; i < 8; i++) Assert.Equal((byte)((wide[i] + 8) >> 4), m.VBytes(7)[i]);
+        Assert.Equal(0UL, m.V(7, 1));
     }
 
     [Fact]

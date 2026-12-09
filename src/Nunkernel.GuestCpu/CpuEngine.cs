@@ -161,7 +161,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     internal static int Reg(int g) => g * 8 - RegsBias;
     internal const int OffPc = 256 - RegsBias, OffNzcv = 264 - RegsBias, OffFpcr = 268 - RegsBias, OffFpsr = 272 - RegsBias, OffTpidr = 280 - RegsBias;
     internal static int Vreg(int n) => 288 - RegsBias + 16 * n;
-    internal const int FpsrQc = 1 << 27;
+    internal const int FpsrQc = 1 << 27, FpsrIoc = 1;
     // What MSR keeps of FPSR (QC, IDC, IXC, UFC, OFC, DZC, IOC) and of FPCR (AHP, DN, FZ, the rounding mode): kwemu's
     internal const int FpsrMask = 0x0800009F, FpcrMask = 0x07C00000;
 
@@ -172,7 +172,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     // Several CPUs: a word another CPU's engine sets to have this one leave generated code at its next block; what
     // the load-exclusive read; a word to exchange with, for a barrier; a word that stays zero
     internal const int SPoll = 100, SExclValue = 104, SBarrier = 112, SZero = 120;
-    internal const int SConst = 128, ConstCount = 120;    // 16-byte constants of generated code
+    internal const int SConst = 128, ConstCount = 248;    // 16-byte constants of generated code
     // The jump cache: an entry is a guest pc (all ones: none), the code for it, and the id of the page the code is of
     internal const int SGroup = SConst + ConstCount * 16, GroupSlots = 16; // what to add to an address, by group of accesses of the block that runs
     internal const int SSlots = SGroup + GroupSlots * 8, SJc = SSlots + SlotCount * 4, JcEntry = 32;
@@ -514,6 +514,12 @@ public sealed unsafe partial class CpuEngine : IDisposable
         for (int g = 0; g < 32; g++) if (Map[g] >= 0) a.MovRM(true, Map[g], Asm.R14, Reg(g));
         a.MovRM(true, rb, Asm.R13, SBudget);
         a.Ldmxcsr(Asm.R13, SMxcsrClean);
+        // The host's code may leave the upper halves of the YMM registers in use (the runtime's own copies and
+        // searches do). Generated code has instructions of 128 bits in both encodings, with VEX and without (the SHA
+        // extension has no other), and while those halves are in use the CPU pays dearly for every change between
+        // the two: SHA-256 took fifty times as long. Generated code never uses them, so they are clean until the host
+        // runs again.
+        a.Vzeroupper();
         a.JmpReg(Asm.RAX);
         while (((nint)a.P & 63) != 0) a.Int3();
         return enter;

@@ -568,19 +568,30 @@ internal unsafe sealed partial class Translator
         }
     }
 
-    // ---- AdvSIMD structures: LD1 and ST1 of whole registers ----
+    // ---- AdvSIMD structures: whole registers one after the other (LD1, ST1) or their elements in turn (LD2.. ST4) ----
 
-    private static Fc StructKind(uint w, out int regs)
+    private static Fc StructKind(uint w, out int regs, out bool inTurn)
     {
-        regs = 0;
+        regs = 0; inTurn = false;
         // 0 Q 0011000 L 000000 opcode size Rn Rt, and with a post-index 0 Q 0011001 L 0 Rm opcode size Rn Rt
         if ((w & 0xBF800000) != 0x0C000000 && (w & 0xBFA00000) != 0x0C800000) return Fc.Unknown;
         if ((w & 0xBF800000) == 0x0C000000 && ((w >> 16) & 0x3F) != 0) return Fc.Unknown;
-        regs = ((w >> 12) & 15) switch { 7 => 1, 10 => 2, 6 => 3, 2 => 4, _ => 0 }; // LD1 and ST1 only
-        return regs == 0 ? Fc.Unknown : Fc.Clob;
+        switch ((w >> 12) & 15)
+        {
+            case 7: regs = 1; break;
+            case 10: regs = 2; break;
+            case 6: regs = 3; break;
+            case 2: regs = 4; break;
+            case 8: regs = 2; inTurn = true; break;
+            case 4: regs = 3; inTurn = true; break;
+            case 0: regs = 4; inTurn = true; break;
+            default: return Fc.Unknown;
+        }
+        // (in turn, a register of one element is no encoding)
+        return inTurn && ((w >> 10) & 3) == 3 && ((w >> 30) & 1) == 0 ? Fc.Unknown : Fc.Clob;
     }
 
-    private Fc ClassifyStruct(uint w) => (w & 0xBF000000) == 0x0D000000 ? SingleStruct(w, 0, emit: false) : StructKind(w, out _);
+    private Fc ClassifyStruct(uint w) => (w & 0xBF000000) == 0x0D000000 ? SingleStruct(w, 0, emit: false) : StructKind(w, out _, out _);
 
     /// <summary>LD1 and ST1 of one element of a register, and LD1R, which fills the register with what it loads.</summary>
     private Fc SingleStruct(uint w, ulong pc, bool emit)
@@ -624,21 +635,116 @@ internal unsafe sealed partial class Translator
     private void VecStruct(uint w, ulong pc)
     {
         if ((w & 0xBF000000) == 0x0D000000) { SingleStruct(w, pc, emit: true); return; }
-        StructKind(w, out int regs);
+        StructKind(w, out int regs, out bool inTurn);
         bool q = ((w >> 30) & 1) != 0, load = ((w >> 22) & 1) != 0, post = ((w >> 23) & 1) != 0;
         int rm = (int)(w >> 16) & 31, rn = (int)(w >> 5) & 31, rt = (int)w & 31;
         int scale = q ? 4 : 3, each = 1 << scale, total = regs * each;
         BaseToRax(rn);
         var (bas, idx) = Access(total, !load, pc);
-        for (int i = 0; i < regs; i++)
+        if (inTurn) InTurn(load, q, (int)(w >> 10) & 3, regs, rt, bas, idx);
+        else
         {
-            int t = (rt + i) & 31;
-            if (load) VLoad(scale, t, bas, idx, i * each); else VStore(scale, t, bas, idx, i * each);
+            for (int i = 0; i < regs; i++)
+            {
+                int t = (rt + i) & 31;
+                if (load) VLoad(scale, t, bas, idx, i * each); else VStore(scale, t, bas, idx, i * each);
+            }
         }
         if (!post) return;
         int b = Src(rn, RAX);
         if (rm == 31) a.Lea(true, b, b, total);
         else a.LeaIdx(true, b, b, Src(rm, RCX), 0, 0);
         Commit(rn, b);
+    }
+
+    /// <summary>
+    /// LD2.. LD4 and ST2.. ST4: memory has the first element of every register, then the second of every one, and
+    /// so on. For two and for four whole registers that is the host's unpacking: a store interleaves the registers
+    /// (for four, pairs of them and then the pairs), a load first gathers each register's elements within every
+    /// 16 bytes by a shuffle, and then the gathered parts are whole elements of 64 (two) or 32 bits (four) to
+    /// unpack. Three registers, and halves of registers, go element by element.
+    /// </summary>
+    private void InTurn(bool load, bool q, int size, int regs, int rt, int bas, int idx)
+    {
+        int T(int r) => (rt + r) & 31;
+        void FromMemory(int x, int at) => a.VM(PF3, M0F, 0x6F, x, 0, bas, idx, at);
+        void ToMemory(int x, int at) => a.VM(PF3, M0F, 0x7F, x, 0, bas, idx, at);
+        const int X4 = 4, X5 = 5;
+
+        if (q && regs == 2 && load)
+        {
+            FromMemory(X0, 0); FromMemory(X1, 16);
+            if (size < 3)
+            {
+                // the even elements below, the odd ones above
+                var (low, high) = size switch
+                {
+                    0 => (0x0E0C0A0806040200UL, 0x0F0D0B0907050301UL),
+                    1 => (0x0D0C090805040100UL, 0x0F0E0B0A07060302UL),
+                    _ => (0x0B0A090803020100UL, 0x0F0E0D0C07060504UL),
+                };
+                OpC(P66, M38, 0x00, X0, X0, low, high);
+                OpC(P66, M38, 0x00, X1, X1, low, high);
+            }
+            a.V(P66, M0F, 0x6C, X2, X0, X1);
+            a.V(P66, M0F, 0x6D, X0, X0, X1);
+            St(T(0), X2); St(T(1), X0);
+            return;
+        }
+        if (q && regs == 2)
+        {
+            Ld(X0, T(0));
+            Tab(s_unpckl[size], X1, X0, T(1));
+            Tab(s_unpckh[size], X0, X0, T(1));
+            ToMemory(X1, 0); ToMemory(X0, 16);
+            return;
+        }
+        if (q && regs == 4 && load)
+        {
+            for (int r = 0; r < 4; r++) FromMemory(r, r * 16);
+            if (size == 3)
+            {
+                a.V(P66, M0F, 0x6C, X4, X0, X2); a.V(P66, M0F, 0x6D, X0, X0, X2);
+                a.V(P66, M0F, 0x6C, X2, X1, X3); a.V(P66, M0F, 0x6D, X1, X1, X3);
+                St(T(0), X4); St(T(1), X0); St(T(2), X2); St(T(3), X1);
+                return;
+            }
+            if (size < 2)
+            {
+                // each register's four bytes (two words) of these 16 together
+                var (low, high) = size == 0 ? (0x0D0905010C080400UL, 0x0F0B07030E0A0602UL) : (0x0B0A030209080100UL, 0x0F0E07060D0C0504UL);
+                for (int r = 0; r < 4; r++) OpC(P66, M38, 0x00, r, r, low, high);
+            }
+            // four rows of four: the columns
+            a.V(P66, M0F, 0x62, X4, X0, X1); a.V(P66, M0F, 0x6A, X0, X0, X1);
+            a.V(P66, M0F, 0x62, X5, X2, X3); a.V(P66, M0F, 0x6A, X2, X2, X3);
+            a.V(P66, M0F, 0x6C, X1, X4, X5); a.V(P66, M0F, 0x6D, X4, X4, X5);
+            a.V(P66, M0F, 0x6C, X3, X0, X2); a.V(P66, M0F, 0x6D, X0, X0, X2);
+            St(T(0), X1); St(T(1), X4); St(T(2), X3); St(T(3), X0);
+            return;
+        }
+        if (q && regs == 4)
+        {
+            Ld(X0, T(0)); Tab(s_unpckl[size], X1, X0, T(1)); Tab(s_unpckh[size], X0, X0, T(1));
+            Ld(X2, T(2)); Tab(s_unpckl[size], X3, X2, T(3)); Tab(s_unpckh[size], X2, X2, T(3));
+            if (size == 3) { ToMemory(X1, 0); ToMemory(X3, 16); ToMemory(X0, 32); ToMemory(X2, 48); return; }
+            TabR(s_unpckl[size + 1], X4, X1, X3); ToMemory(X4, 0);
+            TabR(s_unpckh[size + 1], X1, X1, X3); ToMemory(X1, 16);
+            TabR(s_unpckl[size + 1], X4, X0, X2); ToMemory(X4, 32);
+            TabR(s_unpckh[size + 1], X0, X0, X2); ToMemory(X0, 48);
+            return;
+        }
+
+        int elements = (q ? 16 : 8) >> size;
+        for (int e = 0; e < elements; e++)
+        {
+            for (int r = 0; r < regs; r++)
+            {
+                int inMemory = (e * regs + r) << size, inRegister = Vr(T(r)) + (e << size);
+                if (load) { a.Load(size, false, false, RCX, bas, idx, inMemory); a.Store(size, RCX, R14, -1, inRegister); }
+                else { a.Load(size, false, false, RCX, R14, -1, inRegister); a.Store(size, RCX, bas, idx, inMemory); }
+            }
+        }
+        if (load && !q) for (int r = 0; r < regs; r++) a.MovMI64(R14, Vr(T(r)) + 8, 0);
     }
 }
