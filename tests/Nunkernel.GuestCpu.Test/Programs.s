@@ -268,6 +268,13 @@ Kept:   // what generated code uses of the host's and a caller on Windows expect
         add     x0, x0, x4
         ret
 
+Deep:   // x0 calls, each made inside the one before and none returned from; x1 counts them
+15:     add     x1, x1, #1
+        subs    x0, x0, #1
+        b.eq    16f
+        bl      15b
+16:     udf     #0
+
 CallFar: // x0 = what the function at x10's page start + 0x100 leaves there, called by a branch across pages
         bl      Far
         add     x0, x0, #1000

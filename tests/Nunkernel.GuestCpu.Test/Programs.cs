@@ -30,7 +30,8 @@ internal static class Programs
     public const int Poly = 0x2c4;
     public const int Floats = 0x2f4;
     public const int Kept = 0x324;
-    public const int CallFar = 0x344;
+    public const int Deep = 0x344;
+    public const int CallFar = 0x358;
     public const int Far = 0x1100;
 
     public static readonly (int At, uint[] Words)[] Runs =
@@ -271,10 +272,16 @@ internal static class Programs
             0x8b020020, //  338: add x0, x1, x2
             0x8b040000, //  33c: add x0, x0, x4
             0xd65f03c0, //  340: ret
+            // Deep
+            0x91000421, //  344: add x1, x1, #0x1
+            0xf1000400, //  348: subs x0, x0, #0x1
+            0x54000040, //  34c: b.eq 354 <Deep+0x10>
+            0x97fffffd, //  350: bl 344 <Deep>
+            0x00000000, //  354: udf #0
             // CallFar
-            0x9400036f, //  344: bl 1100 <Far>
-            0x910fa000, //  348: add x0, x0, #0x3e8
-            0x00000000, //  34c: udf #0
+            0x9400036a, //  358: bl 1100 <Far>
+            0x910fa000, //  35c: add x0, x0, #0x3e8
+            0x00000000, //  360: udf #0
         ]),
         (0x1100,
         [

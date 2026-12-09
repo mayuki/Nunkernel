@@ -67,6 +67,40 @@ public unsafe class EngineTests
         Assert.Equal(144UL, m.X(0));
     }
 
+    [Fact]
+    public void CallsNestedDeeperThanTheirStackStartItAnew()
+    {
+        // A guest call is a host call, with its return address on the host's stack: a megabyte of them at most
+        using var m = NewMachine();
+        m.X(0) = 200_000;
+        m.RunToEnd(Programs.Deep);
+        Assert.Equal(200_000UL, m.X(1));
+    }
+
+    [Fact]
+    public void CallsKeepAboveTheFloorOfASmallStack()
+    {
+        // Windows: a thread's stack ends where it was reserved to, and here that is less than the megabyte
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "the engine knows the end of the host's stack on Windows only");
+        ulong calls = 0;
+        Exception? failed = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                using var m = NewMachine();
+                m.X(0) = 200_000;
+                m.RunToEnd(Programs.Deep);
+                calls = m.X(1);
+            }
+            catch (Exception e) { failed = e; }
+        }, 256 << 10);
+        thread.Start();
+        thread.Join();
+        Assert.Null(failed);
+        Assert.Equal(200_000UL, calls);
+    }
+
     [Theory]
     [InlineData(false, true)]
     [InlineData(false, false)]
