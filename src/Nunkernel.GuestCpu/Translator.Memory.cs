@@ -274,13 +274,13 @@ internal unsafe sealed partial class Translator
     // ---- FP and SIMD registers: they live in the register file, and XMM0 carries what moves ----
 
     /// <summary>V[t] = the 1 &lt;&lt; scale bytes at the operand, the rest of the register zero.</summary>
-    private void VLoad(int scale, int t, int bas, int idx, int disp)
+    private void VLoad(int scale, int t, int bas, int idx, int disp, int scratch = RCX)
     {
         switch (scale)
         {
             case 0 or 1:
-                a.Load(scale, false, false, RCX, bas, idx, disp);
-                a.V(P66, M0F, 0x6E, 0, 0, RCX);                       // vmovd xmm0, ecx
+                a.Load(scale, false, false, scratch, bas, idx, disp);
+                a.V(P66, M0F, 0x6E, 0, 0, scratch);                    // vmovd xmm0, r32
                 break;
             case 2: a.VM(P66, M0F, 0x6E, 0, 0, bas, idx, disp); break; // vmovd xmm0, [m]
             case 3: a.VM(PF3, M0F, 0x7E, 0, 0, bas, idx, disp); break; // vmovq xmm0, [m]
@@ -290,12 +290,12 @@ internal unsafe sealed partial class Translator
     }
 
     /// <summary>The low 1 &lt;&lt; scale bytes of V[t] to the operand.</summary>
-    private void VStore(int scale, int t, int bas, int idx, int disp)
+    private void VStore(int scale, int t, int bas, int idx, int disp, int scratch = RCX)
     {
         if (scale <= 3)
         {
-            a.MovRM(scale == 3, RCX, R14, CpuEngine.Vreg(t));
-            a.Store(scale, RCX, bas, idx, disp);
+            a.MovRM(scale == 3, scratch, R14, CpuEngine.Vreg(t));
+            a.Store(scale, scratch, bas, idx, disp);
             return;
         }
         a.VM(PF3, M0F, 0x6F, 0, 0, R14, -1, CpuEngine.Vreg(t));

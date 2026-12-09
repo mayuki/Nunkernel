@@ -73,6 +73,7 @@ internal unsafe sealed class Asm
     public void MovRM(bool w, int dst, int bas, int disp) { Rex(w, dst, 0, bas); B(0x8B); ModMem(dst, bas, disp); }
     /// <summary>mov r32, [bas + idx * 2^scale + disp]</summary>
     public void MovRMIdx32(int dst, int bas, int idx, int scale, int disp) { Rex(false, dst, idx, bas); B(0x8B); ModMemIdx(dst, bas, idx, scale, disp); }
+    public void MovRMIdx(bool w, int dst, int bas, int idx, int scale, int disp) { Rex(w, dst, idx, bas); B(0x8B); ModMemIdx(dst, bas, idx, scale, disp); }
     public void MovMR(bool w, int bas, int disp, int src) { Rex(w, src, 0, bas); B(0x89); ModMem(src, bas, disp); }
     public void MovMI32(bool w, int bas, int disp, int imm) { Rex(w, 0, 0, bas); B(0xC7); ModMem(0, bas, disp); D(imm); }
 

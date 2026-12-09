@@ -86,6 +86,10 @@ internal sealed unsafe partial class Fuzz : IDisposable
         Check(uc_reg_read_batch(uc, _ids, _vals, _regCount));
         // A branch to where there is no instruction: Unicorn has made the branch and then finds nothing to run
         if (err is 8 or 14 or 21 && ran <= n && *(ulong*)(_theirs + FuzzCases.OffPc) == x[32] && x[32] != pc0 + (ulong)ran * 4) err = 0;
+        // A store-exclusive through a base of all ones: Unicorn's closed monitor is that address, and it makes the access
+        if (err == 6)
+            for (int i = 0; i < n; i++)
+                if ((code[i] & 0x3FE07C00) == 0x08007C00 && ((ulong*)start)[(code[i] >> 5) & 31] == ulong.MaxValue) { Check(uc_mem_write(uc, DataBase, data, DataSize)); return; }
         string? diff = err != 0 ? $"  Unicorn stopped with error {err} at {*(ulong*)(_theirs + FuzzCases.OffPc):x}\n" : null;
         if (err == 0)
         {

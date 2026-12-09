@@ -322,11 +322,11 @@ internal unsafe sealed partial class Translator
     /// Makes the block that starts at pc from the page's words: its code, or, when its first instruction has no
     /// translation, how many instructions in a row are the interpreter's.
     /// </summary>
-    public CpuEngine.Block Translate(ulong pc, CpuEngine.PageCode page)
+    public CpuEngine.Block Translate(ulong pc, CpuEngine.PageCode page, bool plain = false)
     {
-        _pc0 = pc; _page = page; _source = page.Source;
+        _pc0 = pc; _page = page; _source = page.Source; _plain = plain;
         _count = 0;
-        _deps.Clear(); _live.Clear(); _links.Clear(); _guards.Clear(); _misses.Clear(); _handBacks.Clear();
+        _deps.Clear(); _live.Clear(); _links.Clear(); _guards.Clear(); _misses.Clear(); _handBacks.Clear(); _groupMisses.Clear();
         bool ended = false, unsupported = false;
         ulong pageEnd = (pc | 0xFFF) + 1;
         for (ulong p = pc; p < pageEnd && _count < _opt.MaxBlock; p += 4)
@@ -353,6 +353,7 @@ internal unsafe sealed partial class Translator
                 SourceAt = _e.ArenaAdd(new ReadOnlySpan<uint>(_source + (pc & 0xFFF), run)),
             };
         }
+        if (_soft && !plain && _opt.AccessGroups) FindGroups(); else Array.Fill(_groupOf, -1, 0, _count);
         // The budget is charged by the stretch between two conditional branches, so that a side exit owes nothing.
         for (int i = 0, from = 0; i < _count; i++)
         {
@@ -430,6 +431,7 @@ internal unsafe sealed partial class Translator
             site->Resume = checked((int)((byte*)resume - ((byte*)site + 8)));
             site->Pc = at;
         }
+        EmitGroupMisses();
         foreach (var (jcc, info, at) in _handBacks)
         {
             Patch32((byte*)jcc, a.P);
@@ -843,7 +845,7 @@ internal unsafe sealed partial class Translator
         int tlb = write ? CpuEngine.STlbW : CpuEngine.STlbR;
         a.MovRR(true, RCX, RAX);
         a.Shift(SHR, true, RCX, 8);
-        a.AluI(AND, false, RCX, (CpuEngine.TlbSize - 1) << 4);
+        a.AluI(AND, false, RCX, (_opt.TlbEntries - 1) << 4);
         if (bytes == 1) a.MovRR(true, RDX, RAX); else a.Lea(true, RDX, RAX, bytes - 1);
         a.AluI(AND, true, RDX, -4096);
         a.AluRMIdx(CMP, true, RDX, R13, RCX, 0, tlb);
@@ -851,7 +853,7 @@ internal unsafe sealed partial class Translator
         if (!ownMiss)
         {
             // What the stretch was charged for this instruction and those behind it comes back if the interpreter runs it.
-            int info = (write ? 1 : 0) | bytes << 1 | (_segmentEnd + 1 - _index) << 8;
+            int info = (write ? 1 : 0) | bytes << 1 | (_segmentEnd + 1 - _index) << 16;
             _misses.Add(((nint)miss, info, pc, (nint)_insnStart));
         }
         a.AluRMIdx(ADD, true, RAX, R13, RCX, 0, tlb + 8);
@@ -862,6 +864,7 @@ internal unsafe sealed partial class Translator
     {
         uint cls = (w >> 28) & 3;
         int rt = (int)w & 31, rn = (int)(w >> 5) & 31;
+        if (_groupOf[_index] >= 0) { GroupedAccess(w, pc); return; }
         if (cls == 0) { if (((w >> 26) & 1) != 0) VecStruct(w, pc); else Exclusive(w, pc); return; }
         if (((w >> 26) & 1) != 0) { VecLoadStore(w, pc); return; }
         if (cls == 3 && (w & 0x01200C00) == 0x00200000) { AtomicOp(w, pc); return; }

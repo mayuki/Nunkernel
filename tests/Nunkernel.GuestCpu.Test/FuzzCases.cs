@@ -192,10 +192,61 @@ internal sealed unsafe class FuzzCases : IGuestPages, IDisposable
             at[3] = Udf;
             return 3;
         }
+        if (!_single && !_vectorsOnly && _words is null && _rng.Next(6) == 0 && room > 10) return FrameTest(at);
         n = Math.Min(n, room - 2);
         for (int i = 0; i < n; i++) at[i] = RandomWord(e);
         at[n] = Udf;
         return n;
+    }
+
+    /// <summary>
+    /// Accesses as code makes them of a frame or an object: several through one base register at small offsets,
+    /// with the register moved and copied in between. (The translator takes them as a group.)
+    /// </summary>
+    private int FrameTest(uint* at)
+    {
+        int n = _rng.Next(3, 8);
+        uint b = (uint)(_rng.Next(3) == 0 ? 31 : _rng.Next(31));
+        for (int i = 0; i < n; i++)
+        {
+            uint w;
+            do
+            {
+                uint rt = (uint)_rng.Next(31), rt2 = (uint)_rng.Next(31), load = (uint)_rng.Next(2);
+                if (_rng.Next(12) == 0) rt = b; // a load into its own base ends the group
+                switch (_rng.Next(14))
+                {
+                    case 0: w = 0xF9000000 | load << 22 | (uint)_rng.Next(24) << 10 | b << 5 | rt; break;                        // LDR, STR X
+                    case 1: w = 0xB9000000 | load << 22 | (uint)_rng.Next(48) << 10 | b << 5 | rt; break;                        // W
+                    case 2: w = (_rng.Next(2) == 0 ? 0x39000000u : 0x79000000u) | load << 22 | (uint)_rng.Next(64) << 10 | b << 5 | rt; break; // B, H
+                    case 3: w = 0xF8000000 | load << 22 | ((uint)_rng.Next(-96, 96) & 0x1FF) << 12 | b << 5 | rt; break;         // LDUR, STUR
+                    case 4: w = 0xF8000400 | (uint)_rng.Next(2) << 11 | load << 22 | ((uint)_rng.Next(-8, 8) * 8 & 0x1FF) << 12 | b << 5 | rt; break; // pre, post
+                    case 5: w = 0xA9000000 | load << 22 | ((uint)_rng.Next(-12, 12) & 0x7F) << 15 | rt2 << 10 | b << 5 | rt; break; // LDP, STP
+                    case 6: w = (_rng.Next(2) == 0 ? 0xA9800000 : 0xA8800000) | load << 22 | ((uint)_rng.Next(-6, 6) & 0x7F) << 15 | rt2 << 10 | b << 5 | rt; break;
+                    case 7: w = 0x3D800000 | load << 22 | (uint)_rng.Next(10) << 10 | b << 5 | rt; break;                        // LDR, STR Q
+                    case 8: w = 0xFD000000 | load << 22 | (uint)_rng.Next(20) << 10 | b << 5 | rt; break;                        // D
+                    case 9: w = 0xAD000000 | load << 22 | ((uint)_rng.Next(-4, 4) & 0x7F) << 15 | rt2 << 10 | b << 5 | rt; break; // LDP, STP Q
+                    case 10: w = (_rng.Next(2) == 0 ? 0x91000000 : 0xD1000000) | (uint)_rng.Next(12) * 8 << 10 | b << 5 | b; break; // the base moves
+                    case 11:
+                        {
+                            // another register becomes the base, at a distance
+                            uint other = (uint)_rng.Next(31);
+                            w = 0x91000000 | (uint)_rng.Next(8) * 8 << 10 | b << 5 | other;
+                            b = other;
+                            break;
+                        }
+                    case 12:
+                        // ADDS, SUBS of an immediate (CMP, CMN): the base as an operand, any result register, XZR too
+                        w = (_rng.Next(2) == 0 ? 0xB1000000 : 0xF1000000) | (uint)_rng.Next(64) << 10 | (_rng.Next(2) == 0 ? b : (uint)_rng.Next(31)) << 5 | (uint)_rng.Next(32);
+                        break;
+                    default: w = 0xEB00001F | (uint)_rng.Next(31) << 16 | (uint)_rng.Next(31) << 5; break;                       // CMP: flags across the group
+                }
+            } while (Unpredictable(w));
+            at[i] = w;
+        }
+        at[n] = 0x9A9F17E0 | (uint)_rng.Next(31); // CSET Xd, EQ: the flags are read after the accesses
+        at[n + 1] = Udf;
+        return n + 1;
     }
 
     /// <summary>

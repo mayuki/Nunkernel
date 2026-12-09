@@ -55,10 +55,17 @@ internal sealed unsafe class GuestCpuHost : IGuestPages, IDisposable
     {
         // (NUNKERNEL_CPU_CACHE_MB: the size of the code cache, for diagnostics)
         int megabytes = int.TryParse(Environment.GetEnvironmentVariable("NUNKERNEL_CPU_CACHE_MB"), out int mb) ? mb : 512;
-        // (NUNKERNEL_CPU_MAP: the guest registers held in host registers, as 31,8,9,..., to try others)
-        var options = new CpuEngineOptions { SvcExits = true, CodeCacheBytes = megabytes << 20 };
-        if (Environment.GetEnvironmentVariable("NUNKERNEL_CPU_MAP") is { Length: > 0 } map)
-            options = new CpuEngineOptions { SvcExits = true, CodeCacheBytes = megabytes << 20, Mapped = [.. map.Split(',').Select(int.Parse)] };
+        // (NUNKERNEL_CPU_MAP, _TLB, _GROUPS: the guest registers held in host registers, as 31,8,9,...; the TLB's
+        // entries; 0 for no access groups: to try others)
+        static string? Env(string name) => Environment.GetEnvironmentVariable(name) is { Length: > 0 } v ? v : null;
+        var defaults = new CpuEngineOptions();
+        var options = new CpuEngineOptions
+        {
+            SvcExits = true, CodeCacheBytes = megabytes << 20,
+            Mapped = Env("NUNKERNEL_CPU_MAP") is { } map ? [.. map.Split(',').Select(int.Parse)] : defaults.Mapped,
+            TlbEntries = Env("NUNKERNEL_CPU_TLB") is { } tlb ? int.Parse(tlb) : defaults.TlbEntries,
+            AccessGroups = Env("NUNKERNEL_CPU_GROUPS") != "0",
+        };
         _engine = new CpuEngine(options, this);
         if (_countHandBacks) Console.Error.WriteLine($"[host] cpu: generated code at {_engine.CodeRange.Address:x}, {_engine.CodeRange.Bytes >> 20} MiB");
     }
