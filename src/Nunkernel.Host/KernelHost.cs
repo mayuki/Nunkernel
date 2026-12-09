@@ -93,6 +93,17 @@ public sealed record KernelOptions
     /// </summary>
     public bool EnableJitSimd { get; init; } = true;
     /// <summary>
+    /// With the JIT (a spike, off by default): compile the guest JIT's modules straight to x64 machine code where the
+    /// native compiler can (<see cref="Nunkernel.Runtime.Native.NativeJit"/>), on the kernel's thread when kwemu asks,
+    /// instead of to CIL for CoreCLR's JIT in the background. x64 Linux with a guarded memory only.
+    /// </summary>
+    public bool EnableJitNative { get; init; }
+    /// <summary>
+    /// With the JIT (a spike, off by default): the guest JIT's modules run as native code first (<see cref="EnableJitNative"/>),
+    /// and those that turn out hot are compiled to CIL in the background and replace it.
+    /// </summary>
+    public bool EnableJitTiered { get; init; }
+    /// <summary>
     /// The threads that compile the guest JIT's modules in the background (code runs interpreted until its module is
     /// compiled). 0: the machine's processors less one for the kernel, four at most.
     /// </summary>
@@ -188,7 +199,7 @@ public sealed class KernelHost : IDisposable
     }
 
     private JitHost NewJitHost()
-        => new(_options.EnableJit, _options.EnableJitChaining, _options.EnableJitRegisterHomes, _options.JitCompilerThreads, Log, _options.EnableJitSimd, _jitCompilers);
+        => new(_options.EnableJit, _options.EnableJitChaining, _options.EnableJitRegisterHomes, _options.JitCompilerThreads, Log, _options.EnableJitSimd, _jitCompilers, _options.EnableJitNative, _options.EnableJitTiered);
 
     /// <summary>The CPUs the kernel is offered: one unless it is an SMP kernel (<see cref="KernelOptions.Cpus"/>).</summary>
     public int Cpus { get; }
@@ -375,6 +386,7 @@ public sealed class KernelHost : IDisposable
             IsBackground = true,
             Name = "kernel _start",
         };
+        HostProfile.Start();
         thread.Start();
         return _exited.Task;
     }
@@ -394,6 +406,9 @@ public sealed class KernelHost : IDisposable
         _net.Close();
         _shm.Close();
         _wake.Set();
+        if (_instance is not null && _memory is not null) HostProfile.KwemuStats(_instance, _memory, [_jit.EmitBuffer, .. Secondaries.Select(cpu => cpu.Jit.EmitBuffer)]);
+        if (_memory is not null) KwCacheProfile.Report(_memory);
+        HostProfile.Report();
         _exited.TrySetResult(result);
     }
 
@@ -425,6 +440,7 @@ public sealed class KernelHost : IDisposable
 
     internal void ConsoleWrite(ReadOnlySpan<byte> data)
     {
+        if (KwCacheProfile.Enabled) KwCacheProfile.ConsoleOutput(data, _memory);
         if (!_smp)
         {
             _options.ConsoleOutput?.Invoke(data);
@@ -545,7 +561,9 @@ public sealed class KernelHost : IDisposable
             return;
         }
         int ms = timeoutNs >= (long)int.MaxValue * 1_000_000 ? Timeout.Infinite : (int)((timeoutNs + 999_999) / 1_000_000);
+        long start = HostProfile.Now();
         _wake.WaitOne(ms);
+        if (HostProfile.Enabled) HostProfile.Idle(start);
     }
 
     // ---- unkernel imports ----
@@ -573,7 +591,7 @@ public sealed class KernelHost : IDisposable
         imports.AddFunction(M, "wasm_driver_console_size", new Func<int>(() => Volatile.Read(ref _consoleSize)));
 
         // kwemu's JIT tier (kw_host_jit_*)
-        imports.AddFunction(M, "kw_host_jit_caps", new Func<int>(_jit.Caps));
+        imports.AddFunction(M, "kw_host_jit_caps", new Func<int>(() => { HostProfile.TuneKwemu(Memory); return _jit.Caps(); }));
         imports.AddFunction(M, "kw_host_jit_compile", new Func<long, long, int, int, int>((ptr, len, slot, flags) => _jit.Compile(ptr, len, slot, flags, Memory)));
         imports.AddFunction(M, "kw_host_jit_free", new Action<int>(_jit.Free));
 

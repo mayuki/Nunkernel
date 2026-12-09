@@ -34,6 +34,9 @@ public sealed unsafe class LinearMemory : IDisposable
         return true;
     });
 
+    // NUNKERNEL_HUGEPAGES=0: a guarded memory does not ask for large pages (VirtualMemory.PreferLargePages)
+    private static readonly bool s_largePages = Environment.GetEnvironmentVariable("NUNKERNEL_HUGEPAGES") != "0";
+
     private byte* _base;
     private readonly ulong _reserved; // of a guarded memory; 0: allocated with NativeMemory
 
@@ -74,6 +77,7 @@ public sealed unsafe class LinearMemory : IDisposable
             VirtualMemory.Release(p, GuardedReservation);
             return null;
         }
+        if (s_largePages) VirtualMemory.PreferLargePages(p, size);
         return new LinearMemory(p, size, GuardedReservation);
     }
 

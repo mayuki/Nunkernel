@@ -33,7 +33,7 @@ public class PrecompiledKernelTests
     private static string KernelOrSkip()
     {
         string? kernel = LinuxMachine.FindKernel();
-        Assert.SkipWhen(kernel is null, "artifacts/unkernel.wasm was not found (run eng/fetch-unkernel.sh or eng/fetch-unkernel.ps1)");
+        Assert.SkipWhen(kernel is null, "unkernel.wasm was not found (the repository's kernel/unkernel.wasm)");
         return kernel;
     }
 
@@ -108,7 +108,7 @@ public class PrecompiledKernelTests
             using var pe = new PEReader(File.OpenRead(image));
             var md = pe.GetMetadataReader();
             var names = md.MethodDefinitions.Select(h => md.GetString(md.GetMethodDefinition(h).Name)).ToHashSet();
-            Assert.Contains("kw_run", names);
+            Assert.Contains(".La64.decode.exec", names);
             Assert.DoesNotContain(names, n => n.Contains("$region", StringComparison.Ordinal));
         }
         finally

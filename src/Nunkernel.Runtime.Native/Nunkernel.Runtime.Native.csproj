@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    A spike: kwemu's JIT modules compiled from Wasm straight to x64 machine code, instead of to CIL for CoreCLR's JIT.
+    A project of its own so that the source hash of Nunkernel.Runtime (and with it the saved kernel assembly) stays as it is.
+  -->
+  <PropertyGroup>
+    <RootNamespace>Nunkernel.Runtime.Native</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Nunkernel.Runtime\Nunkernel.Runtime.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Nunkernel.Runtime.Native.Test" />
+  </ItemGroup>
+
+</Project>

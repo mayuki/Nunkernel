@@ -1,4 +1,5 @@
 using System.Buffers;
+using Nunkernel.Host;
 using Nunkernel.Runtime.Execution;
 
 namespace Nunkernel.Devices;
@@ -90,7 +91,9 @@ internal sealed class BlockHost
             }
         }
 
+        long submitted = HostProfile.Now();
         var pending = Execute(disk, dev, op, offset, bytes, buffers);
+        if (HostProfile.Enabled) HostProfile.BlockSubmitted(bytes, submitted, !pending.IsCompleted);
         if (pending.IsCompleted) return pending.Result;
 
         Interlocked.Increment(ref AsyncRequests);

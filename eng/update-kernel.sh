@@ -1,17 +1,20 @@
 #!/usr/bin/env bash
-# Updates the repository's kernel: kernel/unkernel.wasm (the upstream kernel pinned in upstream/manifest.json,
-# fetched again only when its hash differs), kernel/unkernel.cil.dll (that kernel compiled to CIL by this
-# checkout's Nunkernel.Runtime, for a guarded memory) and kernel/unkernel.smp.cil.dll (the same for the SMP kernel
-# that the kernel file carries as a patch, which several CPUs run). Run it after bumping upstream/manifest.json, or
+# Saves kernel/unkernel.cil.dll and kernel/unkernel.smp.cil.dll again: the repository's kernel (kernel/unkernel.wasm,
+# built by eng/build-kernel.sh) and the SMP kernel that file carries as a patch, which several CPUs run, each
+# compiled to CIL by this checkout's Nunkernel.Runtime, for a guarded memory. Run it after eng/build-kernel.sh, or
 # when Nunkernel.Runtime has changed and the saved assemblies should be current again (the integration tests
-# TheRepositorysKernelAssemblyIsCurrent and TheRepositorysSmpKernelAssemblyIsCurrent report stale ones). Commit the
-# files with kernel/SOURCE.md.
+# TheRepositorysKernelAssemblyIsCurrent and TheRepositorysSmpKernelAssemblyIsCurrent report stale ones). It refuses
+# a kernel file that is not the one upstream/manifest.json names (kernel.sha256). Commit kernel/ and
+# upstream/manifest.json together.
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 wasm="$root/kernel/unkernel.wasm"
-want=$(sed -n '/"unkernel.wasm"/,/}/s/.*"sha256": "\(.*\)".*/\1/p' "$root/upstream/manifest.json")
-if [[ ! -f "$wasm" ]] || [[ "$(sha256sum "$wasm" | cut -d' ' -f1)" != "$want" ]]; then
-  "$root/eng/fetch-unkernel.sh" "$wasm"
+want=$(sed -n '/^  "kernel": {/,/^  }/s/.*"sha256": "\(.*\)".*/\1/p' "$root/upstream/manifest.json")
+have=$(sha256sum "$wasm" | cut -d' ' -f1)
+if [[ "$have" != "$want" ]]; then
+  echo "kernel/unkernel.wasm ($have) is not the kernel upstream/manifest.json names ($want):" >&2
+  echo "  build it with eng/build-kernel.sh, which records its hash, or restore the file" >&2
+  exit 1
 fi
 # On the oldest runtime the project supports (.NET 10): the assembly references the System.Private.CoreLib it is
 # saved on, and one saved on a newer runtime would not load on an older one

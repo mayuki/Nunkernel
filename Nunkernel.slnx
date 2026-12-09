@@ -2,6 +2,7 @@
   <Folder Name="/src/">
     <Project Path="src/Nunkernel/Nunkernel.csproj" />
     <Project Path="src/Nunkernel.Runtime/Nunkernel.Runtime.csproj" />
+    <Project Path="src/Nunkernel.Runtime.Native/Nunkernel.Runtime.Native.csproj" />
     <Project Path="src/Nunkernel.Host/Nunkernel.Host.csproj" />
     <Project Path="src/Nunkernel.Cli/Nunkernel.Cli.csproj" />
     <Project Path="src/Nunkernel.Wayland/Nunkernel.Wayland.csproj" />
@@ -11,6 +12,7 @@
   <Folder Name="/tests/">
     <Project Path="tests/Nunkernel.Host.Test/Nunkernel.Host.Test.csproj" />
     <Project Path="tests/Nunkernel.Runtime.Test/Nunkernel.Runtime.Test.csproj" />
+    <Project Path="tests/Nunkernel.Runtime.Native.Test/Nunkernel.Runtime.Native.Test.csproj" />
     <Project Path="tests/Nunkernel.Test/Nunkernel.Test.csproj" />
     <Project Path="tests/Nunkernel.Wayland.Test/Nunkernel.Wayland.Test.csproj" />
   </Folder>

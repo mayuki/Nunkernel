@@ -6,14 +6,14 @@ The upstream JavaScript host is rewritten in C#, so Linux boots from managed cod
 
 ```text
 $ dotnet run --project src/Nunkernel.Cli -c Release
-[    0.000000] Linux version 7.3.4+ (unkernel@unkernel) (Ubuntu clang version 22.1.8 ...
+[    0.000000] Linux version 7.3.8+ (unkernel@unkernel) (clang version 22.1.8 ...
 ...
-[    0.542974] kwblk: wda: 3 MiB, ro
+[    0.377477] kwblk: wda: 3 MiB, ro
 ...
-[    1.204305] erofs (device wda): mounted with root inode @ nid 128.
+[    0.752467] erofs (device wda): mounted with root inode @ nid 128.
 Welcome to Alpine Linux v3.24 on unkernel (aarch64)
 ~ ⇒ uname -a
-Linux unkernel 7.3.4+ #c7a405545d92 Tue Dec  1 05:18:16 UTC 2026 aarch64 Linux
+Linux unkernel 7.3.8+ #409300322fcb Sun Dec  6 00:19:17 UTC 2026 aarch64 Linux
 ```
 
 The guest user space is aarch64 (Alpine, Debian or the BusyBox base shell), executed by kwemu, the aarch64 user-mode
@@ -23,11 +23,12 @@ emulator linked into the kernel.
 
 Milestones M0–M7 of the design document work, and the precompiled kernel of M8:
 
-- The whole kernel (15,328 functions, 7 MB of code) is compiled to CIL and runs on CoreCLR. The repository carries it
+- The whole kernel (15,398 functions, 7 MB of code) is compiled to CIL and runs on CoreCLR. The repository carries it
   compiled (`kernel/unkernel.cil.dll`), so it starts without compiling; when that is stale, it is compiled at start-up
   (about 2 s).
-  Nine of its functions are too large for CoreCLR's JIT to optimize, kwemu's interpreter among them: those are
-  compiled in several methods each, which makes interpreted guest code nearly twice as fast.
+  Nine of its functions are too large for CoreCLR's JIT to optimize, kwemu's decoder and its JIT's emitters among
+  them: those are compiled in several methods each (interpreted guest code takes 0.88 of the time; with upstream's
+  own kernel, where the interpreter's loop is one of them, nearly half).
   Optionally (`--precompile`) the kernel is precompiled to native code once (ReadyToRun, with crossgen2; about 11 s,
   then cached), so that it starts in a second and runs faster still: its functions whole, and optimized from the start.
 - **Console**: interactive (terminal keys go to the guest tty), scripted or piped input.
@@ -45,7 +46,9 @@ Milestones M0–M7 of the design document work, and the precompiled kernel of M8
 - **Guest JIT**: kwemu translates hot guest code into Wasm modules, which the host compiles to CIL in the background and
   installs in the kernel's function table; functions too big for the JIT to optimize are split into several methods;
   released code is unloaded. The guest's vector and crypto instructions (AdvSIMD, AES, SHA) are compiled too, to
-  `Vector128` operations: OpenSSL's AES and SHA run 7 to 60 times as fast as through kwemu's interpreter.
+  `Vector128` operations: OpenSSL's AES and SHA run 7 to 60 times as fast as through kwemu's interpreter. A spike
+  (`--jit-native`) compiles the modules straight to x64 machine code instead: ten times faster to compile, slower to
+  run (see [docs/architecture.md](docs/architecture.md), Native compilation).
 - **.NET in the guest**: CoreCLR apps (threads, GC, P/Invoke, sockets, `Process.Start`, ...), Native AOT apps,
   ASP.NET Core (Kestrel, reached from the host through a forwarded port) and even the .NET SDK (`dotnet new`,
   `dotnet build`, `dotnet run`) run on the Debian image as linux-arm64 programs.
@@ -66,15 +69,20 @@ See [docs/architecture.md](docs/architecture.md).
 
 - .NET 10 SDK or later
 
-The kernel is in the repository: `kernel/unkernel.wasm`, upstream unkernel's kernel at the version pinned in
-`upstream/manifest.json`, and `kernel/unkernel.cil.dll`, that kernel compiled to CIL (`kernel/unkernel.smp.cil.dll`
-is the same for the SMP kernel that the kernel file carries, which `--cpus` above 1 runs; `eng/update-kernel` saves
+The kernel is in the repository: `kernel/unkernel.wasm`, upstream unkernel's kernel built from the source pinned in
+`upstream/manifest.json` with Nunkernel's patches to its emulator (`kernel/patches/`: a larger cache of decoded
+blocks and a later compile threshold, which make .NET in the guest faster for 23 MiB of its memory, the
+interpreter's loop kept apart from its cold paths, a larger exec TLB, the next block's table entry read ahead, and
+one data-TLB lookup for a block's accesses through the same base register), and
+`kernel/unkernel.cil.dll`, that kernel compiled to CIL (`kernel/unkernel.smp.cil.dll` is the same for the SMP kernel
+of the same build, which the kernel file carries as a patch and `--cpus` above 1 runs; `eng/update-kernel` saves
 both). They are GPL-2.0 (see [License](#license)).
+`eng/build-kernel.sh` builds the kernel from source (Linux; see [kernel/SOURCE.md](kernel/SOURCE.md)). Upstream's own
+kernel runs too: `eng/fetch-unkernel.sh` (or `.ps1`) downloads the release's to `artifacts/upstream/unkernel.wasm`,
+for `--kernel`.
 
 The saved CIL is tied to the source of `src/Nunkernel.Runtime`. After that changes, the kernel is compiled at
-start-up as before, until `eng/update-kernel.sh` (or `eng/update-kernel.ps1`) saves it again. The same script updates
-the kernel after a bump of `upstream/manifest.json`: it downloads the pinned version, verifies its SHA-256 and saves
-its CIL. See [kernel/SOURCE.md](kernel/SOURCE.md).
+start-up as before, until `eng/update-kernel.sh` (or `eng/update-kernel.ps1`) saves it again.
 Distro images are downloaded on first use from the matching upstream release and kept in a cache directory
 (`~/.cache/nunkernel`, `%LOCALAPPDATA%\Nunkernel\cache` on Windows, or `NUNKERNEL_CACHE_DIR`).
 Precompiled kernels (`--precompile`) go to the same cache. They are built with crossgen2 of the running runtime's version
@@ -129,6 +137,8 @@ As upstream's CLI, it boots Alpine with networking by default. Started from a te
 | `--jit-threads N` | Background threads compiling the guest JIT's code (default: the processors less one, four at most) |
 | `--jit-local-registers` | Compiled guest code copies the guest's registers into locals when it is entered and back when it is left, as kwemu emits it (slower; by default it works on kwemu's register file directly) |
 | `--no-jit-simd` | The guest's vector and crypto instructions (AdvSIMD, AES, SHA) run through kwemu's interpreter, as without SIMD in the host (by default they are compiled too) |
+| `--jit-native` | Compile the guest JIT's code straight to x64 machine code on a thread of its own instead of to CIL (a spike: more than ten times faster to compile, 7–20% slower code; `NUNKERNEL_JIT_NATIVE_SYNC=1` compiles inside the guest's request; x64 Linux only; see docs/architecture.md, Native compilation) |
+| `--jit-tiered` | The guest JIT's code runs as x64 machine code first, compiled on a thread of its own, and its hot modules are compiled to CIL in the background and replace it (a spike; x64 Linux only; on the .NET SDK workload no faster than the default, see docs/dotnet-guest-performance.md) |
 | `--no-kernel-split` | Compile every function of the kernel in one method: the JIT then leaves the largest unoptimized, kwemu's interpreter among them (by default they are split; a precompiled kernel has them whole either way, crossgen2 optimizes them whatever their size) |
 | `--precompile` | Run the kernel precompiled to native code (ReadyToRun): guest code runs about 5% faster without the guest JIT and, with it, a tenth faster right after the start and 3% once warm, and the kernel boots in a second. The first run builds the image (about 10 s) and downloads crossgen2 once; the image is cached per kernel |
 | `--checked-memory` | Check every guest memory access against the bounds. By default 8 GiB of address space is reserved behind the guest memory and accesses are unchecked, which is markedly faster; an access out of bounds (a kernel or JIT bug) then ends the process with an access violation instead of the "trap" exit |
@@ -243,6 +253,11 @@ With `Precompile = true`, `StartAsync` runs the precompiled kernel and builds it
 The guest runs on a guarded memory by default (`GuardedMemory`): 8 GiB of address space is reserved behind it so that
 memory accesses need no bounds checks. `GuardedMemory = false` checks every access instead, slower, but a kernel bug
 then ends the machine with a trap rather than the process with an access violation.
+On Linux that memory asks for large pages (transparent huge pages; 7% off the boot of the .NET SDK benchmark where the
+system gives them on request); `NUNKERNEL_HUGEPAGES=0` in the environment leaves the request out.
+The repository's apps are built without dynamic PGO (`<TieredPGO>false</TieredPGO>` in the project file), which the
+runtime's compile of kwemu's interpreter does better without (6% off the same boot with `Precompile`); a host of
+your own gets that by setting the property in its project.
 Disks are `IBlockDevice`s: `FileBlockDevice`, `MemoryBlockDevice` (also a copy-on-write overlay over another device) or your own.
 The console API (`SendConsoleInput`, `WaitForConsoleOutputAsync`) automates the console expect-style.
 `Gpu = new VirtioGpuOptions { Virgl = VirglMode.Preferred }` offers the guest a graphics card, with 3D where the host
@@ -264,9 +279,9 @@ can (`machine.Gpu`: the display's picture and its frames, a resource's picture r
 | `tests/Nunkernel.Test` | Integration tests that boot the kernel (skipped without the kernel) |
 | `tests/Nunkernel.Wayland.Test` | Compositor unit tests against a scripted relay (no guest) |
 | `tests/guest` | .NET programs for the guest (runtime checks, an ASP.NET Core app), built into `artifacts/guest` |
-| `kernel/` | The upstream kernel (`unkernel.wasm`) and its CIL (`unkernel.cil.dll`), GPL-2.0, with where their source is (`SOURCE.md`) |
-| `upstream/manifest.json` | Version and hashes of the upstream artifacts |
-| `eng/` | Scripts that update the kernel, build the Native AOT guest program, fetch the guest SDK and fetch virglrenderer |
+| `kernel/` | The kernel (`unkernel.wasm`: upstream's, built with the patches in `patches/`) and its CIL (`unkernel.cil.dll`, and `unkernel.smp.cil.dll` for several CPUs), GPL-2.0, with where their source is (`SOURCE.md`) |
+| `upstream/manifest.json` | The upstream commit and release the kernel is built from, and hashes |
+| `eng/` | Scripts that build and update the kernel, build the Native AOT guest program, fetch the guest SDK and fetch virglrenderer |
 
 ## Tests
 

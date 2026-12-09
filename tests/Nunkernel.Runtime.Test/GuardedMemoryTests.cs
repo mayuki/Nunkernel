@@ -78,6 +78,38 @@ public class GuardedMemoryTests
     }
 
     [Fact]
+    public unsafe void AGuardedMemoryAsksForLargePages()
+    {
+        RequireGuards();
+        Assert.SkipUnless(OperatingSystem.IsLinux() && File.Exists("/sys/kernel/mm/transparent_hugepage/enabled"),
+            "the request is Linux's (transparent huge pages)");
+        Assert.SkipWhen(Environment.GetEnvironmentVariable("NUNKERNEL_HUGEPAGES") == "0", "NUNKERNEL_HUGEPAGES=0 turns the request off");
+        using var memory = LinearMemory.TryAllocateGuarded(64)!; // 4 MiB
+        ulong start = (ulong)memory.Pointer;
+
+        // Whether the kernel then finds 2 MiB pages depends on the machine; that it was asked shows in the mapping's
+        // flags: "hg" (MADV_HUGEPAGE) in the VmFlags of /proc/self/smaps
+        string? flags = null;
+        bool inMapping = false;
+        foreach (string line in File.ReadLines("/proc/self/smaps"))
+        {
+            int dash = line.IndexOf('-'), space = line.IndexOf(' ');
+            if (dash > 0 && space > dash && ulong.TryParse(line.AsSpan(0, dash), NumberStyles.HexNumber, null, out ulong from)
+                && ulong.TryParse(line.AsSpan(dash + 1, space - dash - 1), NumberStyles.HexNumber, null, out ulong to))
+            {
+                inMapping = from <= start && start < to;
+            }
+            else if (inMapping && line.StartsWith("VmFlags:", StringComparison.Ordinal))
+            {
+                flags = line;
+                break;
+            }
+        }
+        Assert.NotNull(flags);
+        Assert.Contains(" hg", flags);
+    }
+
+    [Fact]
     public void AGuardedModuleLoadsAndStoresUpToTheLastByte()
     {
         RequireGuards();
