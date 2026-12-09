@@ -54,7 +54,7 @@ Milestones M0–M7 of the design document work, and the precompiled kernel of M8
   does: the .NET SDK's commands, Node.js and shell workloads run 3 to 4 times as fast, a headless Chromium's
   layout and painting more, on one guest CPU or several (see [docs/guest-cpu-engine.md](docs/guest-cpu-engine.md)).
   For arm64 hosts it has a back end of its own, which copies most of the guest's instructions: built to a first
-  stage and run on emulated arm64 CPUs, not yet on an arm64 machine.
+  stage, and run on emulated arm64 CPUs and on Windows on Arm (nothing is timed there yet).
 - **.NET in the guest**: CoreCLR apps (threads, GC, P/Invoke, sockets, `Process.Start`, ...), Native AOT apps,
   ASP.NET Core (Kestrel, reached from the host through a forwarded port) and even the .NET SDK (`dotnet new`,
   `dotnet build`, `dotnet run`) run on the Debian image as linux-arm64 programs.
@@ -143,7 +143,7 @@ As upstream's CLI, it boots Alpine with networking by default. Started from a te
 | `--jit-threads N` | Background threads compiling the guest JIT's code (default: the processors less one, four at most) |
 | `--jit-local-registers` | Compiled guest code copies the guest's registers into locals when it is entered and back when it is left, as kwemu emits it (slower; by default it works on kwemu's register file directly) |
 | `--no-jit-simd` | The guest's vector and crypto instructions (AdvSIMD, AES, SHA) run through kwemu's interpreter, as without SIMD in the host (by default they are compiled too) |
-| `--cpu-native` | Guest code runs as x64 machine code that the host translates straight from the guest's AArch64 instructions, with kwemu for what is left (experimental; x64 with AVX2, on Linux and, run under Wine but not yet on a Windows machine, Windows; arm64 code for arm64 hosts, run on emulated CPUs only so far; ignored elsewhere; with `--cpus` every CPU has an engine of its own; 3 to 4 times as fast as the default on the .NET SDK, Node.js and shell workloads, more on a browser: see docs/guest-cpu-engine.md) |
+| `--cpu-native` | Guest code runs as x64 machine code that the host translates straight from the guest's AArch64 instructions, with kwemu for what is left (experimental; x64 with AVX2, on Linux and, run under Wine but not yet on a Windows machine, Windows; arm64 code for arm64 hosts, run on emulated CPUs and on Windows on Arm; ignored elsewhere; with `--cpus` every CPU has an engine of its own; 3 to 4 times as fast as the default on the .NET SDK, Node.js and shell workloads, more on a browser: see docs/guest-cpu-engine.md) |
 | `--jit-native` | Compile the guest JIT's code straight to x64 machine code on a thread of its own instead of to CIL (a spike: more than ten times faster to compile, 7–20% slower code; `NUNKERNEL_JIT_NATIVE_SYNC=1` compiles inside the guest's request; x64 Linux only; see docs/architecture.md, Native compilation) |
 | `--jit-tiered` | The guest JIT's code runs as x64 machine code first, compiled on a thread of its own, and its hot modules are compiled to CIL in the background and replace it (a spike; x64 Linux only; on the .NET SDK workload no faster than the default, see docs/dotnet-guest-performance.md) |
 | `--no-kernel-split` | Compile every function of the kernel in one method: the JIT then leaves the largest unoptimized, kwemu's interpreter among them (by default they are split; a precompiled kernel has them whole either way, crossgen2 optimizes them whatever their size) |

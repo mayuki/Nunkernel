@@ -55,8 +55,8 @@ the host's side that translates the guest's AArch64 code straight to x64 machine
   a host instruction, so what works on registers is copied, what names memory or the pc is rewritten, and NZCV,
   floating point and vectors are the host's own. It was run on an emulated arm64 CPU and as an arm64 process
   under QEMU's user mode, where it computes what the x64 back end computes, in 2 to 4 host instructions a guest
-  instruction for x64's 3 to 5 on the harness's kernels and 4.0 for 5.2 on a run of Node.js; it has not run on
-  an arm64 machine.
+  instruction for x64's 3 to 5 on the harness's kernels and 4.0 for 5.2 on a run of Node.js. On an arm64
+  machine it has run on Windows on Arm; nothing was timed there.
 - **kwemu stays**: as the interpreter for the instructions without a translation and for the cases handed back,
   as the maker of every event the kernel sees but system calls and page faults, and as the whole CPU on hosts
   the engine does not cover (it makes x64 code, with AVX2, and arm64 code, for Linux and for Windows).
@@ -1094,8 +1094,8 @@ it):
 6. **The instructions still interpreted** (What it runs, above): 12,000 calls in a Speedometer run (CRC32
    first among them), a few hundred in the SDK's and Node's scripts. What is handed back is ten times that in
    Speedometer: FP results that are NaNs, which JavaScript has many of.
-7. **Other hosts**: on arm64 what the first stage leaves, and a run on an arm64 machine (below, An arm64
-   host). On Windows x64 (The engine on Windows, above): a run on a Windows machine; and, where
+7. **Other hosts**: on arm64 what the first stage leaves, and what it gives on an arm64 machine, in time
+   (below, An arm64 host). On Windows x64 (The engine on Windows, above): a run on a Windows machine; and, where
    the process has a shadow stack, the host's calls and returns for the guest's all the same, with the shadow
    stack kept in step: wherever the engine drops return addresses from the stack (when generated code is left,
    and at the megabyte), `INCSSP` would drop as many from the shadow stack, and a guest return that goes
@@ -1104,9 +1104,10 @@ it):
 
 ## An arm64 host
 
-Built as the engine's second back end, to its first stage, and run in every way that does not take an arm64
-machine: there is none here. So nothing below is a time. What was run says that the back end computes what the
-x64 one computes; what it is worth is counted in host instructions.
+Built as the engine's second back end, to its first stage. The machine of this document's measurements is not
+an arm64 one, so the back end was run there in every way that does not take one, and nothing below is a time:
+what was run says that the back end computes what the x64 one computes, and what it is worth is counted in
+host instructions. On an arm64 machine it has run on Windows on Arm (What was run, below).
 
 **Copied, rewritten or emulated.** On an arm64 host a guest instruction is a host instruction, and the back end
 (`Arm64Translator.cs`) decides, instruction by instruction, which of these it is:
@@ -1241,8 +1242,11 @@ A guest instruction is 17 to 31 bytes of code (x64: 24 to 41 with its stubs).
   emulated CPU is what an arm64 process computes. (With tiered
   compilation and more than one host CPU the .NET runtime itself falls over under QEMU's user mode, also in a
   run that only translates and enters no generated code: these runs are with `DOTNET_TieredCompilation=0`.)
-- **Not run**: an arm64 machine. A real CPU's instruction cache, its timing and its predictors are the
-  emulators' to imitate or ignore; Windows on Arm ran in no form.
+- **On Windows on Arm**: it runs there, which is the back end's first run on an arm64 CPU itself (its
+  instruction cache, which an emulator may ignore, among what that takes) and of what only Windows has: the
+  cache's memory from `VirtualAlloc`, `FlushInstructionCache` after every block and every link, X18 as the
+  thread's block. Which workloads ran there, and how fast, is not recorded here.
+- **Not run**: Linux on an arm64 machine, where it ran only as a process under QEMU's user mode.
 
 **What the first stage leaves** (in the order of what each should give):
 
@@ -1262,8 +1266,7 @@ A guest instruction is 17 to 31 bytes of code (x64: 24 to 41 with its stubs).
   has no translation for them. (What x64 hands back to the interpreter, a NaN first of all, is the host's here
   already: an FP instruction is copied.)
 - **macOS**: `MAP_JIT`, `pthread_jit_write_protect_np` around every write, the allow-jit entitlement, and pages
-  of 16 KiB. **Windows on Arm**: the parts are there (`VirtualAlloc`, `FlushInstructionCache`, X18 left alone),
-  and none of it has run.
+  of 16 KiB.
 
 **Or nothing translated: the host's hypervisor.** With the same instruction set the guest's EL0 code could run
 unchanged in a virtual machine: KVM, Hypervisor.framework, or the Windows Hypervisor Platform (on Arm64 from
@@ -1289,9 +1292,9 @@ So it would be a tier above the translator where it is available, not one in its
   script, and each CPU's engine translates for itself (788,000 blocks on two CPUs for 448,000 on one).
 - What a second, optimizing tier would give where guest code does stay in loops (numeric code, a JIT's own
   compiled loops): the SDK's hot code has none to speak of, and nothing else was profiled so.
-- An arm64 host's times: the arm64 back end ran on emulated CPUs only, where instructions can be counted and
-  nothing timed. What it gives on an arm64 machine, on Linux or on Windows on Arm, is not measured; macOS has
-  no back end.
+- An arm64 host's times: what is measured of the arm64 back end is from emulated CPUs, where instructions can
+  be counted and nothing timed. It runs on Windows on Arm, and what it gives there in time is not measured;
+  on Linux on an arm64 machine it has not run, and macOS has no back end.
 - Windows on x64: the engine's parts for it ran under Wine and on Linux itself, not on Windows, and nothing ran
   under a shadow stack (The engine on Windows).
 - Speedometer as the performance branch ran it (its main at 693a8c6): the scores here are of 3.1 as published,
