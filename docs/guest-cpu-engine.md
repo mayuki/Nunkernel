@@ -201,20 +201,21 @@ JIT converts what it has and looks at the result afterwards), SCVTF and UCVTF wi
 instructions, the moves. AdvSIMD: immediates, DUP, INS, UMOV, SMOV, the logical instructions, add and subtract,
 compares, maxima and minima, multiplication (also by an element, and with a sum), absolute differences, the
 halving additions, the pairwise forms, saturating add and subtract, shifts by an immediate (also those that add
-to the register, round, or insert) and by a register, the widening and narrowing instructions, ZIP, UZP, TRN,
-EXT, TBL of one register and of two, CNT, REV, XTN and the saturating narrows, the reductions of integers.
+to the register, round, insert, or narrow with saturation) and by a register, the widening and narrowing
+instructions, SQDMULH and SQRDMULH of words, ZIP, UZP, TRN, EXT, TBL of one register to four, CNT, REV, XTN and
+the saturating narrows, the reductions of integers.
 Vectors of floats: arithmetic, FMLA and FMLS, maxima and minima, comparisons, FABS, FNEG, FSQRT, the rounding
-instructions, the conversions to and from integers of 32 bits (of 64: SCVTF and the FCVTs), FCVTL, FCVTN, FMUL,
-FMLA and FMLS by an element. FRINTA and FCVTAS round halves away from zero, for which the host has no mode: the
+instructions, the conversions to and from integers of 32 bits (of 64: SCVTF and the FCVTs; of 32 also with a
+binary point), FCVTL, FCVTN, FMUL, FMLA and FMLS by an element, FADDP of a pair, FMAXV and FMINV. FRINTA and FCVTAS round halves away from zero, for which the host has no mode: the
 value is cut off, and one added where what was cut is a half or more, both steps exact. With the host's
 extensions: AES (AES-NI), SHA-1 and SHA-256 (SHA-NI), PMULL (PCLMULQDQ). SHA-512 has none on the hosts at hand
 and is rotations and sums in the scratch registers; SHA-3's four instructions are shifts of vectors.
 
-Not yet: the pairs of exclusives and CASP, FCVTZS and FCVTZU with a binary point, the reductions of floats
-(FADDP of a pair, FMAXV, FMINV), the estimates (FRECPE and kin), CRC32 and CRC32C, TBL of three and four
-registers and TBX, MRS of the ID registers. The interpreter is called for
-those and for what is handed back: 12,000 times in the SDK script (165 instructions), 16,000 times in Node's
-(1,500), 357,000 times in the browser's (0.5 M). (Loads and stores in two pages were another 370,000 calls in the
+Not yet: the pairs of exclusives and CASP, the estimates (FRECPE and kin), CRC32 and CRC32C, TBX, the saturating
+instructions of 64-bit elements, MRS of the ID registers and of the counter. The interpreter is called for those
+and for what is handed back: 12,000 times in the SDK script (165 instructions), 16,000 times in Node's (1,500),
+133,000 times in a Speedometer run (98,000; before FCVTZS with a binary point, FADDP of a pair, SQRDMULH, TBL of
+four registers and the saturating narrowing shifts were translated, which that run asked for: 2.0 M times). (Loads and stores in two pages were another 370,000 calls in the
 SDK script before the engine ran them, nine in ten a Q register or a pair in the runtime's copying and clearing
 of memory; the moves of NZCV, FPSR and FPCR, with which the runtime keeps them around its own work, 4,700.)
 
@@ -391,9 +392,10 @@ kwemu's JIT. The engine's host takes 0.8 GiB more: a run's code and stubs are 54
 tables of fixed size. On two guest CPUs both score nearly twice as much, the engine 4.8 and 5.3 times kwemu's in
 the two rounds: the browser's processes run side by side, and change places less often.
 
-What the engine did in a run (on one CPU): 41.0 G instructions as machine code and 2.7 M by the interpreter in 2.0 M calls
-(FCVTZS with a binary point 0.77 M, FADDP of a pair 0.44 M, SQRDMULH by an element 0.36 M, TBL of four registers
-0.18 M, SQRSHRN 0.09 M), 110,000 handed back; 1.1 M blocks of 13.1 M instructions translated in 4.6 s into 352 MiB
+What the engine did in a run (on one CPU, as it was for the table above): 41.0 G instructions as machine code
+and 2.7 M by the interpreter in 2.0 M calls (FCVTZS with a binary point 0.77 M, FADDP of a pair 0.44 M, SQRDMULH
+by an element 0.36 M, TBL of four registers 0.18 M, SQRSHRN 0.09 M: all translated since, which leaves 133,000
+calls), 110,000 handed back (divisions of two singles and sums of doubles whose result is a NaN, mostly); 1.1 M blocks of 13.1 M instructions translated in 4.6 s into 352 MiB
 of code and 194 MiB of stubs; 19,700 blocks invalidated and 5,000 pages of code stored into, which is V8 writing
 its own code. And 36 M exits from generated code, four times as many for an instruction as in the SDK script:
 15.2 M to fill a TLB entry, 10.4 M to link a jump, 4.1 M indirect branches, with 12 M page slots filled.
@@ -801,9 +803,9 @@ By what the profile above says, in the order of what each could give:
    it. A cache by content would need translations that do not depend on where the code lies.
 5. **Code shared by the CPUs**: every CPU translates what it runs. One cache for all would need its links, its
    slots and its invalidation to be safe between threads.
-6. **The instructions still interpreted** (What it runs, above): 2.0 M calls of the interpreter in a
-   Speedometer run and 357,000 in the browser's script, FCVTZS with a binary point first among them in both; a
-   few hundred in the others.
+6. **The instructions still interpreted** (What it runs, above): 12,000 calls in a Speedometer run (CRC32
+   first among them), a few hundred in the SDK's and Node's scripts. What is handed back is ten times that in
+   Speedometer: FP results that are NaNs, which JavaScript has many of.
 7. **Other hosts**: Windows, arm64.
 
 ## What is not known

@@ -277,33 +277,36 @@ internal unsafe sealed partial class Translator
                         return Fc.Clob;
                     }
                     LdQ(X0, rn, q);
-                    if (u)
-                    {
-                        // Unsigned, by the signed conversion: where every element rounds to something from zero to
-                        // below 2^31. Compared first, quietly: the host would call the others (or their fractions)
-                        // what A64 does not.
-                        ulong least = rmode switch { 0 => 0xBF000000UL, 2 => 0, _ => 0xBF800000UL }; // -0.5; 0; -1
-                        a.VMI(P0, M0F, 0xC2, X1, X0, R13, -1, _e.Constant(Each(least, false), Each(least, false)), rmode is 0 or 2 ? 0x19 : 0x1A); // not at least; not above
-                        a.VMI(P0, M0F, 0xC2, X2, X0, R13, -1, _e.Constant(Each(0x4F000000UL, false), Each(0x4F000000UL, false)), 0x15);            // not below 2^31
-                        a.V(P66, M0F, 0xEB, X1, X1, X2);
-                        Test(X1);
-                        HandBackIf(CcNE, pc);
-                    }
-                    if (rmode is 1 or 2) a.VI(P66, M3A, 0x08, X0, 0, X0, rmode == 1 ? 2 : 1);
-                    a.V(rmode == 0 ? P66 : PF3, M0F, 0x5B, X0, 0, X0);
-                    if (!u)
-                    {
-                        // What the integer cannot hold comes out as its smallest value (and invalid, as in A64): its
-                        // real result is the interpreter's
-                        OpEach(P66, M0F, 0x76, X1, X0, 0x80000000UL, false);
-                        Test(X1);
-                        HandBackIf(CcNE, pc);
-                    }
+                    SinglesToIntegers(rmode, u, pc);
                     St(rd, X0);
                     return Fc.Clob;
                 }
             default: return Fc.Unknown;
         }
+    }
+
+    /// <summary>XMM0 = its singles as integers of 32 bits, rounded as rmode says (0 nearest, 1 up, 2 down, 3 toward zero). XMM1 and XMM2 are used.</summary>
+    private void SinglesToIntegers(int rmode, bool unsigned, ulong pc)
+    {
+        if (unsigned)
+        {
+            // Unsigned, by the signed conversion: where every element rounds to something from zero to below 2^31.
+            // Compared first, quietly: the host would call the others (or their fractions) what A64 does not.
+            ulong least = rmode switch { 0 => 0xBF000000UL, 2 => 0, _ => 0xBF800000UL }; // -0.5; 0; -1
+            a.VMI(P0, M0F, 0xC2, X1, X0, R13, -1, _e.Constant(Each(least, false), Each(least, false)), rmode is 0 or 2 ? 0x19 : 0x1A); // not at least; not above
+            a.VMI(P0, M0F, 0xC2, X2, X0, R13, -1, _e.Constant(Each(0x4F000000UL, false), Each(0x4F000000UL, false)), 0x15);            // not below 2^31
+            a.V(P66, M0F, 0xEB, X1, X1, X2);
+            Test(X1);
+            HandBackIf(CcNE, pc);
+        }
+        if (rmode is 1 or 2) a.VI(P66, M3A, 0x08, X0, 0, X0, rmode == 1 ? 2 : 1);
+        a.V(rmode == 0 ? P66 : PF3, M0F, 0x5B, X0, 0, X0);
+        if (unsigned) return;
+        // What the integer cannot hold comes out as its smallest value (and invalid, as in A64): its real result is
+        // the interpreter's
+        OpEach(P66, M0F, 0x76, X1, X0, 0x80000000UL, false);
+        Test(X1);
+        HandBackIf(CcNE, pc);
     }
 
     /// <summary>FMUL, FMLA and FMLS by one element of a register, of vectors and of scalars.</summary>

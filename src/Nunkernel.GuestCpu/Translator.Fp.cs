@@ -342,7 +342,27 @@ internal unsafe sealed partial class Translator
         uint type = (w >> 22) & 3, rmode = (w >> 19) & 3, opcode = (w >> 16) & 7;
         bool sf = (w >> 31) != 0, dbl = type == 1, unsigned = opcode == 3;
         int scale = (int)(w >> 10) & 63, fraction = 64 - scale, rd = (int)w & 31, rn = (int)(w >> 5) & 31;
-        if (type > 1 || rmode != 0 || opcode is not (2 or 3) || (!sf && scale < 32)) return Fc.Unknown; // (FCVTZS, FCVTZU)
+        if (type > 1 || (!sf && scale < 32)) return Fc.Unknown;
+        if (rmode == 3 && opcode <= 1)
+        {
+            // FCVTZS, FCVTZU with a binary point: the value scaled up, which is exact, and converted as without one.
+            // A value of 2^64 or more is past every integer as it is (and scaled, it could be past the format): it
+            // is converted as it is.
+            if (!emit) return Fc.Clob;
+            GuardFpcr(pc);
+            LdLow(X0, rn, dbl);
+            OpC(P66, M0F, 0xDB, X1, X0, AbsMask(dbl), 0);
+            a.VMFlags(dbl ? P66 : P0, M0F, 0x2E, X1, R13, _e.Constant(dbl ? 0x43F0000000000000UL : 0x5F800000UL, 0));
+            byte* large = a.Jcc8(CcAE);
+            a.MovRI(RAX, dbl ? (ulong)(1023 + fraction) << 52 : (ulong)(127 + fraction) << 23);
+            FromGpr(X1, RAX, dbl);
+            a.V(dbl ? PF2 : PF3, M0F, 0x59, X0, X0, X1);
+            a.Here8(large);
+            FpToInteger(3, opcode == 1, sf, dbl);
+            SetReg(rd, RAX);
+            return Fc.Clob;
+        }
+        if (rmode != 0 || opcode is not (2 or 3)) return Fc.Unknown;
         if (!emit) return Fc.Clob;
         GuardFpcr(pc);
         IntegerToFp(SrcZ(rn, RAX), sf, unsigned, dbl, pc);

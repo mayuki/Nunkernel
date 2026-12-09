@@ -93,6 +93,10 @@ internal sealed unsafe class FuzzCases : IGuestPages, IDisposable
         (0x0D002000, 2), (0x4D402000, 2), (0x0D20A000, 2), (0x4D60A400, 2),                                                    // ST3, LD3, ST4, LD4 of one element
         (0x4E21D800, 2), (0x6E21D800, 2), (0x4EA1B800, 2), (0x6EA1B800, 2), (0x6E21A800, 2), (0x6E218800, 2),                  // SCVTF, UCVTF, FCVTZS, FCVTZU, FCVTNU, FRINTA of vectors
         (0x0EA00C00, 3), (0x4EA02C00, 3), (0x2EA13800, 2), (0x6E202800, 2), (0x6E206800, 2), (0x6E207400, 3),                  // SQADD, SQSUB of 32 bits, SHLL, UADDLP, UADALP, UABD
+        (0x4E004000, 3), (0x0E006000, 3), (0x4E60B400, 3), (0x6E60B400, 3), (0x4F40D000, 3), (0x0F40C000, 3),                  // TBL of three and of four registers, SQDMULH, SQRDMULH, and by an element
+        (0x7E30D800, 2), (0x7E70D800, 2), (0x6E30F800, 2), (0x6EB0F800, 2), (0x6E30C800, 2),                                   // FADDP of a pair, FMAXV, FMINV, FMAXNMV
+        (0x0F0E9C00, 2), (0x4F129400, 2), (0x2F0C8400, 2), (0x6F1B9400, 2), (0x4F3AFC00, 2), (0x6F38FC00, 2), (0x4F3AE400, 2), // SQRSHRN, SQSHRN, SQSHRUN, UQSHRN; FCVTZS, FCVTZU, SCVTF with a binary point
+        (0x1E18E800, 2), (0x9E58F400, 2), (0x1E59A000, 2), (0x9E198000, 2),                                                    // FCVTZS, FCVTZU with a binary point, to a general register
     ];
 
     private ulong Pointer()

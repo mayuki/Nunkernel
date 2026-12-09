@@ -49,7 +49,7 @@ internal unsafe sealed partial class Translator
         int size = (int)(w >> 22) & 3, rm = (int)(w >> 16) & 31, rn = (int)(w >> 5) & 31, rd = (int)w & 31;
 
         if ((w & 0x9F000400) == 0x0F000400)
-            return ((w >> 23) & 1) != 0 ? Fc.Unknown : ((w >> 19) & 15) == 0 ? ModifiedImmediate(w, emit) : ShiftImmediate(w, emit);
+            return ((w >> 23) & 1) != 0 ? Fc.Unknown : ((w >> 19) & 15) == 0 ? ModifiedImmediate(w, emit) : ShiftImmediate(w, pc, emit);
         if ((w & 0x9F000400) == 0x0F000000) return ByElement(w, pc, emit);
         if ((w & 0x1F000000) != 0x0E000000) return Fc.Unknown;
         if ((w & 0x00200400) == 0x00200400) return ThreeSame(w, pc, emit);
@@ -59,7 +59,7 @@ internal unsafe sealed partial class Translator
             Fc two = TwoRegister(w, emit);
             return two != Fc.Unknown ? two : VectorFp2(w, pc, emit);
         }
-        if ((w & 0x003E0C00) == 0x00300800) return AcrossLanes(w, emit);
+        if ((w & 0x003E0C00) == 0x00300800) return AcrossLanes(w, pc, emit);
         if ((w & 0x00E08400) == 0x00000400) return Copy(w, emit);
 
         if ((w & 0x00208C00) == 0x00000800 && !u)
@@ -129,23 +129,20 @@ internal unsafe sealed partial class Translator
         }
         if ((w & 0x00208C00) == 0x00000000 && !u)
         {
-            // TBL with one table register, or two: the host's shuffle gives zero for an index with its top bit set,
-            // and a saturating add puts that bit on every index past the table. The second register's part is the
-            // same with 16 taken from the indices first (which also puts the bit on those of the first).
-            if (size != 0 || ((w >> 12) & 7) > 2 || ((w >> 12) & 1) != 0) return Fc.Unknown;
+            // TBL with one table register to four: the host's shuffle gives zero for an index with its top bit set,
+            // and a saturating add puts that bit on every index past the table. Each further register's part is the
+            // same with 16 more taken from the indices first (which also puts the bit on those of the registers before).
+            if (size != 0 || ((w >> 12) & 1) != 0) return Fc.Unknown; // (TBX)
             if (!emit) return Fc.None;
-            bool two = ((w >> 13) & 3) == 1;
+            int tables = (int)((w >> 13) & 3) + 1;
             Ld(X1, rm);
-            OpC(P66, M0F, 0xDC, X2, X1, Rep(0x70, 8), Rep(0x70, 8));
-            Ld(X0, rn);
-            a.V(P66, M38, 0x00, X0, X0, X2);
-            if (two)
+            for (int t = 0; t < tables; t++)
             {
-                OpC(P66, M0F, 0xF8, X1, X1, Rep(0x10, 8), Rep(0x10, 8));
-                OpC(P66, M0F, 0xDC, X1, X1, Rep(0x70, 8), Rep(0x70, 8));
-                Ld(X2, (rn + 1) & 31);
-                a.V(P66, M38, 0x00, X2, X2, X1);
-                a.V(P66, M0F, 0xEB, X0, X0, X2);
+                if (t != 0) OpC(P66, M0F, 0xF8, X1, X1, Rep(0x10, 8), Rep(0x10, 8));
+                OpC(P66, M0F, 0xDC, X2, X1, Rep(0x70, 8), Rep(0x70, 8));
+                Ld(t == 0 ? X0 : X3, (rn + t) & 31);
+                a.V(P66, M38, 0x00, t == 0 ? X0 : X3, t == 0 ? X0 : X3, X2);
+                if (t != 0) a.V(P66, M0F, 0xEB, X0, X0, X3);
             }
             StQ(rd, X0, q);
             return Fc.None;
@@ -164,6 +161,56 @@ internal unsafe sealed partial class Translator
         a.V(P66, M0F, 0x6C, X0, X0, X1);
         Zero(X1);
         TabR(op, X0, X0, X1);
+    }
+
+    /// <summary>
+    /// XMM0 holds elements of twice the size's width: narrowed with saturation, which the host's packing does, to the
+    /// signed range or, of signed values, to the unsigned one; unsigned values are capped first. Where the narrow
+    /// value widened again is not what it was, it saturated (FPSR.QC). Into V[rd]'s lower half, or (q) its upper.
+    /// </summary>
+    private void NarrowSaturating(int size, bool signedResult, bool unsignedSource, bool q, int rd)
+    {
+        if (unsignedSource)
+        {
+            ulong cap = Rep((1UL << (8 << size)) - 1, 16 << size);
+            OpC(P66, M38, size == 0 ? 0x3A : 0x3B, X1, X0, cap, cap);
+            TabR(size == 0 ? 0x67 : 0x22B, X1, X1, X1);
+        }
+        else TabR(size == 0 ? (signedResult ? 0x63 : 0x67) : signedResult ? 0x6B : 0x22B, X1, X0, X0);
+        a.V(P66, M38, (signedResult ? 0x20 : 0x30) + (size == 0 ? 0 : 3), X2, 0, X1);
+        TabR(s_cmpeq[size + 1], X2, X2, X0);
+        a.V(P66, M0F, 0xD7, RAX, 0, X2);
+        a.AluI(CMP, false, RAX, 0xFFFF);
+        byte* exact = a.Jcc8(CcE);
+        a.AluMI(OR, false, R14, CpuEngine.OffFpsr, CpuEngine.FpsrQc);
+        a.Here8(exact);
+        Low64(X1);
+        if (q) { LdLow(X2, rd, true); a.V(P66, M0F, 0x6C, X1, X2, X1); }
+        St(rd, X1);
+    }
+
+    /// <summary>
+    /// XMM0 = the upper halves of twice the products of its words and XMM1's (SQDMULH), or of that rounded
+    /// (SQRDMULH, which is the host's own). -32768 by -32768 alone is past the range, and comes out as 0x8000,
+    /// which nothing else gives: there the result is the largest value, and FPSR.QC is set.
+    /// </summary>
+    private void DoublingHigh(bool rounding)
+    {
+        if (rounding) a.V(P66, M38, 0x0B, X2, X0, X1);
+        else
+        {
+            a.V(P66, M0F, 0xE5, X2, X0, X1);
+            a.V(P66, M0F, 0xD5, X3, X0, X1);
+            ShiftImm(6, 1, X2, X2, 1);
+            ShiftImm(2, 1, X3, X3, 15);
+            a.V(P66, M0F, 0xEB, X2, X2, X3);
+        }
+        OpC(P66, M0F, 0x75, X3, X2, Rep(0x8000, 16), Rep(0x8000, 16));
+        a.V(P66, M0F, 0xEF, X0, X2, X3);
+        Test(X3);
+        byte* inside = a.Jcc8(CcE);
+        a.AluMI(OR, false, R14, CpuEngine.OffFpsr, CpuEngine.FpsrQc);
+        a.Here8(inside);
     }
 
     private Fc ModifiedImmediate(uint w, bool emit)
@@ -438,6 +485,13 @@ internal unsafe sealed partial class Translator
                     St(rd, X0);
                     return Fc.None;
                 }
+            case 0x16 when size == 1:
+                // SQDMULH, SQRDMULH of words
+                if (!emit) return Fc.Clob;
+                LdQ(X0, rn, q); LdQ(X1, rm, q);
+                DoublingHigh(rounding: u);
+                St(rd, X0);
+                return Fc.Clob;
             case 0x12:
                 // MLA, MLS of words and doublewords
                 if (size is 0 or 3) return Fc.Unknown;
@@ -566,7 +620,17 @@ internal unsafe sealed partial class Translator
         else if (size == 2) { index = h << 1 | l; rm |= m << 4; }
         else return Fc.Unknown;
         bool wide = opcode is 2 or 6 or 10;
-        if (!wide && !(opcode == 8 && !u) && !(opcode is 0 or 4 && u)) return Fc.Unknown; // (the saturating ones, and FP)
+        if (opcode is 12 or 13 && !u && size == 1)
+        {
+            // SQDMULH, SQRDMULH of words by one
+            if (!emit) return Fc.Clob;
+            a.VM(P66, M38, s_broadcast[1] & 0xFF, X1, 0, R14, -1, Vr(rm) + (index << 1));
+            LdQ(X0, rn, q);
+            DoublingHigh(rounding: opcode == 13);
+            St(rd, X0);
+            return Fc.Clob;
+        }
+        if (!wide && !(opcode == 8 && !u) && !(opcode is 0 or 4 && u)) return Fc.Unknown; // (the other saturating ones, and FP)
         if (!emit) return Fc.None;
         a.VM(P66, M38, s_broadcast[size] & 0xFF, X1, 0, R14, -1, Vr(rm) + (index << size));
         if (wide)
@@ -759,33 +823,12 @@ internal unsafe sealed partial class Translator
                     return Fc.None;
                 }
             case 0x12 or 0x14 when u || opcode == 0x14:
-                {
-                    // SQXTUN; SQXTN, UQXTN: narrowed with saturation, which the host's packing does, to the signed
-                    // range or, of signed values, to the unsigned one. Unsigned values are capped first. Where
-                    // the narrow value widened again is not what it was, it saturated (FPSR.QC).
-                    if (size >= 2) return Fc.Unknown;
-                    if (!emit) return Fc.Clob;
-                    bool signedResult = opcode == 0x14 && !u, unsignedSource = opcode == 0x14 && u;
-                    Ld(X0, rn);
-                    if (unsignedSource)
-                    {
-                        ulong cap = Rep((1UL << (8 << size)) - 1, 16 << size);
-                        OpC(P66, M38, size == 0 ? 0x3A : 0x3B, X1, X0, cap, cap);
-                        TabR(size == 0 ? 0x67 : 0x22B, X1, X1, X1);
-                    }
-                    else TabR(size == 0 ? (signedResult ? 0x63 : 0x67) : signedResult ? 0x6B : 0x22B, X1, X0, X0);
-                    a.V(P66, M38, (signedResult ? 0x20 : 0x30) + (size == 0 ? 0 : 3), X2, 0, X1);
-                    TabR(s_cmpeq[size + 1], X2, X2, X0);
-                    a.V(P66, M0F, 0xD7, RAX, 0, X2);
-                    a.AluI(CMP, false, RAX, 0xFFFF);
-                    byte* exact = a.Jcc8(CcE);
-                    a.AluMI(OR, false, R14, CpuEngine.OffFpsr, CpuEngine.FpsrQc);
-                    a.Here8(exact);
-                    Low64(X1);
-                    if (q) { LdLow(X2, rd, true); a.V(P66, M0F, 0x6C, X1, X2, X1); }
-                    St(rd, X1);
-                    return Fc.Clob;
-                }
+                // SQXTUN; SQXTN, UQXTN
+                if (size >= 2) return Fc.Unknown;
+                if (!emit) return Fc.Clob;
+                Ld(X0, rn);
+                NarrowSaturating(size, signedResult: opcode == 0x14 && !u, unsignedSource: opcode == 0x14 && u, q, rd);
+                return Fc.Clob;
             case 0x12:
                 {
                     // XTN, XTN2: the lower half of every element
@@ -803,12 +846,36 @@ internal unsafe sealed partial class Translator
         }
     }
 
-    private Fc AcrossLanes(uint w, bool emit)
+    private Fc AcrossLanes(uint w, ulong pc, bool emit)
     {
         bool q = ((w >> 30) & 1) != 0, u = ((w >> 29) & 1) != 0;
         int size = (int)(w >> 22) & 3, opcode = (int)(w >> 12) & 31, rn = (int)(w >> 5) & 31, rd = (int)w & 31;
         switch (opcode)
         {
+            case 0x0F or 0x0C when u && q && (size & 1) == 0:
+                {
+                    // FMAXV, FMINV of four singles, and FMAXNMV, FMINNMV, which differ from them where there is a
+                    // NaN: then it is the interpreter's. The halves against each other, then the two that are left;
+                    // both orders each time, for the zeros' signs (as FMAX of vectors).
+                    if (!emit) return Fc.Clob;
+                    bool max = size < 2;
+                    GuardFpcr(pc);
+                    Ld(X0, rn);
+                    a.VI(P0, M0F, 0xC2, X2, X0, X0, 0x03);
+                    Test(X2);
+                    HandBackIf(CcNE, pc);
+                    for (int step = 0; step < 2; step++)
+                    {
+                        a.VI(P66, M0F, 0x70, X1, 0, X0, step == 0 ? 0x4E : 0xB1);
+                        a.V(P0, M0F, max ? 0x5F : 0x5D, X2, X0, X1);
+                        a.V(P0, M0F, max ? 0x5F : 0x5D, X3, X1, X0);
+                        a.V(P66, M0F, max ? 0xDB : 0xEB, X0, X2, X3);
+                    }
+                    Zero(X1);
+                    a.V(PF3, M0F, 0x10, X0, X1, X0);
+                    St(rd, X0);
+                    return Fc.Clob;
+                }
             case 0x1B or 0x03 when size == 0 && (opcode == 0x1B ? !u : u):
                 // ADDV and UADDLV of bytes: the host sums the bytes of each half
                 if (!emit) return Fc.None;
@@ -840,7 +907,7 @@ internal unsafe sealed partial class Translator
         }
     }
 
-    private Fc ShiftImmediate(uint w, bool emit)
+    private Fc ShiftImmediate(uint w, ulong pc, bool emit)
     {
         bool q = ((w >> 30) & 1) != 0, u = ((w >> 29) & 1) != 0;
         int immhb = (int)(w >> 16) & 0x7F, opcode = (int)(w >> 11) & 31, rn = (int)(w >> 5) & 31, rd = (int)w & 31;
@@ -952,6 +1019,62 @@ internal unsafe sealed partial class Translator
                     else ShiftImm(6, size, X0, X0, left);
                     StQ(rd, X0, q);
                     return Fc.None;
+                }
+            case 0x12 or 0x13:
+            case 0x10 or 0x11 when u:
+                {
+                    // SQSHRN, UQSHRN; SQSHRUN (a signed value to the unsigned range); and those rounded: shifted in
+                    // the elements of twice the width, then narrowed with saturation
+                    if (size >= 2) return Fc.Unknown;
+                    if (!emit) return Fc.Clob;
+                    bool toUnsigned = opcode < 0x12, unsignedSource = opcode >= 0x12 && u;
+                    int kind = unsignedSource ? 2 : 4;
+                    Ld(X0, rn);
+                    if ((opcode & 1) != 0)
+                    {
+                        ulong one = Rep(1, 2 * bits);
+                        ShiftImm(kind, size + 1, X0, X0, right - 1);
+                        OpC(P66, M0F, 0xDB, X2, X0, one, one);
+                        ShiftImm(kind, size + 1, X0, X0, 1);
+                        TabR(s_add[size + 1], X0, X0, X2);
+                    }
+                    else ShiftImm(kind, size + 1, X0, X0, right);
+                    NarrowSaturating(size, signedResult: !toUnsigned && !unsignedSource, unsignedSource, q, rd);
+                    return Fc.Clob;
+                }
+            case 0x1C when size == 2 && !u:
+                {
+                    // SCVTF of 32 bits with a binary point: converted (rounded once), and scaled, which is exact
+                    if (!emit) return Fc.Clob;
+                    GuardFpcr(pc);
+                    LdQ(X0, rn, q);
+                    a.V(P0, M0F, 0x5B, X0, 0, X0);
+                    a.MovRI(RAX, (ulong)(127 - right) << 23);
+                    FromGpr(X1, RAX, false);
+                    a.V(P66, M38, 0x18, X1, 0, X1);
+                    a.V(P0, M0F, 0x59, X0, X0, X1);
+                    St(rd, X0);
+                    return Fc.Clob;
+                }
+            case 0x1F when size == 2:
+                {
+                    // FCVTZS, FCVTZU of singles with a binary point: scaled up, which is exact, and converted as
+                    // without one. A value of 2^31 or more is past the integer as it is (and scaled, it could be
+                    // past the format): the interpreter's.
+                    if (!emit) return Fc.Clob;
+                    GuardFpcr(pc);
+                    LdQ(X0, rn, q);
+                    OpEach(P66, M0F, 0xDB, X1, X0, 0x7FFFFFFFUL, false);
+                    a.VMI(P0, M0F, 0xC2, X1, X1, R13, -1, _e.Constant(Each(0x4F000000UL, false), Each(0x4F000000UL, false)), 0x15);
+                    Test(X1);
+                    HandBackIf(CcNE, pc);
+                    a.MovRI(RAX, (ulong)(127 + right) << 23);
+                    FromGpr(X1, RAX, false);
+                    a.V(P66, M38, 0x18, X1, 0, X1);
+                    a.V(P0, M0F, 0x59, X0, X0, X1);
+                    SinglesToIntegers(3, u, pc);
+                    St(rd, X0);
+                    return Fc.Clob;
                 }
             case 0x10 or 0x11:
                 {
@@ -1285,6 +1408,18 @@ internal unsafe sealed partial class Translator
         bool u = ((w >> 29) & 1) != 0;
         int size = (int)(w >> 22) & 3, rm = (int)(w >> 16) & 31, rn = (int)(w >> 5) & 31, rd = (int)w & 31;
         if ((w & 0xDF000400) == 0x5F000000) return FpByElement(w, pc, emit);
+        if ((w & 0xFFBFFC00) == 0x7E30D800)
+        {
+            // FADDP of a register's two lowest elements
+            bool dbl = (size & 1) != 0;
+            if (!emit) return Fc.Clob;
+            GuardFpcr(pc);
+            LdLow(X0, rn, dbl);
+            a.VM(dbl ? PF2 : PF3, M0F, 0x58, X0, X0, R14, -1, Vr(rn) + (dbl ? 8 : 4));
+            NanCheck(dbl, pc);
+            St(rd, X0);
+            return Fc.Clob;
+        }
         if ((w & 0xFFE0FC00) == 0x5E000400)
         {
             // MOV of an element to a scalar
