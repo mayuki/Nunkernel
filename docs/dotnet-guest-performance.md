@@ -1303,6 +1303,52 @@ the shared assemblies. The patches are worth a fifth of the score on V8 too, all
 not tied to RyuJIT. The guest's memory is most of the host's here, and Nunkernel's peak is 18% above Node.js's.
 Emulated, the browser runs at about an 85th of its speed on the container itself (a 120th on upstream as released).
 
+## A native first tier (a spike)
+
+The repository has a second compiler for kwemu's modules (architecture.md, "Native compilation"): Wasm straight to
+x64 in one pass, about 0.8 ms a module on a thread of its own against RyuJIT's 9–12 ms, code 7–20% slower than
+RyuJIT's once warm. `--jit-tiered` uses it as a first tier: a module runs as native code a millisecond after kwemu asks
+for it, and the modules that turn out hot (by counters in the native code) are compiled to CIL in the background and
+replace it. What that could take off this boot is the wait for a compiler (blocks behind a stub run interpreted) and
+part of the compilers' work.
+
+The workload here is a script of the same kind as this document's boot (one run each, in turns): `dotnet --version`,
+csc on a small program three times, the program, `dotnet new console`, `restore`, a build and a `--no-incremental`
+build, and the built app, in the Debian image with the SDK over 9p, `--precompile`, `--mem 2048`, the guest's .NET in
+invariant globalization mode (the image has no ICU).
+
+| Configuration | csc (1st, 2nd) | `restore` | `build` | `build --no-incremental` | Whole script |
+|---|---|---|---|---|---|
+| CIL, round 1 | 12.3 s, 10.8 | 16.4 s | 43.3 s | 43.5 s | 150.6 s |
+| native first, all promoted at once, round 1 | 12.8 s, 11.3 | 16.6 s | 44.9 s | 45.1 s | 155.3 s |
+| CIL, round 2 | 12.4 s, 11.3 | 16.3 s | 45.1 s | 45.1 s | 154.9 s |
+| native first, all promoted at once, round 2 | 12.3 s, 11.3 | 17.8 s | 45.3 s | 45.8 s | 157.3 s |
+
+About 3,000 modules are compiled a run; the CIL compilers work 27–28 s in either configuration (all promoted), the
+native compiler 2.3–2.4 s more. The first part of the script alone (`--version`, csc twice, the program), one run of
+each:
+
+| Configuration | csc (1st, 2nd) |
+|---|---|
+| CIL | 12.2 s, 10.6 |
+| native code only (`--jit-native`) | 13.7 s, 12.2 |
+| native first, promoted at 100,000 entries | 13.1 s, 11.1 |
+| native first, all promoted at once | 12.7 s, 11.0 |
+| CIL, kwemu's own threshold (2^18, `NUNKERNEL_JIT_COST=0`) | 11.9 s, 11.4 |
+| native code only, 2^18 | 13.2 s, 13.6 |
+| native first, all promoted at once, 2^18 | 11.8 s, 11.8 |
+
+On the release's kernel before the merge of this branch (threshold 2^17, about 1,950 modules in the first part, a
+third of them compiled in csc), the same picture: CIL 18.0–18.4 s for csc, native code only 19.1–20.1 s (1.8 s of it
+compiling on the kernel's thread when compiled inside `kw_host_jit_compile`), native first 16.7–19.7 s.
+
+The tier gains nothing here, and native code alone loses 10–15% of csc. By this document's own measures there was
+little to gain: at 2^19 the wait for a compiler leaves 0.2 G instructions to the interpreter (0.6% of a boot) and the
+compilers' work costs the guest about 2% (Calibrating the cache, What a module costs), while the native code a module
+runs before its promotion is slower, and promoting every module compiles each twice. A first tier would pay where the
+compile is the bottleneck, as it was at a quarter of the threshold (Calibrating the cache) or on a host with fewer
+cores; kwemu lets the host raise its threshold but not lower it, and the repository's kernel has 2^18 built in.
+
 ## What would help
 
 - Less JIT work in the guest: the analyzers and source generators are the largest single item (removing them takes
@@ -1351,6 +1397,9 @@ Emulated, the browser runs at about an 85th of its speed on the container itself
   the boot against the release's kernel at 2^18 (The repository's own kernel). With sixteen modules in an assembly
   a compile costs less, and boots at 2^18, 2^19 and 2^20 are within their noise of one another; the default stays
   2^19 (Modules that share an assembly).
+- A cheaper compile as a first tier (A native first tier): native code a millisecond after kwemu asks, promoted to
+  CIL when hot, gains nothing on this boot, where the wait and the compilers' work are a few percent; it is a lever for
+  a lower threshold or a host with fewer cores, not for this one.
 - On Nunkernel's side, the guest JIT's modules themselves (What a module costs): what is left is small. The compile
   is RyuJIT's time in proportion to the IL, and at 2^18 costs the guest about 4%; the native code is 1.28 times
   kwemu's Wasm and laid out with the exits out of the way. A collectible assembly per module was the part that was

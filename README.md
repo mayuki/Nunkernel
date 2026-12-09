@@ -46,7 +46,13 @@ Milestones M0–M7 of the design document work, and the precompiled kernel of M8
 - **Guest JIT**: kwemu translates hot guest code into Wasm modules, which the host compiles to CIL in the background and
   installs in the kernel's function table; functions too big for the JIT to optimize are split into several methods;
   released code is unloaded. The guest's vector and crypto instructions (AdvSIMD, AES, SHA) are compiled too, to
-  `Vector128` operations: OpenSSL's AES and SHA run 7 to 60 times as fast as through kwemu's interpreter.
+  `Vector128` operations: OpenSSL's AES and SHA run 7 to 60 times as fast as through kwemu's interpreter. A spike
+  (`--jit-native`) compiles the modules straight to x64 machine code instead: ten times faster to compile, slower to
+  run (see [docs/architecture.md](docs/architecture.md), Native compilation).
+- **Guest CPU engine** (`--cpu-native`, experimental, x64 Linux, and Windows as far as Wine shows): the host translates the guest's AArch64 code
+  straight to x64 machine code the first time it runs, in place of kwemu's JIT and of nearly all its interpreter
+  does: the .NET SDK's commands, Node.js and shell workloads run 3 to 4 times as fast, a headless Chromium's
+  layout and painting more, on one guest CPU or several (see [docs/guest-cpu-engine.md](docs/guest-cpu-engine.md)).
 - **.NET in the guest**: CoreCLR apps (threads, GC, P/Invoke, sockets, `Process.Start`, ...), Native AOT apps,
   ASP.NET Core (Kestrel, reached from the host through a forwarded port) and even the .NET SDK (`dotnet new`,
   `dotnet build`, `dotnet run`) run on the Debian image as linux-arm64 programs.
@@ -135,6 +141,9 @@ As upstream's CLI, it boots Alpine with networking by default. Started from a te
 | `--jit-threads N` | Background threads compiling the guest JIT's code (default: the processors less one, four at most) |
 | `--jit-local-registers` | Compiled guest code copies the guest's registers into locals when it is entered and back when it is left, as kwemu emits it (slower; by default it works on kwemu's register file directly) |
 | `--no-jit-simd` | The guest's vector and crypto instructions (AdvSIMD, AES, SHA) run through kwemu's interpreter, as without SIMD in the host (by default they are compiled too) |
+| `--cpu-native` | Guest code runs as x64 machine code that the host translates straight from the guest's AArch64 instructions, with kwemu for what is left (experimental; x64 with AVX2, on Linux and, run under Wine but not yet on a Windows machine, Windows; ignored elsewhere; with `--cpus` every CPU has an engine of its own; 3 to 4 times as fast as the default on the .NET SDK, Node.js and shell workloads, more on a browser: see docs/guest-cpu-engine.md) |
+| `--jit-native` | Compile the guest JIT's code straight to x64 machine code on a thread of its own instead of to CIL (a spike: more than ten times faster to compile, 7–20% slower code; `NUNKERNEL_JIT_NATIVE_SYNC=1` compiles inside the guest's request; x64 Linux only; see docs/architecture.md, Native compilation) |
+| `--jit-tiered` | The guest JIT's code runs as x64 machine code first, compiled on a thread of its own, and its hot modules are compiled to CIL in the background and replace it (a spike; x64 Linux only; on the .NET SDK workload no faster than the default, see docs/dotnet-guest-performance.md) |
 | `--no-kernel-split` | Compile every function of the kernel in one method: the JIT then leaves the largest unoptimized, kwemu's interpreter among them (by default they are split; a precompiled kernel has them whole either way, crossgen2 optimizes them whatever their size) |
 | `--precompile` | Run the kernel precompiled to native code (ReadyToRun): guest code runs about 5% faster without the guest JIT and, with it, a tenth faster right after the start and 3% once warm, and the kernel boots in a second. The first run builds the image (about 10 s) and downloads crossgen2 once; the image is cached per kernel |
 | `--checked-memory` | Check every guest memory access against the bounds. By default 8 GiB of address space is reserved behind the guest memory and accesses are unchecked, which is markedly faster; an access out of bounds (a kernel or JIT bug) then ends the process with an access violation instead of the "trap" exit |
@@ -201,6 +210,7 @@ rasterization on `virgl`. Without the library, or with `--no-gl`, apps render in
 | `--data FILE` | The data disk (default above) |
 | `--no-precompile` | Run the kernel compiled at start-up instead of the precompiled one |
 | `--no-gl` | No graphics card for the guest: GL apps render in software (by default they render on the host's GPU when virglrenderer is there) |
+| `--cpu-native` | Guest code runs on the host's own engine instead of kwemu's JIT, as with the CLI's `--cpu-native` (experimental; the log says when it does, and what the engine did when the app closes; see docs/guest-cpu-engine.md, The engine on Windows) |
 | `--verbose` | Log the compositor's protocol traces (window, pointer and state changes) |
 | `--control` | Listen on the named pipe `nunkernel-desktop` for commands from scripts: `run`, `exec CMD`, `windows`, `screenshot DIR`, `stats`, `counters`, `type TEXT`, `key NAME`, `click X Y`, `wheel X Y VALUE120 [COUNT [INTERVAL]]` |
 

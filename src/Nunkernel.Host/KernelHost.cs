@@ -93,6 +93,25 @@ public sealed record KernelOptions
     /// </summary>
     public bool EnableJitSimd { get; init; } = true;
     /// <summary>
+    /// Run the guest's code on the host's own engine (experimental, off by default; docs/guest-cpu-engine.md):
+    /// AArch64 translated straight to machine code the first time it is reached, with kwemu's interpreter for what
+    /// has no translation and kwemu's JIT off. The kernel must have been prepared for it
+    /// (<see cref="KernelCpuHooks.Rewrite"/>, which LinuxMachine does); x64 only (Linux and Windows, with AVX2), and
+    /// ignored elsewhere. With an SMP kernel every CPU has an engine of its own.
+    /// </summary>
+    public bool EnableGuestCpu { get; init; }
+    /// <summary>
+    /// With the JIT (a spike, off by default): compile the guest JIT's modules straight to x64 machine code where the
+    /// native compiler can (<see cref="Nunkernel.Runtime.Native.NativeJit"/>), on the kernel's thread when kwemu asks,
+    /// instead of to CIL for CoreCLR's JIT in the background. x64 Linux with a guarded memory only.
+    /// </summary>
+    public bool EnableJitNative { get; init; }
+    /// <summary>
+    /// With the JIT (a spike, off by default): the guest JIT's modules run as native code first (<see cref="EnableJitNative"/>),
+    /// and those that turn out hot are compiled to CIL in the background and replace it.
+    /// </summary>
+    public bool EnableJitTiered { get; init; }
+    /// <summary>
     /// The threads that compile the guest JIT's modules in the background (code runs interpreted until its module is
     /// compiled). 0: the machine's processors less one for the kernel, four at most.
     /// </summary>
@@ -151,6 +170,8 @@ public sealed class KernelHost : IDisposable
     private readonly ShmDevice _shm;
     private readonly VirtioHost _virtio;
     private readonly JitHost _jit;
+    private readonly GuestCpuHost? _cpu;
+    private readonly GuestCpuHost.Seat? _cpuSeat; // CPU 0's instance; every other CPU has its own (SecondaryCpu)
     // An SMP kernel (it imports wasm_cpu_start, and its memory is shared): the CPUs it is offered, the other CPUs it
     // has started, and their copies of the compiled kernel
     private readonly bool _smp;
@@ -178,6 +199,17 @@ public sealed class KernelHost : IDisposable
             Gpu = VirtioGpu.TryCreate(gpu, () => Memory, Log);
             if (Gpu is not null) _virtio.Add(Gpu);
         }
+        if (options.EnableGuestCpu)
+        {
+            if (!GuestCpuHost.IsSupported) Log("[host] the guest CPU engine makes x64 code (with AVX2, LZCNT, BMI1), for Linux and Windows: kwemu runs the guest's code");
+            else if (!module.Exports.Any(e => e.Name == KernelCpuHooks.RunExport)) Log("[host] the kernel is not prepared for the guest CPU engine (KernelCpuHooks.Rewrite): kwemu runs the guest's code");
+            else
+            {
+                _cpu = new GuestCpuHost(severalCpus: Cpus > 1);
+                _cpuSeat = _cpu.NewSeat();
+                if (GuestCpuHost.ReturnsAreChecked) Log("[host] this process has a shadow stack: the guest CPU engine makes the guest's calls and returns jumps (docs/guest-cpu-engine.md, The engine on Windows)");
+            }
+        }
         _jit = NewJitHost();
         if (options.EnableVsock)
         {
@@ -188,7 +220,7 @@ public sealed class KernelHost : IDisposable
     }
 
     private JitHost NewJitHost()
-        => new(_options.EnableJit, _options.EnableJitChaining, _options.EnableJitRegisterHomes, _options.JitCompilerThreads, Log, _options.EnableJitSimd, _jitCompilers);
+        => new(_options.EnableJit && _cpu is null, _options.EnableJitChaining, _options.EnableJitRegisterHomes, _options.JitCompilerThreads, Log, _options.EnableJitSimd, _jitCompilers, _options.EnableJitNative, _options.EnableJitTiered);
 
     /// <summary>The CPUs the kernel is offered: one unless it is an SMP kernel (<see cref="KernelOptions.Cpus"/>).</summary>
     public int Cpus { get; }
@@ -203,6 +235,12 @@ public sealed class KernelHost : IDisposable
     {
         get { lock (_secondaries) return [.. _secondaries]; }
     }
+
+    /// <summary>Counters of the guest CPU engine, of all CPUs together, or null when kwemu runs the guest's code (<see cref="KernelOptions.EnableGuestCpu"/>).</summary>
+    public GuestCpuStatistics? GuestCpuStatistics => _cpu?.Statistics;
+
+    /// <summary>The host's engine for guest code, for another CPU's instance to take its seat at; null when kwemu runs the guest's code.</summary>
+    internal GuestCpuHost? GuestCpu => _cpu;
 
     /// <summary>Counters of the guest JIT, of all CPUs together.</summary>
     public JitStatistics JitStatistics => Secondaries.Aggregate(_jit.Statistics, (sum, cpu) => sum + cpu.Jit.Statistics);
@@ -337,6 +375,7 @@ public sealed class KernelHost : IDisposable
 
         _instance = WasmInstance.Instantiate(compiled, imports);
         _jit.Attach(_instance);
+        _cpuSeat?.Attach(_instance);
         _irqAddr = (ulong)Convert.ToInt64(_instance.GetGlobal("wasm_host_irqs"));
         DeliverPendingIrqs();
         if (_instance.HasExport("linux_banner"))
@@ -396,6 +435,7 @@ public sealed class KernelHost : IDisposable
         _shm.Close();
         _wake.Set();
         if (_instance is not null && _memory is not null) HostProfile.KwemuStats(_instance, _memory, [_jit.EmitBuffer, .. Secondaries.Select(cpu => cpu.Jit.EmitBuffer)]);
+        if (_cpu is not null && Environment.GetEnvironmentVariable("NUNKERNEL_CPU_UNTRANSLATED") is { Length: > 0 } untranslated) _cpu.WriteUntranslated(untranslated);
         if (_memory is not null) KwCacheProfile.Report(_memory);
         HostProfile.Report();
         _exited.TrySetResult(result);
@@ -581,7 +621,9 @@ public sealed class KernelHost : IDisposable
 
         // kwemu's JIT tier (kw_host_jit_*)
         imports.AddFunction(M, "kw_host_jit_caps", new Func<int>(() => { HostProfile.TuneKwemu(Memory); return _jit.Caps(); }));
-        imports.AddFunction(M, "kw_host_jit_compile", new Func<long, long, int, int, int>((ptr, len, slot, flags) => _jit.Compile(ptr, len, slot, flags, Memory)));
+        // With the host's own engine for guest code, the rewritten kernel calls the host through this import
+        if (_cpuSeat is { } cpu) imports.AddFunction(M, "kw_host_jit_compile", new Func<long, long, int, int, int>((a, b, slot, flags) => cpu.Hook(a, b, slot)));
+        else imports.AddFunction(M, "kw_host_jit_compile", new Func<long, long, int, int, int>((ptr, len, slot, flags) => _jit.Compile(ptr, len, slot, flags, Memory)));
         imports.AddFunction(M, "kw_host_jit_free", new Action<int>(_jit.Free));
 
         // kwblk

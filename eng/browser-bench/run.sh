@@ -4,14 +4,18 @@
 # Debian in the guest, for each host in turn, ROUNDS rounds (default 3) in a rotating order, LIMIT_S (default 3600)
 # for a run; then table.py's table. A HOST is
 #   nunkernel[:CHECKOUT]   Nunkernel from a checkout built in Release (default this one), with its own kernel
+#   engine[:CHECKOUT]      the same with --cpu-native: guest code as the host's machine code (docs/guest-cpu-engine.md)
 #   node[:KERNEL]          upstream's npm CLI on Node.js, with the package's kernel or the file KERNEL
 # The data disk (DATA, default artifacts/browser-bench/data.img; install.sh makes it) is attached with --snapshot, so
 # every run starts from the same disk. The Speedometer tree and this directory are mounted over 9p.
-# Environment: SPEEDOMETER, a checkout of https://github.com/WebKit/Speedometer (measured at 693a8c6), required;
+# Environment: SPEEDOMETER, a checkout of https://github.com/WebKit/Speedometer (measured at 693a8c6) or the tree of a
+# published one (sp-run.py's SP_UPSTREAM makes it; measured with 3.1), required;
 # UNKERNEL_CLI, the package's dist/cli.mjs, for node hosts; NODE (default node); OUT, the logs' directory (default
 # artifacts/browser-bench/logs: NAME-rN.log, escapes stripped in NAME-rN.clean.log); DISTRO (default debian, a name
 # or an image file, for both hosts); MEM (default 2048); CPUS (default 1).
+# NUNKERNEL_OPTIONS: more options for the CLI of nunkernel and engine hosts (-v for the engine's counters).
 # Example: run.sh branch=nunkernel main=nunkernel:../nk-main node=node node6=node:kernel/unkernel.wasm
+#          run.sh kwemu=nunkernel engine=engine
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
@@ -36,9 +40,9 @@ for a in "$@"; do
   name=${a%%=*} host=${a#*=}
   case $host in
     node:*) host=node:$(abs "${host#node:}") ;;
-    nunkernel:*) host=nunkernel:$(cd "${host#nunkernel:}" && pwd) ;;
-    node | nunkernel) ;;
-    *) echo "$a: a host is nunkernel[:CHECKOUT] or node[:KERNEL]" >&2; exit 2 ;;
+    nunkernel:* | engine:*) host=${host%%:*}:$(cd "${host#*:}" && pwd) ;;
+    node | nunkernel | engine) ;;
+    *) echo "$a: a host is nunkernel[:CHECKOUT], engine[:CHECKOUT] or node[:KERNEL]" >&2; exit 2 ;;
   esac
   [ "${host%%:*}" = node ] && : "${UNKERNEL_CLI:?the dist/cli.mjs of the npm package unkernel}"
   names+=("$name") hosts+=("$host")
@@ -59,8 +63,10 @@ one() { # NAME HOST TAG
       --mount "$SPEEDOMETER:/sp:ro" --mount "$here:/bench:ro" --timeout $((limit + 600)) --input "$in") \
       > "$log" 2>&1 < /dev/null
   else
+    local -a more=(${NUNKERNEL_OPTIONS:-})
+    [ "${2%%:*}" = engine ] && more+=(--cpu-native)
     (cd "${arg:-$repo}" && python3 -I "$here/maxrss.py" dotnet src/Nunkernel.Cli/bin/Release/net10.0/Nunkernel.Cli.dll \
-      --distro "$DISTRO" --precompile --mem "$MEM" --cpus "$CPUS" --data "$DATA" --snapshot --user root \
+      --distro "$DISTRO" --precompile --mem "$MEM" --cpus "$CPUS" --data "$DATA" --snapshot --user root "${more[@]}" \
       --mount "$SPEEDOMETER:/sp:ro" --mount "$here:/bench:ro" --timeout $((limit + 600)) \
       --exec "python3 -I /bench/sp-run.py /sp '$query' $limit") > "$log" 2>&1 < /dev/null
   fi

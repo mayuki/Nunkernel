@@ -103,6 +103,23 @@ public sealed record LinuxMachineOptions
     /// </summary>
     public bool EnableJitSimd { get; init; } = true;
     /// <summary>
+    /// Run the guest's code on the host's own engine instead of kwemu's JIT (experimental, off by default): AArch64
+    /// translated straight to machine code, kwemu's interpreter for what has no translation. See
+    /// <see cref="KernelOptions.EnableGuestCpu"/>; x64 with AVX2 only (Linux and Windows), ignored elsewhere. The kernel runs
+    /// rewritten for it (<see cref="KernelCpuHooks"/>), so its saved assembly is not used.
+    /// </summary>
+    public bool EnableGuestCpu { get; init; }
+    /// <summary>
+    /// With the JIT (a spike, off by default): the guest's hot code is compiled straight to x64 machine code where the
+    /// native compiler can, instead of to CIL: see <see cref="KernelOptions.EnableJitNative"/>.
+    /// </summary>
+    public bool EnableJitNative { get; init; }
+    /// <summary>
+    /// With the JIT (a spike, off by default): native code first, and the hot modules compiled to CIL in the
+    /// background: see <see cref="KernelOptions.EnableJitTiered"/>.
+    /// </summary>
+    public bool EnableJitTiered { get; init; }
+    /// <summary>
     /// The kernel's functions that are too large for CoreCLR's JIT to optimize are compiled in several methods,
     /// kwemu's interpreter among them: see <see cref="KernelOptions.SplitKernelFunctions"/>. On by default. False
     /// runs the kernel with every function whole (to compare): a saved assembly (<see cref="UseKernelAssembly"/>) is
@@ -204,6 +221,12 @@ public sealed class LinuxMachine : IAsyncDisposable
             }
             else options.Trace?.Invoke($"[host] {kernelPath} carries no SMP kernel");
         }
+        if (options.EnableGuestCpu)
+        {
+            // The host's engine for guest code is reached from functions of the kernel that are rewritten for it
+            if (KernelCpuHooks.Rewrite(kernel, out string? reason) is { } rewritten) kernel = rewritten;
+            else (options.Log ?? (_ => { }))($"[host] the guest CPU engine cannot be put into {kernelPath}: {reason}");
+        }
         var module = _module = WasmModule.Parse(kernel);
         var disks = new List<IBlockDevice>();
         try
@@ -254,6 +277,9 @@ public sealed class LinuxMachine : IAsyncDisposable
             EnableJitChaining = options.EnableJitChaining,
             EnableJitRegisterHomes = options.EnableJitRegisterHomes,
             EnableJitSimd = options.EnableJitSimd,
+            EnableJitNative = options.EnableJitNative,
+            EnableJitTiered = options.EnableJitTiered,
+            EnableGuestCpu = options.EnableGuestCpu,
             SplitKernelFunctions = options.SplitKernelFunctions,
             JitCompilerThreads = options.JitCompilerThreads,
             PlaceTasks = options.PlaceTasks,
@@ -317,6 +343,9 @@ public sealed class LinuxMachine : IAsyncDisposable
 
     /// <summary>Counters of the guest JIT.</summary>
     public JitStatistics JitStatistics => _host.JitStatistics;
+
+    /// <summary>Counters of the guest CPU engine, or null when kwemu runs the guest's code (<see cref="LinuxMachineOptions.EnableGuestCpu"/>).</summary>
+    public GuestCpuStatistics? GuestCpuStatistics => _host.GuestCpuStatistics;
 
     /// <summary>The guest's CPUs: one unless the kernel is an SMP kernel (<see cref="LinuxMachineOptions.Cpus"/>).</summary>
     public int Cpus => _host.Cpus;

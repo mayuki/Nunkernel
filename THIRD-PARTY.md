@@ -12,6 +12,7 @@ downloads, and under which license each is.
 | `kernel/unkernel.cil.dll`, `kernel/unkernel.smp.cil.dll` | `kernel/unkernel.wasm`, and the SMP kernel it carries as a patch, compiled to CIL by Nunkernel's compiler | GPL-2.0-only, as the kernels they are translated from |
 | `kernel/patches/` | Nunkernel's changes to unkernel's kwemu and to the step of its build that lowers the kernel, as patches | GPL-2.0-or-later, as the files of unkernel they change |
 | `upstream/manifest.json` | The upstream commit and release the kernel is built from, and hashes | Facts about upstream; MIT as the rest |
+| `eng/a64x/bench/kb.c` | Micro-benchmarks for the translator prototype; four of its kernels are from upstream unkernel's `test/guest/kbench.c` and one from `test/guest/a64/bench.c` | GPL-2.0-or-later, as the files they come from |
 
 ## Ports of unkernel's JavaScript SDK
 

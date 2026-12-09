@@ -5,11 +5,15 @@
 # index.html?QUERY and prints the results: "[sp] ..." lines, and "[sp] json {...}" with the top-level metrics, which
 # table.py reads. Only Python's standard library and Chromium (SP_CHROMIUM, default /usr/bin/chromium); it runs on any
 # Linux with them, which gives the reference row of the measurements.
-import http.server, json, os, signal, subprocess, sys, threading, time
+# With SP_UPSTREAM (the address of a published Speedometer, such as https://browserbench.org/Speedometer3.1/), a file
+# that ROOT lacks is fetched from there and kept: one run with it on a machine that reaches the site makes ROOT the
+# tree of everything a run loads, and the measured runs are served from that (without SP_UPSTREAM).
+import http.server, json, os, signal, subprocess, sys, threading, time, urllib.parse, urllib.request
 
 root, query = sys.argv[1], sys.argv[2]
 limit = float(sys.argv[3]) if len(sys.argv) > 3 else 7200
 PORT = 8123
+UPSTREAM = os.environ.get("SP_UPSTREAM")
 
 HOOK = b"""<script type="module">
 const post = (path, body) => fetch(path, { method: "POST", body: JSON.stringify(body) });
@@ -18,8 +22,14 @@ addEventListener("error", (e) => post("/__error", { message: String(e.message), 
 addEventListener("unhandledrejection", (e) => post("/__error", { message: String(e.reason), stack: e.reason?.stack }));
 await ready();
 await post("/__ready", { t: performance.now() });
-addEventListener("SpeedometerDone", () => post("/__result", { t: performance.now(), metrics: JSON.parse(JSON.stringify(globalThis.benchmarkClient.metrics)) }), { once: true });
-globalThis.benchmarkClient.start();
+// Speedometer 4 says by an event that it is done. 3.1 has none: there it is the runner's last call to its client.
+const client = globalThis.benchmarkClient;
+let sent = false;
+const done = () => { if (!sent) { sent = true; post("/__result", { t: performance.now(), metrics: JSON.parse(JSON.stringify(client.metrics)) }); } };
+addEventListener("SpeedometerDone", done, { once: true });
+const last = client.didFinishLastIteration;
+if (last) client.didFinishLastIteration = function (...args) { const r = last.apply(this, args); Promise.resolve(r).then(done); return r; };
+client.start();
 </script>
 """
 
@@ -43,7 +53,30 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass  # the page moved on before a response was written
 
+    def fetch(self):
+        """The requested file from SP_UPSTREAM into the tree, if the tree has none."""
+        rel = urllib.parse.unquote(self.path.split("?")[0].split("#")[0]).lstrip("/")
+        if rel == "" or rel.endswith("/"):
+            rel += "index.html"
+        top = os.path.abspath(root)
+        local = os.path.normpath(os.path.join(top, rel))
+        if os.path.exists(local) or not local.startswith(top + os.sep):
+            return
+        try:
+            with urllib.request.urlopen(UPSTREAM.rstrip("/") + "/" + urllib.parse.quote(rel), timeout=120) as r:
+                data = r.read()
+        except Exception as e:
+            log(f"upstream has no {rel}: {e}")
+            return
+        os.makedirs(os.path.dirname(local), exist_ok=True)
+        part = f"{local}.{threading.get_ident()}.part"
+        with open(part, "wb") as f:
+            f.write(data)
+        os.replace(part, local)
+
     def do_GET(self):
+        if UPSTREAM:
+            self.fetch()
         if self.path.split("?")[0] in ("/", "/index.html"):
             with open(os.path.join(root, "index.html"), "rb") as f:
                 body = f.read().replace(b"</head>", HOOK + b"</head>", 1)

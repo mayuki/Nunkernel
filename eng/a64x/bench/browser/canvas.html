@@ -1,0 +1,23 @@
+<!doctype html><html><head><meta charset="utf-8"><title>canvas</title></head><body><pre id="o"></pre><canvas id="c" width="800" height="600"></canvas><script>
+// a canvas drawn by the browser's own rasterizer: paths, gradients, text, images, pixels read back
+const out = [], c = document.getElementById('c'), g = c.getContext('2d', { willReadFrequently: true });
+const sum = () => { const d = g.getImageData(0, 0, c.width, c.height).data; let h = 2166136261 >>> 0; for (let i = 0; i < d.length; i += 1) { h ^= d[i]; h = Math.imul(h, 16777619) >>> 0; } return h; };
+g.fillStyle = '#fff'; g.fillRect(0, 0, 800, 600);
+for (let i = 0; i < 400; i++) { g.fillStyle = `hsl(${i * 7 % 360} 70% 50% / 0.5)`; g.beginPath(); g.arc(40 + (i * 53) % 720, 40 + (i * 97) % 520, 8 + i % 30, 0, 7); g.fill(); }
+out.push(sum());
+const lg = g.createLinearGradient(0, 0, 800, 600); lg.addColorStop(0, '#f00'); lg.addColorStop(0.5, '#0f08'); lg.addColorStop(1, '#00f');
+g.fillStyle = lg; g.fillRect(50, 50, 700, 500);
+const rg = g.createRadialGradient(400, 300, 10, 400, 300, 280); rg.addColorStop(0, '#fff'); rg.addColorStop(1, '#0000');
+g.fillStyle = rg; g.fillRect(0, 0, 800, 600); out.push(sum());
+g.lineWidth = 3; g.strokeStyle = '#123';
+for (let i = 0; i < 300; i++) { g.beginPath(); g.moveTo(10 + i * 2.6, 590); g.bezierCurveTo(100 + i, 100 + i % 200, 700 - i, 500 - i % 300, 790 - i * 2.6, 10); g.stroke(); }
+out.push(sum());
+g.font = '22px DejaVu Sans'; g.fillStyle = '#000';
+for (let i = 0; i < 120; i++) { g.save(); g.translate(400, 300); g.rotate(i * 0.0523); g.fillText('The quick brown fox ' + i, 20, 0); g.restore(); }
+out.push(sum());
+const o = document.createElement('canvas'); o.width = 200; o.height = 150; o.getContext('2d').drawImage(c, 0, 0, 200, 150);
+for (let i = 0; i < 40; i++) { g.globalAlpha = 0.6; g.drawImage(o, (i * 67) % 640, (i * 41) % 480, 160 + i, 120 + i); }
+g.globalAlpha = 1; g.filter = 'blur(2px)'; g.drawImage(c, 0, 0); g.filter = 'none';
+out.push(sum(), c.toDataURL('image/png').length > 1000);
+document.getElementById('o').textContent = out.join(' ');
+</script></body></html>

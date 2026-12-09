@@ -1,0 +1,44 @@
+<!doctype html><html><head><meta charset="utf-8"><title>dom</title><style>
+body { font: 14px DejaVu Sans, sans-serif; margin: 8px; }
+.row { display: flex; gap: 4px; padding: 2px; border-bottom: 1px solid #ccc; }
+.row:nth-child(odd) { background: #f4f4f8; }
+.cell { flex: 1 1 0; min-width: 0; padding: 2px 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cell.n { flex: 0 0 5em; text-align: right; font-weight: bold; color: #246; }
+.grid { display: grid; grid-template-columns: repeat(12, 1fr); gap: 2px; }
+.grid > div { border: 1px solid #999; border-radius: 3px; padding: 3px; font-size: 11px; }
+p.t { width: 420px; line-height: 1.4; text-align: justify; }
+table { border-collapse: collapse; } td { border: 1px solid #888; padding: 1px 3px; }
+</style></head><body><pre id="o"></pre><div id="root"></div><script>
+// the DOM, style and layout: elements made, laid out, measured, selected, rewritten
+const out = [], root = document.getElementById('root');
+const words = 'lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor incididunt ut labore et dolore magna aliqua'.split(' ');
+const text = n => { let s = ''; for (let i = 0; i < n; i++) s += words[(i * 7 + n) % words.length] + ' '; return s; };
+// rows of a flex list
+const list = document.createElement('div');
+for (let i = 0; i < 1500; i++) {
+  const row = document.createElement('div'); row.className = 'row';
+  for (let c = 0; c < 4; c++) { const cell = document.createElement('div'); cell.className = 'cell' + (c == 0 ? ' n' : ''); cell.textContent = c == 0 ? i : text(3 + (i + c) % 9); row.appendChild(cell); }
+  list.appendChild(row);
+}
+root.appendChild(list);
+out.push(list.offsetHeight, list.lastChild.firstChild.offsetWidth);
+// a grid, and paragraphs that wrap
+const grid = document.createElement('div'); grid.className = 'grid';
+for (let i = 0; i < 1200; i++) { const d = document.createElement('div'); d.textContent = text(1 + i % 4); grid.appendChild(d); }
+root.appendChild(grid); out.push(grid.offsetHeight);
+let total = 0;
+for (let i = 0; i < 150; i++) { const para = document.createElement('p'); para.className = 't'; para.textContent = text(40 + i % 60); root.appendChild(para); total += para.offsetHeight; }
+out.push(total);
+// a table from markup, read back
+let html = '<table>'; for (let r = 0; r < 300; r++) { html += '<tr>'; for (let c = 0; c < 10; c++) html += '<td>' + (r * c) + '</td>'; html += '</tr>'; } html += '</table>';
+const holder = document.createElement('div'); holder.innerHTML = html; root.appendChild(holder);
+out.push(holder.firstChild.offsetWidth, holder.firstChild.offsetHeight, holder.innerHTML.length);
+// selectors and style changes, each followed by a layout
+out.push(document.querySelectorAll('.row:nth-child(3n) .cell.n').length, document.querySelectorAll('div > div:not(.n)').length);
+for (let k = 0; k < 20; k++) { list.style.width = (600 + k * 17) + 'px'; total += list.offsetHeight + grid.getBoundingClientRect().top | 0; }
+out.push(total);
+const cs = getComputedStyle(list.firstChild.firstChild); out.push(cs.color, cs.fontWeight, cs.flexBasis);
+for (let i = 0; i < 400; i++) list.removeChild(list.children[i * 2 % list.children.length]);
+out.push(list.children.length, list.offsetHeight, document.body.scrollHeight);
+document.getElementById('o').textContent = out.join(' ');
+</script></body></html>
