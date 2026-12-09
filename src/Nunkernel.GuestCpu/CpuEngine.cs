@@ -939,6 +939,12 @@ public sealed unsafe partial class CpuEngine : IDisposable
                             // A load that checked for its group's stores: on in the form that checks each access
                             // for what it is. Where that keeps happening, without asking here first
                             if ((uint)info >> MissFailedShift < MissFailedMost) site->Info = info + (1 << MissFailedShift);
+                            else if (Arm)
+                            {
+                                // (the two instructions before the site go to the engine; behind it is the way on)
+                                Arm64Asm.WriteB((byte*)site - 8, (byte*)site + sizeof(MissSite));
+                                CodeWritten((byte*)site - 8, (byte*)site - 4);
+                            }
                             else
                             {
                                 byte* call = (byte*)site - 5;
@@ -978,7 +984,12 @@ public sealed unsafe partial class CpuEngine : IDisposable
                         pc = site.Pc;
                         host = EnterPlain(pc);
                         if (host == 0) continue;
-                        Asm.Patch32((byte*)site.PatchAt, (byte*)host);
+                        if (Arm)
+                        {
+                            Arm64Asm.Patch((byte*)site.PatchAt, (byte*)host);
+                            CodeWritten((byte*)site.PatchAt, (byte*)site.PatchAt + 4);
+                        }
+                        else Asm.Patch32((byte*)site.PatchAt, (byte*)host);
                         goto enter;
                     }
                 case ExitCode:

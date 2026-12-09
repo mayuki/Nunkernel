@@ -58,6 +58,14 @@ internal unsafe sealed class Arm64Translator : ITranslator
     private readonly List<(nint At, bool Reload)> _indirect = [];
     private readonly List<(nint At, nint Back)> _deep = [];                  // a guest call that finds the stack of calls full
     private readonly List<nint> _others = [];                               // a guest return that is not the last call's
+    private readonly List<(nint At, int Reg, int Info, ulong Pc, nint Resume, int Refund)> _groupMisses = [];
+
+    // Accesses in groups, as on x64 (Translator.Groups.cs, whose analysis this back end asks for): by instruction
+    // its group or -1, and its base register less the group's base. And the group whose addend S1 holds behind the
+    // instruction just made (-1: none), and behind the one before it: an access that only adds is never where the
+    // engine comes back to after a miss, so it may count on the register.
+    private readonly int[] _groupOf = new int[128], _groupRel = new int[128];
+    private int _s1Group = -1, _s1Was = -1;
     private readonly List<nint> _stops = [];
 
     private struct Guard
@@ -278,7 +286,7 @@ internal unsafe sealed class Arm64Translator : ITranslator
         _pc0 = pc; _page = page; _source = page.Source;
         _m = page.Map; _map = _m.Host;
         Array.Clear(_refers);
-        _taken.Clear(); _guards.Clear(); _links.Clear(); _guarded.Clear(); _misses.Clear(); _handBacks.Clear(); _indirect.Clear(); _deep.Clear(); _others.Clear(); _stops.Clear();
+        _taken.Clear(); _guards.Clear(); _links.Clear(); _guarded.Clear(); _misses.Clear(); _handBacks.Clear(); _indirect.Clear(); _deep.Clear(); _others.Clear(); _groupMisses.Clear(); _stops.Clear();
         ulong pageEnd = (pc | 0xFFF) + 1;
         _count = 0;
         bool ended = false, unsupported = false;
@@ -305,6 +313,9 @@ internal unsafe sealed class Arm64Translator : ITranslator
                 SourceAt = _e.ArenaAdd(new ReadOnlySpan<uint>(_source + (pc & 0xFFF), run)),
             };
         }
+        if (_soft && form == CpuEngine.Form.Grouped && _opt.AccessGroups) _known.FindGroups(_insn.AsSpan(0, _count), _groupOf, _groupRel);
+        else Array.Fill(_groupOf, -1, 0, _count);
+        _s1Group = -1;
         // The budget is charged by the stretch between two conditional branches, so that a side exit owes nothing
         int stretches = 0;
         for (int i = 0, from = 0; i < _count; i++)
@@ -349,6 +360,7 @@ internal unsafe sealed class Arm64Translator : ITranslator
             }
             _index = i;
             _insnStart = a.P;
+            _s1Was = _s1Group; _s1Group = -1;
             Emit(_insn[i], pc + (ulong)i * 4);
         }
         if (!ended)
@@ -421,6 +433,32 @@ internal unsafe sealed class Arm64Translator : ITranslator
             site->Info = info;
             site->Resume = checked((int)((byte*)resume - ((byte*)site + 8)));
             site->Pc = missPc;
+        }
+        foreach (var (at, reg, info, missPc, resume, refund) in _groupMisses)
+        {
+            // S3 = the page of the range's last byte. In one page with its first: the TLB may take the page, and
+            // the check is made again. Else the block goes on in its plain form: by this B, once that form is
+            // made. (The engine writes a B over the ADR when a load's check for the group's stores keeps failing:
+            // CpuEngine.MissOfOthers.)
+            Patch((byte*)at, a.P);
+            if (reg != S0) a.MovRR(true, S0, reg);
+            a.AndI(true, S1, S0, ~0xFFFUL);
+            a.EorRR(true, S1, S1, S3);
+            byte* straddles = a.Branch(WordCbz(true, S1, nonzero: true));
+            PatchAdr(a.Adr(Lr), a.P + 4);
+            a.B(_m.TlbMiss);
+            var site = (CpuEngine.MissSite*)a.P;
+            a.P += sizeof(CpuEngine.MissSite);
+            site->Info = info;
+            site->Resume = checked((int)((byte*)resume - ((byte*)site + 8)));
+            site->Pc = missPc;
+            Patch(straddles, a.P);
+            a.AddI12(true, Budget, Budget, (uint)refund); // what the stretch was charged for this instruction and those behind it
+            byte* patch = a.Branch(WordB);
+            Patch(patch, a.P);
+            a.MovI(S0, (ulong)_e.PlainSites.Count);
+            _e.PlainSites.Add(new CpuEngine.PlainSite { PatchAt = (nint)patch, Pc = missPc });
+            a.B(_m.ExitPlainCommon);
         }
         foreach (var (at, info, backPc) in _handBacks)
         {
@@ -743,6 +781,8 @@ internal unsafe sealed class Arm64Translator : ITranslator
     private int Probe(int reg, int bytes, bool write, ulong pc)
     {
         if (!_soft) return TlbR;
+        // What the stretch was charged for this instruction and those behind it comes back if the interpreter runs it
+        int info = (write ? 1 : 0) | bytes << 1 | (_segmentEnd + 1 - _index) << 16;
         if (_bounce)
         {
             // The instruction's memory is the engine's window. Bytes that are not in it are not this instruction's
@@ -757,6 +797,16 @@ internal unsafe sealed class Arm64Translator : ITranslator
             _handBacks.Add(((nint)a.Branch(WordCbz(true, S2, nonzero: true)), (_segmentEnd + 1 - _index) << 8, pc));
             return S1;
         }
+        _misses.Add(((nint)Look(reg, bytes, write), reg, info, pc, (nint)_insnStart));
+        return S1;
+    }
+
+    /// <summary>
+    /// The look into the TLB itself: S1 = what to add to the address in a register, S3 = the page of the access's
+    /// last byte; gives the branch that is taken when the entry is not of that page. S2 is used.
+    /// </summary>
+    private byte* Look(int reg, int bytes, bool write)
+    {
         a.Ubfx(S1, reg, 12, _tlbBits);
         a.AddRR(true, S1, write ? TlbW : TlbR, S1, 4);
         a.Ldp(S2, S1, S1, 0);
@@ -769,10 +819,7 @@ internal unsafe sealed class Arm64Translator : ITranslator
         }
         a.AndI(true, S3, last, ~0xFFFUL);
         a.EorRR(true, S2, S2, S3);
-        // What the stretch was charged for this instruction and those behind it comes back if the interpreter runs it
-        int info = (write ? 1 : 0) | bytes << 1 | (_segmentEnd + 1 - _index) << 16;
-        _misses.Add(((nint)a.Branch(WordCbz(true, S2, nonzero: true)), reg, info, pc, (nint)_insnStart));
-        return S1;
+        return a.Branch(WordCbz(true, S2, nonzero: true));
     }
 
     /// <summary>The guest address in a register must be a multiple of bytes: otherwise the instruction raises an event, which is the interpreter's to make.</summary>
@@ -791,9 +838,9 @@ internal unsafe sealed class Arm64Translator : ITranslator
         if (imm == 0) return;
         _refers[rn]++;
         if (_map[rn] >= 0) { a.AddI(_map[rn], _map[rn], imm); return; }
-        a.Ldr(3, S1, State, File(rn));
-        a.AddI(S1, S1, imm);
-        a.Str(3, S1, State, File(rn));
+        a.Ldr(3, S2, State, File(rn));
+        a.AddI(S2, S2, imm);
+        a.Str(3, S2, State, File(rn));
     }
 
     /// <summary>A load or store of one register at [n + m]: the form with a register offset, of the same size and kind as the guest's instruction.</summary>
@@ -804,7 +851,8 @@ internal unsafe sealed class Arm64Translator : ITranslator
     {
         uint cls = (w >> 28) & 3;
         bool vec = ((w >> 26) & 1) != 0;
-        if (cls == 0)
+        if (_groupOf[_index] >= 0) GroupedAccess(w, pc);
+        else if (cls == 0)
         {
             if (vec) Structure(w, pc); else Exclusive(w, pc);
         }
@@ -812,6 +860,89 @@ internal unsafe sealed class Arm64Translator : ITranslator
         else if (cls == 2) Pair(w, pc);
         else if (((w >> 24) & 1) == 0 && ((w >> 21) & 1) != 0 && ((w >> 10) & 3) == 0) Atomic(w, pc);
         else Single(w, pc);
+    }
+
+    /// <summary>
+    /// The access of an instruction that is of a group: accesses through one base register at constant offsets,
+    /// within a few hundred bytes. The group's first access checks that the whole range lies in one page of the
+    /// TLB (for stores if the group has one: what may be written may be read) and keeps what to add to a guest
+    /// address; the others only add it. Where the range is in two pages, or a load's check for the group's
+    /// stores finds a page that may not be written, the block goes on in its plain form, which checks every
+    /// access on its own.
+    /// </summary>
+    private void GroupedAccess(uint w, ulong pc)
+    {
+        int i = _index, g = _groupOf[i];
+        var (lo, hi, first, stores) = _known.GroupAt(g);
+        Translator.GroupAccess(w, out int rn, out int offset, out _, out bool store, out int writeBack);
+        int slot = CpuEngine.SGroup + 8 * g;
+        int b = Src(rn, S0), address = b;
+        long adjust = offset; // the access is at the address register's value plus this
+        if (first == i)
+        {
+            long start = lo - _groupRel[i];
+            int from = b;
+            if (start != 0)
+            {
+                a.AddI(S0, b, start);
+                from = S0;
+                if (b == S0) adjust -= start; // (the base register's own value is gone: the range's start is at hand)
+            }
+            int refund = _segmentEnd + 1 - _index;
+            int info = (stores ? 1 : 0) | (hi - lo) << 1 | CpuEngine.MissOfGroup | (stores && !store ? CpuEngine.MissOfOthers : 0) | refund << 16;
+            _groupMisses.Add(((nint)Look(from, hi - lo, stores), from, info, pc, (nint)_insnStart, refund));
+            a.Str(3, S1, State, slot);
+        }
+        else if (_s1Was != g) a.Ldr(3, S1, State, slot);
+
+        int rt = (int)w & 31;
+        bool vec = ((w >> 26) & 1) != 0;
+        if (((w >> 28) & 3) == 2)
+        {
+            // A pair: at the host address of the base, with the offset where the instruction has room for it
+            uint opc = w >> 30;
+            bool load = ((w >> 22) & 1) != 0;
+            int rt2 = (int)(w >> 10) & 31, scale = vec ? 2 + (int)opc : opc == 2 ? 3 : 2;
+            a.AddRR(true, S0, address, S1);
+            if ((adjust & ((1 << scale) - 1)) != 0 || adjust >> scale is < -64 or > 63)
+            {
+                a.AddI(S0, S0, adjust);
+                adjust = 0;
+            }
+            uint word = w & 0xFE400000 | 0x01000000 | ((uint)(adjust >> scale) & 0x7F) << 15 | (uint)S0 << 5;
+            if (vec) a.Emit(word | (uint)rt2 << 10 | (uint)rt);
+            else if (load)
+            {
+                int d = LoadInto(rt, S2), d2 = LoadInto(rt2, S3);
+                a.Emit(word | (uint)d2 << 10 | (uint)d);
+                Loaded(rt, d); Loaded(rt2, d2);
+            }
+            else
+            {
+                int s = SrcZ(rt, S2), s2 = SrcZ(rt2, S3);
+                a.Emit(word | (uint)s2 << 10 | (uint)s);
+            }
+        }
+        else
+        {
+            uint size = w >> 30, opc = (w >> 22) & 3;
+            bool load = vec ? (opc & 1) != 0 : opc != 0;
+            if (adjust != 0)
+            {
+                a.AddI(S0, address, adjust);
+                address = S0;
+            }
+            if (vec) a.Emit(AccessWord(size, true, opc, rt, address, S1));
+            else if (load)
+            {
+                int d = LoadInto(rt, S2);
+                a.Emit(AccessWord(size, false, opc, d, address, S1));
+                Loaded(rt, d);
+            }
+            else a.Emit(AccessWord(size, false, opc, SrcZ(rt, S2), address, S1));
+        }
+        WriteBack(rn, writeBack);
+        _s1Group = g;
     }
 
     /// <summary>A general register that a load gives a value: the access's word names what this returns, and <see cref="Loaded"/> follows the access.</summary>

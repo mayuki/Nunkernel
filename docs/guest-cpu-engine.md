@@ -55,7 +55,8 @@ the host's side that translates the guest's AArch64 code straight to x64 machine
   a host instruction, so what works on registers is copied, what names memory or the pc is rewritten, and NZCV,
   floating point and vectors are the host's own. It was run on an emulated arm64 CPU and as an arm64 process
   under QEMU's user mode, where it computes what the x64 back end computes, in 2 to 4 host instructions a guest
-  instruction for x64's 3 to 5 on the harness's kernels; it has not run on an arm64 machine.
+  instruction for x64's 3 to 5 on the harness's kernels and 4.0 for 5.2 on a run of Node.js; it has not run on
+  an arm64 machine.
 - **kwemu stays**: as the interpreter for the instructions without a translation and for the cases handed back,
   as the maker of every event the kernel sees but system calls and page faults, and as the whole CPU on hosts
   the engine does not cover (it makes x64 code, with AVX2, and arm64 code, for Linux and for Windows).
@@ -1183,24 +1184,33 @@ out of generated code and when it is a megabyte deep, as on x64, so no pair outl
 A miss of the TLB tells the engine which access it is by an address in X30 that an ADR makes, not by a BL: that
 would be a call the host never sees return.
 
+**Accesses in groups**, as on x64, and by the same analysis (the x64 translator finds a block's groups for
+both): the accesses through one base register at constant offsets, a frame's or an object's. The group's first
+access looks the whole range up, for stores if the group has one, and keeps what to add to a guest address; each
+of the others is its own instruction with one ADD before it, or none. Where the range lies in two pages, or a
+load's look for the group's stores finds a page that may not be written, the block goes on in its plain form.
+
 **What it counts.** Host instructions a guest instruction in the blocks' own code (`NUNKERNEL_CPU_COUNT=1`), on
 the kernels of `eng/a64x/bench/kb.c`, with the x64 back end beside it:
 
 | Kernel | x64 | arm64 | x64, fixed offset | arm64, fixed offset |
 |---|---|---|---|---|
-| mem (copies and fills) | 4.14 | 4.18 | 2.07 | 1.87 |
-| fib (calls) | 4.50 | 4.05 | 3.82 | 2.63 |
-| sha | 3.05 | 2.33 | 2.52 | 1.52 |
+| mem (copies and fills) | 4.14 | 3.86 | 2.07 | 1.87 |
+| fib (calls) | 4.50 | 3.10 | 3.82 | 2.63 |
+| sha | 3.05 | 2.04 | 2.52 | 1.52 |
 | interp (a bytecode loop) | 5.24 | 4.14 | 3.49 | 2.44 |
-| hash (lists) | 4.73 | 3.73 | 3.33 | 2.28 |
+| hash (lists) | 4.73 | 3.62 | 3.33 | 2.28 |
 | sieve | 4.04 | 3.37 | 2.19 | 1.84 |
-| sort | 3.65 | 2.92 | 2.33 | 1.64 |
+| sort | 3.65 | 2.86 | 2.33 | 1.64 |
 
 The fixed offset (guest memory at one distance from its addresses, which only the harness has) is the back end
-without the look into the TLB: 1.5 to 2.6, where one would be the guest's code itself. With the TLB the first
-stage is a fifth below x64 on most kernels and level with it on the one that is all loads and stores: the x64
-back end checks the accesses through one base register together, keeps what a look found, and knows the
-addresses that code gives itself; this one does none of these yet.
+without the look into the TLB: 1.5 to 2.6, where one would be the guest's code itself. With the TLB it is 7 to
+33% below x64. Under the kernel, Debian's start and one run of the Node.js benchmark script (1.8 G guest
+instructions, the same output) take 4.0 host instructions a guest instruction for x64's 5.2. Before the
+groups it was 4.9: by the hot blocks' mix (two accesses in five instructions) the looks into the TLB, eight or
+nine instructions each, were about seven in ten of those. The plan that this section began as came to 3.5 by
+the same mix; what is between is mostly the single looks, for a pointer that was just loaded, which no group
+takes, here as on x64.
 A guest instruction is 17 to 31 bytes of code (x64: 24 to 41 with its stubs).
 
 **What was run**, and what each run can and cannot show:
@@ -1230,9 +1240,11 @@ A guest instruction is 17 to 31 bytes of code (x64: 24 to 41 with its stubs).
 
 **What the first stage leaves** (in the order of what each should give):
 
-- **Accesses checked together, and what a look found kept**: the groups of accesses through one base register,
-  the addresses that code gives itself, as the x64 back end has them. An arm64 host has the registers to go
-  further and keep the stack page's entry from block to block (the first of What is left).
+- **The addresses that code gives itself** (ADRP and its kin), whose look the x64 back end makes with constants;
+  and, with the registers an arm64 host has, the stack page's entry kept from block to block (the first of What
+  is left).
+- **One register for both TLBs**: with an entry for loads and an entry for stores side by side one base
+  register would do, and a twenty-third guest register would have a host register (1 to 2% of the references).
 - **A cache beyond 128 MiB**: veneers for the branches that do not reach.
 - **Several CPUs on a host without LSE** (Armv8.0, such as the Cortex-A72): the store-exclusive needs a
   compare-and-swap; there the exclusives and the atomics are the interpreter's.

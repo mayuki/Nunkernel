@@ -136,6 +136,11 @@ public sealed unsafe partial class CpuEngine
         a.MovI(S0, ExitLink);
         a.B(map.ExitCommon);
 
+        map.ExitPlainCommon = a.P; // S0 = the site
+        a.Str(2, S0, State, SInfo);
+        a.MovI(S0, ExitPlain);
+        a.B(map.ExitCommon);
+
         map.IndirectMiss = a.P; // S0 = the guest pc
         a.MovRR(true, S1, S0);
         a.MovI(S0, ExitIndirect);
