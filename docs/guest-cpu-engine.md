@@ -19,13 +19,13 @@ the host's side that translates the guest's AArch64 code straight to x64 machine
 - **Node.js and a browser gain as much or more.** A script of Node.js 22 (its start, plain JavaScript, npm,
   OpenSSL through `crypto`, zlib, code compiled and run once, workers) takes 35.5 s with kwemu's JIT and 8 to 10 s
   on the engine. A headless Chromium 156 that loads pages of JavaScript, of DOM, style and layout and of a canvas,
-  and takes a screenshot, takes 164 s and 27 s (23 s on two guest CPUs): nine times for layout and for the
-  screenshot, where the most code runs. What the programs print is the same on both, down to the checksum of the
+  and takes a screenshot, takes 164 s and 22 s: twelve times for layout and ten for the screenshot, where the most
+  code runs. What the programs print is the same on both, down to the checksum of the
   canvas after every drawing step and the bytes of the screenshot.
 - **Speedometer** (3.1, one iteration, in Debian's headless Chromium, by the performance branch's scripts) scores
-  0.79 on the engine and 0.18 with kwemu's JIT: 4.3 to 4.7 times in each of three rounds, and a run takes 72 s
-  for 278 s. On two guest CPUs it is 1.52 and 0.30. A quarter of the engine's run on one CPU is what follows
-  the 41,000 changes of the address space in it.
+  1.03 on the engine and 0.18 with kwemu's JIT, and a run takes 56 s for 278 s; on two guest CPUs 1.74 and 0.30:
+  5.8 times on either. A browser's processes take turns on a CPU hundreds of times a second, and a fifth of the
+  engine's score is from bringing back, at each turn, what the address space had in use the turn before.
 - **Not a new interpreter, and not another emulator of the usual kind.** kwemu's interpreter was already good at
   what only an interpreter can do, and QEMU 8.2 ran the workload no faster than kwemu did. What was missing was a
   tier that kwemu cannot have, because kwemu is Wasm inside the kernel and can only make more Wasm, which costs the
@@ -118,9 +118,9 @@ does, is covered because both mappings are the same page of memory.
   one) and the engine goes on behind it.
 - An instruction can hand itself back before it has changed anything: an atomic access that is not aligned,
   floating point when FPCR is not zero (checked once a block), an FP result that is a NaN or the smallest normal
-  number (where A64's rules for NaNs and for the underflow flag are not the host's), a conversion to an integer
-  that may not fit, an access in two pages of which the guest may not access one (which of them faults, and what
-  of the access happens before, is the interpreter's to say).
+  number (where A64's rules for NaNs and for the underflow flag are not the host's), an access in two pages of
+  which the guest may not access one (which of them faults, and what of the access happens before, is the
+  interpreter's to say).
 - An access to a page that the guest may not access so is a fault that the host raises as kwemu does, with nothing
   of the instruction done.
 - Atomics and exclusives for one CPU: an instruction is atomic because nothing runs between its parts, and the
@@ -154,6 +154,34 @@ code of such an engine:
   block, so that another CPU's request (a TLB flush, which the kernel has every CPU do for itself) does not wait
   for the end of a slice.
 - A store into code by one CPU is not seen by another before the IC IVAU: as on hardware.
+
+**Address spaces that take turns.** The kernel gives the CPU another address space by `kw_set_pgd`, which
+flushes everything: a slot or a TLB entry of one address space says nothing in another. But a browser is
+processes that take turns, hundreds of times a second (41,000 times in a Speedometer run), and with empty TLBs
+and slots at every turn each page touched again was a way out of generated code, a walk of the page tables and,
+for a page of code, a comparison of the page with its snapshot: a quarter of that run. So the engine remembers
+what each address space (up to 16 of them) had in its TLBs and slots when it left, and brings it back when it
+returns (`CpuEngine.SwitchSpace`; the host tells a change of the address space from a flush of everything by the
+CPU's `pgd`, which `kw_set_pgd` has stored when its flush arrives).
+
+- Nothing about the mappings is taken on trust. The kernel's `flush_tlb_range`, `flush_tlb_page` and
+  `flush_tlb_mm` compare the address space with the CPU's and do nothing when it is another (read in the kernel's
+  Wasm): what the kernel changes in an address space that is away, no CPU is told. So every page brought back is
+  looked up in the page tables again, as a miss would have looked it up, only without the way out of generated
+  code and back. The walk keeps the last table of the 2 MiB regions it has walked since the kernel ran last
+  (pages in use are neighbours), which every flush and every return from the kernel empties.
+- A page of code comes back without the comparison with its snapshot when the page tables still have the same
+  page of memory there and no store has come to it by the engine since it was compared last. A store into it
+  from another address space comes by the engine, because the page is in no write TLB, and ends that as it
+  always did. A flush of a range reaches the remembered code of every address space, and a flush of everything
+  forgets them all: the kernel flushes on the CPU at hand when it writes into another address space's pages
+  itself (a debugger's write). What is not noticed at the next turn any more is a page of code that the kernel,
+  kwemu's interpreter or another CPU wrote while it stayed mapped, which hardware, too, leaves to the IC IVAU.
+- Whether a page that was brought back is used again cannot be seen: that is the point of bringing it back. So
+  each one is counted a turn older, and a page that has not been asked for in 16 turns is not brought back; if
+  it is in use it is asked for once more, and is young again. Without that the lists filled to their limit, and a
+  Speedometer run spent 14 s bringing back 4,700 entries a turn. With it: 3,400 a turn in 5 s (45 ns each, most
+  of it the page tables' memory), for 21 M ways out of generated code that are not taken.
 
 Generated code is called as any unmanaged function, with the runtime's transition: it runs for as long as a slice
 lasts, and a garbage collection in the host must not wait for every CPU's thread to come back. It is entered
@@ -311,8 +339,11 @@ seconds:
 | `--cpu-native`, before the instructions below | 4.18 | 3.61 | 8.94 | 4.11 | 10.5 | 3.15 | 34.7 |
 | `--cpu-native` | 4.49 | 3.14 | 7.24 | 1.78 | 7.87 | 2.44 | 27.2 |
 | `--cpu-native --cpus 2` | 4.14 | 2.59 | 5.83 | 1.39 | 5.92 | 2.97 | 23.1 |
+| `--cpu-native`, address spaces remembered | 4.10 | 2.62 | 5.56 | 1.38 | 6.51 | 2.13 | 22.5 |
+| the same with `--cpus 2` | 4.37 | 2.54 | 5.71 | 1.48 | 5.81 | 1.86 | 22.0 |
 
-(A second run on the engine: 27.1 s.) The numbers the pages compute, the five checksums of the canvas and the
+(A second run on the engine: 27.1 s. The last two rows are of the engine as it is since it remembers what an
+address space had in use, above: the script changes the address space 13,000 times.) The numbers the pages compute, the five checksums of the canvas and the
 459,072 bytes of the screenshot are the same in every row. A browser's start is a second faster at most: it is
 many processes that each map 200 MB of code and run little of it. The pages that run the most code gain most,
 because kwemu compiles what stays hot and interprets the rest, and a layout or a screenshot is a great deal of
@@ -373,10 +404,21 @@ everything 2,800 times), and each change empties the TLBs and the slots: 370 TLB
 filled again, each slot with a walk of the page tables and a comparison of the page of code with its snapshot. A
 profile of the host puts 49% of a run in generated code and 46% in the host's managed code, where the SDK script
 has 63% and 18%: the comparison of pages alone is 7%, finding blocks and pages by their tables 10%, and with the
-walks and the bookkeeping of the TLB about a quarter of the run follows from the switches. Entries kept for each
-address space would take most of that away. They need to know that the kernel tells of every change to an
-address space that is not the CPU's at the time: its flushes come without an address space (`kw_flush_tlb_range`
-of a CPU), and its code was not at hand to see what it does for those; so they were not built.
+walks and the bookkeeping of the TLB about a quarter of the run follows from the switches.
+
+That is what the engine remembers address spaces for (Address spaces that take turns, above). The engine before
+and after, in turns:
+
+| | Runs | Score | To the page ready | A run, boot included | Exits from generated code | TLB fills | Slots filled |
+|---|---|---|---|---|---|---|---|
+| One CPU, before | 3 | 0.854 (0.755–0.915) | 7.3 s | 70 s | 37.3 M | 16.0 M | 12.6 M |
+| One CPU, after | 3 | 1.032 (1.005–1.067) | 6.1 s | 56 s | 15.6 M | 5.0 M | 2.2 M |
+| Two CPUs, before | 3 | 1.592 (1.502–1.742) | 5.9 s | 41 s | 30.9 M | | |
+| Two CPUs, after | 3 | 1.741 (1.632–1.801) | 5.8 s | 38 s | 16.7 M | | |
+
+Within the rounds the score is 1.10 to 1.36 times what it was on one CPU (1.21 on average) and 1.03 to 1.18
+times on two (1.09). Against kwemu's JIT's 0.178 and 0.302 of the rounds above, that is 5.8 times on one CPU and
+on two. In a run on one CPU 113 M entries are brought back in 5.1 s.
 
 ### The hot blocks
 
@@ -441,6 +483,10 @@ how well a block is translated.
   the engine does where it stops: the budget, hand-backs, faults, the monitor, code that changes (also where the
   page changes and changes back between two looks at it), pages mapped anew, accesses in two pages that are not
   neighbours in memory.
+- **Address spaces** (`AddressSpaceTests`): what one had in use comes back with it, and is not asked for again;
+  a mapping the kernel changed while its address space was away is followed, for data and for code, and a page
+  that is gone faults; code stored into from another address space, or written by the kernel with a flush of its
+  range, is compared again; a page not asked for in many turns is forgotten.
 - **Several CPUs** (`SeveralCpusTests`): two engines on one memory in two threads count together with LDADD, with
   a loop of LDXR and STXR, with CAS and with LDSET, and lose nothing; code that one announces is made again by the
   other, also while the other runs it in a loop that never leaves generated code.
@@ -460,7 +506,9 @@ interpreter was called for and how often (and `file.handback`: the translated in
 `NUNKERNEL_CPU_DUMP=prefix` the generated code and its blocks, for a profiler's samples;
 `NUNKERNEL_CPU_MAP`, `NUNKERNEL_CPU_TLB`, `NUNKERNEL_CPU_GROUPS=0`, `NUNKERNEL_CPU_CACHE_MB` and
 `NUNKERNEL_CPU_HUGEPAGES=0` try other register maps, TLB sizes, no access groups, another code cache and small
-pages.
+pages; `NUNKERNEL_CPU_SPACES` how many address spaces are remembered (0: none, the engine as it was),
+`NUNKERNEL_CPU_SPACE_TURNS` and `NUNKERNEL_CPU_SPACE_ENTRIES` for how many turns a page is brought back without
+being asked for, and how many pages of a kind at most.
 
 ## Where the time went under kwemu, and why
 
@@ -739,11 +787,11 @@ By what the profile above says, in the order of what each could give:
    through registers that hold their value from block to block (SP, the frame pointer), if host registers were
    had to keep what was found (R14, by keeping the register file in the engine's state, and R15, by counting the
    budget in memory). A second pass over hot blocks, as a tier of its own, would not change this: see there.
-2. **A change of the address space**, for a browser: a quarter of a Speedometer run follows from the 41,000
-   changes in it, each of which empties the TLBs and the page slots (Speedometer, above). TLB entries and slots
-   kept for each address space, and brought back when it is the CPU's again, would leave the walks of the page
-   tables for what changed; that needs the kernel's word that it tells a CPU of every change to an address space
-   that is not that CPU's at the time, or a look at its code for it.
+2. **What a change of the address space still costs**, for a browser: in a Speedometer run 15 M ways out of
+   generated code are left, 5 M of them TLB fills for pages that were not in use the turn before, and 5 s go to
+   looking up again what is brought back, 45 ns a page. If the kernel's three flush functions told the host of
+   every call (they are functions of its Wasm, as those the host is behind already), what an address space had
+   could be kept as it was, without the walks.
 3. **Leaving generated code** (6.7 M times in the SDK script): TLB fills (2.0 M: a walk of the page tables in
    machine code would make one a few dozen instructions, for about 1% of the script's time), indirect branches
    that the jump cache does not have (1.6 M), links (1.2 M). Guest returns after any of these go through the jump cache,

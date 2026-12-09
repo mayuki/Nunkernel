@@ -32,8 +32,13 @@ public static class KernelCpuHooks
     /// <remarks>
     /// <see cref="SlotRun"/>: (cpu, regs), the result is the event. <see cref="SlotFlushAll"/>: (cpu).
     /// <see cref="SlotFlushFrom"/> and then <see cref="SlotFlushTo"/>: (cpu, start) and (cpu, end) of a range.
+    /// <see cref="SlotSetPgd"/>: (cpu) where the kernel's kw_set_pgd has the CPU as its first parameter (the kernel
+    /// for several CPUs; the one for a single CPU knows its CPU and passes the page table's root there, which the
+    /// host takes for no CPU): another address space is about to be the CPU's, and the flush of everything that
+    /// follows, if it does, is that change's own.
     /// </remarks>
-    public const int SlotRun = -0x4E4B0001, SlotFlushAll = -0x4E4B0002, SlotFlushFrom = -0x4E4B0003, SlotFlushTo = -0x4E4B0004;
+    public const int SlotRun = -0x4E4B0001, SlotFlushAll = -0x4E4B0002, SlotFlushFrom = -0x4E4B0003, SlotFlushTo = -0x4E4B0004,
+        SlotSetPgd = -0x4E4B0005;
 
     private static readonly string[] s_run = [".La64.tier.run", "kw_run"];
     private static readonly string[] s_flushAll = ["kw_set_pgd", "kw_flush_tlb_all", ".Lemu.kwemu.Cpu.flushAll"];
@@ -145,7 +150,7 @@ public static class KernelCpuHooks
             return null;
         }
         int[] flushAll = [.. s_flushAll.Select(Defined).Where(d => d >= 0)];
-        int flushRange = Defined(FlushRange);
+        int flushRange = Defined(FlushRange), setPgd = Defined("kw_set_pgd");
         // Without the flushes the host would run code of mappings that are gone.
         if (flushRange < 0 || !names.ContainsKey("kw_set_pgd") || flushAll.Length < 2)
         {
@@ -219,7 +224,7 @@ public static class KernelCpuHooks
                                 body.AddRange(Call(SlotFlushFrom, drop: true, 0, 1));
                                 body.AddRange(Call(SlotFlushTo, drop: true, 0, 2));
                             }
-                            else body.AddRange(Call(SlotFlushAll, drop: true, 0));
+                            else body.AddRange(Call(f == setPgd ? SlotSetPgd : SlotFlushAll, drop: true, 0));
                             body.AddRange(wasm[q..bodyEnd]);
                         }
                         else body.AddRange(wasm[bodyStart..bodyEnd]);

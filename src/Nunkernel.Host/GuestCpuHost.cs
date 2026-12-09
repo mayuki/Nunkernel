@@ -155,6 +155,9 @@ internal sealed unsafe class GuestCpuHost : IDisposable
                 case KernelCpuHooks.SlotFlushAll:
                     CoreOf(a, make: false)?.FlushAll();
                     return 0;
+                case KernelCpuHooks.SlotSetPgd:
+                    CoreOf(a, make: false)?.SetPgd();
+                    return 0;
                 case KernelCpuHooks.SlotFlushFrom:
                     if (CoreOf(a, make: false) is { } from) from.FlushFrom = (ulong)b;
                     return 0;
@@ -217,9 +220,18 @@ internal sealed unsafe class GuestCpuHost : IDisposable
         public void FlushAll()
         {
             if (_flushingKwemu) return;
+            _setPgd = false;
             ForgetWalks();
             if (!TakeSpace()) Engine.FlushAll();
         }
+
+        /// <summary>
+        /// kw_set_pgd begins (it has not stored the new address space yet). Its own flush of everything follows and
+        /// is taken for the change; should a kernel's not come, the next run flushes for it.
+        /// </summary>
+        public void SetPgd() => _setPgd = true;
+
+        private bool _setPgd;
 
         public void FlushRange(ulong end)
         {
@@ -264,7 +276,8 @@ internal sealed unsafe class GuestCpuHost : IDisposable
             ForgetWalks(); // (the kernel has run)
             // Another address space than the last time (if the kernel's flush for it came before it was the CPU's),
             // or the first call
-            TakeSpace();
+            if (!TakeSpace() && _setPgd) Engine.FlushAll();
+            _setPgd = false;
             long budget = *(long*)(cpu + CpuBudget), slice = budget;
             ulong irq = *(ulong*)(cpu + CpuIrqPending);
             if (budget <= 0 || (irq != 0 && *(uint*)(_mem + irq) != 0)) return Interpret(regsAddress);
