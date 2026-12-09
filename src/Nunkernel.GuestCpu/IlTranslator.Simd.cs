@@ -35,6 +35,9 @@ internal sealed unsafe partial class IlTranslator
             return true;
         }
         if ((w & 0xFFA0FC07) == 0x1E202000) return Fcmp(w, emit);
+        if ((w & 0xFFA00C00) == 0x1E200800 && ((w >> 12) & 15) <= 3) return FpArith(w, emit);
+        if ((w & 0xFF800000) == 0x1F000000) return FpFused(w, emit);
+        if ((w & 0x9F20DC00) == 0x0E200C00 || (w & 0xDF20DC00) == 0x5E200C00) return SaturatingAddSub(w, emit);
         if ((w & 0x9FE08400) == 0x0E000400) return Copy(w, emit);
         if ((w & 0x9FF80C00) == 0x0F000400) return ModifiedImmediate(w, emit);
         if ((w & 0x9F20FC00) == 0x0E201C00) return VectorLogic(w, emit);
@@ -220,6 +223,232 @@ internal sealed unsafe partial class IlTranslator
         Call(s_compare);
         St(Fv);
         _fk = FK.Value;
+        return true;
+    }
+
+    // ---- FP arithmetic, where the host's result and the flags it raises are A64's ----
+    //
+    // FADD, FSUB, FMUL, FDIV and the fused FMADD and its kin, of singles and doubles, as the host computes them:
+    // both are IEEE 754, rounding to nearest. What the host does not say is which flags an operation raised (CIL
+    // sees no MXCSR), so the operation is made only where they can be found exactly: finite operands, a result
+    // that is a normal number or an exact zero (no overflow, no underflow, no invalid operation), inexact by the
+    // error of the operation, which an error-free transformation gives. Anything else is the interpreter's, as
+    // is any FPCR but the default.
+
+    private const ulong NotMade = ulong.MaxValue; // (a NaN: no result of the cases made)
+    private const double DoubleMinNormal = 2.2250738585072014e-308;
+    private const float SingleMinNormal = 1.1754943508222875e-38f;
+    // (a product or a quotient this far above tiny has an error, a remainder, that is not tiny itself: exact as a
+    // fused multiply-add gives it)
+    private const double SafeDouble = 1.1830521861667747e-271; // 2^-900
+    private const float SafeSingle = 7.888609052210118e-31f;   // 2^-100
+
+    private static readonly MethodInfo s_arith = typeof(IlTranslator).GetMethod(nameof(Arith), BindingFlags.NonPublic | BindingFlags.Static)!;
+    private static readonly MethodInfo s_fused = typeof(IlTranslator).GetMethod(nameof(Fused), BindingFlags.NonPublic | BindingFlags.Static)!;
+    private static readonly MethodInfo s_saturating = typeof(IlTranslator).GetMethod(nameof(Saturating), BindingFlags.NonPublic | BindingFlags.Static)!;
+
+    /// <summary>The bits of a's and b's sum's rounding error (TwoSum, exact where nothing overflows), as zero or not.</summary>
+    private static bool Rounded(double a, double b, double s)
+    {
+        double bb = s - a;
+        return (a - (s - bb)) + (b - bb) != 0;
+    }
+
+    private static bool Rounded(float a, float b, float s)
+    {
+        float bb = s - a;
+        return (a - (s - bb)) + (b - bb) != 0;
+    }
+
+    /// <summary>FMUL, FDIV, FADD, FSUB (op 0 to 3) of doubles (how bit 2) or singles: the result's bits, IXC raised if inexact; or <see cref="NotMade"/>.</summary>
+    private static ulong Arith(ulong a, ulong b, int how, byte* regs)
+    {
+        int op = how & 3;
+        bool inexact;
+        if ((how & 4) != 0)
+        {
+            double x = BitConverter.UInt64BitsToDouble(a), y = BitConverter.UInt64BitsToDouble(b), r;
+            if (!double.IsFinite(x) || !double.IsFinite(y)) return NotMade;
+            switch (op)
+            {
+                case 0:
+                    r = x * y;
+                    if (r == 0) { if (x != 0 && y != 0) return NotMade; inexact = false; }
+                    else { if (Math.Abs(r) < SafeDouble) return NotMade; inexact = Math.FusedMultiplyAdd(x, y, -r) != 0; }
+                    break;
+                case 1:
+                    if (y == 0) return NotMade;
+                    r = x / y;
+                    if (x == 0) inexact = false;
+                    else { if (Math.Abs(r) < SafeDouble || Math.Abs(x) < SafeDouble) return NotMade; inexact = Math.FusedMultiplyAdd(-r, y, x) != 0; }
+                    break;
+                case 2: r = x + y; inexact = double.IsFinite(r) && Rounded(x, y, r); break;
+                default: r = x - y; inexact = double.IsFinite(r) && Rounded(x, -y, r); break;
+            }
+            if (!double.IsFinite(r) || (r != 0 && Math.Abs(r) < DoubleMinNormal)) return NotMade;
+            if (inexact) *(uint*)(regs + RFpsr) |= FpsrIxc;
+            return BitConverter.DoubleToUInt64Bits(r);
+        }
+        {
+            float x = BitConverter.UInt32BitsToSingle((uint)a), y = BitConverter.UInt32BitsToSingle((uint)b), r;
+            if (!float.IsFinite(x) || !float.IsFinite(y)) return NotMade;
+            switch (op)
+            {
+                case 0:
+                    r = x * y;
+                    if (r == 0) { if (x != 0 && y != 0) return NotMade; inexact = false; }
+                    else { if (MathF.Abs(r) < SafeSingle) return NotMade; inexact = MathF.FusedMultiplyAdd(x, y, -r) != 0; }
+                    break;
+                case 1:
+                    if (y == 0) return NotMade;
+                    r = x / y;
+                    if (x == 0) inexact = false;
+                    else { if (MathF.Abs(r) < SafeSingle || MathF.Abs(x) < SafeSingle) return NotMade; inexact = MathF.FusedMultiplyAdd(-r, y, x) != 0; }
+                    break;
+                case 2: r = x + y; inexact = float.IsFinite(r) && Rounded(x, y, r); break;
+                default: r = x - y; inexact = float.IsFinite(r) && Rounded(x, -y, r); break;
+            }
+            if (!float.IsFinite(r) || (r != 0 && MathF.Abs(r) < SingleMinNormal)) return NotMade;
+            if (inexact) *(uint*)(regs + RFpsr) |= FpsrIxc;
+            return BitConverter.SingleToUInt32Bits(r);
+        }
+    }
+
+    /// <summary>
+    /// FMADD, FMSUB, FNMADD, FNMSUB (how bits 0 and 1: o0, o1; bit 2 doubles): a + n * m with the signs that say,
+    /// rounded once. Made where the product is exact (so that the sum's error is the whole error); else, or for
+    /// what <see cref="Arith"/> leaves, <see cref="NotMade"/>.
+    /// </summary>
+    private static ulong Fused(ulong n, ulong m, ulong a, int how, byte* regs)
+    {
+        bool negProduct = ((how & 1) != 0) != ((how & 2) != 0), negAddend = (how & 2) != 0;
+        bool inexact;
+        if ((how & 4) != 0)
+        {
+            double x = BitConverter.UInt64BitsToDouble(n), y = BitConverter.UInt64BitsToDouble(m), c = BitConverter.UInt64BitsToDouble(a);
+            if (!double.IsFinite(x) || !double.IsFinite(y) || !double.IsFinite(c)) return NotMade;
+            if (negProduct) x = -x;
+            if (negAddend) c = -c;
+            double p = x * y;
+            // (the product exact: its error, by a fused multiply-add, which is exact while the product is not near tiny)
+            if (!double.IsFinite(p) || (p == 0 ? x != 0 && y != 0 : Math.Abs(p) < SafeDouble || Math.FusedMultiplyAdd(x, y, -p) != 0)) return NotMade;
+            double r = Math.FusedMultiplyAdd(x, y, c);
+            if (!double.IsFinite(r) || (r != 0 && Math.Abs(r) < DoubleMinNormal)) return NotMade;
+            inexact = Rounded(p, c, r);
+            if (inexact) *(uint*)(regs + RFpsr) |= FpsrIxc;
+            return BitConverter.DoubleToUInt64Bits(r);
+        }
+        {
+            float x = BitConverter.UInt32BitsToSingle((uint)n), y = BitConverter.UInt32BitsToSingle((uint)m), c = BitConverter.UInt32BitsToSingle((uint)a);
+            if (!float.IsFinite(x) || !float.IsFinite(y) || !float.IsFinite(c)) return NotMade;
+            if (negProduct) x = -x;
+            if (negAddend) c = -c;
+            float p = x * y;
+            if (!float.IsFinite(p) || (p == 0 ? x != 0 && y != 0 : MathF.Abs(p) < SafeSingle || MathF.FusedMultiplyAdd(x, y, -p) != 0)) return NotMade;
+            float r = MathF.FusedMultiplyAdd(x, y, c);
+            if (!float.IsFinite(r) || (r != 0 && MathF.Abs(r) < SingleMinNormal)) return NotMade;
+            inexact = Rounded(p, c, r);
+            if (inexact) *(uint*)(regs + RFpsr) |= FpsrIxc;
+            return BitConverter.SingleToUInt32Bits(r);
+        }
+    }
+
+    /// <summary>A branch to the interpreter unless FPCR is the default (no flush to zero, no default NaN, rounding to nearest).</summary>
+    private void DefaultFpcr()
+    {
+        RAddr(RFpcr); E(OpCodes.Ldind_U4); I4(CpuEngine.FpcrMask); E(OpCodes.And); E(OpCodes.Brtrue, HandBack());
+    }
+
+    private bool FpArith(uint w, bool emit)
+    {
+        if (!emit) return true;
+        bool dbl = ((w >> 22) & 1) != 0;
+        int opcode = (int)(w >> 12) & 15, rm = (int)(w >> 16) & 31, rn = (int)(w >> 5) & 31, rd = (int)w & 31;
+        Label back = HandBack();
+        DefaultFpcr();
+        LdElem(rn, dbl ? 3 : 2, 0); LdElem(rm, dbl ? 3 : 2, 0);
+        I4(opcode | (dbl ? 4 : 0)); E(OpCodes.Ldarg_0);
+        Call(s_arith); St(T1);
+        Ld(T1); I8(-1); E(OpCodes.Beq, back);
+        StVec(rd, T1, null);
+        return true;
+    }
+
+    private bool FpFused(uint w, bool emit)
+    {
+        if (!emit) return true;
+        bool dbl = ((w >> 22) & 1) != 0;
+        int o1 = (int)(w >> 21) & 1, o0 = (int)(w >> 15) & 1;
+        int rm = (int)(w >> 16) & 31, ra = (int)(w >> 10) & 31, rn = (int)(w >> 5) & 31, rd = (int)w & 31;
+        Label back = HandBack();
+        DefaultFpcr();
+        LdElem(rn, dbl ? 3 : 2, 0); LdElem(rm, dbl ? 3 : 2, 0); LdElem(ra, dbl ? 3 : 2, 0);
+        I4(o0 | o1 << 1 | (dbl ? 4 : 0)); E(OpCodes.Ldarg_0);
+        Call(s_fused); St(T1);
+        Ld(T1); I8(-1); E(OpCodes.Beq, back);
+        StVec(rd, T1, null);
+        return true;
+    }
+
+    // ---- SQADD, UQADD, SQSUB, UQSUB, of vectors and scalars, QC where one saturates ----
+
+    /// <summary>how: the element's size (bits 0, 1), Q (2), unsigned (3), a subtraction (4), a scalar (5).</summary>
+    private static void Saturating(byte* regs, int d, int n, int m, int how)
+    {
+        int size = how & 3, bits = 8 << size;
+        bool q = (how & 4) != 0, unsigned = (how & 8) != 0, sub = (how & 16) != 0, scalar = (how & 32) != 0;
+        int lanes = scalar ? 1 : (q ? 16 : 8) >> size;
+        byte* vn = regs + RV + 16 * n, vm = regs + RV + 16 * m, vd = regs + RV + 16 * d;
+        Span<ulong> result = stackalloc ulong[16];
+        bool saturated = false;
+        for (int i = 0; i < lanes; i++)
+        {
+            ulong a = Lane(vn, i), b = Lane(vm, i), r;
+            if (unsigned)
+            {
+                if (sub) { r = a >= b ? a - b : 0; saturated |= a < b; }
+                else
+                {
+                    ulong max = bits == 64 ? ulong.MaxValue : (1UL << bits) - 1;
+                    r = a + b; bool over = bits == 64 ? r < a : r > max;
+                    if (over) { r = max; saturated = true; }
+                }
+            }
+            else
+            {
+                Int128 x = Signed(a), y = Signed(b), s = sub ? x - y : x + y;
+                Int128 lo = -((Int128)1 << (bits - 1)), hi = ((Int128)1 << (bits - 1)) - 1;
+                if (s < lo) { s = lo; saturated = true; } else if (s > hi) { s = hi; saturated = true; }
+                r = (ulong)(long)s;
+            }
+            result[i] = r;
+        }
+        new Span<byte>(vd, 16).Clear();
+        for (int i = 0; i < lanes; i++)
+            switch (size)
+            {
+                case 0: vd[i] = (byte)result[i]; break;
+                case 1: ((ushort*)vd)[i] = (ushort)result[i]; break;
+                case 2: ((uint*)vd)[i] = (uint)result[i]; break;
+                default: ((ulong*)vd)[i] = result[i]; break;
+            }
+        if (saturated) *(uint*)(regs + RFpsr) |= CpuEngine.FpsrQc;
+
+        ulong Lane(byte* v, int i) => size switch { 0 => v[i], 1 => ((ushort*)v)[i], 2 => ((uint*)v)[i], _ => ((ulong*)v)[i] };
+        Int128 Signed(ulong v) => size switch { 0 => (sbyte)v, 1 => (short)v, 2 => (int)v, _ => (long)v };
+    }
+
+    private bool SaturatingAddSub(uint w, bool emit)
+    {
+        bool scalar = ((w >> 28) & 1) != 0, q = ((w >> 30) & 1) != 0;
+        int size = (int)(w >> 22) & 3;
+        if (!scalar && size == 3 && !q) return false;
+        if (!emit) return true;
+        bool unsigned = ((w >> 29) & 1) != 0, sub = ((w >> 13) & 1) != 0;
+        int rm = (int)(w >> 16) & 31, rn = (int)(w >> 5) & 31, rd = (int)w & 31;
+        E(OpCodes.Ldarg_0); I4(rd); I4(rn); I4(rm);
+        I4(size | (q ? 4 : 0) | (unsigned ? 8 : 0) | (sub ? 16 : 0) | (scalar ? 32 : 0));
+        Call(s_saturating);
         return true;
     }
 

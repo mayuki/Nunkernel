@@ -55,6 +55,7 @@ internal sealed unsafe class GuestCpuHost : IDisposable
     // A budget from which a slice may end before it is used up (the kernel's slices are of 200,000 instructions; a
     // single step has a budget of one, and a profiler's period can be anything)
     private const long LongSlice = 4096;
+    private const int DefaultIlHot = 128; // (about what an interpreted run costs against a compile: 3 µs to 400)
     private const ulong PteV = 1, PteR = 2, PteW = 4, PteX = 8, PteU = 16, PteA = 64, PteD = 128, PpnMask = (1UL << 44) - 1;
 
     private readonly CpuEngineOptions _options;
@@ -84,6 +85,9 @@ internal sealed unsafe class GuestCpuHost : IDisposable
             PollInterrupts = severalCpus,
             // Where the engine makes no x64 code (an arm64 host), its blocks are CIL for the runtime's JIT
             Backend = CpuEngine.IsSupported ? defaults.Backend : CpuBackend.Il,
+            // (blocks made as CIL: kwemu interprets code until it has been reached so often, NUNKERNEL_CPU_IL_HOT;
+            // then its block is compiled in the background. 0: at once, before it runs)
+            IlHot = Env("NUNKERNEL_CPU_IL_HOT") is { } hot ? int.Parse(hot) : DefaultIlHot,
         };
     }
 
@@ -360,6 +364,10 @@ internal sealed unsafe class GuestCpuHost : IDisposable
                         *(ulong*)(cpu + CpuEvAddr) = Engine.FaultAddress;
                         *(ulong*)(cpu + CpuEvInsn) = 0;
                         return EventFault;
+                    case CpuExit.Interpret:
+                        // Code not made yet, or compiled meanwhile: kwemu's till then
+                        count = Engine.ExitCount;
+                        break;
                     case CpuExit.Unsupported:
                         {
                             count = Engine.ExitCount;

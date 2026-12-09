@@ -1,4 +1,7 @@
+using System.Collections.Concurrent;
+using System.Reflection.Emit;
 using System.Runtime.InteropServices;
+using Fc = Nunkernel.GuestCpu.Translator.Fc;
 
 namespace Nunkernel.GuestCpu;
 
@@ -33,6 +36,105 @@ public sealed unsafe partial class CpuEngine
     private ulong _lastMissPc = ulong.MaxValue, _lastMissAddress;
     /// <summary>Diagnostics: the ways out of blocks made as CIL, by reason.</summary>
     internal readonly long[] ExitsByReason = new long[16];
+
+    // ---- code made when it is hot, compiled in the background (CpuEngineOptions.IlHot) ----
+
+    private readonly ConcurrentQueue<(Block Block, nint Entry, int Generation)> _ilMade = new();
+    private int _ilGeneration;
+    private long _ilStretches, _ilInstalled;
+    private readonly Block _notMade = new(); // (what LookupOrMake gives for code that is not made yet)
+    // (diagnostics: NUNKERNEL_CPU_IL_STRETCH=n has the interpreter run at least n instructions of code not made yet)
+    private static readonly int s_stretch = int.TryParse(Environment.GetEnvironmentVariable("NUNKERNEL_CPU_IL_STRETCH"), out int n) ? n : 0;
+
+    /// <summary>
+    /// Code at pc that no block has been made for: counted, and made once it has been reached so often (to be
+    /// compiled in the background); until then a stretch for the interpreter, to the first jump.
+    /// </summary>
+    private Block Heat(ulong pc, PageCode page)
+    {
+        int key = Key(pc);
+        ref int heat = ref CollectionsMarshal.GetValueRefOrAddDefault(page.Heat ??= [], key, out _);
+        if (++heat >= Opt.IlHot)
+        {
+            page.Heat.Remove(key);
+            return Make(pc, page, Form.Grouped);
+        }
+        _ilStretches++;
+        byte* source = page.Source;
+        int n = 0;
+        for (ulong p = pc, end = (pc | 0xFFF) + 1; p < end && n < Opt.MaxBlock; p += 4)
+        {
+            n++;
+            if ((_translator.ClassOf(*(uint*)(source + (p & 0xFFF))) & (Fc.Jump | Fc.End)) != 0) break;
+        }
+        _notMade.Pc = pc;
+        _notMade.InterpCount = Math.Max(n, s_stretch);
+        _notMade.FirstWord = *(uint*)(source + (pc & 0xFFF));
+        return _notMade;
+    }
+
+    /// <summary>A pending block's method to the JIT, on a thread of its own (<see cref="IlCompiler"/>).</summary>
+    private void CompileLater(Block b)
+    {
+        var dm = (DynamicMethod)b.Method!;
+        int generation = _ilGeneration;
+        IlTranslator il = _il!;
+        IlCompiler.Queue(() =>
+        {
+            nint entry;
+            try { entry = il.Compile(dm); }
+            catch (Exception) { entry = 0; } // (the interpreter's, then, as code without a translation)
+            _ilMade.Enqueue((b, entry, generation));
+        });
+    }
+
+    /// <summary>The blocks the JIT has compiled meanwhile: their code is entered from now on.</summary>
+    private void TakeMade()
+    {
+        while (_ilMade.TryDequeue(out var made))
+        {
+            Block b = made.Block;
+            if (made.Generation != _ilGeneration || b.Gone) continue;
+            b.Pending = false;
+            if (made.Entry == 0) continue;
+            b.Entry = made.Entry;
+            if (b.SelfCells is { } cells)
+            {
+                foreach (nint cell in cells) *(nint*)cell = b.Entry;
+                (b.Incoming ??= []).AddRange(cells);
+                b.SelfCells = null;
+            }
+            _ilInstalled++;
+        }
+    }
+
+    /// <summary>The way out for a block without code: the interpreter's for so many instructions.</summary>
+    private CpuExit NotMade(Block b)
+    {
+        ExitCount = b.InterpCount;
+        ExitWord = b.FirstWord;
+        return b == _notMade || b.Pending ? CpuExit.Interpret : CpuExit.Unsupported;
+    }
+
+    /// <summary>
+    /// The JIT's thread for blocks compiled in the background, one for every engine of the process
+    /// (<c>NUNKERNEL_CPU_IL_THREADS</c>: more): a JIT's compile is a few hundred µs of one core.
+    /// </summary>
+    private static class IlCompiler
+    {
+        private static readonly BlockingCollection<Action> s_work = Start();
+
+        private static BlockingCollection<Action> Start()
+        {
+            var work = new BlockingCollection<Action>();
+            int threads = int.TryParse(Environment.GetEnvironmentVariable("NUNKERNEL_CPU_IL_THREADS"), out int n) && n > 0 ? n : 1;
+            for (int i = 0; i < threads; i++)
+                new Thread(() => { foreach (Action a in work.GetConsumingEnumerable()) a(); }) { IsBackground = true, Name = "CIL blocks" }.Start();
+            return work;
+        }
+
+        public static void Queue(Action compile) => s_work.Add(compile);
+    }
 
     /// <summary>A new jump site of the block being made: its index (for the run loop) and its cell, empty.</summary>
     internal (int Site, nint Cell) NewIlSite(ulong target, bool across)
@@ -79,6 +181,7 @@ public sealed unsafe partial class CpuEngine
         _cellChunk = _cellsUsed = 0;
         _graveyard.Clear();
         _ilBlocks = 0;
+        _ilGeneration++; // (what is compiled meanwhile is of code that is gone)
     }
 
     private void DisposeIl()
@@ -133,12 +236,7 @@ public sealed unsafe partial class CpuEngine
         {
             Block? block = LookupOrMake(pc);
             if (block is null) return CpuExit.NoBlock;
-            if (block.Entry == 0)
-            {
-                ExitCount = block.InterpCount;
-                ExitWord = block.FirstWord;
-                return CpuExit.Unsupported;
-            }
+            if (block.Entry == 0) return NotMade(block);
             nint host = block.Entry;
         enter:
             *(int*)(_state + SRetDepth) = 0; // (no frame of a guest call is left: their return addresses go)
@@ -163,14 +261,12 @@ public sealed unsafe partial class CpuEngine
                             host = *(nint*)site.Cell;
                             goto enter;
                         }
-                        if (LookupOrMake(site.Target) is { Entry: not 0 } target)
-                        {
-                            if (site.Across) *(uint*)(site.Cell + 8) = target.Page.Id;
-                            Link(site.Cell, target);
-                            host = target.Entry;
-                            goto enter;
-                        }
-                        continue;
+                        if (LookupOrMake(site.Target) is not { } target) return CpuExit.NoBlock;
+                        if (target.Entry == 0) return NotMade(target);
+                        if (site.Across) *(uint*)(site.Cell + 8) = target.Page.Id;
+                        Link(site.Cell, target);
+                        host = target.Entry;
+                        goto enter;
                     }
                 case ExitIndirect:
                     {
@@ -182,15 +278,13 @@ public sealed unsafe partial class CpuEngine
                             host = *(nint*)(entry + 8);
                             goto enter;
                         }
-                        if (LookupOrMake(pc) is { Entry: not 0 } target)
-                        {
-                            *(ulong*)entry = pc;
-                            *(nint*)(entry + 8) = target.Entry;
-                            *(uint*)(entry + 16) = target.Page.Id;
-                            host = target.Entry;
-                            goto enter;
-                        }
-                        continue;
+                        if (LookupOrMake(pc) is not { } target) return CpuExit.NoBlock;
+                        if (target.Entry == 0) return NotMade(target);
+                        *(ulong*)entry = pc;
+                        *(nint*)(entry + 8) = target.Entry;
+                        *(uint*)(entry + 16) = target.Page.Id;
+                        host = target.Entry;
+                        goto enter;
                     }
                 case ExitTlbMiss:
                     {

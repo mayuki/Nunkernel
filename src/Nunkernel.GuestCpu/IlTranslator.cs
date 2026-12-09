@@ -470,11 +470,26 @@ internal sealed unsafe partial class IlTranslator
 
     public bool Supported(uint w) => (Classify(w) & Fc.Unknown) == 0;
 
+    /// <summary>The JIT's compile of a block's method: its code. Any thread.</summary>
+    public nint Compile(DynamicMethod dm)
+    {
+        long t = Stopwatch.GetTimestamp();
+        RuntimeMethodHandle handle = s_handle!(dm);
+        RuntimeHelpers.PrepareMethod(handle);
+        nint entry = handle.GetFunctionPointer();
+        Interlocked.Add(ref JitTicks, Stopwatch.GetTimestamp() - t);
+        return entry;
+    }
+
     /// <summary>
     /// Makes the block that starts at pc from the page's words: its method, compiled, or, when its first
     /// instruction has no translation, how many instructions in a row are the interpreter's.
     /// </summary>
-    public CpuEngine.Block Translate(ulong pc, CpuEngine.PageCode page, CpuEngine.Form form)
+    /// <param name="compile">
+    /// Compile the method now; false: the block is pending (<see cref="CpuEngine.Block.Pending"/>), to be compiled by
+    /// <see cref="Compile"/>, on any thread.
+    /// </param>
+    public CpuEngine.Block Translate(ulong pc, CpuEngine.PageCode page, CpuEngine.Form form, bool compile = true)
     {
         long t0 = Stopwatch.GetTimestamp();
         _pc0 = pc; _page = page; _source = page.Source; _bounce = form == CpuEngine.Form.Bounced;
@@ -560,16 +575,20 @@ internal sealed unsafe partial class IlTranslator
             _loop = false;
         }
         IlBytes += il.ILOffset;
-        long t1 = Stopwatch.GetTimestamp();
-        RuntimeMethodHandle handle = s_handle!(dm);
-        RuntimeHelpers.PrepareMethod(handle);
-        nint entry = handle.GetFunctionPointer();
-        long t2 = Stopwatch.GetTimestamp();
-        EmitTicks += t1 - t0;
-        JitTicks += t2 - t1;
+        EmitTicks += Stopwatch.GetTimestamp() - t0;
 
-        var block = new CpuEngine.Block { Entry = entry, Count = _count, FirstWord = _insn[0], Method = dm };
-        foreach (nint cell in _selfCells) { *(nint*)cell = entry; (block.Incoming ??= []).Add(cell); }
+        var block = new CpuEngine.Block { Count = _count, FirstWord = _insn[0], Method = dm };
+        if (compile)
+        {
+            nint entry = block.Entry = Compile(dm);
+            foreach (nint cell in _selfCells) { *(nint*)cell = entry; (block.Incoming ??= []).Add(cell); }
+        }
+        else
+        {
+            block.Pending = true;
+            block.InterpCount = _count; // (what the interpreter runs from its start meanwhile)
+            if (_selfCells.Count != 0) block.SelfCells = [.. _selfCells];
+        }
         foreach (var (cell, target) in _linked) (target.Incoming ??= []).Add(cell);
         block.SourceAt = _e.ArenaAdd(_insn.AsSpan(0, _count));
         block.DepsCount = _deps.Count / 2;

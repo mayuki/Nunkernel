@@ -37,6 +37,11 @@ public enum CpuExit
     Block,
     /// <summary>With <see cref="CpuEngineOptions.SvcExits"/>: an SVC has retired; pc is behind it.</summary>
     Syscall,
+    /// <summary>
+    /// The code at pc is not made yet (<see cref="CpuEngineOptions.IlHot"/>): the caller interprets
+    /// <see cref="CpuEngine.ExitCount"/> instructions from there.
+    /// </summary>
+    Interpret,
 }
 
 /// <summary>What <see cref="CpuEngine.Translate"/> made of a pc.</summary>
@@ -132,6 +137,12 @@ public sealed class CpuEngineOptions
     /// <c>NUNKERNEL_CPU_BACKEND=il</c>), for one CPU and integer code: FP and SIMD arithmetic is the interpreter's there.
     /// </summary>
     public CpuBackend Backend { get; init; } = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_BACKEND") == "il" ? CpuBackend.Il : CpuBackend.Native;
+    /// <summary>
+    /// Blocks made as CIL: how often the code at a pc is reached before its block is made, which the runtime's JIT
+    /// then compiles in the background; until then, and while it compiles, the caller interprets it
+    /// (<see cref="CpuExit.Interpret"/>). 0: a block is made the first time, and compiled before it runs.
+    /// </summary>
+    public int IlHot { get; init; }
 }
 
 /// <summary>
@@ -167,7 +178,8 @@ public readonly record struct CpuEngineStatistics(
     long Blocks, long Instructions, long CodeBytes, long StubBytes, TimeSpan TranslateTime, long NativeExits, long LinkExits,
     long IndirectMisses, long TlbFills, long HandBacks, long Invalidated, long PageRefills, long CacheFlushes, long Flushes, long Faults, long StoresIntoCode,
     long Announced = 0, long PagesChecked = 0, long TwoPageAccesses = 0, long Switches = 0, long BroughtBack = 0, TimeSpan SwitchTime = default,
-    long HostInstructions = 0, long RegisterMaps = 0, long MapChanges = 0, long IlBytes = 0, TimeSpan JitTime = default)
+    long HostInstructions = 0, long RegisterMaps = 0, long MapChanges = 0, long IlBytes = 0, TimeSpan JitTime = default,
+    long IlCompiledLater = 0, long IlStretches = 0)
 {
     /// <summary>The counters of two engines together.</summary>
     public static CpuEngineStatistics operator +(CpuEngineStatistics a, CpuEngineStatistics b) => new(
@@ -176,7 +188,8 @@ public readonly record struct CpuEngineStatistics(
         a.Invalidated + b.Invalidated, a.PageRefills + b.PageRefills, a.CacheFlushes + b.CacheFlushes, a.Flushes + b.Flushes, a.Faults + b.Faults,
         a.StoresIntoCode + b.StoresIntoCode, a.Announced + b.Announced, a.PagesChecked + b.PagesChecked, a.TwoPageAccesses + b.TwoPageAccesses,
         a.Switches + b.Switches, a.BroughtBack + b.BroughtBack, a.SwitchTime + b.SwitchTime, a.HostInstructions + b.HostInstructions,
-        Math.Max(a.RegisterMaps, b.RegisterMaps), a.MapChanges + b.MapChanges, a.IlBytes + b.IlBytes, a.JitTime + b.JitTime);
+        Math.Max(a.RegisterMaps, b.RegisterMaps), a.MapChanges + b.MapChanges, a.IlBytes + b.IlBytes, a.JitTime + b.JitTime,
+        a.IlCompiledLater + b.IlCompiledLater, a.IlStretches + b.IlStretches);
 }
 
 /// <summary>
@@ -270,6 +283,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         // engine looks a block up at every exit, and a page's own few are nearer than all of them together
         public readonly Dictionary<int, Block> ByPc = [];
         public Dictionary<int, Block>? Dead;
+        public Dictionary<int, int>? Heat; // (blocks made as CIL, CpuEngineOptions.IlHot) how often code not made yet was reached, by pc
         public byte Life;           // for how many turns of its address space its slot comes back unasked (CpuEngine.Asked),
         public ushort AskedAt;      // and the turn in which it was asked for last
     }
@@ -309,7 +323,9 @@ public sealed unsafe partial class CpuEngine : IDisposable
         public ulong Refers;          // how often its code refers to each guest register: two bits each, 3 for three and more
         public Block? Dead;           // a block of this pc before, whose entry jumps to this one's
         public object? Method;        // made as CIL: its dynamic method (which keeps the code at Entry),
-        public List<nint>? Incoming;  // and the cells that have been linked to it
+        public List<nint>? Incoming;  // and the cells that have been linked to it;
+        public bool Pending, Gone;    // compiled in the background yet, and unlinked meanwhile;
+        public List<nint>? SelfCells; // and its jumps to itself, to link once it is
     }
 
     internal struct Site
@@ -502,7 +518,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     public CpuEngineStatistics Statistics => new(_translatedBlocks, _translatedInsns, A.P - _hotStart, ColdP - _coldStart,
         Stopwatch.GetElapsedTime(0, _translateTicks), _nativeExits, _linkExits, _indirectMisses, _tlbFills, _handBacks, _invalidated, _refills, _cacheFlushes, _flushes, _faults, _unprotected, _announcedPages, _checks, _twoPages,
         _switches, _broughtBack, Stopwatch.GetElapsedTime(0, _switchTicks), *(long*)(_state + SHost), _maps.Count, _mapChanges,
-        _il?.IlBytes ?? 0, Stopwatch.GetElapsedTime(0, _il?.JitTicks ?? 0));
+        _il?.IlBytes ?? 0, Stopwatch.GetElapsedTime(0, _il?.JitTicks ?? 0), _ilInstalled, _ilStretches);
 
     // ---- NZCV, as generated code keeps it when it is not in the host's flags ----
 
@@ -1063,10 +1079,12 @@ public sealed unsafe partial class CpuEngine : IDisposable
     private Block? LookupOrMake(ulong pc)
     {
         if ((pc & 3) != 0) return null;
+        if (_il is not null && !_ilMade.IsEmpty) TakeMade();
         PageCode? page = PageAt(pc >> 12);
         if (page is null) return null;
         if (page.ByPc.TryGetValue(Key(pc), out Block? block)) return block;
-        return CacheFull ? null : Make(pc, page, Form.Grouped);
+        if (CacheFull) return null;
+        return _il is not null && Opt.IlHot > 0 ? Heat(pc, page) : Make(pc, page, Form.Grouped);
     }
 
     private PageCode? PageAt(ulong vpage)
@@ -1153,7 +1171,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     /// <summary>Whether a block's source words, and what it read beside them, are what a page (as it is at from) holds.</summary>
     private bool Same(Block b, byte* from)
     {
-        int words = b.Entry != 0 ? b.Count : b.InterpCount;
+        int words = b.Entry != 0 || b.Pending ? b.Count : b.InterpCount;
         if (!new ReadOnlySpan<uint>(from + (b.Pc & 0xFFF), words).SequenceEqual(_arena.AsSpan(b.SourceAt, words))) return false;
         for (int d = 0; d < b.DepsCount; d++)
             if (*(uint*)(from + _arena[b.DepsAt + 2 * d]) != _arena[b.DepsAt + 2 * d + 1]) return false;
@@ -1166,6 +1184,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         PageCode page = b.Page;
         page.Blocks.RemoveAt(index);
         page.ByPc.Remove(Key(b.Pc, b.Form));
+        if (_il is not null) b.Gone = true;
         if (b.Entry != 0 && _il is not null) UnlinkIl(b);
         else if (b.Entry != 0)
         {
@@ -1258,7 +1277,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
             page = PageAt(pc >> 12);
             if (page is null) return TranslateResult.NotExecutable;
         }
-        block = Make(pc, page, Form.Grouped);
+        block = _il is not null && Opt.IlHot > 0 ? Heat(pc, page) : Make(pc, page, Form.Grouped);
         if (block.Entry == 0)
         {
             ExitCount = block.InterpCount; ExitWord = block.FirstWord;
@@ -1295,7 +1314,9 @@ public sealed unsafe partial class CpuEngine : IDisposable
         if (_il is null) CommitCode();
         long t0 = Stopwatch.GetTimestamp();
         Translating = page;
-        Block block = _il is not null ? _il.Translate(pc, page, form) : _translator.Translate(pc, page, form);
+        // (a block made as CIL of code that has been reached often, CpuEngineOptions.IlHot, is compiled in the background)
+        bool later = _il is not null && Opt.IlHot > 0 && form != Form.Bounced;
+        Block block = _il is not null ? _il.Translate(pc, page, form, compile: !later) : _translator.Translate(pc, page, form);
         _translateTicks += Stopwatch.GetTimestamp() - t0;
         block.Page = page;
         block.Pc = pc;
@@ -1304,7 +1325,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         if (page.Of.SnapshotValid && !Same(block, page.Of.Snapshot)) page.Of.SnapshotValid = false;
         page.ByPc.Add(Key(pc, form), block);
         page.Blocks.Add(block);
-        if (block.Entry == 0) return block;
+        if (block.Entry == 0 && !block.Pending) return block;
         _translatedBlocks++;
         _translatedInsns += block.Count;
         if (_il is not null) _ilBlocks++;
@@ -1341,6 +1362,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
             page.Of.Compared = true;
             page.Of.ComparedAt = _flushClock;
         }
+        if (block.Pending) CompileLater(block);
         return block;
     }
 
