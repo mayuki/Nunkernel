@@ -1,0 +1,977 @@
+using static Nunkernel.GuestCpu.Arm64Asm;
+
+namespace Nunkernel.GuestCpu;
+
+/// <summary>
+/// AArch64 user code for an arm64 host. A guest instruction is a host instruction, so the work is to decide what
+/// each one is: copied (its word as it is, with a register field rewritten where that guest register lives in
+/// another host register), rewritten (whatever names memory or the pc: loads and stores, whose address the TLB
+/// turns into the host's, and transfers, which are links between blocks as on x64) or emulated (TPIDR_EL0, which
+/// is the host thread's own). Anything else ends the block, and is the interpreter's.
+/// </summary>
+/// <remarks>
+/// <para>
+/// The guest's code runs in the host's process: an instruction copied by mistake would read the host's memory
+/// through the guest's pointer, or change what the host keeps. So copying goes by an allow-list. An instruction is
+/// copied when the x64 back end has a translation for it (those are instructions that kwemu shows the guest, each
+/// checked against another emulator), when the host's CPU has the extension it is of, and when this translator
+/// knows which of its fields are general registers.
+/// </para>
+/// <para>
+/// NZCV, FPCR, FPSR and V0 to V31 are the host's own while generated code runs, so whatever sets or reads them is
+/// copied and nothing is saved in between: the engine's own checks (the TLB's, a guard's, the budget's) are made
+/// with CBZ, CBNZ and TBNZ, which leave the flags alone. Exits are exact, as on x64.
+/// </para>
+/// </remarks>
+internal unsafe sealed class Arm64Translator : ITranslator
+{
+    /// <summary>What a field of an instruction that names a general register does with it. Sp: 31 is SP there, not the zero register.</summary>
+    [Flags]
+    private enum Rf : byte { Read = 1, Write = 2, Sp = 4 }
+
+    private readonly CpuEngine _e;
+    private readonly Arm64Asm a;
+    private readonly CpuEngineOptions _opt;
+    private readonly Translator _known; // the x64 back end, for what it knows of instructions; it makes no code here
+    private readonly Arm64Features _has;
+    private readonly bool _soft, _shared;
+    private readonly int _tlbBits;
+
+    private int[] _map = null!;
+    private CpuEngine.RegisterMap _m = null!;
+    private CpuEngine.PageCode _page = null!;
+    private readonly uint[] _insn = new uint[128];
+    private readonly int[] _segment = new int[128];
+    private readonly int[] _refers = new int[32];
+    private int _count, _index, _segmentEnd;
+    private ulong _pc0;
+    private byte* _source, _entry, _insnStart;
+
+    // What the block's code leaves to the part behind it, which runs rarely: each a branch to fill in there
+    private readonly List<(nint At, ulong Target, nint Host)> _taken = [];  // a conditional branch to a block of the page
+    private readonly List<(nint At, ulong Target)> _guards = [];            // a conditional branch into another page
+    private readonly List<(nint At, ulong Target)> _links = [];             // a jump to a block of the page that is not made yet
+    private readonly List<Guard> _guarded = [];                             // a jump into another page
+    private readonly List<(nint At, int Reg, int Info, ulong Pc, nint Resume)> _misses = [];
+    private readonly List<(nint At, int Info, ulong Pc)> _handBacks = [];
+    private readonly List<(nint At, bool Reload)> _indirect = [];
+    private readonly List<nint> _stops = [];
+
+    private struct Guard
+    {
+        public nint LoadSlot, LoadId, Fail, Jump, Host;
+        public ulong Target;
+        public uint PageId;
+    }
+
+    public Arm64Translator(CpuEngine e)
+    {
+        _e = e; a = e.A64; _opt = e.Opt; _soft = !e.Opt.FixedOffset; _shared = e.Opt.Peers is not null;
+        _known = new Translator(e, everything: true);
+        _has = e.HostFeatures;
+        _tlbBits = System.Numerics.BitOperations.Log2((uint)e.Opt.TlbEntries);
+    }
+
+    // ---- what is translated ----
+
+    public bool Supported(uint w)
+    {
+        if (!_known.Supported(w)) return false;
+        switch ((w >> 25) & 0xF)
+        {
+            case 4 or 6 or 12 or 14:
+                {
+                    bool vec = ((w >> 26) & 1) != 0;
+                    uint cls = (w >> 28) & 3;
+                    if (cls == 0 && !vec)
+                    {
+                        // CAS is the host's own instruction, and so is the store-exclusive where other CPUs share
+                        // the memory; alone, a store-exclusive is a store when the engine's monitor says so
+                        bool o2 = ((w >> 23) & 1) != 0, o1 = ((w >> 21) & 1) != 0;
+                        return o2 ? !o1 || _has.Atomics : !_shared || _has.Atomics;
+                    }
+                    if (cls == 3 && !vec && ((w >> 24) & 1) == 0 && ((w >> 21) & 1) != 0 && ((w >> 10) & 3) == 0)
+                        return (w & 0x3FFFFC00) == 0x38BFC000 ? _has.Lrcpc : _has.Atomics;
+                    return true;
+                }
+            case 7 or 15:
+                if ((w & 0xFFFE0C00) == 0x4E280800) return _has.Aes;
+                if ((w & 0xBFE0FC00) == 0x0EE0E000) return _has.Pmull;
+                if ((w & 0xFFE08C00) == 0x5E000000) return ((w >> 12) & 7) < 4 ? _has.Sha1 : _has.Sha256;
+                if ((w & 0xFFFE0C00) == 0x5E280800) return ((w >> 12) & 31) < 2 ? _has.Sha1 : _has.Sha256;
+                if ((w & 0xFFE0B000) == 0xCE608000) return ((w >> 10) & 3) == 3 ? _has.Sha3 : _has.Sha512;
+                if ((w & 0xFFFFFC00) == 0xCEC08000) return _has.Sha512;
+                if ((w & 0xFFC08000) == 0xCE000000 || (w & 0xFFE00000) == 0xCE800000) return _has.Sha3;
+                return true;
+            default:
+                return true;
+        }
+    }
+
+    private static bool IsJump(uint w) => (w & 0x7C000000) == 0x14000000;
+    private static bool IsCondBranch(uint w) => (w & 0xFF000010) == 0x54000000 || (w & 0x7E000000) == 0x34000000 || (w & 0x7E000000) == 0x36000000;
+    private static bool IsEnd(uint w) => ((w & 0xFF9FFC1F) == 0xD61F0000 && ((w >> 21) & 3) != 3) || (w & 0xFFE0001F) == 0xD4000001 || (w & 0xFFFFFFE0) == 0xD50B7520;
+
+    private static long Sext(uint v, int bits) => (long)((ulong)v << (64 - bits)) >> (64 - bits);
+
+    private static ulong BranchTarget(ulong pc, uint w)
+    {
+        if ((w & 0x7C000000) == 0x14000000) return pc + (ulong)(Sext(w & 0x3FFFFFF, 26) << 2);
+        if ((w & 0x7E000000) == 0x36000000) return pc + (ulong)(Sext((w >> 5) & 0x3FFF, 14) << 2);
+        return pc + (ulong)(Sext((w >> 5) & 0x7FFFF, 19) << 2);
+    }
+
+    /// <summary>
+    /// The fields of an instruction that is copied which name general registers, and what the instruction does
+    /// with each. (FP and vector registers need none: V0 to V31 are the host's.)
+    /// </summary>
+    private static int Fields(uint w, Span<(int At, Rf How)> f)
+    {
+        const Rf R = Rf.Read, W = Rf.Write;
+        uint op0 = (w >> 25) & 0xF;
+        if (op0 is 8 or 9)
+        {
+            switch ((w >> 23) & 7)
+            {
+                case 2: // ADD, SUB of an immediate: SP as an operand and, where the flags are not set, as the result
+                    f[0] = (0, ((w >> 29) & 1) == 0 ? W | Rf.Sp : W); f[1] = (5, R | Rf.Sp);
+                    return 2;
+                case 4: // AND, ORR, EOR of an immediate to a register or SP; ANDS to a register
+                    f[0] = (0, ((w >> 29) & 3) != 3 ? W | Rf.Sp : W); f[1] = (5, R);
+                    return 2;
+                case 5: // MOVN, MOVZ; MOVK keeps the rest of its register
+                    f[0] = (0, ((w >> 29) & 3) == 3 ? R | W : W);
+                    return 1;
+                case 6: // SBFM, UBFM; BFM keeps the rest of its register
+                    f[0] = (0, ((w >> 29) & 3) == 1 ? R | W : W); f[1] = (5, R);
+                    return 2;
+                default: // EXTR
+                    f[0] = (0, W); f[1] = (5, R); f[2] = (16, R);
+                    return 3;
+            }
+        }
+        if (op0 is 5 or 13)
+        {
+            if (((w >> 28) & 1) == 0)
+            {
+                // The extended form of ADD and SUB takes SP as its first operand and, without flags, as the result
+                bool extended = ((w >> 24) & 1) != 0 && ((w >> 21) & 1) != 0;
+                f[0] = (0, extended && ((w >> 29) & 1) == 0 ? W | Rf.Sp : W); f[1] = (5, extended ? R | Rf.Sp : R); f[2] = (16, R);
+                return 3;
+            }
+            switch ((w >> 21) & 0xF)
+            {
+                case 2: // CCMN, CCMP: bits 0 to 3 are flags; the second operand is a register or an immediate
+                    f[0] = (5, R);
+                    if (((w >> 11) & 1) != 0) return 1;
+                    f[1] = (16, R);
+                    return 2;
+                case 6 when ((w >> 30) & 1) != 0: // one operand: RBIT, REV, CLZ, CLS
+                    f[0] = (0, W); f[1] = (5, R);
+                    return 2;
+                case >= 8: // MADD, MSUB, the long multiplies
+                    f[0] = (0, W); f[1] = (5, R); f[2] = (16, R); f[3] = (10, R);
+                    return 4;
+                default: // ADC, SBC; CSEL and its kin; divisions and shifts by a register
+                    f[0] = (0, W); f[1] = (5, R); f[2] = (16, R);
+                    return 3;
+            }
+        }
+        // FP and vectors: the conversions to and from general registers, with or without a binary point, and
+        // the moves between a general register and an element
+        if ((w & 0x5F200000) == 0x1E000000)
+        {
+            f[0] = (((w >> 17) & 3) == 1 ? 5 : 0, ((w >> 17) & 3) == 1 ? R : W); // SCVTF, UCVTF from; FCVTZS, FCVTZU to
+            return 1;
+        }
+        if ((w & 0x5F20FC00) == 0x1E200000)
+        {
+            uint opcode = (w >> 16) & 7;
+            bool from = (opcode & 6) == 2 || opcode == 7; // SCVTF, UCVTF, FMOV from a general register
+            f[0] = (from ? 5 : 0, from ? R : W);
+            return 1;
+        }
+        if ((w & 0x9FE08400) == 0x0E000400 && ((w >> 29) & 1) == 0)
+        {
+            switch ((w >> 11) & 15)
+            {
+                case 1 or 3: f[0] = (5, R); return 1; // DUP, INS from a general register
+                case 5 or 7: f[0] = (0, W); return 1; // SMOV, UMOV
+            }
+        }
+        return 0;
+    }
+
+    // ---- guest registers ----
+
+    private static int File(int g) => CpuEngine.A64File + g * 8;
+
+    /// <summary>The host register that holds guest register g (31: SP) now: its own, or the scratch register, loaded.</summary>
+    private int Src(int g, int scratch)
+    {
+        _refers[g]++;
+        if (_map[g] >= 0) return _map[g];
+        a.Ldr(3, scratch, State, File(g));
+        return scratch;
+    }
+
+    /// <summary>As <see cref="Src"/>, where 31 is the zero register.</summary>
+    private int SrcZ(int g, int scratch) => g == 31 ? Zr : Src(g, scratch);
+
+    /// <summary>The host register to make guest register g's new value in; <see cref="Commit"/> afterwards.</summary>
+    private int Dst(int g, int scratch) => _map[g] >= 0 ? _map[g] : scratch;
+
+    private void Commit(int g, int h)
+    {
+        _refers[g]++;
+        if (_map[g] < 0) a.Str(3, h, State, File(g));
+    }
+
+    /// <summary>The instruction itself, with each general register it names in the host register that holds it.</summary>
+    private void Copy(uint w)
+    {
+        Span<(int At, Rf How)> fields = stackalloc (int, Rf)[4];
+        int n = Fields(w, fields);
+        Span<int> guest = stackalloc int[4], scratch = stackalloc int[4];
+        ReadOnlySpan<int> free = [S0, S1, S2, S3];
+        int used = 0;
+        uint loaded = 0, written = 0;
+        for (int i = 0; i < n; i++)
+        {
+            var (at, how) = fields[i];
+            int g = (int)(w >> at) & 31;
+            if (g == 31 && (how & Rf.Sp) == 0) continue; // the zero register
+            _refers[g]++;
+            int h = _map[g];
+            if (h < 0)
+            {
+                // In the engine's state: through a register of the engine's, the same one for a register named twice
+                int k = 0;
+                while (k < used && guest[k] != g) k++;
+                if (k == used)
+                {
+                    guest[used] = g; scratch[used] = free[used];
+                    used++;
+                }
+                h = scratch[k];
+                if ((how & Rf.Read) != 0 && (loaded >> k & 1) == 0)
+                {
+                    a.Ldr(3, h, State, File(g));
+                    loaded |= 1u << k;
+                }
+                if ((how & Rf.Write) != 0) written |= 1u << k;
+            }
+            w = w & ~(31u << at) | (uint)h << at;
+        }
+        a.Emit(w);
+        for (int k = 0; k < used; k++)
+            if ((written >> k & 1) != 0) a.Str(3, scratch[k], State, File(guest[k]));
+    }
+
+    // ---- a block ----
+
+    public CpuEngine.Block Translate(ulong pc, CpuEngine.PageCode page, CpuEngine.Form form)
+    {
+        _pc0 = pc; _page = page; _source = page.Source;
+        _m = page.Map; _map = _m.Host;
+        Array.Clear(_refers);
+        _taken.Clear(); _guards.Clear(); _links.Clear(); _guarded.Clear(); _misses.Clear(); _handBacks.Clear(); _indirect.Clear(); _stops.Clear();
+        ulong pageEnd = (pc | 0xFFF) + 1;
+        _count = 0;
+        bool ended = false, unsupported = false;
+        // (An access in two pages has no host address. On x64 its instruction runs alone on a window of the
+        // engine's; here it is the interpreter's.)
+        int most = form == CpuEngine.Form.Bounced ? 0 : _opt.MaxBlock;
+        for (ulong p = pc; p < pageEnd && _count < most; p += 4)
+        {
+            uint w = *(uint*)(_source + (p & 0xFFF));
+            if (!Supported(w)) { unsupported = true; break; }
+            _insn[_count++] = w;
+            if (IsJump(w) || IsEnd(w)) { ended = true; break; }
+        }
+        if (_count == 0)
+        {
+            int run = 1;
+            for (ulong p = pc + 4; p < pageEnd && run < Math.Max(most, 1); p += 4, run++)
+            {
+                uint w = *(uint*)(_source + (p & 0xFFF));
+                if (Supported(w) || Translator.HostSees(w)) break;
+            }
+            return new CpuEngine.Block
+            {
+                InterpCount = run, FirstWord = *(uint*)(_source + (pc & 0xFFF)),
+                SourceAt = _e.ArenaAdd(new ReadOnlySpan<uint>(_source + (pc & 0xFFF), run)),
+            };
+        }
+        // The budget is charged by the stretch between two conditional branches, so that a side exit owes nothing
+        int stretches = 0;
+        for (int i = 0, from = 0; i < _count; i++)
+        {
+            _segment[i] = 0;
+            if (IsCondBranch(_insn[i]) || i == _count - 1) { _segment[from] = i + 1 - from; from = i + 1; stretches++; }
+        }
+
+        _entry = a.P;
+        _counted = null;
+        CountStretch();
+        // Entry: the budget covers the whole block, and nothing waits for this CPU. A block of one stretch is
+        // charged here; the way out gives it back.
+        bool charged = stretches == 1;
+        if (charged) a.AddI12(true, Budget, Budget, (uint)_count, sub: true);
+        else a.AddI12(true, S0, Budget, (uint)_count, sub: true);
+        _stops.Add((nint)a.Branch(WordTbz(charged ? Budget : S0, 63, nonzero: true)));
+        if (_opt.PollInterrupts)
+        {
+            a.Ldr(3, S0, State, CpuEngine.SIrq);
+            a.Ldr(2, S0, S0, 0);
+            if (_shared)
+            {
+                a.Ldr(2, S1, State, CpuEngine.SPoll);
+                a.OrrRR(false, S0, S0, S1);
+            }
+            _stops.Add((nint)a.Branch(WordCbz(false, S0, nonzero: true)));
+        }
+        else if (_shared)
+        {
+            a.Ldr(2, S0, State, CpuEngine.SPoll);
+            _stops.Add((nint)a.Branch(WordCbz(false, S0, nonzero: true)));
+        }
+
+        for (int i = 0; i < _count; i++)
+        {
+            if (_segment[i] != 0)
+            {
+                if (i != 0) CountStretch();
+                if (!charged) a.AddI12(true, Budget, Budget, (uint)_segment[i], sub: true);
+                _segmentEnd = i + _segment[i] - 1;
+            }
+            _index = i;
+            _insnStart = a.P;
+            Emit(_insn[i], pc + (ulong)i * 4);
+        }
+        if (!ended)
+        {
+            ulong next = pc + (ulong)_count * 4;
+            if (unsupported) Exit(CpuEngine.ExitUnsupported, next);
+            else DirectJump(next);
+        }
+        CountStretch(last: true);
+        Behind(pc, charged);
+
+        var block = new CpuEngine.Block { Entry = (nint)_entry, Count = _count, FirstWord = _insn[0] };
+        for (int g = 0; g < 32; g++) block.Refers |= (ulong)Math.Min(_refers[g], 3) << 2 * g;
+        block.SourceAt = _e.ArenaAdd(_insn.AsSpan(0, _count));
+        block.DepsAt = _e.ArenaAdd([]);
+        return block;
+    }
+
+    /// <summary>
+    /// What the block's code branches to and rarely runs, behind it: B.cond, CBZ and TBZ reach a megabyte or less,
+    /// so these ways out cannot be in a part of the cache of their own, as on x64.
+    /// </summary>
+    private void Behind(ulong pc, bool charged)
+    {
+        // The budget does not cover the block, or something waits for this CPU
+        foreach (nint at in _stops) Patch((byte*)at, a.P);
+        if (charged) a.AddI12(true, Budget, Budget, (uint)_count);
+        Exit(CpuEngine.ExitBudget, pc);
+
+        foreach (var (at, target) in _guards)
+        {
+            Patch((byte*)at, a.P);
+            Guarded(target);
+        }
+        // The words of the jumps into other pages: where the page's slot is, and the page the jump was linked to
+        if (_guarded.Count != 0 && ((nint)a.P & 7) != 0) a.Data(0);
+        byte* words = a.P;
+        foreach (Guard g in _guarded)
+        {
+            Patch((byte*)g.LoadSlot, a.P);
+            ulong slot = (ulong)_e.SlotAddress(g.Target >> 12);
+            a.Data((uint)slot); a.Data((uint)(slot >> 32));
+            Patch((byte*)g.LoadId, a.P);
+            a.Data(g.PageId); a.Data(0);
+        }
+        for (int i = 0; i < _guarded.Count; i++)
+        {
+            Guard g = _guarded[i];
+            byte* stub = Leave((nint)g.Jump, (nint)(words + 16 * i + 8), g.Target, 0);
+            Patch((byte*)g.Fail, stub);
+            if (g.Host == 0) Patch((byte*)g.Jump, stub);
+        }
+        foreach (var (at, target, host) in _taken)
+        {
+            Patch((byte*)at, a.P);
+            if (host != 0) a.B((byte*)host);
+            else Leave(0, 0, target, at);
+        }
+        foreach (var (at, target) in _links) Patch((byte*)at, Leave(at, 0, target, 0));
+        foreach (var (at, reg, info, missPc, resume) in _misses)
+        {
+            Patch((byte*)at, a.P);
+            if (reg != S0) a.MovRR(true, S0, reg);
+            a.Bl(_m.TlbMiss);
+            var site = (CpuEngine.MissSite*)a.P;
+            a.P += sizeof(CpuEngine.MissSite);
+            site->Info = info;
+            site->Resume = checked((int)((byte*)resume - ((byte*)site + 8)));
+            site->Pc = missPc;
+        }
+        foreach (var (at, info, backPc) in _handBacks)
+        {
+            Patch((byte*)at, a.P);
+            a.MovI(S0, (ulong)info);
+            a.Str(2, S0, State, CpuEngine.SInfo);
+            Exit(CpuEngine.ExitHandBack, backPc);
+        }
+        foreach (var (at, reload) in _indirect)
+        {
+            Patch((byte*)at, a.P);
+            if (reload) a.Ldr(3, S0, S1, JcLow); // (the pc again, from the jump cache's entry, which had it)
+            a.B(_m.IndirectMiss);
+        }
+    }
+
+    /// <summary>Out of generated code, with the reason and the pc to go on at.</summary>
+    private void Exit(int reason, ulong pc)
+    {
+        a.MovI(S1, pc);
+        a.MovI(S0, (ulong)reason);
+        a.B(_m.ExitWithPc);
+    }
+
+    /// <summary>
+    /// The way out for a jump to a block that is not there, or that may not be entered as it is: the engine has
+    /// the block made and writes a B to it at the site's instruction. With no instruction given that is this
+    /// way's own first one, which a conditional branch leads to.
+    /// </summary>
+    private byte* Leave(nint patchAt, nint guardAt, ulong target, nint condAt)
+    {
+        byte* at = a.P;
+        int index = _e.Sites.Count;
+        _e.Sites.Add(new CpuEngine.Site { PatchAt = patchAt != 0 ? patchAt : (nint)at, GuardAt = guardAt, Target = target, CondAt = condAt });
+        a.MovI(S0, (ulong)index);
+        a.B(_m.ExitLinkCommon);
+        return at;
+    }
+
+    // Where the stretch being made adds its host instructions to the engine's count (CpuEngineOptions.CountHostInstructions)
+    private byte* _counted;
+    private long _countedFrom;
+
+    private void CountStretch(bool last = false)
+    {
+        if (!_opt.CountHostInstructions) return;
+        if (_counted != null) *(uint*)_counted |= checked((uint)(a.Written - _countedFrom)) << 10; // (the ADD's immediate, twelve bits)
+        _counted = null;
+        if (last) return;
+        a.Ldr(3, S0, State, CpuEngine.A64Host);
+        _counted = a.P;
+        a.AddI12(true, S0, S0, 0);
+        a.Str(3, S0, State, CpuEngine.A64Host);
+        _countedFrom = a.Written;
+    }
+
+    private void Emit(uint w, ulong pc)
+    {
+        switch ((w >> 25) & 0xF)
+        {
+            case 8 or 9 when ((w >> 23) & 7) <= 1:
+                {
+                    // ADR and ADRP: the address is known here
+                    int rd = (int)w & 31;
+                    if (rd == 31) return;
+                    long imm = Sext((w >> 5 & 0x7FFFF) << 2 | w >> 29 & 3, 21);
+                    int d = Dst(rd, S0);
+                    a.MovI(d, (w >> 31) != 0 ? (pc & ~0xFFFUL) + (ulong)(imm << 12) : pc + (ulong)imm);
+                    Commit(rd, d);
+                    return;
+                }
+            case 10 or 11: Branch(w, pc); return;
+            case 4 or 6 or 12 or 14: LoadStore(w, pc); return;
+            default: Copy(w); return;
+        }
+    }
+
+    // ---- transfers ----
+
+    /// <summary>
+    /// A transfer to the block at a guest pc: a B to its code, which the engine writes once there is such code.
+    /// With a conditional branch (its word, without a target) the transfer is made when that branch is taken: the
+    /// branch goes to the block where it reaches it, or else to a B behind this block's code. Into another page the
+    /// jump is guarded by that page's slot, as on x64.
+    /// </summary>
+    private void DirectJump(ulong target, uint conditional = 0)
+    {
+        if (target >> 12 != _pc0 >> 12)
+        {
+            if (conditional != 0) _guards.Add(((nint)a.Branch(conditional), target));
+            else Guarded(target);
+            return;
+        }
+        nint host = _opt.NoChain ? 0 : target == _pc0 ? (nint)_entry : _e.EntryInPage(_page, target);
+        if (conditional == 0)
+        {
+            if (host != 0) a.B((byte*)host);
+            else _links.Add(((nint)a.Branch(WordB), target));
+            return;
+        }
+        byte* at = a.Branch(conditional);
+        if (host != 0 && Reaches(at, (byte*)host)) Patch(at, (byte*)host);
+        else _taken.Add(((nint)at, target, host));
+    }
+
+    private void Guarded(ulong target)
+    {
+        uint pageId = 0;
+        nint host = _opt.NoChain ? 0 : _e.EntryAcross(target, out pageId);
+        var g = new Guard { Target = target, Host = host, PageId = pageId };
+        g.LoadSlot = (nint)a.LdrLiteral(true, S0);
+        a.Ldr(2, S0, S0, 0);
+        g.LoadId = (nint)a.LdrLiteral(false, S1);
+        a.EorRR(false, S0, S0, S1);
+        g.Fail = (nint)a.Branch(WordCbz(false, S0, nonzero: true));
+        g.Jump = (nint)a.P;
+        if (host != 0) a.B((byte*)host); else a.Branch(WordB);
+        _guarded.Add(g);
+    }
+
+    // The jump cache's entries, from the engine's state: too far for an offset, so in two steps
+    private const int JcHigh = CpuEngine.SJc >> 12, JcLow = CpuEngine.SJc & 0xFFF;
+
+    /// <summary>S0 = the guest pc to go to: through the jump cache, if it has the pc and the pc's page is still the one it had.</summary>
+    private void IndirectJump()
+    {
+        if (_opt.NoChain) { a.B(_m.IndirectMiss); return; }
+        a.Ubfx(S1, S0, 2, System.Numerics.BitOperations.Log2(CpuEngine.JcSize));
+        a.AddRR(true, S1, State, S1, 5);
+        a.AddI12(true, S1, S1, JcHigh, shifted: true);
+        a.Ldp(S2, S3, S1, JcLow);
+        a.EorRR(true, S2, S2, S0);
+        _indirect.Add(((nint)a.Branch(WordCbz(true, S2, nonzero: true)), false));
+        a.Ubfx(S2, S0, 12, System.Numerics.BitOperations.Log2(CpuEngine.SlotCount));
+        a.AddRR(true, S2, State, S2, 2);
+        a.Ldr(2, S2, S2, CpuEngine.SSlots);
+        a.Ldr(2, S0, S1, JcLow + 16);
+        a.EorRR(false, S2, S2, S0);
+        _indirect.Add(((nint)a.Branch(WordCbz(false, S2, nonzero: true)), true));
+        a.Br(S3);
+    }
+
+    private void Branch(uint w, ulong pc)
+    {
+        if ((w & 0x7C000000) == 0x14000000)
+        {
+            if ((w >> 31) != 0)
+            {
+                int d = Dst(30, S0);
+                a.MovI(d, pc + 4);
+                Commit(30, d);
+            }
+            DirectJump(BranchTarget(pc, w));
+        }
+        else if ((w & 0xFF000010) == 0x54000000)
+        {
+            int cond = (int)w & 15;
+            if (cond >= 14) DirectJump(BranchTarget(pc, w)); // B.AL: what follows in the block is dead code
+            else DirectJump(BranchTarget(pc, w), WordBCond(cond));
+        }
+        else if ((w & 0x7E000000) == 0x34000000) DirectJump(BranchTarget(pc, w), w & 0xFF000000 | (uint)SrcZ((int)w & 31, S0));
+        else if ((w & 0x7E000000) == 0x36000000) DirectJump(BranchTarget(pc, w), w & 0xFFF80000 | (uint)SrcZ((int)w & 31, S0));
+        else if ((w & 0xFF9FFC1F) == 0xD61F0000)
+        {
+            int rn = (int)(w >> 5) & 31;
+            int t = SrcZ(rn, S0);
+            if (t != S0) a.MovRR(true, S0, t);
+            if (((w >> 21) & 3) == 1)
+            {
+                int d = Dst(30, S1);
+                a.MovI(d, pc + 4);
+                Commit(30, d);
+            }
+            IndirectJump();
+        }
+        else if ((w & 0xFFFFFFE0) == 0xD50B7520)
+        {
+            // IC IVAU: the engine's to see
+            a.Str(3, SrcZ((int)w & 31, S0), State, CpuEngine.SInfo2);
+            Exit(CpuEngine.ExitCode, pc + 4);
+        }
+        else if ((w & 0xFFE0001F) == 0xD4000001) Exit(CpuEngine.ExitSyscall, pc + 4);
+        else SystemOp(w, pc);
+    }
+
+    private void SystemOp(uint w, ulong pc)
+    {
+        int rt = (int)w & 31;
+        if ((w & 0xFFFFF01F) == 0xD503201F) return;                 // a hint: nothing, as in kwemu
+        if ((w & 0xFFFFF01F) == 0xD503301F) { a.Emit(w); return; }  // DSB, DMB, ISB: themselves
+        if ((w & 0xFFDFFFE0) == 0xD51BD040)
+        {
+            // TPIDR_EL0 is the host thread's own: the guest's is in the engine's state
+            if (((w >> 21) & 1) == 0) a.Str(3, SrcZ(rt, S0), State, CpuEngine.A64Tpidr);
+            else if (rt != 31)
+            {
+                int d = Dst(rt, S0);
+                a.Ldr(3, d, State, CpuEngine.A64Tpidr);
+                Commit(rt, d);
+            }
+        }
+        else if ((w & 0xFFFFFFE0) is 0xD53B4400 or 0xD53B4420 or 0xD53B4200)
+        {
+            // MRS of FPCR, FPSR and NZCV: the host's are the guest's
+            if (rt == 31) return;
+            int d = Dst(rt, S0);
+            a.Emit(w & ~31u | (uint)d);
+            Commit(rt, d);
+        }
+        else if ((w & 0xFFFFFFE0) == 0xD51B4200) a.Emit(w & ~31u | (uint)SrcZ(rt, S0));
+        else if ((w & 0xFFFFFFE0) == 0xD51B4400)
+        {
+            // MSR of FPCR: the bits kwemu keeps. (The others are traps of floating-point exceptions and modes that
+            // kwemu's CPU does not have: none may reach the host's.)
+            a.AndI(false, S0, SrcZ(rt, S0), CpuEngine.FpcrMask);
+            a.Msr(Fpcr, S0);
+        }
+        else if ((w & 0xFFFFFFE0) == 0xD51B4420)
+        {
+            int t = SrcZ(rt, S0);
+            a.MovI(S1, CpuEngine.FpsrMask);
+            a.AndRR(false, S0, t, S1);
+            a.Msr(Fpsr, S0);
+        }
+        else if ((w & 0xFFFFFFE0) is 0xD53B00E0 or 0xD53B0020)
+        {
+            // What kwemu's CPU says of itself, not the host's: DC ZVA of 64 bytes; cache lines of 64 bytes, IC IVAU needed
+            if (rt == 31) return;
+            int d = Dst(rt, S0);
+            a.MovI(d, (w & 0xFFFFFFE0) == 0xD53B00E0 ? 4UL : 0x8444C004UL);
+            Commit(rt, d);
+        }
+        else if ((w & 0xFFFFFFE0) == 0xD50B7420)
+        {
+            // DC ZVA: the 64 bytes around the address, which no page boundary divides. (The host's own DC ZVA
+            // may clear more, or be forbidden.)
+            a.AndI(true, S0, SrcZ(rt, S0), ~63UL);
+            int add = Probe(S0, 64, true, pc);
+            a.AddRR(true, S0, S0, add);
+            for (int i = 0; i < 4; i++) a.Stp(Zr, Zr, S0, 16 * i);
+        }
+        else if ((w & 0xFFFFFFE0) is 0xD50B7A20 or 0xD50B7B20 or 0xD50B7E20)
+        {
+            // DC CVAC, CVAU, CIVAC: no cache to clean, but the address must be one the guest may read
+            if (!_soft) return;
+            int t = SrcZ(rt, S0);
+            if (t == Zr) { a.MovI(S0, 0); t = S0; }
+            Probe(t, 1, false, pc);
+        }
+        else throw new InvalidOperationException($"no translation for {w:x8}");
+    }
+
+    // ---- loads and stores ----
+
+    /// <summary>
+    /// The check of an access of so many bytes at the guest address in a register: the TLB's entry for the
+    /// address's page must be of the page of the access's last byte. Gives the register that holds what to add to
+    /// the address (S1; with the guest's memory at a fixed offset, the register of its base, and no check).
+    /// S2 and S3 are used. On a miss the engine fills the TLB and runs the instruction's code again from its
+    /// start, or has the interpreter run the instruction: nothing of it may have happened before the check.
+    /// </summary>
+    private int Probe(int reg, int bytes, bool write, ulong pc)
+    {
+        if (!_soft) return TlbR;
+        a.Ubfx(S1, reg, 12, _tlbBits);
+        a.AddRR(true, S1, write ? TlbW : TlbR, S1, 4);
+        a.Ldp(S2, S1, S1, 0);
+        // (the whole of the entry's word is compared: an empty entry is all ones, which is no page's address)
+        int last = reg;
+        if (bytes > 1)
+        {
+            a.AddI12(true, S3, reg, (uint)(bytes - 1));
+            last = S3;
+        }
+        a.AndI(true, S3, last, ~0xFFFUL);
+        a.EorRR(true, S2, S2, S3);
+        // What the stretch was charged for this instruction and those behind it comes back if the interpreter runs it
+        int info = (write ? 1 : 0) | bytes << 1 | (_segmentEnd + 1 - _index) << 16;
+        _misses.Add(((nint)a.Branch(WordCbz(true, S2, nonzero: true)), reg, info, pc, (nint)_insnStart));
+        return S1;
+    }
+
+    /// <summary>The guest address in a register must be a multiple of bytes: otherwise the instruction raises an event, which is the interpreter's to make.</summary>
+    private void RequireAligned(int reg, int bytes, ulong pc)
+    {
+        if (bytes == 1) return;
+        int info = (_segmentEnd + 1 - _index) << 8;
+        if (bytes == 2) { _handBacks.Add(((nint)a.Branch(WordTbz(reg, 0, nonzero: true)), info, pc)); return; }
+        a.Ubfx(S1, reg, 0, bytes == 4 ? 2 : bytes == 8 ? 3 : 4);
+        _handBacks.Add(((nint)a.Branch(WordCbz(true, S1, nonzero: true)), info, pc));
+    }
+
+    /// <summary>The base register (31: SP) moves by an amount, after the access.</summary>
+    private void WriteBack(int rn, long imm)
+    {
+        if (imm == 0) return;
+        _refers[rn]++;
+        if (_map[rn] >= 0) { a.AddI(_map[rn], _map[rn], imm); return; }
+        a.Ldr(3, S1, State, File(rn));
+        a.AddI(S1, S1, imm);
+        a.Str(3, S1, State, File(rn));
+    }
+
+    /// <summary>A load or store of one register at [n + m]: the form with a register offset, of the same size and kind as the guest's instruction.</summary>
+    private static uint AccessWord(uint size, bool vec, uint opc, int rt, int n, int m)
+        => size << 30 | 0x38206800 | (vec ? 1u << 26 : 0) | opc << 22 | (uint)m << 16 | (uint)n << 5 | (uint)rt;
+
+    private void LoadStore(uint w, ulong pc)
+    {
+        uint cls = (w >> 28) & 3;
+        bool vec = ((w >> 26) & 1) != 0;
+        if (cls == 0)
+        {
+            if (vec) Structure(w, pc); else Exclusive(w, pc);
+        }
+        else if (cls == 1) Literal(w, pc);
+        else if (cls == 2) Pair(w, pc);
+        else if (((w >> 24) & 1) == 0 && ((w >> 21) & 1) != 0 && ((w >> 10) & 3) == 0) Atomic(w, pc);
+        else Single(w, pc);
+    }
+
+    /// <summary>A general register that a load gives a value: the access's word names what this returns, and <see cref="Loaded"/> follows the access.</summary>
+    private int LoadInto(int rt, int scratch) => rt == 31 ? Zr : Dst(rt, scratch);
+
+    private void Loaded(int rt, int h)
+    {
+        if (rt != 31) Commit(rt, h);
+    }
+
+    private void Single(uint w, ulong pc)
+    {
+        uint size = w >> 30, opc = (w >> 22) & 3;
+        bool vec = ((w >> 26) & 1) != 0;
+        int rt = (int)w & 31, rn = (int)(w >> 5) & 31;
+        if (!vec && size == 3 && opc == 2) return; // PRFM: nothing
+        int scale = vec && (opc & 2) != 0 ? 4 : (int)size, bytes = 1 << scale;
+        bool load = vec ? (opc & 1) != 0 : opc != 0;
+        long imm = 0, writeBack = 0;
+        int b = Src(rn, S0), address = b;
+        if (((w >> 24) & 1) != 0) imm = (long)((w >> 10) & 0xFFF) << scale;
+        else if (((w >> 21) & 1) == 0)
+        {
+            long imm9 = Sext((w >> 12) & 0x1FF, 9);
+            uint mode = (w >> 10) & 3;
+            // (0: no index; 1: after the access; 3: before it; 2 is LDTR and STTR, which are LDUR and STUR for user code)
+            if (mode != 1) imm = imm9;
+            if (mode is 1 or 3) writeBack = imm9;
+        }
+        else
+        {
+            // A register offset, extended and scaled as the instruction says
+            int rm = (int)(w >> 16) & 31;
+            a.AddExtended(S0, b, SrcZ(rm, S1), (int)(w >> 13) & 7, ((w >> 12) & 1) != 0 ? scale : 0);
+            address = S0;
+        }
+        if (imm != 0)
+        {
+            a.AddI(S0, b, imm);
+            address = S0;
+        }
+        int add = Probe(address, bytes, !load, pc);
+        if (vec) a.Emit(AccessWord(size, true, opc, rt, address, add));
+        else if (load)
+        {
+            int d = LoadInto(rt, S2);
+            a.Emit(AccessWord(size, false, opc, d, address, add));
+            Loaded(rt, d);
+        }
+        else a.Emit(AccessWord(size, false, opc, SrcZ(rt, S2), address, add));
+        WriteBack(rn, writeBack);
+    }
+
+    private void Literal(uint w, ulong pc)
+    {
+        uint opc = w >> 30;
+        bool vec = ((w >> 26) & 1) != 0;
+        int rt = (int)w & 31;
+        if (!vec && opc == 3) return; // PRFM
+        ulong address = pc + (ulong)(Sext((w >> 5) & 0x7FFFF, 19) << 2);
+        // The same load from a register: of four or eight bytes, or LDRSW; of S, D or Q
+        (uint size, uint kind) = vec ? (opc == 2 ? 0u : opc + 2, opc == 2 ? 3u : 1u) : (opc == 1 ? 3u : 2u, opc == 2 ? 2u : 1u);
+        a.MovI(S0, address);
+        int add = Probe(S0, vec ? 4 << (int)opc : opc == 1 ? 8 : 4, false, pc);
+        if (vec) a.Emit(AccessWord(size, true, kind, rt, S0, add));
+        else
+        {
+            int d = LoadInto(rt, S2);
+            a.Emit(AccessWord(size, false, kind, d, S0, add));
+            Loaded(rt, d);
+        }
+    }
+
+    private void Pair(uint w, ulong pc)
+    {
+        uint opc = w >> 30, mode = (w >> 23) & 3;
+        bool vec = ((w >> 26) & 1) != 0, load = ((w >> 22) & 1) != 0;
+        int rt = (int)w & 31, rt2 = (int)(w >> 10) & 31, rn = (int)(w >> 5) & 31;
+        int scale = vec ? 2 + (int)opc : opc == 2 ? 3 : 2;
+        long imm7 = Sext((w >> 15) & 0x7F, 7) << scale;
+        int b = Src(rn, S0), address = b;
+        if (mode != 1 && imm7 != 0)
+        {
+            a.AddI(S0, b, imm7);
+            address = S0;
+        }
+        int add = Probe(address, 2 << scale, !load, pc);
+        a.AddRR(true, S0, address, add);
+        // The pair itself, at the host address and with no offset
+        uint word = w & 0xFE400000 | 0x01000000 | (uint)S0 << 5;
+        if (vec) a.Emit(word | (uint)rt2 << 10 | (uint)rt);
+        else if (load)
+        {
+            int d = LoadInto(rt, S2), d2 = LoadInto(rt2, S3);
+            a.Emit(word | (uint)d2 << 10 | (uint)d);
+            Loaded(rt, d); Loaded(rt2, d2);
+        }
+        else
+        {
+            int s = SrcZ(rt, S2), s2 = SrcZ(rt2, S3);
+            a.Emit(word | (uint)s2 << 10 | (uint)s);
+        }
+        if (mode is 1 or 3) WriteBack(rn, imm7);
+    }
+
+    /// <summary>LD1 to LD4 and ST1 to ST4, of whole registers and of single elements, and LD1R: the instruction itself at the host address.</summary>
+    private void Structure(uint w, ulong pc)
+    {
+        bool q = ((w >> 30) & 1) != 0, post = ((w >> 23) & 1) != 0, load = ((w >> 22) & 1) != 0;
+        int rm = (int)(w >> 16) & 31, rn = (int)(w >> 5) & 31;
+        int bytes;
+        if (((w >> 24) & 1) == 0)
+        {
+            int registers = ((w >> 12) & 15) switch { 7 => 1, 10 or 8 => 2, 6 or 4 => 3, _ => 4 };
+            bytes = registers * (q ? 16 : 8);
+        }
+        else
+        {
+            int opcode = (int)(w >> 13) & 7, size = (int)(w >> 10) & 3;
+            int registers = ((opcode & 1) << 1 | (int)(w >> 21) & 1) + 1;
+            int scale = (opcode >> 1) switch { 0 => 0, 1 => 1, 2 => size == 0 ? 2 : 3, _ => size };
+            bytes = registers << scale;
+        }
+        int b = Src(rn, S0);
+        int add = Probe(b, bytes, !load, pc);
+        a.AddRR(true, S0, b, add);
+        a.Emit(w & ~(1u << 23 | 31u << 16 | 31u << 5) | (uint)S0 << 5);
+        if (!post) return;
+        if (rm == 31) { WriteBack(rn, bytes); return; }
+        // The base moves by a register
+        _refers[rn]++;
+        int m = Src(rm, S2);
+        if (_map[rn] >= 0) a.AddRR(true, _map[rn], _map[rn], m);
+        else
+        {
+            a.Ldr(3, S1, State, File(rn));
+            a.AddRR(true, S1, S1, m);
+            a.Str(3, S1, State, File(rn));
+        }
+    }
+
+    /// <summary>
+    /// LDAR and STLR, which are themselves; CAS, which is the host's; and the exclusives. LDXR opens the engine's
+    /// monitor on its bytes and loads. STXR stores if the monitor is open on exactly its bytes, and closes it
+    /// either way: alone on the memory that is a store, with other CPUs a compare-and-swap against what the LDXR
+    /// read (as on x64, and in kwemu and QEMU: it fails when another CPU changed the bytes, not when they changed
+    /// and changed back). The host's own exclusives would not do: the engine's accesses between the two, a look
+    /// into the TLB among them, may make the store fail every time.
+    /// </summary>
+    private void Exclusive(uint w, ulong pc)
+    {
+        uint size = w >> 30;
+        int bytes = 1 << (int)size, rs = (int)(w >> 16) & 31, rn = (int)(w >> 5) & 31, rt = (int)w & 31;
+        bool load = ((w >> 22) & 1) != 0;
+        int b = Src(rn, S0);
+        RequireAligned(b, bytes, pc);
+        if (((w >> 23) & 1) != 0)
+        {
+            int add = Probe(b, bytes, !load || ((w >> 21) & 1) != 0, pc);
+            a.AddRR(true, S1, b, add);
+            uint word = w & ~(31u << 16 | 31u << 5 | 31u) | (uint)S1 << 5;
+            if (((w >> 21) & 1) != 0)
+            {
+                // CAS: Rs is what to compare with, and what was there afterwards
+                int s = rs == 31 ? Zr : Src(rs, S2);
+                a.Emit(word | (uint)s << 16 | (uint)SrcZ(rt, S3));
+                if (rs != 31) Commit(rs, s);
+            }
+            else if (load)
+            {
+                int d = LoadInto(rt, S2);
+                a.Emit(word | 31u << 16 | (uint)d);
+                Loaded(rt, d);
+            }
+            else a.Emit(word | 31u << 16 | (uint)SrcZ(rt, S2));
+            return;
+        }
+        if (load)
+        {
+            // (The monitor is open before the access: the interpreter, should it make the access for the engine,
+            // has then left the engine's monitor as its own.)
+            a.Str(3, b, State, CpuEngine.SExclAddr);
+            a.MovI(S1, (ulong)bytes);
+            a.Str(2, S1, State, CpuEngine.SExclSize);
+            int add = Probe(b, bytes, false, pc);
+            int d = rt == 31 ? S2 : Dst(rt, S2);
+            a.Emit(AccessWord(size, false, 1, d, b, add));
+            if (_shared) a.Str(3, d, State, CpuEngine.SExclValue); // what the store-exclusive must still find
+            Loaded(rt, d);
+            return;
+        }
+        a.Ldr(3, S1, State, CpuEngine.SExclAddr);
+        a.EorRR(true, S1, S1, b);
+        byte* other = a.Branch(WordCbz(true, S1, nonzero: true));
+        a.Ldr(2, S1, State, CpuEngine.SExclSize);
+        a.AddI12(false, S1, S1, (uint)bytes, sub: true);
+        byte* otherSize = a.Branch(WordCbz(false, S1, nonzero: true));
+        byte* differs = null;
+        {
+            int add = Probe(b, bytes, true, pc);
+            if (_shared)
+            {
+                a.AddRR(true, S1, b, add);
+                a.Ldr(3, S2, State, CpuEngine.SExclValue);
+                a.MovRR(true, S3, S2);
+                // CASAL: S2 is what must be there, and is what was there afterwards
+                a.Emit(size << 30 | 0x08E0FC00 | (uint)S2 << 16 | (uint)S1 << 5 | (uint)SrcZ(rt, S0));
+                a.EorRR(true, S2, S2, S3);
+                differs = a.Branch(WordCbz(true, S2, nonzero: true));
+            }
+            else a.Emit(AccessWord(size, false, 0, SrcZ(rt, S2), b, add));
+        }
+        int status = rs == 31 ? S2 : Dst(rs, S2);
+        a.MovI(status, 0);
+        byte* done = a.Branch(WordB);
+        Patch(other, a.P); Patch(otherSize, a.P);
+        if (differs != null) Patch(differs, a.P);
+        a.MovI(status, 1);
+        Patch(done, a.P);
+        a.MovI(S1, ulong.MaxValue);
+        a.Str(3, S1, State, CpuEngine.SExclAddr);
+        if (rs != 31) Commit(rs, status);
+    }
+
+    /// <summary>LD&lt;op&gt;, SWP and LDAPR: the instruction itself at the host address.</summary>
+    private void Atomic(uint w, ulong pc)
+    {
+        int bytes = 1 << (int)(w >> 30), rs = (int)(w >> 16) & 31, rn = (int)(w >> 5) & 31, rt = (int)w & 31;
+        bool acquire = (w & 0x3FFFFC00) == 0x38BFC000; // LDAPR: a load
+        int b = Src(rn, S0);
+        RequireAligned(b, bytes, pc);
+        int add = Probe(b, bytes, !acquire, pc);
+        a.AddRR(true, S1, b, add);
+        uint word = w & ~(31u << 16 | 31u << 5 | 31u) | (uint)S1 << 5;
+        int s = acquire ? Zr : SrcZ(rs, S2);
+        int d = LoadInto(rt, S3);
+        a.Emit(word | (uint)s << 16 | (uint)d);
+        Loaded(rt, d);
+    }
+}

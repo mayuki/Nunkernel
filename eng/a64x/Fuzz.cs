@@ -22,7 +22,7 @@ internal sealed unsafe partial class Fuzz : IDisposable
     private readonly int _regCount;
     private readonly bool _lazyFlags, _fpsr;
     private readonly bool _words;
-    private readonly int[] _mapped;
+    private readonly int[]? _mapped;
     private readonly string? _show = Environment.GetEnvironmentVariable("FUZZ_SHOW");
     private readonly Dictionary<uint, (long Count, string First)> _mismatches = [];
     private readonly Dictionary<uint, long> _notNative = [];
@@ -30,11 +30,11 @@ internal sealed unsafe partial class Fuzz : IDisposable
 
     private readonly bool _shared;
 
-    public Fuzz(int seed, uint[]? words, bool lazyFlags, bool fpsr, int[] mapped, bool shared = false)
+    public Fuzz(int seed, uint[]? words, bool lazyFlags, bool fpsr, int[]? mapped, bool shared = false, Architecture? host = null)
     {
         _shared = shared;
         _cases = new FuzzCases(seed, words, single: Environment.GetEnvironmentVariable("FUZZ_SINGLE") is not null,
-            vectorsOnly: Environment.GetEnvironmentVariable("FUZZ_SIMD") is not null);
+            vectorsOnly: Environment.GetEnvironmentVariable("FUZZ_SIMD") is not null, host: host);
         _words = words is not null; _lazyFlags = lazyFlags; _fpsr = fpsr; _mapped = mapped;
         // Unicorn's registers, each read and written at its place in an image of struct kw_regs
         int n = 0;
