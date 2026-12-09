@@ -789,11 +789,14 @@ By what the profile above says, in the order of what each could give:
    through registers that hold their value from block to block (SP, the frame pointer), if host registers were
    had to keep what was found (R14, by keeping the register file in the engine's state, and R15, by counting the
    budget in memory). A second pass over hot blocks, as a tier of its own, would not change this: see there.
-2. **What a change of the address space still costs**, for a browser: in a Speedometer run 15 M ways out of
+2. **What a change of the address space still costs**, for a browser: in a Speedometer run 14 M ways out of
    generated code are left, 5 M of them TLB fills for pages that were not in use the turn before, and 5 s go to
-   looking up again what is brought back, 45 ns a page. If the kernel's three flush functions told the host of
-   every call (they are functions of its Wasm, as those the host is behind already), what an address space had
-   could be kept as it was, without the walks.
+   looking up again what is brought back, 45 ns a page. If the host were told of every call of the kernel's
+   three flush functions (they are functions of its Wasm, as those the host is behind already; in the kernel for
+   several CPUs they send the flush to the CPUs of the address space's mask, `kw_flush_cpus`, and a CPU that is
+   elsewhere is not among them either), what an address space had could be kept as it was, without the walks. It
+   would also be trusted as it was: a path in the kernel that changes a mapping and reaches none of the three
+   would be a wrong page read or written, where now it is at worst a page looked up for nothing.
 3. **Leaving generated code** (6.7 M times in the SDK script): TLB fills (2.0 M: a walk of the page tables in
    machine code would make one a few dozen instructions, for about 1% of the script's time), indirect branches
    that the jump cache does not have (1.6 M), links (1.2 M). Guest returns after any of these go through the jump cache,
