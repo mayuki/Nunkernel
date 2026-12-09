@@ -1,0 +1,228 @@
+using System.Runtime.InteropServices;
+
+namespace Nunkernel.GuestCpu;
+
+/// <summary>What the engine makes a block of guest code into.</summary>
+public enum CpuBackend
+{
+    /// <summary>x64 machine code, written by the engine itself (Translator.cs).</summary>
+    Native,
+    /// <summary>CIL in a dynamic method, which the runtime's JIT compiles (IlTranslator.cs).</summary>
+    Il,
+}
+
+// The engine with blocks made as CIL (CpuEngineOptions.Backend): the same pages, slots, TLBs and jump cache; a
+// block's method is called by the run loop and goes on into other blocks by tail calls through cells (16 bytes of
+// unmanaged memory each: the code to go on at, and for a jump into another page the id of the page it was linked
+// for), which the run loop fills as the machine code's jumps are patched.
+public sealed unsafe partial class CpuEngine
+{
+    private IlTranslator? _il;
+
+    /// <summary>A jump of a block made as CIL: where it leads and its cell.</summary>
+    internal readonly record struct IlSite(ulong Target, nint Cell, bool Across);
+
+    private readonly List<IlSite> _ilSites = [];
+    private readonly List<nint> _cellChunks = [];
+    private int _cellChunk, _cellsUsed;
+    private const int CellsPerChunk = 4096, CellBytes = 16;
+    // Blocks unlinked: nothing refers to their code any more, but their methods are kept until the cache is emptied
+    private readonly List<object> _graveyard = [];
+    private long _ilBlocks;
+    private const long IlBlocksMost = 1 << 18;
+    private ulong _lastMissPc = ulong.MaxValue, _lastMissAddress;
+    /// <summary>Diagnostics: the ways out of blocks made as CIL, by reason.</summary>
+    internal readonly long[] ExitsByReason = new long[16];
+
+    /// <summary>A new jump site of the block being made: its index (for the run loop) and its cell, empty.</summary>
+    internal (int Site, nint Cell) NewIlSite(ulong target, bool across)
+    {
+        if (_cellChunk == _cellChunks.Count) _cellChunks.Add((nint)NativeMemory.AllocZeroed(CellsPerChunk * CellBytes));
+        nint cell = _cellChunks[_cellChunk] + _cellsUsed * CellBytes;
+        if (++_cellsUsed == CellsPerChunk) { _cellChunk++; _cellsUsed = 0; }
+        _ilSites.Add(new IlSite(target, cell, across));
+        return (_ilSites.Count - 1, cell);
+    }
+
+    /// <summary>The block with code at pc of the page being translated, if there is one (for a jump within the page).</summary>
+    internal Block? BlockInPage(PageCode page, ulong pc)
+        => page.ByPc.TryGetValue(Key(pc), out Block? b) && b.Entry != 0 ? b : null;
+
+    /// <summary>The block with code at pc of another page and its page's id, if that page's slot is filled now.</summary>
+    internal Block? BlockAcross(ulong pc, out uint pageId)
+    {
+        pageId = 0;
+        ulong vpage = pc >> 12;
+        int index = (int)(vpage & (SlotCount - 1));
+        PageCode? page = _slotPage[index];
+        if (page is null || page.Vpage != vpage || Slot(index) == 0 || (pc & 3) != 0) return null;
+        if (!page.ByPc.TryGetValue(Key(pc), out Block? b) || b.Entry == 0) return null;
+        pageId = page.Id;
+        return b;
+    }
+
+    /// <summary>A block made as CIL goes: every cell that leads to it is emptied, and its entry of the jump cache.</summary>
+    private void UnlinkIl(Block b)
+    {
+        if (b.Incoming is { } cells)
+            foreach (nint cell in cells)
+                if (*(nint*)cell == b.Entry) *(nint*)cell = 0;
+        byte* entry = _state + SJc + (long)((b.Pc >> 2) & (JcSize - 1)) * JcEntry;
+        if (*(nint*)(entry + 8) == b.Entry) *(ulong*)entry = ulong.MaxValue;
+        if (b.Method is not null) _graveyard.Add(b.Method);
+    }
+
+    private void FlushIl()
+    {
+        _ilSites.Clear();
+        foreach (nint chunk in _cellChunks) NativeMemory.Clear((void*)chunk, CellsPerChunk * CellBytes);
+        _cellChunk = _cellsUsed = 0;
+        _graveyard.Clear();
+        _ilBlocks = 0;
+    }
+
+    private void DisposeIl()
+    {
+        foreach (nint chunk in _cellChunks) NativeMemory.Free((void*)chunk);
+        _cellChunks.Clear();
+    }
+
+    /// <summary>Links a cell to a block (the block's code is entered there from now on).</summary>
+    private static void Link(nint cell, Block target)
+    {
+        if (*(nint*)cell == target.Entry) return;
+        *(nint*)cell = target.Entry;
+        (target.Incoming ??= []).Add(cell);
+    }
+
+    /// <summary><see cref="RunBlocks"/> for blocks made as CIL: the same ways out, taken the same way.</summary>
+    private CpuExit RunBlocksIl(byte* regs, ref long budget)
+    {
+        ulong* x = (ulong*)regs;
+        ref ulong pc = ref x[32];
+        if (*(int*)(_state + SPoll) != 0) TakeAnnounced();
+        while (true)
+        {
+            Block? block = LookupOrMake(pc);
+            if (block is null) return CpuExit.NoBlock;
+            if (block.Entry == 0)
+            {
+                ExitCount = block.InterpCount;
+                ExitWord = block.FirstWord;
+                return CpuExit.Unsupported;
+            }
+            nint host = block.Entry;
+        enter:
+            int reason = ((delegate*<byte*, byte*, long, int>)host)(regs, _state, budget);
+            budget = *(long*)(_state + SBudget);
+            if (_bounced) EndBounce();
+            _nativeExits++;
+            if ((uint)reason < (uint)ExitsByReason.Length) ExitsByReason[reason]++;
+            if (reason != ExitTlbMiss) _lastMissPc = ulong.MaxValue;
+            switch (reason)
+            {
+                case ExitLink:
+                    {
+                        _linkExits++;
+                        IlSite site = _ilSites[*(int*)(_state + SInfo)];
+                        pc = site.Target;
+                        if (Opt.NoChain) return CpuExit.Block;
+                        // Into another page: right as it is once the page's slot holds the page it was linked for
+                        uint guard = *(uint*)(site.Cell + 8);
+                        if (site.Across && guard != 0 && PageAt(site.Target >> 12) is { } there && there.Id == guard && *(nint*)site.Cell != 0)
+                        {
+                            host = *(nint*)site.Cell;
+                            goto enter;
+                        }
+                        if (LookupOrMake(site.Target) is { Entry: not 0 } target)
+                        {
+                            if (site.Across) *(uint*)(site.Cell + 8) = target.Page.Id;
+                            Link(site.Cell, target);
+                            host = target.Entry;
+                            goto enter;
+                        }
+                        continue;
+                    }
+                case ExitIndirect:
+                    {
+                        _indirectMisses++;
+                        if (Opt.NoChain) return CpuExit.Block;
+                        byte* entry = _state + SJc + (long)((pc >> 2) & (JcSize - 1)) * JcEntry;
+                        if (*(ulong*)entry == pc && PageAt(pc >> 12) is { } there && there.Id == *(uint*)(entry + 16) && *(ulong*)entry == pc)
+                        {
+                            host = *(nint*)(entry + 8);
+                            goto enter;
+                        }
+                        if (LookupOrMake(pc) is { Entry: not 0 } target)
+                        {
+                            *(ulong*)entry = pc;
+                            *(nint*)(entry + 8) = target.Entry;
+                            *(uint*)(entry + 16) = target.Page.Id;
+                            host = target.Entry;
+                            goto enter;
+                        }
+                        continue;
+                    }
+                case ExitTlbMiss:
+                    {
+                        // The instruction at pc has not run: with the TLB filled, on from it (a block that starts there)
+                        ulong address = *(ulong*)(_state + SInfo2);
+                        int info = *(int*)(_state + SInfo);
+                        bool write = (info & 1) != 0;
+                        int size = info >> 1;
+                        bool onePage = (address & 0xFFF) + (ulong)size <= 0x1000;
+                        _noPage = false;
+                        // (the same miss again at once: what was filled did not stay, as for a store into the page of
+                        // the block made to go on, which takes the page out of the write TLB: the interpreter's)
+                        bool again = pc == _lastMissPc && address == _lastMissAddress;
+                        if (onePage && !again && FillTlb(address, write))
+                        {
+                            _lastMissPc = pc; _lastMissAddress = address;
+                            continue;
+                        }
+                        _lastMissPc = ulong.MaxValue;
+                        if (onePage && _noPage)
+                        {
+                            FaultAddress = address;
+                            FaultWrite = write;
+                            _faults++;
+                            return CpuExit.Fault;
+                        }
+                        if (!onePage && size <= BounceBytes / 2 && Bounce(pc, address, size, write) is not 0 and var alone)
+                        {
+                            host = alone;
+                            goto enter;
+                        }
+                        _handBacks++;
+                        return CpuExit.HandBack;
+                    }
+                case ExitBounce:
+                    if (Opt.NoChain) return CpuExit.Block;
+                    continue;
+                case ExitCode:
+                    CodeChanged(*(ulong*)(_state + SInfo2));
+                    _codeAnnounced = true;
+                    if (Opt.NoChain) return CpuExit.Block;
+                    continue;
+                case ExitHandBack:
+                    budget += *(int*)(_state + SInfo) >> 8;
+                    _handBacks++;
+                    return CpuExit.HandBack;
+                case ExitSyscall:
+                    return CpuExit.Syscall;
+                case ExitBudget:
+                    if (*(int*)(_state + SPoll) != 0)
+                    {
+                        TakeAnnounced();
+                        continue;
+                    }
+                    return CpuExit.Stop;
+                case ExitUnsupported:
+                    if (Opt.NoChain) return CpuExit.Block;
+                    continue;
+                default:
+                    throw new InvalidOperationException($"a block made as CIL left for reason {reason}");
+            }
+        }
+    }
+}

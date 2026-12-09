@@ -20,7 +20,7 @@ namespace Nunkernel.GuestCpu;
 internal unsafe sealed partial class Translator
 {
     [Flags]
-    private enum Fc
+    internal enum Fc
     {
         None = 0,
         Reads = 1,        // reads NZCV
@@ -177,6 +177,15 @@ internal unsafe sealed partial class Translator
     }
 
     public bool Supported(uint w) => (Classify(w) & Fc.Unknown) == 0;
+
+    /// <summary>What an instruction does to NZCV and to control (for the IL translator's look-ahead): what its classification says.</summary>
+    internal Fc ClassOf(uint w) => Classify(w);
+
+    /// <summary>The target of a direct branch (B, BL, B.cond, CBZ, CBNZ, TBZ, TBNZ).</summary>
+    internal static ulong TargetOf(ulong pc, uint w) => BranchTarget(pc, w);
+
+    /// <summary>The bit mask of a logical immediate; false: not an encoding there is.</summary>
+    internal static bool BitMask(int n, int imms, int immr, bool sf, out ulong mask) => DecodeBitMask(n, imms, immr, sf, out mask);
 
     private static ulong BranchTarget(ulong pc, uint w)
     {

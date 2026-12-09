@@ -127,6 +127,11 @@ public sealed class CpuEngineOptions
     /// 0: every change of the address space starts with empty TLBs and slots.
     /// </summary>
     public int Spaces { get; init; } = 16;
+    /// <summary>
+    /// What blocks are made as: x64 machine code, or CIL that the runtime's JIT compiles (IlTranslator.cs;
+    /// <c>NUNKERNEL_CPU_BACKEND=il</c>), for one CPU and integer code: FP and SIMD arithmetic is the interpreter's there.
+    /// </summary>
+    public CpuBackend Backend { get; init; } = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_BACKEND") == "il" ? CpuBackend.Il : CpuBackend.Native;
 }
 
 /// <summary>
@@ -162,7 +167,7 @@ public readonly record struct CpuEngineStatistics(
     long Blocks, long Instructions, long CodeBytes, long StubBytes, TimeSpan TranslateTime, long NativeExits, long LinkExits,
     long IndirectMisses, long TlbFills, long HandBacks, long Invalidated, long PageRefills, long CacheFlushes, long Flushes, long Faults, long StoresIntoCode,
     long Announced = 0, long PagesChecked = 0, long TwoPageAccesses = 0, long Switches = 0, long BroughtBack = 0, TimeSpan SwitchTime = default,
-    long HostInstructions = 0, long RegisterMaps = 0, long MapChanges = 0)
+    long HostInstructions = 0, long RegisterMaps = 0, long MapChanges = 0, long IlBytes = 0, TimeSpan JitTime = default)
 {
     /// <summary>The counters of two engines together.</summary>
     public static CpuEngineStatistics operator +(CpuEngineStatistics a, CpuEngineStatistics b) => new(
@@ -171,7 +176,7 @@ public readonly record struct CpuEngineStatistics(
         a.Invalidated + b.Invalidated, a.PageRefills + b.PageRefills, a.CacheFlushes + b.CacheFlushes, a.Flushes + b.Flushes, a.Faults + b.Faults,
         a.StoresIntoCode + b.StoresIntoCode, a.Announced + b.Announced, a.PagesChecked + b.PagesChecked, a.TwoPageAccesses + b.TwoPageAccesses,
         a.Switches + b.Switches, a.BroughtBack + b.BroughtBack, a.SwitchTime + b.SwitchTime, a.HostInstructions + b.HostInstructions,
-        Math.Max(a.RegisterMaps, b.RegisterMaps), a.MapChanges + b.MapChanges);
+        Math.Max(a.RegisterMaps, b.RegisterMaps), a.MapChanges + b.MapChanges, a.IlBytes + b.IlBytes, a.JitTime + b.JitTime);
 }
 
 /// <summary>
@@ -300,6 +305,8 @@ public sealed unsafe partial class CpuEngine : IDisposable
         public int SourceAt, DepsAt, DepsCount; // in the arena: Count words, then DepsCount pairs of (offset in the page, word)
         public ulong Refers;          // how often its code refers to each guest register: two bits each, 3 for three and more
         public Block? Dead;           // a block of this pc before, whose entry jumps to this one's
+        public object? Method;        // made as CIL: its dynamic method (which keeps the code at Entry),
+        public List<nint>? Incoming;  // and the cells that have been linked to it
     }
 
     internal struct Site
@@ -439,6 +446,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         _hotStart = A.P;
         _coldStart = ColdP;
         _translator = new Translator(this);
+        if (options.Backend == CpuBackend.Il) _il = new IlTranslator(this, _translator);
         *(uint*)(_state + SMxcsrClean) = 0x1F80; // every exception masked, round to nearest, no flags
         new Span<byte>(_state + SJc, JcSize * JcEntry).Fill(0xFF);
         new Span<byte>(_state + STlbR, TlbSize * 32).Fill(0xFF);
@@ -468,7 +476,8 @@ public sealed unsafe partial class CpuEngine : IDisposable
 
     public CpuEngineStatistics Statistics => new(_translatedBlocks, _translatedInsns, A.P - _hotStart, ColdP - _coldStart,
         Stopwatch.GetElapsedTime(0, _translateTicks), _nativeExits, _linkExits, _indirectMisses, _tlbFills, _handBacks, _invalidated, _refills, _cacheFlushes, _flushes, _faults, _unprotected, _announcedPages, _checks, _twoPages,
-        _switches, _broughtBack, Stopwatch.GetElapsedTime(0, _switchTicks), *(long*)(_state + SHost), _maps.Count, _mapChanges);
+        _switches, _broughtBack, Stopwatch.GetElapsedTime(0, _switchTicks), *(long*)(_state + SHost), _maps.Count, _mapChanges,
+        _il?.IlBytes ?? 0, Stopwatch.GetElapsedTime(0, _il?.JitTicks ?? 0));
 
     // ---- NZCV, as generated code keeps it when it is not in the host's flags ----
 
@@ -485,11 +494,18 @@ public sealed unsafe partial class CpuEngine : IDisposable
         return ((ah >> 7) & 1) << 31 | ((ah >> 6) & 1) << 30 | (~ah & 1) << 29 | ((uint)flags & 1) << 28;
     }
 
-    /// <summary>NZCV in the engine's form. Generated code stores it only where something may read it: a value that nothing reads may be stale.</summary>
+    /// <summary>
+    /// NZCV in the engine's form. Generated code stores it only where something may read it: a value that nothing
+    /// reads may be stale. (Blocks made as CIL keep it as four bits, N to V: this gives and takes the same form.)
+    /// </summary>
     public ushort Flags
     {
-        get => *(ushort*)(_state + SFlags);
-        set => *(ushort*)(_state + SFlags) = value;
+        get => _il is not null ? FlagsFromNzcv(*(uint*)(_state + SFlags) << 28) : *(ushort*)(_state + SFlags);
+        set
+        {
+            if (_il is not null) *(uint*)(_state + SFlags) = NzcvFromFlags(value) >> 28;
+            else *(ushort*)(_state + SFlags) = value;
+        }
     }
 
     /// <summary>
@@ -765,7 +781,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     public CpuExit Run(byte* regs, ref long budget)
     {
         long before = budget;
-        CpuExit exit = RunBlocks(regs, ref budget);
+        CpuExit exit = _il is not null ? RunBlocksIl(regs, ref budget) : RunBlocks(regs, ref budget);
         _lives.Ran += before - budget;
         return exit;
     }
@@ -1125,7 +1141,8 @@ public sealed unsafe partial class CpuEngine : IDisposable
         PageCode page = b.Page;
         page.Blocks.RemoveAt(index);
         page.ByPc.Remove(Key(b.Pc, b.Form));
-        if (b.Entry != 0)
+        if (b.Entry != 0 && _il is not null) UnlinkIl(b);
+        else if (b.Entry != 0)
         {
             // Its entry becomes a jump out; a block made for this pc later takes the jump over.
             CommitCode();
@@ -1225,7 +1242,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         return TranslateResult.Native;
     }
 
-    private bool CacheFull => _hotEnd - A.P < 1 << 16 || _codeEnd - ColdP < 1 << 16;
+    private bool CacheFull => _il is not null ? _ilBlocks >= IlBlocksMost : _hotEnd - A.P < 1 << 16 || _codeEnd - ColdP < 1 << 16;
 
     private byte* _hotCommitted, _coldCommitted;
 
@@ -1253,7 +1270,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         CommitCode();
         long t0 = Stopwatch.GetTimestamp();
         Translating = page;
-        Block block = _translator.Translate(pc, page, form);
+        Block block = _il is not null ? _il.Translate(pc, page, form) : _translator.Translate(pc, page, form);
         _translateTicks += Stopwatch.GetTimestamp() - t0;
         block.Page = page;
         block.Pc = pc;
@@ -1265,7 +1282,8 @@ public sealed unsafe partial class CpuEngine : IDisposable
         if (block.Entry == 0) return block;
         _translatedBlocks++;
         _translatedInsns += block.Count;
-        if (Opt.AdaptRegisters && form == Form.Grouped)
+        if (_il is not null) _ilBlocks++;
+        if (Opt.AdaptRegisters && form == Form.Grouped && _il is null)
         {
             History seen = _lives;
             seen.Blocks++;
@@ -1411,7 +1429,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     }
 
     /// <summary>Whether the instruction has a translation (for the harness).</summary>
-    internal bool CanTranslate(uint word) => _translator.Supported(word);
+    internal bool CanTranslate(uint word) => _il?.Supported(word) ?? _translator.Supported(word);
 
     /// <summary>A place for a block's source words and what it read beside them, for <see cref="Check"/>.</summary>
     internal int ArenaAdd(ReadOnlySpan<uint> words)
@@ -1458,6 +1476,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         _filledSlots.Clear();
         new Span<byte>(_state + SJc, JcSize * JcEntry).Fill(0xFF);
         ClearTlb();
+        if (_il is not null) FlushIl();
     }
 
     // ---- what the guest's page tables say, and when they change ----
@@ -1868,6 +1887,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     {
         Opt.Peers?.Remove(this);
         FreeSnapshots();
+        DisposeIl();
         UnmapMemory((nint)_state, StateSize);
         UnmapMemory((nint)_code, (nuint)Opt.CodeCacheBytes);
     }
