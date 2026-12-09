@@ -24,7 +24,8 @@ the host's side that translates the guest's AArch64 code straight to x64 machine
   canvas after every drawing step and the bytes of the screenshot.
 - **Speedometer** (3.1, one iteration, in Debian's headless Chromium, by the performance branch's scripts) scores
   0.79 on the engine and 0.18 with kwemu's JIT: 4.3 to 4.7 times in each of three rounds, and a run takes 72 s
-  for 278 s. A quarter of the engine's run is what follows the 41,000 changes of the address space in it.
+  for 278 s. On two guest CPUs it is 1.52 and 0.30. A quarter of the engine's run on one CPU is what follows
+  the 41,000 changes of the address space in it.
 - **Not a new interpreter, and not another emulator of the usual kind.** kwemu's interpreter was already good at
   what only an interpreter can do, and QEMU 8.2 ran the workload no faster than kwemu did. What was missing was a
   tier that kwemu cannot have, because kwemu is Wasm inside the kernel and can only make more Wasm, which costs the
@@ -347,6 +348,8 @@ asks for). So the scores are not that document's, and only the rows of this tabl
 |---|---|---|---|---|---|---|
 | kwemu (JIT) | 3 | 0.178 (0.175–0.186) | 1 | 18.2 s | 278 s | 1,325 MiB |
 | `--cpu-native` | 3 | 0.794 (0.751–0.876) | 4.45 | 7.8 s | 72 s | 2,126 MiB |
+| kwemu (JIT), `--cpus 2` | 2 | 0.302 (0.297–0.306) | 1.69 | 7.9 s | 163 s | 1,479 MiB |
+| `--cpu-native --cpus 2` | 2 | 1.522 (1.465–1.580) | 8.54 | 6.6 s | 44 s | 2,833 MiB |
 | Chromium 158 on the container itself (Playwright's x64 build) | 3 | 16.1 (15.9–16.2) | 90 | 0.2 s | 3.6 s | |
 
 The score is 1000 divided by the geometric mean of the suites' times in ms. Within each round the engine's score
@@ -354,9 +357,10 @@ is 4.29, 4.31 and 4.72 times kwemu's. By suite it is 3.2 (TodoMVC-Svelte-Complex
 (Charts-chartjs) as fast; the three suites with charts, the two news sites and TodoMVC-Lit gain more than five
 times. Emulated, the browser runs at a 20th of its speed on the container itself on the engine and at a 90th on
 kwemu's JIT. The engine's host takes 0.8 GiB more: a run's code and stubs are 546 MiB, and the TLBs and slots are
-tables of fixed size.
+tables of fixed size. On two guest CPUs both score nearly twice as much, the engine 4.8 and 5.3 times kwemu's in
+the two rounds: the browser's processes run side by side, and change places less often.
 
-What the engine did in a run: 41.0 G instructions as machine code and 2.7 M by the interpreter in 2.0 M calls
+What the engine did in a run (on one CPU): 41.0 G instructions as machine code and 2.7 M by the interpreter in 2.0 M calls
 (FCVTZS with a binary point 0.77 M, FADDP of a pair 0.44 M, SQRDMULH by an element 0.36 M, TBL of four registers
 0.18 M, SQRSHRN 0.09 M), 110,000 handed back; 1.1 M blocks of 13.1 M instructions translated in 4.6 s into 352 MiB
 of code and 194 MiB of stubs; 19,700 blocks invalidated and 5,000 pages of code stored into, which is V8 writing
