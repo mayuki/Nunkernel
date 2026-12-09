@@ -36,6 +36,7 @@ internal unsafe sealed class Arm64Translator : ITranslator
     private readonly Arm64Features _has;
     private readonly bool _soft, _shared;
     private readonly int _tlbBits;
+    private bool _bounce; // the block is one instruction, whose memory is the engine's window (CpuEngine.Bounce)
 
     private int[] _map = null!;
     private CpuEngine.RegisterMap _m = null!;
@@ -279,9 +280,8 @@ internal unsafe sealed class Arm64Translator : ITranslator
         ulong pageEnd = (pc | 0xFFF) + 1;
         _count = 0;
         bool ended = false, unsupported = false;
-        // (An access in two pages has no host address. On x64 its instruction runs alone on a window of the
-        // engine's; here it is the interpreter's.)
-        int most = form == CpuEngine.Form.Bounced ? 0 : _opt.MaxBlock;
+        _bounce = form == CpuEngine.Form.Bounced;
+        int most = _bounce ? 1 : _opt.MaxBlock;
         for (ulong p = pc; p < pageEnd && _count < most; p += 4)
         {
             uint w = *(uint*)(_source + (p & 0xFFF));
@@ -292,7 +292,7 @@ internal unsafe sealed class Arm64Translator : ITranslator
         if (_count == 0)
         {
             int run = 1;
-            for (ulong p = pc + 4; p < pageEnd && run < Math.Max(most, 1); p += 4, run++)
+            for (ulong p = pc + 4; p < pageEnd && run < most; p += 4, run++)
             {
                 uint w = *(uint*)(_source + (p & 0xFFF));
                 if (Supported(w) || Translator.HostSees(w)) break;
@@ -353,6 +353,7 @@ internal unsafe sealed class Arm64Translator : ITranslator
         {
             ulong next = pc + (ulong)_count * 4;
             if (unsupported) Exit(CpuEngine.ExitUnsupported, next);
+            else if (_bounce) Exit(CpuEngine.ExitBounce, next); // (the engine has the window's bytes to put back before anything else runs)
             else DirectJump(next);
         }
         CountStretch(last: true);
@@ -680,6 +681,20 @@ internal unsafe sealed class Arm64Translator : ITranslator
     private int Probe(int reg, int bytes, bool write, ulong pc)
     {
         if (!_soft) return TlbR;
+        if (_bounce)
+        {
+            // The instruction's memory is the engine's window. Bytes that are not in it are not this instruction's
+            // as the engine knew it: then the interpreter has it, and nothing has happened yet.
+            a.Ldr(3, S1, State, CpuEngine.A64BounceAddend);
+            a.AddRR(true, S2, reg, S1);
+            a.MovI(S3, (ulong)_e.BounceWindow);
+            a.SubRR(true, S2, S2, S3);
+            a.AddI12(true, S3, S2, (uint)(bytes - 1));
+            a.OrrRR(true, S2, S2, S3);
+            a.LsrI(true, S2, S2, System.Numerics.BitOperations.Log2(CpuEngine.BounceBytes));
+            _handBacks.Add(((nint)a.Branch(WordCbz(true, S2, nonzero: true)), (_segmentEnd + 1 - _index) << 8, pc));
+            return S1;
+        }
         a.Ubfx(S1, reg, 12, _tlbBits);
         a.AddRR(true, S1, write ? TlbW : TlbR, S1, 4);
         a.Ldp(S2, S1, S1, 0);

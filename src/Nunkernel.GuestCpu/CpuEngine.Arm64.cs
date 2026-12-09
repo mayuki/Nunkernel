@@ -46,8 +46,12 @@ public sealed unsafe partial class CpuEngine
 {
     // The arm64 back end's part of the engine's state, where the x64 back end has its constants (arm64 has none:
     // a vector instruction is the guest's own). The guest registers that no host register holds, while generated
-    // code runs; where the register file is; the host's FPCR; TPIDR_EL0; and the host instructions counted.
-    internal const int A64File = SConst, A64Regs = A64File + 32 * 8, A64HostFpcr = A64Regs + 8, A64Tpidr = A64HostFpcr + 8, A64Host = A64Tpidr + 8;
+    // code runs; where the register file is; the host's FPCR; TPIDR_EL0; the host instructions counted.
+    internal const int A64File = SConst, A64Regs = A64File + 32 * 8, A64HostFpcr = A64Regs + 8, A64Tpidr = A64HostFpcr + 8, A64Host = A64Tpidr + 8,
+        A64BounceAddend = A64Host + 8; // what to add to a guest address in the window of an access in two pages (SBounceAddend, within reach)
+
+    /// <summary>Where the window of an access in two pages is (<see cref="Bounce"/>).</summary>
+    internal byte* BounceWindow => _state + SBounce;
 
     /// <summary>B reaches 128 MiB either way: with a cache of no more, any block reaches any other and every way out.</summary>
     private const int Arm64CodeBytesMost = 1 << 27;
