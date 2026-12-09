@@ -14,6 +14,7 @@ dotnet bin/Release/net10.0/a64x.dll bench/out/cold.a64 16               # 40,000
 bench/count.sh                                                          # kb's host instructions a guest instruction, by part
 NUNKERNEL_CPU_COUNT=1 dotnet bin/Release/net10.0/a64x.dll bench/out/kb.a64   # the same count for any run (A64X_DUMP=prefix: the code)
 dotnet bin/Release/net10.0/a64x.dll --translate-all FILE.so             # the translator's own speed on a real binary
+dotnet bin/Release/net10.0/a64x.dll --il bench/out/kb.a64               # the engine with its blocks made as CIL for RyuJIT
 
 export LD_LIBRARY_PATH=...                             # where libunicorn.so.2 is (pip install unicorn: site-packages/unicorn/lib)
 dotnet bin/Release/net10.0/a64x.dll --lockstep bench/out/kb.a64 sort 1  # a program beside Unicorn, compared after every block
@@ -23,6 +24,9 @@ dotnet bin/Release/net10.0/a64x.dll --fuzz 1000000 --seed 1 --fpsr      # random
 `Program.cs` lists the options.
 
 ## Random tests against Unicorn
+
+With `NUNKERNEL_CPU_BACKEND=il` the tests below, as `--il` the programs, run the engine with its blocks made as CIL
+(docs/guest-cpu-engine.md, Blocks made as CIL); the words drawn are then those that backend has.
 
 `--fuzz N` runs N tests of one to eight instructions: random words that the engine has translations for (or, with
 `--words FILE`, the words of a file such as `NUNKERNEL_CPU_UNTRANSLATED` writes), and sequences of accesses as code

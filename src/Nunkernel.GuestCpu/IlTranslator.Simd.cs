@@ -115,7 +115,7 @@ internal sealed unsafe partial class IlTranslator
             bool unsigned = opcode == 3;
             if (sf && (unsigned || !dbl)) return false;
             if (!emit) return true;
-            Label rounding = HandBackIf();
+            Label rounding = HandBack();
             RAddr(RFpcr); E(OpCodes.Ldind_U4); I4(FpcrRMode); E(OpCodes.And); E(OpCodes.Brtrue, rounding);
             LdX(rn);
             if (!sf) { E(unsigned ? OpCodes.Conv_U4 : OpCodes.Conv_I4); E(unsigned ? OpCodes.Conv_U8 : OpCodes.Conv_I8); }
@@ -129,7 +129,7 @@ internal sealed unsafe partial class IlTranslator
         {
             // FCVTZS, FCVTZU: toward zero, at the ends of the range the range's end and IOC, inexact IXC
             if (!emit) return true;
-            Label flush = HandBackIf();
+            Label flush = HandBack();
             RAddr(RFpcr); E(OpCodes.Ldind_U4); I4(FpcrFz); E(OpCodes.And); E(OpCodes.Brtrue, flush);
             LdElem(rn, dbl ? 3 : 2, 0);
             I4((dbl ? 1 : 0) | (opcode == 1 ? 2 : 0) | (sf ? 4 : 0));
@@ -140,9 +140,6 @@ internal sealed unsafe partial class IlTranslator
         }
         return false;
     }
-
-    /// <summary>A branch here leaves for the interpreter, before the instruction (a case its code does not take).</summary>
-    private Label HandBackIf() => HandBack();
 
     private static readonly MethodInfo s_toDouble = typeof(IlTranslator).GetMethod(nameof(ToDouble), BindingFlags.NonPublic | BindingFlags.Static)!;
     private static readonly MethodInfo s_toSingle = typeof(IlTranslator).GetMethod(nameof(ToSingle), BindingFlags.NonPublic | BindingFlags.Static)!;
@@ -214,7 +211,7 @@ internal sealed unsafe partial class IlTranslator
         bool dbl = ((w >> 22) & 1) != 0, signaling = ((w >> 4) & 1) != 0;
         int rm = (int)(w >> 16) & 31, rn = (int)(w >> 5) & 31;
         // (with FZ a denormal compares as zero and raises IDC: the interpreter's)
-        Label flush = HandBackIf();
+        Label flush = HandBack();
         RAddr(RFpcr); E(OpCodes.Ldind_U4); I4(FpcrFz); E(OpCodes.And); E(OpCodes.Brtrue, flush);
         LdElem(rn, dbl ? 3 : 2, 0);
         if (withZero) I8(0); else LdElem(rm, dbl ? 3 : 2, 0);

@@ -60,7 +60,6 @@ internal sealed unsafe partial class IlTranslator
     private readonly List<(nint Cell, CpuEngine.Block Target)> _linked = [];
     private LocalBuilder? _t0, _t1, _t2, _ea, _h, _te, _ti;
     private bool _fused;  // the instruction's code is that of the next one too (RBIT and CLZ)
-    private bool _inCold; // emitting the code of the block's ways out, after its own
     // A block that jumps to its own start is a loop of the method: the registers it reads are loaded ahead of it
     private bool _loop;
     private uint _preload;
@@ -489,7 +488,7 @@ internal sealed unsafe partial class IlTranslator
             Fc c = Classify(w);
             if ((c & Fc.Unknown) != 0) { unsupported = true; break; }
             _insn[_count++] = w;
-            if ((c & (Fc.Jump | Fc.End)) != 0 && !(_calls && IsCall(w))) { ended = true; break; }
+            if ((c & (Fc.Jump | Fc.End)) != 0) { ended = true; break; }
         }
         if (_count == 0)
         {
@@ -509,7 +508,7 @@ internal sealed unsafe partial class IlTranslator
         var dm = new DynamicMethod($"b_{pc:x}", typeof(int), s_sig, typeof(IlTranslator).Module, skipVisibility: true);
         il = dm.GetILGenerator(256 + _count * 64);
         Array.Clear(_x); Array.Clear(_st);
-        _fa = _fb = _fr = _fv = null; _t0 = _t1 = _t2 = _ea = _h = _te = _ti = _h2 = _ea2 = null; _inCold = false;
+        _fa = _fb = _fr = _fv = null; _t0 = _t1 = _t2 = _ea = _h = _te = _ti = _h2 = _ea2 = null;
         _fk = FK.Stored; _f64 = true;
         _cold.Clear(); _selfCells.Clear(); _linked.Clear();
 
@@ -543,14 +542,12 @@ internal sealed unsafe partial class IlTranslator
             else if (_bounce) Exit(CpuEngine.ExitBounce, next, Now(_count));
             else Jump(next, Now(_count));
         }
-        _inCold = true;
         for (int k = 0; k < _cold.Count; k++)
         {
             il.MarkLabel(_cold[k].Label);
             _cold[k].Loaded.CopyTo(_st, 0);
             _cold[k].Body();
         }
-        _inCold = false;
         if (_loop)
         {
             il.MarkLabel(preload);
@@ -680,6 +677,20 @@ internal sealed unsafe partial class IlTranslator
         AfterCall();
     }
 
+    /// <summary>
+    /// Back from a call: on into the block of the instruction behind it. (The block ends at the call, so that only
+    /// its arguments live across it: going on in the same method would keep more of the host's registers busy, which
+    /// every entry of the method then saves.)
+    /// </summary>
+    private void AfterCall()
+    {
+        _retiredBase = _index + 1;
+        Array.Clear(_st);
+        _fk = FK.Stored;
+        _f64 = true;
+        Jump(_pc + 4, Now(_index + 1));
+    }
+
     /// <summary>BLR: the block at the pc in the local called, through the jump cache.</summary>
     private void CallIndirect(LocalBuilder target, Snap snap, ulong ret)
     {
@@ -697,6 +708,7 @@ internal sealed unsafe partial class IlTranslator
         il.MarkLabel(after);
         AfterCall();
     }
+
 
     /// <summary>
     /// With room on the stack of returns: the return address pushed and the code at fn called. Back with a return,
@@ -716,15 +728,6 @@ internal sealed unsafe partial class IlTranslator
         Ld(Ti); I4(CpuEngine.ExitReturn); E(OpCodes.Bne_Un, Cold(() => { Ld(Ti); E(OpCodes.Ret); }));
         SAddr(CpuEngine.SBudget); E(OpCodes.Ldind_I8); il.Emit(OpCodes.Starg_S, (byte)2);
         E(OpCodes.Br, after);
-    }
-
-    /// <summary>After a call has returned: every register and NZCV are as the register file and the state have them.</summary>
-    private void AfterCall()
-    {
-        _retiredBase = _index + 1;
-        Array.Clear(_st);
-        _fk = FK.Stored;
-        _f64 = true;
     }
 
     /// <summary>RET: a return from the method where the target is the return address on top of the stack, else a jump.</summary>

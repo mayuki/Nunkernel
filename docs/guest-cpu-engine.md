@@ -51,6 +51,10 @@ the host's side that translates the guest's AArch64 code straight to x64 machine
   `VirtualAlloc`, and, in a process with a shadow stack (CET), generated code without calls and returns of its
   own, which costs a tenth on the Node.js script. Those parts were run on Linux, on the Windows build of .NET
   under Wine among other ways, and not yet on a Windows machine (The engine on Windows).
+- **The same engine with its blocks made as CIL for RyuJIT** (an experiment, `NUNKERNEL_CPU_BACKEND=il`: Blocks
+  made as CIL, below) runs hot loops within a tenth or two of the machine code, and is faster than kwemu's JIT
+  under the kernel, but a block costs 0.4 ms to make, a hundred times as much, and every block a frame of its own:
+  RyuJIT seen directly is a good second tier, not a first.
 - **kwemu stays**: as the interpreter for the instructions without a translation and for the cases handed back,
   as the maker of every event the kernel sees but system calls and page faults, and as the whole CPU on hosts
   the engine does not cover (it makes x64 code, with AVX2, for Linux and for Windows).
@@ -765,6 +769,7 @@ stack) and `NUNKERNEL_CPU_ABI=windows` has the engine entered by Windows' conven
 engine on Windows, above); `NUNKERNEL_CPU_SPACES` how many address spaces are remembered (0: none, the engine as it was),
 `NUNKERNEL_CPU_SPACE_FIRST` and `NUNKERNEL_CPU_SPACE_TURNS` for how many turns a page is brought back without
 being asked for, at first and at most, and `NUNKERNEL_CPU_SPACE_ENTRIES` how many pages of a kind at most.
+`NUNKERNEL_CPU_BACKEND=il` has the engine make its blocks as CIL for the runtime's JIT (Blocks made as CIL, below).
 
 ## Where the time went under kwemu, and why
 
@@ -1034,6 +1039,116 @@ parts, estimate and outcome:
 
 For code that stays hot the estimate was twice the speed of kwemu's compiled code; the shell workloads came to 3
 to 4 times, most of it from floating point and vectors as the host's.
+
+## Blocks made as CIL: the same engine on RyuJIT
+
+An experiment (`CpuEngineOptions.Backend = CpuBackend.Il`, `NUNKERNEL_CPU_BACKEND=il`, `eng/a64x --il`): the engine
+as it is, with a block made into CIL that the runtime's JIT compiles instead of into x64 by the engine's own
+translator. It asks what RyuJIT makes of AArch64 seen directly, without kwemu's Wasm between them (kwemu's JIT goes
+AArch64, Wasm, CIL, RyuJIT, for hot code only).
+
+**How a block is made** (`IlTranslator*.cs`, 2,400 lines; `CpuEngine.Il.cs`). The pages, slots, TLBs, jump cache,
+checks of code, the run loop and its ways out are the engine's own; what a block is differs:
+
+- A block is a `DynamicMethod` `int Block(byte* regs, byte* state, long budget)`, entered through the function
+  pointer the runtime gives for it (`PrepareMethod`, `GetFunctionPointer`). It returns the reason it left, as the
+  machine code's ways out do, with pc and the budget in the register file and the state.
+- Blocks go on into each other by explicit tail calls (`tail. calli`) through a cell of 16 bytes: the code, and for
+  a jump into another page the id of the page it was linked for, compared with that page's slot. The run loop
+  fills a cell where the machine code's jump is patched, and the JIT makes the tail call a jump (`tail.jmp`). An
+  indirect branch looks into the jump cache inline.
+- Guest registers are locals, loaded where the block first reads one and stored when written (so that no way out
+  has registers to store, and a local is free after its last read). NZCV is the operands of what set it, so that
+  a compare and the branch on it are a compare and a branch of the host; it is stored as four bits where the
+  machine code's look-ahead says something may read it.
+- The TLB is looked into inline, with the machine code's entries. A miss leaves the block before the instruction,
+  and the engine fills the entry and goes on with a block made from that instruction: a block calls nothing,
+  since a call anywhere in a method has the JIT save the callee-saved registers on every entry. A pair that the
+  TLB has no entry for at once (one in two pages) looks its halves up on a way of its own that ends in the next
+  instruction's block. A store into a page of code whose block to go on with would protect the page again runs
+  alone on the engine's window, as an access in two pages does.
+- A block that jumps to its own start is a loop of its method, with the registers it reads loaded ahead of it and
+  the budget counted at the back edge.
+- BL and BLR call the target's block (a call, not a tail call) with the return address pushed on a stack in the
+  engine's state; a RET to the address on top pops it and returns from the method, so that the host predicts the
+  guest's returns, as the machine code's `call` and `ret` have it. The calling block ends at the call and goes on
+  into the next instruction's block.
+- What it has: the integer instructions; loads and stores of every kind, of FP and SIMD registers too; exclusives
+  and LSE atomics as for one CPU; of FP and SIMD the moves (FMOV, DUP, INS, UMOV, SMOV, MOVI and its kin, the
+  vector logic), FCMP and the conversions between integers and FP values, which are exact without the host's
+  MXCSR. FP and vector arithmetic, and the exclusives and atomics of several CPUs, are the interpreter's.
+
+**Checked**: `eng/a64x --fuzz` against Unicorn, two million tests (every integer class, NZCV stored where needed,
+one instruction alone, and the FP and SIMD words it has with FPSR compared) without a difference; `kb` and the
+cold-code program print the machine code's checksums; the unit tests pass but for what the backend leaves out (FP
+and vector arithmetic, several CPUs' atomics, the machine code's own counts, register maps and conventions); under
+the kernel the five workloads below print what they print on the machine code, with the same count of guest
+instructions.
+
+**Code that stays hot.** `kb` (built here with clang 18), eight runs of each in turns: the least time of each part,
+and the median of the ratios within a run. The host's times varied by a third from minutes to minutes, and
+earlier sets of eight runs, of nearly the same code, gave CIL 1.12 to 1.31 of the time in all:
+
+| | mem | fib | sha | interp | sieve | sort | hash | All seven |
+|---|---|---|---|---|---|---|---|---|
+| x64 machine code, ms | 30 | 12 | 91 | 274 | 135 | 578 | 274 | 1,593 |
+| CIL, ms | 40 | 35 | 114 | 418 | 115 | 611 | 367 | 1,858 |
+| CIL against machine code | 1.38 | 3.09 | 1.09 | 1.43 | 0.89 | 1.09 | 1.46 | 1.22 |
+
+- Where code stays in a loop RyuJIT's code is as fast as the engine's: sieve, sort and sha are within a tenth
+  either way. The JIT keeps a loop's registers in host registers, and its code for the TLB is the same seven
+  instructions.
+- What it cannot have is the machine code's way between blocks, which enters a block by a jump with nine guest
+  registers in host registers and nothing to save. A method saves at every entry the callee-saved registers it
+  uses, restores them at every exit (a tail call too), reads the registers it uses from the register file, and
+  finds its successor through a cell. fib, a call every few instructions, takes three times as long; interp and
+  hash, calls through pointers and short blocks, half as long again. With calls as jumps through the jump cache
+  (`IL_NOCALLS=1`) fib takes 2.7 times, and the whole 1.28.
+- RyuJIT's code is 50 bytes of x64 a guest instruction, two and a half times the machine code's 20.
+
+**Code that runs a few times.** The cold-code program, sixteen passes, milliseconds (the machine code three runs,
+CIL one):
+
+| | Pass 1 | Pass 2 | Pass 4 | Pass 16 |
+|---|---|---|---|---|
+| x64 machine code | 363–432 | 31–39 | 8.7–15.8 | 2.2–3.6 |
+| CIL | 41,811 | 2,242 | 539 | 16.5 |
+
+- A block costs 0.4 ms to make, 40 µs a guest instruction, of which RyuJIT's part is 38: a hundred times what the
+  engine's translator takes (0.3–0.35 µs), and less than half of kwemu's way through Wasm (92 µs), which is paid for
+  hot code only and in the background. The JIT's time follows the CIL: 600 bytes a block, 60 a guest instruction,
+  0.65 µs a byte, over some 10 µs that a method of nothing costs.
+- With all of it made, a pass takes 16.5 ms for 2.2–3.6: the million instructions are 43 MB of x64, the machine
+  code's 23 (and 6 of stubs).
+
+**Under the kernel.** The five workloads of the base shell (`--distro none`), three rounds in one boot each; the
+third round, seconds:
+
+| | Shell loop | awk | sort | md5sum of 32 MiB | gzip of 1.3 MB | Boot and three rounds |
+|---|---|---|---|---|---|---|
+| `--cpu-native`, x64 machine code | 0.14 | 0.65 | 0.31 | 0.07 | 0.14 | 6.9 |
+| `--cpu-native`, CIL | 0.28 | 2.36 | 0.86 | 0.08 | 0.83 (0.50 in the second) | 23.2 |
+| kwemu's JIT | 0.48 | 4.26 | 1.53 | 0.15 | 0.53 | 25.2 |
+
+- The first round, making included: CIL 0.49, 2.63, 1.10, 0.12 and 0.69 s; the machine code 0.11, 0.72, 0.42,
+  0.08 and 0.15; kwemu 1.11, 4.12, 2.09, 0.21 and 0.92. The session's 12,900 blocks took 7.3 s to make as CIL,
+  its 12,700 as machine code 0.13 s.
+- awk's numbers are doubles: 11.6 M of its FP instructions went to kwemu's interpreter one at a time.
+- Before the FP and SIMD moves were made (DUP, MOVI, FMOV in musl's string functions), the shell loop took 2.3 s
+  as CIL: 600,000 calls of the interpreter.
+
+**What follows.** RyuJIT makes good code of AArch64 seen directly: where code loops it is within a tenth or two of
+a translator written for the purpose, and under the kernel it is faster than kwemu's JIT, which sees the same code
+through Wasm, in four workloads of five (gzip about as fast, the code made on first sight included). Its price rules it out as the first tier of the same design, though: a method per
+block pays a JIT's compile (a hundred times the engine's translator) and a frame at every block. What would make
+use of it is a second tier for hot code, made in the background and entered through the same cells, of regions
+of several blocks a method, so that the JIT's register allocation works across blocks and a frame is paid per
+region. Where it would matter most is where the engine makes no machine code at all: CIL is the host's, so on
+arm64 (Windows on Arm, macOS) such blocks would run where only kwemu runs now (the engine's state and stubs are
+x64's: it would need an engine without them).
+
+`IL_NOLOOP=1`, `IL_NOCALLS=1`, `IL_SPLIT=0` and `IL_WRITEBACK=1` turn off, for comparison, the loops, the calls, the
+pairs' halves looked up apart, and registers stored as written (stored on every way out instead).
 
 ## What is left
 
