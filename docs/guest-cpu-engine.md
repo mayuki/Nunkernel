@@ -1222,8 +1222,9 @@ A guest instruction is 17 to 31 bytes of code (x64: 24 to 41 with its stubs).
   end's golden files of the unit tests), where what is compared is the renaming, the rewritten
   instructions and the state at every exit, since a copied instruction is run by the same emulator on both
   sides; lock-step and whole programs of the harness, which give x64's checksums; the unit tests; and under the
-  kernel, Debian's start, the shell workload against kwemu's interpreter, and CoreCLR's runtime checks (threads,
-  tasks, GC, exceptions, its JIT, SIMD, crypto, files, processes, sockets). An emulated CPU has no caller that
+  kernel (`tests/Nunkernel.Test/GuestCpuTests.cs`, as they are), the shell workload against kwemu's interpreter,
+  processes on two CPUs against one, and CoreCLR's runtime checks (threads, tasks, GC, exceptions, its JIT,
+  SIMD, crypto, files, processes, sockets) on one CPU and on two. An emulated CPU has no caller that
   would miss a register, so every entry gives what the calling convention has a function keep (X19 to X29, D8
   to D15, SP, an FPCR that rounds another way than the guest's) and X18 values that are looked for when
   generated code comes back. With several guest CPUs each engine has an emulator of its own, and they take
@@ -1245,7 +1246,10 @@ A guest instruction is 17 to 31 bytes of code (x64: 24 to 41 with its stubs).
   is left).
 - **One register for both TLBs**: with an entry for loads and an entry for stores side by side one base
   register would do, and a twenty-third guest register would have a host register (1 to 2% of the references).
-- **A cache beyond 128 MiB**: veneers for the branches that do not reach.
+- **A cache beyond 128 MiB**: veneers for the branches that do not reach. A guest instruction is about 33 bytes
+  of code under the kernel, so the cache holds four million translated instructions: the Node.js script's 2.4 M
+  fit, and the SDK script's 10.5 M or a Speedometer run's 13.1 M would empty it two or three times on the way,
+  after which the code that still runs is made again as it is reached.
 - **A host without LSE** (Armv8.0, such as the Cortex-A72): the atomic instructions are the interpreter's there,
   and with several CPUs the exclusives too, whose store needs a compare-and-swap.
 - **More that is the host's own**: CRC32, the pairs of exclusives and CASP, the estimates: copied once kwemu's
