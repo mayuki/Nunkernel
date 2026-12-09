@@ -192,11 +192,13 @@ internal unsafe sealed class Asm
     public void JmpMemIdx(int bas, int idx, int scale, int disp) { Rex(false, 0, idx, bas); B(0xFF); ModMemIdx(4, bas, idx, scale, disp); }
     public void Push(int r) { Rex(false, 0, 0, r); B(0x50 | (r & 7)); }
     public void Pop(int r) { Rex(false, 0, 0, r); B(0x58 | (r & 7)); }
-    public void Ret() => B(0xC3);
-    public void RetImm(int bytes) { B(0xC2); B(bytes); B(bytes >> 8); }
+    /// <summary>How many calls and returns of the host's were written: where the host checks returns, generated code may have none.</summary>
+    public int Calls, Returns;
+    public void Ret() { B(0xC3); Returns++; }
+    public void RetImm(int bytes) { B(0xC2); B(bytes); B(bytes >> 8); Returns++; }
     public void PushImm(int imm) { B(0x68); D(imm); }
-    public byte* Call() { B(0xE8); byte* at = P; D(0); return at; }
-    public void CallTo(byte* target) { B(0xE8); D(checked((int)(target - (P + 4)))); }
+    public byte* Call() { B(0xE8); byte* at = P; D(0); Calls++; return at; }
+    public void CallTo(byte* target) { B(0xE8); D(checked((int)(target - (P + 4)))); Calls++; }
     public void Int3() => B(0xCC);
 
     // ---- more of the integer set ----

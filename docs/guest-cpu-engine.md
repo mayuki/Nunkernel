@@ -44,8 +44,8 @@ the host's side that translates the guest's AArch64 code straight to x64 machine
   CoreCLR's runtime checks pass with its threads spread over them.
 - **Windows on x64** has the same engine, as built: its entry by Windows' calling convention, its memory from
   `VirtualAlloc`, and, in a process with a shadow stack (CET), generated code without calls and returns of its
-  own, which costs a tenth on the Node.js script. Those parts were run on Linux only, not yet on a Windows
-  machine (The engine on Windows).
+  own, which costs a tenth on the Node.js script. Those parts were run on Linux, on the Windows build of .NET
+  under Wine among other ways, and not yet on a Windows machine (The engine on Windows).
 - **kwemu stays**: as the interpreter for the instructions without a translation and for the cases handed back,
   as the maker of every event the kernel sees but system calls and page faults, and as the whole CPU on hosts
   the engine does not cover (it makes x64 code, with AVX2, for Linux and for Windows).
@@ -545,20 +545,38 @@ The translated code is the same bytes on Windows as on Linux. What differs is ar
   of the stack ends there. Nothing of the runtime's walks through it: generated code runs inside an unmanaged
   call, as on Linux, and raises no exception that anything could handle.
 
-**What was run, and where.** Not on Windows: there was no Windows machine to run it on. What a Windows machine
-would run was run on Linux, as far as that goes. With `CpuEngineOptions.WindowsAbi` (`NUNKERNEL_CPU_ABI=windows`)
-the engine has its Windows entry and exit on any system, entered through a few instructions that turn the caller's
+**What was run, and where.** Not on a Windows machine. On Linux, two ways.
+
+*On the Windows build of .NET, under Wine* (Wine 9.0, the runtime for win-x64). There the engine is what it is on
+Windows: its Windows entry called by the runtime in Windows' convention, its memory from `VirtualAlloc`, the
+stack's end from `GetCurrentThreadStackLimits`. The unit tests pass (60: the random tests that Unicorn agreed
+with among them, and guest calls nested deeper than a thread's stack of 256 KiB, which fails there with the floor
+taken out), and so do the tests under the kernel (the shell workload against kwemu's interpreter, two CPUs,
+CoreCLR's runtime checks on one CPU and on two), both with host calls and without. By the CLI, the Node.js script
+ran with `--cpu-native`, with host calls and without, and with kwemu's JIT, and prints the same in all three: its
+steps with `node` what they print on Linux, several times as fast as with kwemu's JIT there too, and its two
+steps with `npm` an error (npm's tree has links, which the mount does not show through Wine's files). The
+engine made 75 MiB of code in that run, so its cache was committed in many steps. Wine has no shadow stacks, and
+says so when asked for the policy: what a process with one runs was run as code (`NUNKERNEL_CPU_CALLRET=0`, and a
+test that no block then holds a call or a return of the host's), not under a shadow stack.
+
+To run that again: the win-x64 build of the .NET runtime unpacked somewhere, and `wine64 <there>/dotnet.exe
+Nunkernel.GuestCpu.Test.dll` in the test's output directory (`Nunkernel.Test.dll -class "*GuestCpuTests"` and
+`Nunkernel.Cli.dll` likewise, with `NUNKERNEL_CACHE_DIR` set to the cache as Wine names it, `Z:\...`; Ubuntu's Wine
+wants `/run/user/<uid>` to exist).
+
+*With Windows' convention on Linux itself.* With `CpuEngineOptions.WindowsAbi` (`NUNKERNEL_CPU_ABI=windows`) the
+engine has its Windows entry and exit on any system, entered through a few instructions that turn the caller's
 convention into Windows' and that look, when generated code comes back, whether RSI, RDI and XMM6 to XMM15 hold
 what they held (with the instruction that puts XMM7 back taken out, the tests that shift bytes by a register fail
 on it). That way, and without host calls: the unit tests, 300,000 random tests against Unicorn in each of five
-combinations with the modes of the flags and of vectors, the tests under the kernel (the shell workload, two CPUs,
-CoreCLR's runtime checks), and the Node.js script, which prints what it prints otherwise.
+combinations with the modes of the flags and of vectors (Unicorn was not at hand for Windows), the tests under the
+kernel, and the Node.js script, which prints what it prints otherwise.
 
-Left for a Windows machine: the five functions of kernel32 that the engine calls there (`VirtualAlloc`,
-`VirtualFree`, `GetCurrentProcess`, `GetProcessMitigationPolicy`, `GetCurrentThreadStackLimits`), which nothing
-run here reaches, and a process that has a shadow stack. On one, the same tests say: `dotnet run --project
-tests/Nunkernel.GuestCpu.Test -c Release`, `dotnet run --project tests/Nunkernel.Test -c Release -- -class
-"*GuestCpuTests"`, and then the CLI with `--cpu-native -v`.
+Left for a Windows machine: Windows itself where Wine stood in for it, and a process that has a shadow stack
+(that the policy reads as on, and that nothing in generated code then trips it). On one, the same tests say:
+`dotnet run --project tests/Nunkernel.GuestCpu.Test -c Release`, `dotnet run --project tests/Nunkernel.Test -c
+Release -- -class "*GuestCpuTests"`, and then the CLI with `--cpu-native -v`.
 
 ### Diagnostics
 
@@ -892,7 +910,8 @@ it):
 - What a second, optimizing tier would give where guest code does stay in loops (numeric code, a JIT's own
   compiled loops): the SDK's hot code has none to speak of, and nothing else was profiled so.
 - Windows on Arm and macOS: no measurement here is from an arm64 host.
-- Windows on x64: the engine's parts for it ran on Linux only (The engine on Windows).
+- Windows on x64: the engine's parts for it ran under Wine and on Linux itself, not on Windows, and nothing ran
+  under a shadow stack (The engine on Windows).
 - Speedometer as the performance branch ran it (its main at 693a8c6): the scores here are of 3.1 as published,
   and one iteration a run; with WebKit's repository at hand the same scripts run that tree. Several iterations
   a run would narrow the spread of a score, which is a tenth here.

@@ -337,6 +337,14 @@ public sealed unsafe partial class CpuEngine : IDisposable
     /// <summary>Guest calls and returns as the host's own: what the options ask for, where the host allows it.</summary>
     internal bool CallRet => Opt.CallRet && !ReturnsAreChecked;
 
+    private readonly int _stubCalls, _stubReturns;
+
+    /// <summary>
+    /// The calls and returns of the host's in the code of the blocks made so far. Without <see cref="CallRet"/>
+    /// there are none: the one return that is left is the exit's, which meets the call that entered the engine.
+    /// </summary>
+    internal (int Calls, int Returns) HostCallsInBlocks => (A.Calls - _stubCalls, A.Returns - _stubReturns);
+
     private static bool ShadowStackPolicy()
     {
         const int ProcessUserShadowStackPolicy = 15;
@@ -372,6 +380,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         int mapped = Math.Min(options.Mapped.Length, options.FixedOffset ? s_hostRegs.Length - 1 : s_hostRegs.Length);
         for (int i = 0; i < mapped; i++) Map[options.Mapped[i]] = s_hostRegs[i];
         _enter = (delegate* unmanaged<byte*, byte*, byte*, byte*, int>)EmitStubs();
+        (_stubCalls, _stubReturns) = (A.Calls, A.Returns);
         _hotStart = A.P;
         _coldStart = ColdP;
         _translator = new Translator(this);

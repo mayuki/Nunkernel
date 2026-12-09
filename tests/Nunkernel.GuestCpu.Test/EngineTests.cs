@@ -67,6 +67,26 @@ public unsafe class EngineTests
         Assert.Equal(144UL, m.X(0));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void WithoutHostCallsNoBlockHasACallOrAReturnOfTheHosts(bool hostCalls)
+    {
+        // Where the host checks returns against a shadow stack, the only return left is the one that leaves the
+        // engine, which meets the call that entered it: calls, returns, loads and stores that miss, atomics,
+        // vectors, a call into another page
+        using var m = NewMachine(new CpuEngineOptions { CallRet = hostCalls });
+        *(ulong*)m.At(Data) = 4;
+        foreach (int program in (ReadOnlySpan<int>)[Programs.Fib, Programs.Kept, Programs.Deep, Programs.Exclusive, Programs.Vectors, Programs.CallFar])
+        {
+            m.X(0) = 12; m.X(1) = 20; m.X(2) = Data; m.X(5) = Data; m.X(31) = TestMachine.StackTop;
+            m.RunToEnd(program);
+        }
+        var (calls, returns) = m.Engine.HostCallsInBlocks;
+        if (hostCalls && !CpuEngine.ReturnsAreChecked) Assert.True(calls > 0 && returns > 0, $"{calls} calls and {returns} returns");
+        else Assert.Equal((0, 0), (calls, returns));
+    }
+
     [Fact]
     public void CallsNestedDeeperThanTheirStackStartItAnew()
     {
