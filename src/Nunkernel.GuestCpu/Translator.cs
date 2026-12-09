@@ -533,7 +533,7 @@ internal unsafe sealed partial class Translator
         a.JccTo(CcNE, _e.IndirectMiss);
         a.MovRR(true, RDX, RAX);
         a.Shift(SHR, true, RDX, 12);
-        a.Movzx16(RDX, RDX);
+        a.AluI(AND, false, RDX, CpuEngine.SlotCount - 1);
         a.MovRMIdx32(RDX, R13, RDX, 2, CpuEngine.SSlots);
         a.AluRMIdx(CMP, false, RDX, R13, RCX, 0, CpuEngine.SJc + 16);
         a.JccTo(CcNE, _e.IndirectMiss);

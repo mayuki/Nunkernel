@@ -309,4 +309,56 @@ public unsafe class EngineTests
         m.RunToEnd(Programs.One);
         Assert.Equal(5UL, m.X(0));
     }
+
+    [Fact]
+    public void APageThatHoldsWhatItHeldNeedsNoLookAtItsBlocks()
+    {
+        using var m = NewMachine();
+        long Checked() => m.Engine.Statistics.PagesChecked;
+        void Again(int program, ulong result)
+        {
+            m.Engine.FlushAll();
+            m.RunToEnd(program);
+            Assert.Equal(result, m.X(0));
+        }
+
+        m.RunToEnd(Programs.One);
+        // Twice the blocks are looked at one by one; then the engine keeps the page as it is, and compares that
+        Again(Programs.One, 1);
+        Again(Programs.One, 1);
+        long before = Checked();
+        Assert.Equal(2, before);
+        Again(Programs.One, 1);
+        Again(Programs.One, 1);
+        Assert.Equal(before, Checked());
+
+        // The kernel writes the page and flushes: the page is not what it was, and the block is made again
+        *(uint*)m.At(Code + Programs.One) = 0xD28000A0; // mov x0, #5
+        Again(Programs.One, 5);
+        Assert.Equal(before + 1, Checked());
+        Again(Programs.One, 5);
+        Assert.Equal(before + 1, Checked());
+    }
+
+    [Fact]
+    public void CodeMadeFromAPageThatChangedAndChangedBackIsNotKept()
+    {
+        using var m = NewMachine();
+        m.RunToEnd(Programs.One);
+        for (int i = 0; i < 3; i++) { m.Engine.FlushAll(); m.RunToEnd(Programs.One); }
+        long before = m.Engine.Statistics.PagesChecked;
+
+        // The page changes where no block is yet (no store of the guest's, no flush), and a block is made of that:
+        // from now on the page as the engine kept it says nothing of the page's blocks
+        uint was = *(uint*)m.At(Code + Programs.Two);
+        *(uint*)m.At(Code + Programs.Two) = 0xD28000E0; // mov x0, #7
+        m.RunToEnd(Programs.Two);
+        Assert.Equal(7UL, m.X(0));
+        // The page is again what it was, and the kernel flushes: the block of the 7 must go
+        *(uint*)m.At(Code + Programs.Two) = was;
+        m.Engine.FlushAll();
+        m.RunToEnd(Programs.Two);
+        Assert.Equal(2UL, m.X(0));
+        Assert.Equal(before + 1, m.Engine.Statistics.PagesChecked);
+    }
 }

@@ -120,14 +120,14 @@ public sealed class CpuEnginePeers
 public readonly record struct CpuEngineStatistics(
     long Blocks, long Instructions, long CodeBytes, long StubBytes, TimeSpan TranslateTime, long NativeExits, long LinkExits,
     long IndirectMisses, long TlbFills, long HandBacks, long Invalidated, long PageRefills, long CacheFlushes, long Flushes, long Faults, long StoresIntoCode,
-    long Announced = 0)
+    long Announced = 0, long PagesChecked = 0)
 {
     /// <summary>The counters of two engines together.</summary>
     public static CpuEngineStatistics operator +(CpuEngineStatistics a, CpuEngineStatistics b) => new(
         a.Blocks + b.Blocks, a.Instructions + b.Instructions, a.CodeBytes + b.CodeBytes, a.StubBytes + b.StubBytes, a.TranslateTime + b.TranslateTime,
         a.NativeExits + b.NativeExits, a.LinkExits + b.LinkExits, a.IndirectMisses + b.IndirectMisses, a.TlbFills + b.TlbFills, a.HandBacks + b.HandBacks,
         a.Invalidated + b.Invalidated, a.PageRefills + b.PageRefills, a.CacheFlushes + b.CacheFlushes, a.Flushes + b.Flushes, a.Faults + b.Faults,
-        a.StoresIntoCode + b.StoresIntoCode, a.Announced + b.Announced);
+        a.StoresIntoCode + b.StoresIntoCode, a.Announced + b.Announced, a.PagesChecked + b.PagesChecked);
 }
 
 /// <summary>
@@ -151,7 +151,9 @@ public readonly record struct CpuEngineStatistics(
 /// </remarks>
 public sealed unsafe partial class CpuEngine : IDisposable
 {
-    internal const int JcSize = 65536, TlbSize = 65536, SlotCount = 65536;
+    // (A slot is found by the low bits of its virtual page's number. With 65,536 of them half of the fills of a
+    // compiler run were for two pages in use that wanted the same one: code lies 256 MiB apart often enough.)
+    internal const int JcSize = 65536, TlbSize = 65536, SlotCount = 1 << 20;
 
     // The guest's register file (struct kw_regs), from R14, which points 128 bytes into it.
     internal const int RegsBias = 128;
@@ -198,7 +200,20 @@ public sealed unsafe partial class CpuEngine : IDisposable
         public uint Id;
         public ulong Vpage;
         public byte* Source;
+        public SourcePage Of = null!;
         public readonly List<Block> Blocks = [];
+    }
+
+    /// <summary>
+    /// A page of guest memory that code was made from, at whatever virtual pages. Once its blocks have been checked
+    /// twice the engine keeps the page as it was then: while the page still holds just that, no block needs a look.
+    /// </summary>
+    internal sealed class SourcePage
+    {
+        public readonly List<PageCode> Codes = [];
+        public byte* Snapshot;      // the page as it was when its blocks were checked last, or null
+        public bool SnapshotValid;  // every block of the page is made from what the snapshot holds
+        public int Checks;
     }
 
     internal sealed class Block
@@ -245,7 +260,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     private readonly Translator _translator;
     private readonly PageCode?[] _slotPage = new PageCode?[SlotCount];
     private readonly Dictionary<(ulong Vpage, nint Source), PageCode> _pageCodes = [];
-    private readonly Dictionary<nint, List<PageCode>> _bySource = [];
+    private readonly Dictionary<nint, SourcePage> _bySource = [];
     private readonly Dictionary<ulong, Block> _blocks = [];
     private uint[] _arena = new uint[1 << 16];
     private int _arenaUsed;
@@ -316,7 +331,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     internal int BudgetReg => Opt.FixedOffset ? Asm.R12 : Asm.R15;
 
     public CpuEngineStatistics Statistics => new(_translatedBlocks, _translatedInsns, A.P - _hotStart, ColdP - _coldStart,
-        Stopwatch.GetElapsedTime(0, _translateTicks), _nativeExits, _linkExits, _indirectMisses, _tlbFills, _handBacks, _invalidated, _refills, _cacheFlushes, _flushes, _faults, _unprotected, _announcedPages);
+        Stopwatch.GetElapsedTime(0, _translateTicks), _nativeExits, _linkExits, _indirectMisses, _tlbFills, _handBacks, _invalidated, _refills, _cacheFlushes, _flushes, _faults, _unprotected, _announcedPages, _checks);
 
     // ---- NZCV, as generated code keeps it when it is not in the host's flags ----
 
@@ -417,8 +432,8 @@ public sealed unsafe partial class CpuEngine : IDisposable
         }
         if (all)
         {
-            foreach (PageCode p in _pageCodes.Values) Check(p);
-            _announcedPages += _pageCodes.Count;
+            foreach (var (source, of) in _bySource) Validate(of, (byte*)source);
+            _announcedPages += _bySource.Count;
         }
         else
         {
@@ -645,14 +660,14 @@ public sealed unsafe partial class CpuEngine : IDisposable
         if (source == null) return null;
         if (!_pageCodes.TryGetValue((vpage, (nint)source), out PageCode? page))
         {
-            page = new PageCode { Id = _nextPageId++, Vpage = vpage, Source = source };
+            if (!_bySource.TryGetValue((nint)source, out SourcePage? of)) _bySource[(nint)source] = of = new SourcePage();
+            page = new PageCode { Id = _nextPageId++, Vpage = vpage, Source = source, Of = of };
             _pageCodes.Add((vpage, (nint)source), page);
-            if (!_bySource.TryGetValue((nint)source, out var list)) _bySource[(nint)source] = list = [];
-            list.Add(page);
+            of.Codes.Add(page);
         }
         else
         {
-            Check(page);
+            Validate(page.Of, source);
             // Its blocks may run again: stores into the page come by the engine again
             if (page.Blocks.Count != 0 && _codeSources.Add((nint)source)) Protect(source);
         }
@@ -662,22 +677,41 @@ public sealed unsafe partial class CpuEngine : IDisposable
         return page;
     }
 
-    /// <summary>Unlinks the blocks of a page whose code, or what they read beside it, is no longer what the page holds.</summary>
-    private void Check(PageCode page)
+    /// <summary>
+    /// Checks every block made from a page of guest memory against what the page holds now. With a snapshot that is
+    /// one comparison of the page; when it differs (or there is none yet) the blocks are looked at one by one, and
+    /// against a new snapshot, so that the snapshot is what the blocks that stay were made from.
+    /// </summary>
+    private void Validate(SourcePage of, byte* source)
+    {
+        if (of.SnapshotValid && new ReadOnlySpan<byte>(of.Snapshot, 4096).SequenceEqual(new ReadOnlySpan<byte>(source, 4096))) return;
+        _checks++;
+        if (of.Snapshot == null && ++of.Checks >= 2) of.Snapshot = (byte*)NativeMemory.Alloc(4096);
+        byte* from = source;
+        if (of.Snapshot != null)
+        {
+            Buffer.MemoryCopy(source, of.Snapshot, 4096, 4096);
+            from = of.Snapshot;
+        }
+        foreach (PageCode p in of.Codes) Check(p, from);
+        of.SnapshotValid = of.Snapshot != null;
+    }
+
+    /// <summary>Unlinks the blocks of a page whose code, or what they read beside it, is not what the page (as it is at from) holds.</summary>
+    private void Check(PageCode page, byte* from)
     {
         for (int i = page.Blocks.Count - 1; i >= 0; i--)
-        {
-            Block b = page.Blocks[i];
-            int words = b.Entry != 0 ? b.Count : b.InterpCount;
-            uint* now = (uint*)(page.Source + (b.Pc & 0xFFF));
-            ref uint then = ref _arena[b.SourceAt];
-            bool same = true;
-            for (int k = 0; k < words; k++)
-                if (now[k] != Unsafe.Add(ref then, k)) { same = false; break; }
-            for (int d = 0; same && d < b.DepsCount; d++)
-                same = *(uint*)(page.Source + _arena[b.DepsAt + 2 * d]) == _arena[b.DepsAt + 2 * d + 1];
-            if (!same) Invalidate(b, i);
-        }
+            if (!Same(page.Blocks[i], from)) Invalidate(page.Blocks[i], i);
+    }
+
+    /// <summary>Whether a block's source words, and what it read beside them, are what a page (as it is at from) holds.</summary>
+    private bool Same(Block b, byte* from)
+    {
+        int words = b.Entry != 0 ? b.Count : b.InterpCount;
+        if (!new ReadOnlySpan<uint>(from + (b.Pc & 0xFFF), words).SequenceEqual(_arena.AsSpan(b.SourceAt, words))) return false;
+        for (int d = 0; d < b.DepsCount; d++)
+            if (*(uint*)(from + _arena[b.DepsAt + 2 * d]) != _arena[b.DepsAt + 2 * d + 1]) return false;
+        return true;
     }
 
     private void Invalidate(Block b, int index)
@@ -707,8 +741,8 @@ public sealed unsafe partial class CpuEngine : IDisposable
 
     private bool HasBlocks(nint source)
     {
-        if (_bySource.TryGetValue(source, out var list))
-            foreach (PageCode p in list) if (p.Blocks.Count != 0) return true;
+        if (_bySource.TryGetValue(source, out SourcePage? of))
+            foreach (PageCode p in of.Codes) if (p.Blocks.Count != 0) return true;
         return false;
     }
 
@@ -721,8 +755,8 @@ public sealed unsafe partial class CpuEngine : IDisposable
     /// </summary>
     private void Unprotect(byte* source)
     {
-        if (_bySource.TryGetValue((nint)source, out var list))
-            foreach (PageCode p in list)
+        if (_bySource.TryGetValue((nint)source, out SourcePage? of))
+            foreach (PageCode p in of.Codes)
             {
                 int index = (int)(p.Vpage & (SlotCount - 1));
                 if (_slotPage[index] == p) Slot(index) = 0;
@@ -731,6 +765,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         _unprotected++;
     }
 
+    private long _checks;
     private readonly List<int> _filledSlots = [], _filledRead = [], _filledWrite = [];
     private bool _noPage;
     private long _faults, _unprotected;
@@ -778,6 +813,8 @@ public sealed unsafe partial class CpuEngine : IDisposable
         block.Page = page;
         block.Pc = pc;
         block.Plain = plain;
+        // (made from something else than the page's snapshot holds: the page has changed, and its blocks need a look)
+        if (page.Of.SnapshotValid && !Same(block, page.Of.Snapshot)) page.Of.SnapshotValid = false;
         _blocks.Add(Key(page.Id, pc, plain), block);
         page.Blocks.Add(block);
         if (block.Entry == 0) return block;
@@ -851,6 +888,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         _cacheFlushes++;
         A.P = _hotStart;
         ColdP = _coldStart;
+        FreeSnapshots();
         _blocks.Clear(); _dead.Clear(); _pageCodes.Clear(); _bySource.Clear(); _codeSources.Clear();
         Sites.Clear(); PlainSites.Clear();
         _arenaUsed = 0;
@@ -955,8 +993,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     /// <summary>The guest stored into this page of translated code, or announced new code in it: its blocks are checked now.</summary>
     public void Revalidate(byte* page)
     {
-        if (_bySource.TryGetValue((nint)page, out var list))
-            foreach (PageCode p in list) Check(p);
+        if (_bySource.TryGetValue((nint)page, out SourcePage? of)) Validate(of, page);
     }
 
     /// <summary>IC IVAU: the guest announces new code at this address, to every CPU.</summary>
@@ -973,9 +1010,16 @@ public sealed unsafe partial class CpuEngine : IDisposable
         if (_slotPage[index] is { } p && p.Vpage == vpage && p.Source != page) Slot(index) = 0;
     }
 
+    private void FreeSnapshots()
+    {
+        foreach (SourcePage of in _bySource.Values)
+            if (of.Snapshot != null) { NativeMemory.Free(of.Snapshot); of.Snapshot = null; of.SnapshotValid = false; }
+    }
+
     public void Dispose()
     {
         Opt.Peers?.Remove(this);
+        FreeSnapshots();
         munmap((nint)_state, StateSize);
         munmap((nint)_code, (nuint)Opt.CodeCacheBytes);
     }
