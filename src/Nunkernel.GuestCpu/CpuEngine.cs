@@ -231,10 +231,13 @@ public sealed unsafe partial class CpuEngine : IDisposable
     internal const int SBounce = STlbW + TlbSize * 16, BounceBytes = 128, BounceBefore = 32, SBounceAddend = SBounce + BounceBytes;
     internal const int SSpFloor = SBounceAddend + 8; // the lowest address of the host's stack that guest calls may push to (0: none known)
     internal const int SHost = SSpFloor + 8;    // the host instructions that generated code has counted itself running
-    internal const int StateSize = SHost + 8;
+    // Blocks made as CIL: the return addresses of the guest calls that are calls of the host (IlTranslator.CallTo)
+    internal const int SRetDepth = SHost + 8, SRetStack = SRetDepth + 8, RetDepth = 512;
+    internal const int StateSize = SRetStack + RetDepth * 8;
 
     internal const int ExitLink = 1, ExitIndirect = 2, ExitSyscall = 3, ExitBudget = 4, ExitUnsupported = 5, ExitTlbMiss = 6, ExitGone = 7, ExitHandBack = 8, ExitPlain = 9, ExitCode = 10, ExitBounce = 11,
-        ExitNotKept = 12; // (from the entry that tests the Windows convention elsewhere: a register it keeps came back changed)
+        ExitNotKept = 12, // (from the entry that tests the Windows convention elsewhere: a register it keeps came back changed)
+        ExitReturn = 13;  // (blocks made as CIL: a guest return to the block that called, IlTranslator.Return)
     internal const int MissOfGroup = 1 << 13;
     // A group's check for stores, made by a load: where the page may not be written, that is no fault of the
     // load's. The block goes on in its plain form then; from bit 24 of the site's word, how often that was so

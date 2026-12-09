@@ -39,37 +39,12 @@ internal sealed unsafe partial class IlTranslator
         Ld(ea); E(OpCodes.Conv_I); Ld(Te); I4(tlb + 8); E(OpCodes.Add); E(OpCodes.Ldind_I); E(OpCodes.Add); St(dst);
     }
 
-    // (diagnostics: IL_SPLIT=1 has a pair that the TLB has no entry for at once look its halves up inline, as the
-    // machine code does, rather than leave: the bounce of a pair in two pages costs less than that code everywhere)
-    private static readonly bool s_noSplit = Environment.GetEnvironmentVariable("IL_SPLIT") != "1";
+    // (diagnostics: IL_SPLIT=0 has a pair that the TLB has no entry for at once leave the block, and one in two pages
+    // run on the engine's window, as any access in two pages)
+    private static readonly bool s_noSplit = Environment.GetEnvironmentVariable("IL_SPLIT") == "0";
     private LocalBuilder? _h2, _ea2;
     private LocalBuilder H2 => _h2 ??= il.DeclareLocal(typeof(nint));
     private LocalBuilder Ea2 => _ea2 ??= U8();
-
-    /// <summary>
-    /// A pair's access (two of bytes at the guest address in ea): <see cref="H"/> and <see cref="H2"/> the host
-    /// addresses of the two. The TLB is asked for both at once; where it has no entry for that, as where the pair
-    /// lies in two pages, for each on its own, the second after the first, before anything is loaded or stored.
-    /// </summary>
-    private void AccessPair(LocalBuilder ea, int bytes, bool write)
-    {
-        if (_bounce || !_soft || s_noSplit)
-        {
-            Access(ea, 2 * bytes, write);
-            Ld(H); I4(bytes); E(OpCodes.Add); St(H2);
-            return;
-        }
-        // (all of it forward: a branch back would be a loop to the JIT, whose code it then thinks hot)
-        Label missLow = Miss(ea, bytes, write), missHigh = Miss(Ea2, bytes, write), split = il.DefineLabel(), done = il.DefineLabel();
-        Probe(ea, 2 * bytes, write, split, H);
-        Ld(H); I4(bytes); E(OpCodes.Add); St(H2);
-        E(OpCodes.Br, done);
-        il.MarkLabel(split);
-        Probe(ea, bytes, write, missLow, H);
-        Ld(ea); I8(bytes); E(OpCodes.Add); St(Ea2);
-        Probe(Ea2, bytes, write, missHigh, H2);
-        il.MarkLabel(done);
-    }
 
     /// <summary>The way out of a TLB miss: the access (SInfo, SInfo2), and the instruction's pc, which has not run.</summary>
     private Label Miss(LocalBuilder ea, int bytes, bool write)
@@ -210,22 +185,50 @@ internal sealed unsafe partial class IlTranslator
         int scale = vec ? 2 + opc : opc == 2 ? 3 : 2, bytes = 1 << scale;
         long disp = Sext((w >> 15) & 0x7F, 7) << scale;
         BaseToEa(rn, mode == 1 ? 0 : disp);
-        AccessPair(Ea, bytes, !load);
-        if (vec)
+        if (_bounce || !_soft || s_noSplit)
         {
-            if (load) { VLoad(scale, rt); VLoad(scale, rt2, from: H2); }
-            else { VStore(scale, rt); VStore(scale, rt2, to: H2); }
+            Access(Ea, 2 * bytes, !load);
+            Ld(H); I4(bytes); E(OpCodes.Add); St(H2);
+            Body();
+            return true;
         }
-        else if (load)
+        // The TLB is asked for both at once. Where it has no entry for that, as where the pair lies in two pages,
+        // for each on its own (the second after the first, before anything is loaded or stored), on a way of its
+        // own that makes the instruction and goes on into the block of the next: back into this code, the branch
+        // would be a loop to the JIT, which would then take it for hot.
+        Label missLow = Miss(Ea, bytes, !load), missHigh = Miss(Ea2, bytes, !load);
+        ulong next = _pc + 4;
+        Snap after = Now(_index + 1);
+        Label split = Cold(() =>
         {
-            // (both loaded before either register changes: the base may be one of them)
-            LoadInt(scale, signed: opc == 1); St(T1);
-            LoadInt(scale, signed: opc == 1, from: H2); StX(rt2);
-            Ld(T1); StX(rt);
-        }
-        else { StoreInt(scale, rt); StoreInt(scale, () => LdX(rt2), to: H2); }
-        if (mode is 1 or 3) AddToBase(rn, disp);
+            Probe(Ea, bytes, !load, missLow, H);
+            Ld(Ea); I8(bytes); E(OpCodes.Add); St(Ea2);
+            Probe(Ea2, bytes, !load, missHigh, H2);
+            Body();
+            Jump(next, after);
+        });
+        Probe(Ea, 2 * bytes, !load, split, H);
+        Ld(H); I4(bytes); E(OpCodes.Add); St(H2);
+        Body();
         return true;
+
+        void Body()
+        {
+            if (vec)
+            {
+                if (load) { VLoad(scale, rt); VLoad(scale, rt2, from: H2); }
+                else { VStore(scale, rt); VStore(scale, rt2, to: H2); }
+            }
+            else if (load)
+            {
+                // (both loaded before either register changes: the base may be one of them)
+                LoadInt(scale, signed: opc == 1); St(T1);
+                LoadInt(scale, signed: opc == 1, from: H2); StX(rt2);
+                Ld(T1); StX(rt);
+            }
+            else { StoreInt(scale, rt); StoreInt(scale, () => LdX(rt2), to: H2); }
+            if (mode is 1 or 3) AddToBase(rn, disp);
+        }
     }
 
     private bool Single(uint w, bool vec, bool emit)

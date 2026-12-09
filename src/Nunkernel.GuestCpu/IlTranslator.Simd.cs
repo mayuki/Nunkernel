@@ -1,0 +1,365 @@
+using System.Reflection;
+using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
+
+namespace Nunkernel.GuestCpu;
+
+// FP and SIMD registers: what moves data between them and to and from the general ones, FP compares and the
+// conversions between integers and FP values. They live in the register file (V0..V31 from RV); NZCV and FPSR as
+// ever. The arithmetic of FP and vectors is the interpreter's here.
+internal sealed unsafe partial class IlTranslator
+{
+    private const int FpcrFz = 1 << 24, FpcrRMode = 3 << 22, FpsrIoc = 1, FpsrIxc = 1 << 4;
+
+    private bool Vector(uint w, bool emit)
+    {
+        if ((w & 0x7F20FC00) == 0x1E200000) return FpInteger(w, emit);
+        if ((w & 0xFFBFFC00) == 0x1E204000)
+        {
+            // FMOV (register), S or D: the rest of the register zero
+            if (!emit) return true;
+            bool d = ((w >> 22) & 1) != 0;
+            int rn = (int)(w >> 5) & 31, rd = (int)w & 31;
+            LdElem(rn, d ? 3 : 2, 0); St(T1);
+            StVec(rd, T1, null);
+            return true;
+        }
+        if ((w & 0xFFA01FE0) == 0x1E201000)
+        {
+            // FMOV (scalar, immediate)
+            if (!emit) return true;
+            bool d = ((w >> 22) & 1) != 0;
+            int imm8 = (int)(w >> 13) & 0xFF, rd = (int)w & 31;
+            I8((long)FpImm(imm8, d)); St(T1);
+            StVec(rd, T1, null);
+            return true;
+        }
+        if ((w & 0xFFA0FC07) == 0x1E202000) return Fcmp(w, emit);
+        if ((w & 0x9FE08400) == 0x0E000400) return Copy(w, emit);
+        if ((w & 0x9FF80C00) == 0x0F000400) return ModifiedImmediate(w, emit);
+        if ((w & 0x9F20FC00) == 0x0E201C00) return VectorLogic(w, emit);
+        return false;
+    }
+
+    // ---- the register file's FP and SIMD registers ----
+
+    /// <summary>Pushes an element of Vn (of 1 &lt;&lt; size bytes, the index-th) zero-extended to 64 bits.</summary>
+    private void LdElem(int n, int size, int index)
+    {
+        RAddr(Vreg(n) + (index << size));
+        E(size switch { 0 => OpCodes.Ldind_U1, 1 => OpCodes.Ldind_U2, 2 => OpCodes.Ldind_U4, _ => OpCodes.Ldind_I8 });
+        if (size < 3) E(OpCodes.Conv_U8);
+    }
+
+    /// <summary>An element of Vd from the 64-bit local, the rest of the register as it is.</summary>
+    private void StElem(int d, int size, int index, LocalBuilder value)
+    {
+        RAddr(Vreg(d) + (index << size)); Ld(value);
+        if (size < 3) E(OpCodes.Conv_U4);
+        E(size switch { 0 => OpCodes.Stind_I1, 1 => OpCodes.Stind_I2, 2 => OpCodes.Stind_I4, _ => OpCodes.Stind_I8 });
+    }
+
+    /// <summary>Vd = the two 64-bit halves in the locals (high null: zero).</summary>
+    private void StVec(int d, LocalBuilder low, LocalBuilder? high)
+    {
+        RAddr(Vreg(d)); Ld(low); E(OpCodes.Stind_I8);
+        RAddr(Vreg(d) + 8); if (high is null) I8(0); else Ld(high); E(OpCodes.Stind_I8);
+    }
+
+    private static ulong Replicate(ulong value, int size) => size switch
+    {
+        0 => (value & 0xFF) * 0x0101010101010101,
+        1 => (value & 0xFFFF) * 0x0001000100010001,
+        2 => (value & 0xFFFFFFFF) * 0x0000000100000001,
+        _ => value,
+    };
+
+    /// <summary>The 64 bits on the stack, the element of 1 &lt;&lt; size bytes at its bottom repeated through them.</summary>
+    private void ReplicateTop(int size)
+    {
+        if (size == 3) return;
+        I8(size switch { 0 => 0xFF, 1 => 0xFFFF, _ => 0xFFFFFFFF }); E(OpCodes.And);
+        I8(size switch { 0 => 0x0101010101010101, 1 => 0x0001000100010001, _ => 0x0000000100000001 }); E(OpCodes.Mul);
+    }
+
+    /// <summary>VFPExpandImm: an FP immediate of FMOV as the bits of a single or a double.</summary>
+    private static ulong FpImm(int imm8, bool dbl)
+    {
+        ulong sign = (ulong)(imm8 >> 7) & 1, b6 = (ulong)(imm8 >> 6) & 1, low = (ulong)imm8 & 0x3F;
+        if (dbl) return sign << 63 | (b6 ^ 1) << 62 | (b6 != 0 ? 0xFFUL : 0) << 54 | low << 48;
+        return sign << 31 | (b6 ^ 1) << 30 | (b6 != 0 ? 0x1FUL : 0) << 25 | low << 19;
+    }
+
+    // ---- between general and FP registers ----
+
+    private bool FpInteger(uint w, bool emit)
+    {
+        bool sf = (w >> 31) != 0;
+        int type = (int)(w >> 22) & 3, rmode = (int)(w >> 19) & 3, opcode = (int)(w >> 16) & 7, rn = (int)(w >> 5) & 31, rd = (int)w & 31;
+        if (rmode == 0 && opcode is 6 or 7 && (sf ? type == 1 : type == 0) || rmode == 1 && opcode is 6 or 7 && sf && type == 2)
+        {
+            // FMOV: Wd, Sn; Sn, Wd; Xd, Dn; Dn, Xd; Xd, Vn.D[1]; Vd.D[1], Xn
+            if (!emit) return true;
+            bool upper = type == 2;
+            if (opcode == 6) { LdElem(rn, sf ? 3 : 2, upper ? 1 : 0); StX(rd); return true; }
+            LdX(rn); if (!sf) { E(OpCodes.Conv_U4); E(OpCodes.Conv_U8); }
+            St(T1);
+            if (upper) StElem(rd, 3, 1, T1); else StVec(rd, T1, null);
+            return true;
+        }
+        if (type > 1) return false;
+        bool dbl = type == 1;
+        if (rmode == 0 && opcode is 2 or 3)
+        {
+            // SCVTF, UCVTF: from 32 bits to either, and signed from 64 to a double (where a host conversion rounds once)
+            bool unsigned = opcode == 3;
+            if (sf && (unsigned || !dbl)) return false;
+            if (!emit) return true;
+            Label rounding = HandBackIf();
+            RAddr(RFpcr); E(OpCodes.Ldind_U4); I4(FpcrRMode); E(OpCodes.And); E(OpCodes.Brtrue, rounding);
+            LdX(rn);
+            if (!sf) { E(unsigned ? OpCodes.Conv_U4 : OpCodes.Conv_I4); E(unsigned ? OpCodes.Conv_U8 : OpCodes.Conv_I8); }
+            E(OpCodes.Ldarg_0);
+            Call(dbl ? s_toDouble : s_toSingle);
+            St(T1);
+            StVec(rd, T1, null);
+            return true;
+        }
+        if (rmode == 3 && opcode is 0 or 1)
+        {
+            // FCVTZS, FCVTZU: toward zero, at the ends of the range the range's end and IOC, inexact IXC
+            if (!emit) return true;
+            Label flush = HandBackIf();
+            RAddr(RFpcr); E(OpCodes.Ldind_U4); I4(FpcrFz); E(OpCodes.And); E(OpCodes.Brtrue, flush);
+            LdElem(rn, dbl ? 3 : 2, 0);
+            I4((dbl ? 1 : 0) | (opcode == 1 ? 2 : 0) | (sf ? 4 : 0));
+            E(OpCodes.Ldarg_0);
+            Call(s_toInteger);
+            StX(rd);
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>A branch here leaves for the interpreter, before the instruction (a case its code does not take).</summary>
+    private Label HandBackIf() => HandBack();
+
+    private static readonly MethodInfo s_toDouble = typeof(IlTranslator).GetMethod(nameof(ToDouble), BindingFlags.NonPublic | BindingFlags.Static)!;
+    private static readonly MethodInfo s_toSingle = typeof(IlTranslator).GetMethod(nameof(ToSingle), BindingFlags.NonPublic | BindingFlags.Static)!;
+    private static readonly MethodInfo s_toInteger = typeof(IlTranslator).GetMethod(nameof(ToInteger), BindingFlags.NonPublic | BindingFlags.Static)!;
+    private static readonly MethodInfo s_compare = typeof(IlTranslator).GetMethod(nameof(Compare), BindingFlags.NonPublic | BindingFlags.Static, [typeof(ulong), typeof(ulong), typeof(int), typeof(byte*)])!;
+
+    // (The conversions' code: for an integer of 32 bits, either way; for 64, signed, to a double. The host rounds
+    // to nearest, as FPCR says here; what it rounds is inexact.)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong ToDouble(long value, byte* regs)
+    {
+        double d = value;
+        if (value is < -(1L << 53) or > 1L << 53 && (d >= 9223372036854775808.0 || (long)d != value)) *(uint*)(regs + RFpsr) |= FpsrIxc;
+        return BitConverter.DoubleToUInt64Bits(d);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong ToSingle(long value, byte* regs)
+    {
+        float f = value;
+        if (value is < -(1L << 24) or > 1L << 24 && (long)f != value) *(uint*)(regs + RFpsr) |= FpsrIxc;
+        return BitConverter.SingleToUInt32Bits(f);
+    }
+
+    /// <summary>FCVTZS and FCVTZU; how: bit 0 the source a double, bit 1 unsigned, bit 2 to 64 bits.</summary>
+    private static ulong ToInteger(ulong bits, int how, byte* regs)
+    {
+        double d = (how & 1) != 0 ? BitConverter.UInt64BitsToDouble(bits) : BitConverter.UInt32BitsToSingle((uint)bits);
+        bool unsigned = (how & 2) != 0, wide = (how & 4) != 0;
+        double low = unsigned ? 0 : wide ? -9223372036854775808.0 : -2147483648.0;
+        double high = unsigned ? (wide ? 18446744073709551616.0 : 4294967296.0) : (wide ? 9223372036854775808.0 : 2147483648.0);
+        ulong result;
+        if (double.IsNaN(d)) { *(uint*)(regs + RFpsr) |= FpsrIoc; return 0; }
+        double t = Math.Truncate(d);
+        if (t < low || t >= high)
+        {
+            *(uint*)(regs + RFpsr) |= FpsrIoc;
+            result = t < low ? (unsigned ? 0UL : wide ? 0x8000000000000000UL : 0x80000000UL) : unsigned ? (wide ? ulong.MaxValue : 0xFFFFFFFFUL) : (wide ? 0x7FFFFFFFFFFFFFFFUL : 0x7FFFFFFFUL);
+            return result;
+        }
+        if (t != d) *(uint*)(regs + RFpsr) |= FpsrIxc;
+        result = unsigned ? (ulong)t : (ulong)(long)t;
+        return wide ? result : result & 0xFFFFFFFF;
+    }
+
+    /// <summary>FCMP and FCMPE: NZCV (four bits); IOC for a signaling NaN, or for any NaN with how's bit 1 (FCMPE). Bit 0 of how: doubles.</summary>
+    private static int Compare(ulong a, ulong b, int how, byte* regs)
+    {
+        bool dbl = (how & 1) != 0;
+        double x = dbl ? BitConverter.UInt64BitsToDouble(a) : BitConverter.UInt32BitsToSingle((uint)a);
+        double y = dbl ? BitConverter.UInt64BitsToDouble(b) : BitConverter.UInt32BitsToSingle((uint)b);
+        if (double.IsNaN(x) || double.IsNaN(y))
+        {
+            if ((how & 2) != 0 || Signaling(a, dbl) || Signaling(b, dbl)) *(uint*)(regs + RFpsr) |= FpsrIoc;
+            return 0b0011;
+        }
+        return x == y ? 0b0110 : x < y ? 0b1000 : 0b0010;
+
+        static bool Signaling(ulong v, bool dbl) => dbl
+            ? (v & 0x7FF8000000000000) == 0x7FF0000000000000 && (v & 0x000FFFFFFFFFFFFF) != 0
+            : (v & 0x7FC00000) == 0x7F800000 && (v & 0x007FFFFF) != 0;
+    }
+
+    private bool Fcmp(uint w, bool emit)
+    {
+        bool withZero = ((w >> 3) & 1) != 0;
+        if (withZero && ((w >> 16) & 31) != 0) return false;
+        if (!emit) return true;
+        bool dbl = ((w >> 22) & 1) != 0, signaling = ((w >> 4) & 1) != 0;
+        int rm = (int)(w >> 16) & 31, rn = (int)(w >> 5) & 31;
+        // (with FZ a denormal compares as zero and raises IDC: the interpreter's)
+        Label flush = HandBackIf();
+        RAddr(RFpcr); E(OpCodes.Ldind_U4); I4(FpcrFz); E(OpCodes.And); E(OpCodes.Brtrue, flush);
+        LdElem(rn, dbl ? 3 : 2, 0);
+        if (withZero) I8(0); else LdElem(rm, dbl ? 3 : 2, 0);
+        I4((dbl ? 1 : 0) | (signaling ? 2 : 0));
+        E(OpCodes.Ldarg_0);
+        Call(s_compare);
+        St(Fv);
+        _fk = FK.Value;
+        return true;
+    }
+
+    // ---- AdvSIMD copy: DUP, INS, UMOV, SMOV ----
+
+    private bool Copy(uint w, bool emit)
+    {
+        bool q = ((w >> 30) & 1) != 0, op = ((w >> 29) & 1) != 0;
+        int imm5 = (int)(w >> 16) & 31, imm4 = (int)(w >> 11) & 15, rn = (int)(w >> 5) & 31, rd = (int)w & 31;
+        if ((imm5 & 15) == 0) return false;
+        int size = System.Numerics.BitOperations.TrailingZeroCount(imm5), index = imm5 >> (size + 1);
+        if (op)
+        {
+            // INS (element)
+            if (!q) return false;
+            if (!emit) return true;
+            LdElem(rn, size, imm4 >> size); St(T1);
+            StElem(rd, size, index, T1);
+            return true;
+        }
+        switch (imm4)
+        {
+            case 0 or 1:
+                {
+                    // DUP (element), DUP (general)
+                    if (size == 3 && !q) return false;
+                    if (!emit) return true;
+                    if (imm4 == 0) LdElem(rn, size, index); else LdX(rn);
+                    ReplicateTop(size); St(T1);
+                    StVec(rd, T1, q ? T1 : null);
+                    return true;
+                }
+            case 3:
+                // INS (general)
+                if (!q) return false;
+                if (!emit) return true;
+                LdX(rn); St(T1);
+                StElem(rd, size, index, T1);
+                return true;
+            case 5 or 7:
+                {
+                    // SMOV, UMOV
+                    bool signed = imm4 == 5;
+                    if (signed ? size == 3 || (!q && size == 2) : q != (size == 3)) return false;
+                    if (!emit) return true;
+                    LdElem(rn, size, index);
+                    if (signed)
+                    {
+                        E(size switch { 0 => OpCodes.Conv_I1, 1 => OpCodes.Conv_I2, _ => OpCodes.Conv_I4 });
+                        if (q) E(OpCodes.Conv_I8); else { E(OpCodes.Conv_U4); E(OpCodes.Conv_U8); }
+                    }
+                    StX(rd);
+                    return true;
+                }
+        }
+        return false;
+    }
+
+    // ---- MOVI, MVNI, ORR, BIC (vector, immediate), FMOV (vector, immediate) ----
+
+    private bool ModifiedImmediate(uint w, bool emit)
+    {
+        bool q = ((w >> 30) & 1) != 0, op = ((w >> 29) & 1) != 0;
+        int cmode = (int)(w >> 12) & 15, rd = (int)w & 31;
+        ulong imm8 = (w >> 16 & 7) << 5 | (w >> 5) & 31;
+        if (op && cmode == 15 && !q) return false;
+        if (!emit) return true;
+        ulong imm = cmode switch
+        {
+            < 8 => Replicate(imm8 << (8 * (cmode >> 1)), 2),
+            < 12 => Replicate(imm8 << (8 * ((cmode >> 1) & 1)), 1),
+            12 => Replicate(imm8 << 8 | 0xFF, 2),
+            13 => Replicate(imm8 << 16 | 0xFFFF, 2),
+            14 when !op => Replicate(imm8, 0),
+            14 => Bytes(imm8),
+            _ => op ? FpImm((int)imm8, true) : Replicate(FpImm((int)imm8, false), 2),
+        };
+        bool logic = cmode < 12 && (cmode & 1) != 0; // ORR, BIC
+        if (!logic)
+        {
+            // MOVI, MVNI (the inverse, but for the 64-bit form and FMOV)
+            if (op && cmode < 14) imm = ~imm;
+            I8((long)imm); St(T1);
+            StVec(rd, T1, q ? T1 : null);
+            return true;
+        }
+        for (int half = 0; half < 2; half++)
+        {
+            RAddr(Vreg(rd) + 8 * half);
+            if (half == 1 && !q) I8(0);
+            else
+            {
+                RAddr(Vreg(rd) + 8 * half); E(OpCodes.Ldind_I8);
+                if (op) { I8((long)~imm); E(OpCodes.And); } else { I8((long)imm); E(OpCodes.Or); }
+            }
+            E(OpCodes.Stind_I8);
+        }
+        return true;
+
+        static ulong Bytes(ulong bits)
+        {
+            ulong r = 0;
+            for (int i = 0; i < 8; i++) if ((bits >> i & 1) != 0) r |= 0xFFUL << (8 * i);
+            return r;
+        }
+    }
+
+    // ---- AND, BIC, ORR (and MOV), ORN, EOR, BSL, BIT, BIF (vector) ----
+
+    private bool VectorLogic(uint w, bool emit)
+    {
+        if (!emit) return true;
+        bool q = ((w >> 30) & 1) != 0, u = ((w >> 29) & 1) != 0;
+        int opc = (int)(w >> 22) & 3, rm = (int)(w >> 16) & 31, rn = (int)(w >> 5) & 31, rd = (int)w & 31;
+        for (int half = 0; half < 2; half++)
+        {
+            if (half == 1 && !q) { RAddr(Vreg(rd) + 8); I8(0); E(OpCodes.Stind_I8); break; }
+            int at = 8 * half;
+            void N() { RAddr(Vreg(rn) + at); E(OpCodes.Ldind_I8); }
+            void M() { RAddr(Vreg(rm) + at); E(OpCodes.Ldind_I8); }
+            void D() { RAddr(Vreg(rd) + at); E(OpCodes.Ldind_I8); }
+            N(); St(T0); M(); St(T1);
+            if (u && opc != 0) { D(); St(T2); }
+            RAddr(Vreg(rd) + at);
+            switch ((u ? 4 : 0) | opc)
+            {
+                case 0: Ld(T0); Ld(T1); E(OpCodes.And); break;
+                case 1: Ld(T0); Ld(T1); E(OpCodes.Not); E(OpCodes.And); break;
+                case 2: Ld(T0); Ld(T1); E(OpCodes.Or); break;
+                case 3: Ld(T0); Ld(T1); E(OpCodes.Not); E(OpCodes.Or); break;
+                case 4: Ld(T0); Ld(T1); E(OpCodes.Xor); break;
+                case 5: Ld(T2); Ld(T0); E(OpCodes.And); Ld(T2); E(OpCodes.Not); Ld(T1); E(OpCodes.And); E(OpCodes.Or); break; // BSL
+                case 6: Ld(T2); Ld(T1); E(OpCodes.Not); E(OpCodes.And); Ld(T0); Ld(T1); E(OpCodes.And); E(OpCodes.Or); break; // BIT
+                default: Ld(T2); Ld(T1); E(OpCodes.And); Ld(T0); Ld(T1); E(OpCodes.Not); E(OpCodes.And); E(OpCodes.Or); break; // BIF
+            }
+            E(OpCodes.Stind_I8);
+        }
+        return true;
+    }
+}

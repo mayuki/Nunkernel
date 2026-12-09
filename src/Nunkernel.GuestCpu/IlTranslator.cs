@@ -55,12 +55,16 @@ internal sealed unsafe partial class IlTranslator
     private FK _fk;
     private bool _f64;
     private LocalBuilder? _fa, _fb, _fr, _fv;
-    private readonly List<(Label Label, Action Body)> _cold = [];
+    private readonly List<(Label Label, Action Body, byte[] Loaded)> _cold = [];
     private readonly List<nint> _selfCells = [];
     private readonly List<(nint Cell, CpuEngine.Block Target)> _linked = [];
     private LocalBuilder? _t0, _t1, _t2, _ea, _h, _te, _ti;
     private bool _fused;  // the instruction's code is that of the next one too (RBIT and CLZ)
     private bool _inCold; // emitting the code of the block's ways out, after its own
+    // A block that jumps to its own start is a loop of the method: the registers it reads are loaded ahead of it
+    private bool _loop;
+    private uint _preload;
+    private Label _loopHead, _loopStop;
 
     public long IlBytes, JitTicks, EmitTicks;
 
@@ -94,11 +98,14 @@ internal sealed unsafe partial class IlTranslator
     private LocalBuilder Te => _te ??= il.DeclareLocal(typeof(nint));
     private LocalBuilder Ti => _ti ??= il.DeclareLocal(typeof(int));
 
-    /// <summary>Code for what rarely runs, after the block's own: a label to branch to.</summary>
+    /// <summary>
+    /// Code for what rarely runs, after the block's own: a label to branch to. It is emitted with the registers'
+    /// locals as they are here, where the branch is (a register that the block loads later is loaded anew there).
+    /// </summary>
     private Label Cold(Action body)
     {
         Label l = il.DefineLabel();
-        _cold.Add((l, body));
+        _cold.Add((l, body, _st.ToArray()));
         return l;
     }
 
@@ -115,8 +122,15 @@ internal sealed unsafe partial class IlTranslator
     {
         if (_st[g] != 0) return;
         _x[g] ??= U8();
+        if (_loop)
+        {
+            // Loaded ahead of the loop, once (see Translate)
+            _preload |= 1u << g;
+            _st[g] = 1;
+            return;
+        }
         RAddr(g * 8); E(OpCodes.Ldind_I8); St(_x[g]!);
-        if (!_inCold) _st[g] = 1; // (code of a way out loads it where it is read: the next may run without that code)
+        _st[g] = 1;
     }
 
     /// <summary>Pushes Xg (31: XZR, or SP where sp says so) as 64 bits.</summary>
@@ -151,6 +165,10 @@ internal sealed unsafe partial class IlTranslator
 
     // (diagnostics: IL_WRITEBACK=1 stores a block's registers on its ways out instead, as many as it changed)
     private static readonly bool s_writeBack = Environment.GetEnvironmentVariable("IL_WRITEBACK") == "1";
+    // (diagnostics: IL_NOLOOP=1 has a block's jump to its own start go out and in again, as any other)
+    private static readonly bool s_noLoop = Environment.GetEnvironmentVariable("IL_NOLOOP") == "1";
+    // (diagnostics: IL_NOCALLS=1 has guest calls and returns be jumps, through cells and the jump cache)
+    private static readonly bool s_noCalls = Environment.GetEnvironmentVariable("IL_NOCALLS") == "1";
 
     /// <summary>Pops a result into Xg: for a 32-bit instruction the low half, the upper cleared.</summary>
     private void StR(int g, bool sf, bool sp = false)
@@ -166,7 +184,11 @@ internal sealed unsafe partial class IlTranslator
         return m;
     }
 
-    private Snap Now(int retired) => new(Dirty(), _fk, _f64, retired);
+    /// <summary>The state of the block's code here, for a way out with so many of its instructions retired (from its start).</summary>
+    private Snap Now(int retired) => new(Dirty(), _fk, _f64, retired - _retiredBase);
+
+    // The instructions before a call that has returned, whose budget the callee's code has charged already
+    private int _retiredBase;
 
     private void WriteBack(uint dirty)
     {
@@ -457,6 +479,8 @@ internal sealed unsafe partial class IlTranslator
         int most = _bounce ? 1 : Math.Min(_opt.MaxBlock, _insn.Length);
         _count = 0;
         _deps.Clear(); _live.Clear();
+        _calls = !s_writeBack && !s_noCalls && !_opt.NoChain && !_bounce;
+        _retiredBase = 0;
         bool ended = false, unsupported = false;
         ulong pageEnd = (pc | 0xFFF) + 1;
         for (ulong p = pc; p < pageEnd && _count < most; p += 4)
@@ -465,7 +489,7 @@ internal sealed unsafe partial class IlTranslator
             Fc c = Classify(w);
             if ((c & Fc.Unknown) != 0) { unsupported = true; break; }
             _insn[_count++] = w;
-            if ((c & (Fc.Jump | Fc.End)) != 0) { ended = true; break; }
+            if ((c & (Fc.Jump | Fc.End)) != 0 && !(_calls && IsCall(w))) { ended = true; break; }
         }
         if (_count == 0)
         {
@@ -491,9 +515,19 @@ internal sealed unsafe partial class IlTranslator
 
         // Entry: the budget covers the whole block (and no interrupt is pending, nor anything from another CPU)
         Label stop = Cold(() => Exit(CpuEngine.ExitBudget, pc, new Snap(0, FK.Stored, true, 0)));
-        E(OpCodes.Ldarg_2); I8(_count); E(OpCodes.Blt, stop);
-        if (_opt.PollInterrupts) { SAddr(CpuEngine.SIrq); E(OpCodes.Ldind_I); E(OpCodes.Ldind_U4); E(OpCodes.Brtrue, stop); }
-        if (_shared) { SAddr(CpuEngine.SPoll); E(OpCodes.Ldind_I4); E(OpCodes.Brtrue, stop); }
+        StopUnless(stop);
+        _loop = !s_writeBack && !s_noLoop && !_opt.NoChain && !_bounce && JumpsTo(pc) && !HasCalls();
+        _preload = 0;
+        Label preload = default;
+        if (_loop)
+        {
+            // Entry, the registers loaded (at the method's end, where the loop's body has said which), the loop
+            preload = il.DefineLabel();
+            _loopHead = il.DefineLabel();
+            _loopStop = stop;
+            E(OpCodes.Br, preload);
+            il.MarkLabel(_loopHead);
+        }
 
         for (int i = 0; i < _count; i++)
         {
@@ -513,9 +547,18 @@ internal sealed unsafe partial class IlTranslator
         for (int k = 0; k < _cold.Count; k++)
         {
             il.MarkLabel(_cold[k].Label);
+            _cold[k].Loaded.CopyTo(_st, 0);
             _cold[k].Body();
         }
         _inCold = false;
+        if (_loop)
+        {
+            il.MarkLabel(preload);
+            for (int g = 0; g < 32; g++)
+                if ((_preload >> g & 1) != 0) { RAddr(g * 8); E(OpCodes.Ldind_I8); St(_x[g]!); }
+            E(OpCodes.Br, _loopHead);
+            _loop = false;
+        }
         IlBytes += il.ILOffset;
         long t1 = Stopwatch.GetTimestamp();
         RuntimeMethodHandle handle = s_handle(dm);
@@ -542,6 +585,7 @@ internal sealed unsafe partial class IlTranslator
     /// </summary>
     private void Jump(ulong target, Snap snap)
     {
+        if (_loop && target == _pc0) { BackEdge(snap); return; }
         WriteBack(snap.Dirty);
         if (snap.Flags != FK.Stored && FlagsLiveAt(target)) StoreFlags(snap.Flags, snap.F64);
         bool across = target >> 12 != _pc0 >> 12;
@@ -549,41 +593,196 @@ internal sealed unsafe partial class IlTranslator
         Label link = il.DefineLabel();
         if (!_opt.NoChain)
         {
-            if (across)
-            {
-                if (_e.BlockAcross(target, out uint pageId) is { } there)
-                {
-                    *(uint*)(cell + 8) = pageId;
-                    *(nint*)cell = there.Entry;
-                    _linked.Add((cell, there));
-                }
-            }
-            else if (target == _pc0) _selfCells.Add(cell);
-            else if (_e.BlockInPage(_page, target) is { Entry: not 0 } here)
-            {
-                *(nint*)cell = here.Entry;
-                _linked.Add((cell, here));
-            }
-            if (across)
-            {
-                SAddr(CpuEngine.SSlots + (int)((target >> 12) & (CpuEngine.SlotCount - 1)) * 4); E(OpCodes.Ldind_U4);
-                Ptr(cell + 8); E(OpCodes.Ldind_U4);
-                E(OpCodes.Bne_Un, link);
-            }
-            LocalBuilder fn = Te;
-            Ptr(cell); E(OpCodes.Ldind_I); St(fn);
-            Ld(fn); E(OpCodes.Brfalse, link);
+            LocalBuilder fn = Linked(target, across, cell, link);
             E(OpCodes.Ldarg_0); E(OpCodes.Ldarg_1); E(OpCodes.Ldarg_2);
             if (snap.Retired != 0) { I8(snap.Retired); E(OpCodes.Sub); }
             Ld(fn);
             TailCall();
         }
         il.MarkLabel(link);
+        LinkExit(site, target, snap.Retired);
+    }
+
+    /// <summary>
+    /// The code at a jump's cell, in a local (with a branch to link where the cell is empty, or, into another page,
+    /// where that page's slot holds another page than the cell was linked for). The cell is linked now where the
+    /// target's block is there already.
+    /// </summary>
+    private LocalBuilder Linked(ulong target, bool across, nint cell, Label link)
+    {
+        if (across)
+        {
+            if (_e.BlockAcross(target, out uint pageId) is { } there)
+            {
+                *(uint*)(cell + 8) = pageId;
+                *(nint*)cell = there.Entry;
+                _linked.Add((cell, there));
+            }
+        }
+        else if (target == _pc0) _selfCells.Add(cell);
+        else if (_e.BlockInPage(_page, target) is { Entry: not 0 } here)
+        {
+            *(nint*)cell = here.Entry;
+            _linked.Add((cell, here));
+        }
+        if (across)
+        {
+            SAddr(CpuEngine.SSlots + (int)((target >> 12) & (CpuEngine.SlotCount - 1)) * 4); E(OpCodes.Ldind_U4);
+            Ptr(cell + 8); E(OpCodes.Ldind_U4);
+            E(OpCodes.Bne_Un, link);
+        }
+        LocalBuilder fn = Te;
+        Ptr(cell); E(OpCodes.Ldind_I); St(fn);
+        Ld(fn); E(OpCodes.Brfalse, link);
+        return fn;
+    }
+
+    /// <summary>The way out of a jump whose cell is not linked (yet): the site, for the engine to link it.</summary>
+    private void LinkExit(int site, ulong target, int retired)
+    {
         SAddr(CpuEngine.SInfo); I4(site); E(OpCodes.Stind_I4);
         SetPc(target);
-        SetBudget(snap.Retired);
+        SetBudget(retired);
         I4(CpuEngine.ExitLink);
         E(OpCodes.Ret);
+    }
+
+    // ---- guest calls as calls of the host: its returns predicted ----
+    //
+    // BL and BLR call the target's block (not a tail call), with the return address pushed on a stack of the
+    // engine's (CpuEngine.SRetStack); a RET to the address on top of it pops it and returns from the method. The
+    // block that called goes on after the call, with every register read anew: a frame of the host is only "the
+    // code from that pc on", so a return to whichever frame waits for that pc is right, and one to another
+    // (longjmp) is a jump as before. With the stack full a call is a jump, as any; the engine empties it whenever
+    // generated code comes back to it, which every frame does on the way.
+
+    private bool _calls;
+
+    private static bool IsCall(uint w) => (w & 0xFC000000) == 0x94000000 || (w & 0xFFFFFC1F) == 0xD63F0000;
+
+    /// <summary>BL: the block at target called through the jump's cell.</summary>
+    private void CallTo(ulong target, Snap snap, ulong ret)
+    {
+        if (snap.Flags != FK.Stored && FlagsLiveAt(target)) StoreFlags(snap.Flags, snap.F64);
+        bool across = target >> 12 != _pc0 >> 12;
+        var (site, cell) = _e.NewIlSite(target, across);
+        Label link = il.DefineLabel(), plain = il.DefineLabel(), after = il.DefineLabel();
+        LocalBuilder fn = Linked(target, across, cell, link);
+        CallThrough(fn, snap.Retired, ret, plain, after);
+        il.MarkLabel(plain);
+        E(OpCodes.Ldarg_0); E(OpCodes.Ldarg_1); E(OpCodes.Ldarg_2);
+        if (snap.Retired != 0) { I8(snap.Retired); E(OpCodes.Sub); }
+        Ld(fn);
+        TailCall();
+        il.MarkLabel(link);
+        LinkExit(site, target, snap.Retired);
+        il.MarkLabel(after);
+        AfterCall();
+    }
+
+    /// <summary>BLR: the block at the pc in the local called, through the jump cache.</summary>
+    private void CallIndirect(LocalBuilder target, Snap snap, ulong ret)
+    {
+        if (snap.Flags != FK.Stored) StoreFlags(snap.Flags, snap.F64);
+        Label miss = il.DefineLabel(), plain = il.DefineLabel(), after = il.DefineLabel();
+        LocalBuilder fn = Cached(target, miss);
+        CallThrough(fn, snap.Retired, ret, plain, after);
+        il.MarkLabel(plain);
+        E(OpCodes.Ldarg_0); E(OpCodes.Ldarg_1); E(OpCodes.Ldarg_2);
+        if (snap.Retired != 0) { I8(snap.Retired); E(OpCodes.Sub); }
+        Ld(fn);
+        TailCall();
+        il.MarkLabel(miss);
+        IndirectExit(target, snap.Retired);
+        il.MarkLabel(after);
+        AfterCall();
+    }
+
+    /// <summary>
+    /// With room on the stack of returns: the return address pushed and the code at fn called. Back with a return,
+    /// on at after (the budget as the callee left it); back with anything else, out with it.
+    /// </summary>
+    private void CallThrough(LocalBuilder fn, int retired, ulong ret, Label plain, Label after)
+    {
+        SAddr(CpuEngine.SRetDepth); E(OpCodes.Ldind_I4); St(Ti);
+        Ld(Ti); I4(CpuEngine.RetDepth); E(OpCodes.Bge, plain);
+        SAddr(CpuEngine.SRetStack); Ld(Ti); I4(3); E(OpCodes.Shl); E(OpCodes.Add); I8((long)ret); E(OpCodes.Stind_I8);
+        SAddr(CpuEngine.SRetDepth); Ld(Ti); I4(1); E(OpCodes.Add); E(OpCodes.Stind_I4);
+        E(OpCodes.Ldarg_0); E(OpCodes.Ldarg_1); E(OpCodes.Ldarg_2);
+        if (retired != 0) { I8(retired); E(OpCodes.Sub); }
+        Ld(fn);
+        il.EmitCalli(OpCodes.Calli, CallingConventions.Standard, typeof(int), s_sig, null);
+        St(Ti);
+        Ld(Ti); I4(CpuEngine.ExitReturn); E(OpCodes.Bne_Un, Cold(() => { Ld(Ti); E(OpCodes.Ret); }));
+        SAddr(CpuEngine.SBudget); E(OpCodes.Ldind_I8); il.Emit(OpCodes.Starg_S, (byte)2);
+        E(OpCodes.Br, after);
+    }
+
+    /// <summary>After a call has returned: every register and NZCV are as the register file and the state have them.</summary>
+    private void AfterCall()
+    {
+        _retiredBase = _index + 1;
+        Array.Clear(_st);
+        _fk = FK.Stored;
+        _f64 = true;
+    }
+
+    /// <summary>RET: a return from the method where the target is the return address on top of the stack, else a jump.</summary>
+    private void Return(LocalBuilder target, Snap snap)
+    {
+        if (snap.Flags != FK.Stored) StoreFlags(snap.Flags, snap.F64);
+        Label other = il.DefineLabel();
+        SAddr(CpuEngine.SRetDepth); E(OpCodes.Ldind_I4); St(Ti);
+        Ld(Ti); E(OpCodes.Brfalse, other);
+        SAddr(CpuEngine.SRetStack); Ld(Ti); I4(1); E(OpCodes.Sub); I4(3); E(OpCodes.Shl); E(OpCodes.Add); E(OpCodes.Ldind_I8);
+        Ld(target); E(OpCodes.Bne_Un, other);
+        SAddr(CpuEngine.SRetDepth); Ld(Ti); I4(1); E(OpCodes.Sub); E(OpCodes.Stind_I4);
+        RAddr(RPc); Ld(target); E(OpCodes.Stind_I8);
+        SetBudget(snap.Retired);
+        I4(CpuEngine.ExitReturn);
+        E(OpCodes.Ret);
+        il.MarkLabel(other);
+        Indirect(target, snap with { Flags = FK.Stored });
+    }
+
+    /// <summary>A way out unless the budget covers the block (and no interrupt is pending, nor anything from another CPU).</summary>
+    private void StopUnless(Label stop)
+    {
+        E(OpCodes.Ldarg_2); I8(_count); E(OpCodes.Blt, stop);
+        if (_opt.PollInterrupts) { SAddr(CpuEngine.SIrq); E(OpCodes.Ldind_I); E(OpCodes.Ldind_U4); E(OpCodes.Brtrue, stop); }
+        if (_shared) { SAddr(CpuEngine.SPoll); E(OpCodes.Ldind_I4); E(OpCodes.Brtrue, stop); }
+    }
+
+    private bool HasCalls()
+    {
+        if (!_calls) return false;
+        for (int i = 0; i < _count; i++) if (IsCall(_insn[i])) return true;
+        return false;
+    }
+
+    /// <summary>Whether a direct branch of the block leads to pc.</summary>
+    private bool JumpsTo(ulong pc)
+    {
+        for (int i = 0; i < _count; i++)
+        {
+            uint w = _insn[i];
+            bool direct = (w & 0x7C000000) == 0x14000000 || (w & 0xFF000010) == 0x54000000 || (w & 0x7E000000) is 0x34000000 or 0x36000000;
+            if (direct && Translator.TargetOf(_pc0 + (ulong)i * 4, w) == pc) return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// The jump of a loop block to its start: the budget charged with what ran, NZCV stored if what follows may read
+    /// it (the loop starts with it stored), and on, as the block's entry does.
+    /// </summary>
+    private void BackEdge(Snap snap)
+    {
+        WriteBack(snap.Dirty);
+        if (snap.Flags != FK.Stored && FlagsLiveAt(_pc0)) StoreFlags(snap.Flags, snap.F64);
+        E(OpCodes.Ldarg_2); I8(snap.Retired); E(OpCodes.Sub); il.Emit(OpCodes.Starg_S, (byte)2);
+        StopUnless(_loopStop);
+        E(OpCodes.Br, _loopHead);
     }
 
     /// <summary>To the guest pc in the local: through the jump cache, if it has the pc and the pc's page is still the one it had.</summary>
@@ -594,22 +793,35 @@ internal sealed unsafe partial class IlTranslator
         Label miss = il.DefineLabel();
         if (!_opt.NoChain)
         {
-            LocalBuilder e = Te;
-            E(OpCodes.Ldarg_1); Ld(target); I4(2); E(OpCodes.Shr_Un); I8(CpuEngine.JcSize - 1); E(OpCodes.And); I4(5); E(OpCodes.Shl); E(OpCodes.Conv_I); E(OpCodes.Add);
-            I4(CpuEngine.SJc); E(OpCodes.Add); St(e);
-            Ld(e); E(OpCodes.Ldind_I8); Ld(target); E(OpCodes.Bne_Un, miss);
-            E(OpCodes.Ldarg_1); Ld(target); I4(12); E(OpCodes.Shr_Un); I8(CpuEngine.SlotCount - 1); E(OpCodes.And); I4(2); E(OpCodes.Shl); E(OpCodes.Conv_I); E(OpCodes.Add);
-            I4(CpuEngine.SSlots); E(OpCodes.Add); E(OpCodes.Ldind_U4);
-            Ld(e); I4(16); E(OpCodes.Add); E(OpCodes.Ldind_U4);
-            E(OpCodes.Bne_Un, miss);
+            LocalBuilder fn = Cached(target, miss);
             E(OpCodes.Ldarg_0); E(OpCodes.Ldarg_1); E(OpCodes.Ldarg_2);
             if (snap.Retired != 0) { I8(snap.Retired); E(OpCodes.Sub); }
-            Ld(e); I4(8); E(OpCodes.Add); E(OpCodes.Ldind_I);
+            Ld(fn);
             TailCall();
         }
         il.MarkLabel(miss);
+        IndirectExit(target, snap.Retired);
+    }
+
+    /// <summary>The code for the guest pc in the local that the jump cache has, in a local; a branch to miss where it has none.</summary>
+    private LocalBuilder Cached(LocalBuilder target, Label miss)
+    {
+        LocalBuilder e = Te;
+        E(OpCodes.Ldarg_1); Ld(target); I4(2); E(OpCodes.Shr_Un); I8(CpuEngine.JcSize - 1); E(OpCodes.And); I4(5); E(OpCodes.Shl); E(OpCodes.Conv_I); E(OpCodes.Add);
+        I4(CpuEngine.SJc); E(OpCodes.Add); St(e);
+        Ld(e); E(OpCodes.Ldind_I8); Ld(target); E(OpCodes.Bne_Un, miss);
+        E(OpCodes.Ldarg_1); Ld(target); I4(12); E(OpCodes.Shr_Un); I8(CpuEngine.SlotCount - 1); E(OpCodes.And); I4(2); E(OpCodes.Shl); E(OpCodes.Conv_I); E(OpCodes.Add);
+        I4(CpuEngine.SSlots); E(OpCodes.Add); E(OpCodes.Ldind_U4);
+        Ld(e); I4(16); E(OpCodes.Add); E(OpCodes.Ldind_U4);
+        E(OpCodes.Bne_Un, miss);
+        Ld(e); I4(8); E(OpCodes.Add); E(OpCodes.Ldind_I); St(e);
+        return e;
+    }
+
+    private void IndirectExit(LocalBuilder target, int retired)
+    {
         RAddr(RPc); Ld(target); E(OpCodes.Stind_I8);
-        SetBudget(snap.Retired);
+        SetBudget(retired);
         I4(CpuEngine.ExitIndirect);
         E(OpCodes.Ret);
     }
@@ -643,6 +855,7 @@ internal sealed unsafe partial class IlTranslator
                     default: return false;
                 }
             case 10 or 11: return Branch(w, emit);
+            case 7 or 15: return Vector(w, emit);
             case 4 or 6 or 12 or 14: return LoadStore(w, emit);
             case 5 or 13:
                 if (((w >> 28) & 1) == 0)
@@ -674,7 +887,11 @@ internal sealed unsafe partial class IlTranslator
             // B, BL
             if (!emit) return true;
             ulong target = Translator.TargetOf(_pc, w);
-            if ((w >> 31) != 0) { I8((long)(_pc + 4)); StX(30); }
+            if ((w >> 31) != 0)
+            {
+                I8((long)(_pc + 4)); StX(30);
+                if (_calls) { CallTo(target, Now(_index + 1), _pc + 4); return true; }
+            }
             Jump(target, Now(_index + 1));
             return true;
         }
@@ -709,9 +926,14 @@ internal sealed unsafe partial class IlTranslator
         {
             // BR, BLR, RET
             if (!emit) return true;
-            int rn = (int)(w >> 5) & 31;
+            int rn = (int)(w >> 5) & 31, kind = (int)(w >> 21) & 3;
             LdX(rn); St(T0);
-            if (((w >> 21) & 3) == 1) { I8((long)(_pc + 4)); StX(30); }
+            if (kind == 1)
+            {
+                I8((long)(_pc + 4)); StX(30);
+                if (_calls) { CallIndirect(T0, Now(_index + 1), _pc + 4); return true; }
+            }
+            if (kind == 2 && _calls) { Return(T0, Now(_index + 1)); return true; }
             Indirect(T0, Now(_index + 1));
             return true;
         }

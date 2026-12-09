@@ -95,6 +95,34 @@ public sealed unsafe partial class CpuEngine
         (target.Incoming ??= []).Add(cell);
     }
 
+    /// <summary>
+    /// <see cref="Bounce"/> for an access within one page: the instruction alone on a window of the page's bytes
+    /// around the access, which go back to the page afterwards. Gives the block's code, or 0 for the interpreter.
+    /// </summary>
+    private nint BounceOne(ulong pc, ulong address, int size, bool write)
+    {
+        ulong pageStart = address & ~0xFFFUL;
+        ulong low = Math.Clamp(address - Math.Min(address - pageStart, (ulong)BounceBefore), pageStart, pageStart + 4096 - BounceBytes);
+        byte* first = address >> 48 == 0 ? _pages.ResolveData(address >> 12, write) : null;
+        if (first == null) return 0;
+        PageCode? page = PageAt(pc >> 12);
+        if (page is null) return 0;
+        if (!page.ByPc.TryGetValue(Key(pc, Form.Bounced), out Block? block))
+        {
+            if (CacheFull) return 0;
+            block = Make(pc, page, Form.Bounced);
+        }
+        if (block.Entry == 0) return 0;
+        if (write && IsCodeSource(first)) Unprotect(first);
+        byte* window = _state + SBounce;
+        first += low & 0xFFF;
+        Buffer.MemoryCopy(first, window, BounceBytes, BounceBytes);
+        new ReadOnlySpan<byte>(window, BounceBytes).CopyTo(_bounceWas);
+        *(long*)(_state + SBounceAddend) = (long)window - (long)low;
+        _bounced = true; _bounceWrite = write; _bounceFirst = first; _bounceSecond = null; _bounceHead = BounceBytes;
+        return block.Entry;
+    }
+
     /// <summary><see cref="RunBlocks"/> for blocks made as CIL: the same ways out, taken the same way.</summary>
     private CpuExit RunBlocksIl(byte* regs, ref long budget)
     {
@@ -113,6 +141,7 @@ public sealed unsafe partial class CpuEngine
             }
             nint host = block.Entry;
         enter:
+            *(int*)(_state + SRetDepth) = 0; // (no frame of a guest call is left: their return addresses go)
             int reason = ((delegate*<byte*, byte*, long, int>)host)(regs, _state, budget);
             budget = *(long*)(_state + SBudget);
             if (_bounced) EndBounce();
@@ -193,6 +222,13 @@ public sealed unsafe partial class CpuEngine
                             host = alone;
                             goto enter;
                         }
+                        // A store into a page of code (its own, say), whose block to go on with takes the page out of
+                        // the write TLB again as it is made: the instruction alone, on the engine's window
+                        if (onePage && again && size <= BounceBytes / 2 && BounceOne(pc, address, size, write) is not 0 and var one)
+                        {
+                            host = one;
+                            goto enter;
+                        }
                         _handBacks++;
                         return CpuExit.HandBack;
                     }
@@ -220,6 +256,8 @@ public sealed unsafe partial class CpuEngine
                 case ExitUnsupported:
                     if (Opt.NoChain) return CpuExit.Block;
                     continue;
+                case ExitReturn:
+                    continue; // (a return to a frame that is not there: on at its pc)
                 default:
                     throw new InvalidOperationException($"a block made as CIL left for reason {reason}");
             }
