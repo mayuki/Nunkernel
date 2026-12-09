@@ -15,14 +15,22 @@ public class GoldenTests
     [InlineData("fuzz-vectors.txt", false)]
     // A CPU among several computes the same when it runs alone: its atomic instructions are other code (locked)
     [InlineData("fuzz.txt", true)]
+    // Blocks made as CIL (CpuBackend.Il), on any 64-bit host: what they translate and compute is the host's own on none
+    [InlineData("fuzz-il.txt", false)]
+    [InlineData("fuzz-il-vectors.txt", false)]
     public void TranslatedInstructionsComputeWhatUnicornAgreedWith(string file, bool shared)
     {
-        Assert.SkipUnless(CpuEngine.IsSupported, "the engine makes x64 code (AVX2, BMI), for Linux and Windows");
         string[] lines = File.ReadAllLines(Path.Combine(AppContext.BaseDirectory, "Golden", file));
         var header = lines[0].Split(' ').Select(p => p.Split('=')).ToDictionary(p => p[0], p => long.Parse(p[1]));
-        Assert.SkipUnless(header["fma"] == (System.Runtime.Intrinsics.X86.Fma.IsSupported ? 1 : 0), "recorded on a host with another instruction set");
+        bool il = header.GetValueOrDefault("il") != 0;
+        if (il) Assert.SkipUnless(CpuEngine.IlSupported, "blocks as CIL need a 64-bit process that compiles dynamic code");
+        else
+        {
+            Assert.SkipUnless(CpuEngine.IsSupported, "the engine makes x64 code (AVX2, BMI), for Linux and Windows");
+            Assert.SkipUnless(header["fma"] == (System.Runtime.Intrinsics.X86.Fma.IsSupported ? 1 : 0), "recorded on a host with another instruction set");
+        }
 
-        using var cases = new FuzzCases((int)header["seed"], vectorsOnly: header["vectors"] != 0);
+        using var cases = new FuzzCases((int)header["seed"], vectorsOnly: header["vectors"] != 0, backend: il ? CpuBackend.Il : CpuBackend.Native);
         var digests = cases.Digests(header["tests"], (int)header["chunk"], lazyFlags: false, shared);
         Assert.Equal(lines.Length - 1, digests.Count);
         for (int i = 0; i < digests.Count; i++)

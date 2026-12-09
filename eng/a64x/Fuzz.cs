@@ -167,7 +167,7 @@ internal sealed unsafe partial class Fuzz : IDisposable
             Console.Error.WriteLine(brief ? $"{key:x8} {n} {first.Replace("\n", " |")[..Math.Min(first.Length, 150)]}" : $"[fuzz] {n:N0} like {key:x8}, the first: {first}");
         if (_mismatches.Count > 40 && !brief) Console.Error.WriteLine($"[fuzz] and {_mismatches.Count - 40} more kinds");
         if (_words && _notNative.Count > 0)
-            Console.Error.WriteLine("[fuzz] not machine code: " + string.Join(", ", _notNative.OrderByDescending(p => p.Value).Take(30).Select(p => $"{p.Key:x8} {p.Value:N0}")));
+            Console.Error.WriteLine("[fuzz] not machine code: " + string.Join(", ", _notNative.OrderByDescending(p => p.Value).Take(int.TryParse(Environment.GetEnvironmentVariable("FUZZ_TOP"), out int top) ? top : 30).Select(p => $"{p.Key:x8} {p.Value:N0}")));
     }
 
     /// <summary>
@@ -179,7 +179,8 @@ internal sealed unsafe partial class Fuzz : IDisposable
         const int Chunk = 1024;
         using var cases = new FuzzCases(seed, vectorsOnly: vectorsOnly);
         var digests = cases.Digests(count, Chunk, lazyFlags: false);
-        File.WriteAllLines(path, [$"seed={seed} tests={count} chunk={Chunk} vectors={(vectorsOnly ? 1 : 0)} fma={(System.Runtime.Intrinsics.X86.Fma.IsSupported ? 1 : 0)}", .. digests]);
+        bool il = cases.Backend == CpuBackend.Il;
+        File.WriteAllLines(path, [$"seed={seed} tests={count} chunk={Chunk} vectors={(vectorsOnly ? 1 : 0)} fma={(System.Runtime.Intrinsics.X86.Fma.IsSupported ? 1 : 0)}{(il ? " il=1" : "")}", .. digests]);
         Console.Error.WriteLine($"[fuzz] {digests.Count} digests in {path}");
     }
 

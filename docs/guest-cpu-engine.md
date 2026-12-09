@@ -55,7 +55,8 @@ the host's side that translates the guest's AArch64 code straight to x64 machine
   makes no x64 code, as on arm64: Blocks made as CIL, below) runs hot loops within a tenth or two of the machine
   code, regions of a loop's blocks faster, but a block costs 0.4 ms to make, a hundred times as much: so kwemu
   interprets code first, and hot blocks are compiled in regions in the background. Under the kernel that takes
-  twice the machine code's time and two thirds of kwemu's JIT's.
+  twice the machine code's time and two thirds of kwemu's JIT's. AdvSIMD's integer arithmetic is the runtime's
+  portable vectors (`Vector128`), as fast as the machine code in vector loops.
 - **kwemu stays**: as the interpreter for the instructions without a translation and for the cases handed back,
   as the maker of every event the kernel sees but system calls and page faults, and as the whole CPU on hosts
   the engine does not cover (it makes x64 code, with AVX2, for Linux and for Windows).
@@ -1090,17 +1091,27 @@ checks of code, the run loop and its ways out are the engine's own; what a block
 - What it has: the integer instructions; loads and stores of every kind, of FP and SIMD registers too; exclusives
   and LSE atomics as for one CPU; of FP and SIMD the moves (FMOV, DUP, INS, UMOV, SMOV, MOVI and its kin, the
   vector logic), FCMP, the conversions between integers and FP values, FADD, FSUB, FMUL, FDIV and FMADD and its
-  kin, and SQADD, UQADD, SQSUB, UQSUB. CIL sees no MXCSR, so FP arithmetic is the host's only where the flags it
-  raises can be had exactly: finite operands and a result that is a normal number or an exact zero, a product
-  that is exact for the fused ones, inexact by an error-free transformation (TwoSum, a fused multiply-add for the
-  error of a product or the remainder of a quotient, with the product or quotient far enough from tiny that the
-  error is not tiny itself); NaNs, infinities, overflow, underflow and any FPCR but the default are the
-  interpreter's. The rest of FP and vector arithmetic, and the exclusives and atomics of several CPUs, are too.
+  kin, SQADD, UQADD, SQSUB, UQSUB, and AdvSIMD's integer arithmetic (below). CIL sees no MXCSR, so FP arithmetic
+  is the host's only where the flags it raises can be had exactly: finite operands and a result that is a normal
+  number or an exact zero, a product that is exact for the fused ones, inexact by an error-free transformation
+  (TwoSum, a fused multiply-add for the error of a product or the remainder of a quotient, with the product or
+  quotient far enough from tiny that the error is not tiny itself); NaNs, infinities, overflow, underflow and any
+  FPCR but the default are the interpreter's. The rest of FP arithmetic (of vectors all of it), the saturating shifts and the shifts by a
+  register, and the exclusives and atomics of several CPUs, are too.
+- **AdvSIMD's integer arithmetic** is the runtime's portable vectors (`System.Runtime.Intrinsics.Vector128`,
+  `IlTranslator.Vector.cs`), which the JIT makes SSE and AVX on x64 and AdvSIMD's own on arm64: add, subtract,
+  multiply and multiply-accumulate (by an element too), the compares, max and min, absolute differences and their
+  sums, halving adds; the pairwise ones (ADDP, UMAXP), those across the lanes (ADDV, UMAXV: halves folded onto
+  each other by shuffles, four steps for bytes), the widening and narrowing ones (UADDLP, UADALP, UMULL, UMLAL,
+  UABAL, ADDHN, XTN, SHRN, UXTL); shifts by an immediate, rounded, inserting (SRI, SLI) and accumulating; CNT,
+  REV, NOT; the permutations (ZIP, UZP, TRN, EXT, TBL, TBX), byte shuffles by tables made when the block is
+  (`Vector128.Shuffle`: an index out of range gives zero, as TBL's does); and the scalar forms of the D registers.
+  A register is read from the register file and written back to it whole.
 
 **Without x64.** An engine whose blocks are CIL makes no machine code of its own: no code cache, no stubs, its state
 from `NativeMemory`, so it needs only a 64-bit runtime that compiles dynamic methods (`CpuEngine.IlSupported`).
-UMULH and SMULH are the host's own on arm64, and among several CPUs every barrier is one there (x64 keeps the order
-of loads and of stores by itself, arm64 does not). Where the engine makes no x64 code, `GuestCpuHost` makes its
+UMULH and SMULH are `Math.BigMul`'s there (the host's own on arm64), and among several CPUs every barrier is one
+there (x64 keeps the order of loads and of stores by itself, arm64 does not). Where the engine makes no x64 code, `GuestCpuHost` makes its
 blocks as CIL, so `--cpu-native` has an engine on arm64 (Windows on Arm, macOS) too. Run here on .NET for
 linux-arm64 under qemu-user (with `DOTNET_TieredCompilation=0` and `DOTNET_EnableWriteXorExecute=0`: with the
 runtime's tiering, qemu-user ran stale code of methods that the runtime had patched, and failed in the runtime's own
@@ -1110,13 +1121,18 @@ there with `--cpu-native` (in 37 s under the emulation) and runs a shell loop, a
 engine's CIL blocks, printing what they print on x64. (What the translator has of FP and SIMD it classifies itself:
 the machine code's classification of those instructions depends on the host's AVX2, which arm64 has not.)
 
-**Checked**: `eng/a64x --fuzz` against Unicorn on x64, three million tests (every integer class, NZCV stored where
-needed, one instruction alone, and the FP and SIMD words it has with FPSR compared, the FP arithmetic among them)
-without a difference; `kb` and the cold-code program print the machine code's checksums, with regions forced
-(`IL_REGION=256`) too; the unit tests pass but for what the backend leaves out (FP and vector arithmetic, several
-CPUs' atomics, the machine code's own counts, register maps and conventions) and, with regions forced, the one
-that counts the ways out to link a jump (none, inside a region); under the kernel the five workloads below print
-what they print on the machine code, with the same count of guest instructions.
+**Checked**: `eng/a64x --fuzz` against Unicorn on x64, four million tests (every integer class, NZCV stored where
+needed, one instruction alone, and the FP and SIMD words it has with FPSR compared, the FP and vector arithmetic
+among them) without a difference, and 80,000 of the FP and SIMD words on arm64; `kb` and the cold-code program
+print the machine code's checksums, with regions forced (`IL_REGION=256`) too, and `kv` those of the machine code
+where it runs, and on arm64 those of x64; the unit tests replay 20,000 random tests of all words and 20,000 of the
+FP and SIMD ones against the digests of runs that Unicorn agreed with (`GoldenTests`, `fuzz-il.txt` and
+`fuzz-il-vectors.txt`: what a block computes and what it hands back depends on nothing of the host's, so the files
+hold on arm64 too), and the engine's other tests pass but
+for what the backend leaves out (FP arithmetic it does not make, several CPUs' atomics, the machine code's own
+counts, register maps and conventions) and, with regions forced, the one that counts the ways out to link a jump
+(none, inside a region); under the kernel the five workloads below print what they print on the machine code, with
+the same count of guest instructions.
 
 **Code that stays hot.** `kb` (built here with clang 18), eight runs of each in turns: the least time of each part,
 and the median of the ratios within a run. The host's times vary by a third from minutes to minutes:
@@ -1154,6 +1170,25 @@ CIL one, each block made the first time it is reached):
 - With all of it made, a pass takes 16.5 ms for 2.2–3.6: the million instructions are 43 MB of x64, the machine
   code's 23 (and 6 of stubs).
 
+**Vectors.** `kv` (`eng/a64x/bench/kv.c`, clang 18 at `-O3`): strlen and memchr as the C libraries' AdvSIMD
+routines have them (CMEQ, SHRN, UMAXV, FMOV and a branch for 16 bytes), a count of bytes (CMEQ, SUB, UADDLP,
+UADALP), loops the compiler vectorized (a sum, a max, a saturating add of bytes), a sum of absolute differences
+(UABAL) and byte planes zipped and unzipped. Code made already (`--repeat 3`, the third run), the least of three
+runs, ms:
+
+| | strlen | memchr | count | auto | sad | zip |
+|---|---|---|---|---|---|---|
+| x64 machine code | 3.3 | 10.3 | 1.9 | 8.3 | — | 1.7 |
+| CIL (ratio) | 3.4 (1.02) | 9.8 (0.95) | 1.6 (0.80) | 11.3 (1.36) | 4.7 | 2.1 (1.22) |
+
+- RyuJIT makes a `Vector128` operation the host's instruction or two, so a vector loop as CIL runs as the machine
+  code does. The machine code has no UABAL (the interpreter's under the kernel, so a64x stops at sad).
+- What would not do: ADDV and UMAXV as a method of C# over the lanes made memchr nineteen times as slow (295 ms
+  the whole run, for 15 on the machine code); halves folded by shuffles are four instructions of the host.
+- Of 300,000 random words of the FP and SIMD class, one a test, the machine code runs 257,000 and CIL 225,000
+  (200,000 before the vectors' arithmetic); what is left is mostly FP arithmetic, whose operands at random are out
+  of range for CIL's exact flags more often than not, and FP arithmetic of vectors.
+
 **Under the kernel.** The five workloads of the base shell (`--distro none`), three rounds in one boot each, every
 configuration in the same hour; the third round, and the whole run (boot, the files the workloads use, three
 rounds), seconds:
@@ -1172,6 +1207,13 @@ rounds), seconds:
   took 2.9 s of the JIT's thread, and kwemu interpreted 450,000 stretches before their code was made.
 - On a ninth of the engine's own blocks' price the session takes two thirds of the time, and CIL is faster than
   kwemu's JIT, which sees the same code through Wasm, in every workload and by half in all.
+- Where the time goes (`NUNKERNEL_CPU_TIMES=1`, four rounds of the shell loop, awk, sort and gzip in a boot): of
+  22.5 s in the engine's `kw_run`, 20.2 s in blocks made as CIL, 0.8 s in the engine around them and 1.35 s in
+  kwemu's interpreter (12 M instructions in 1.2 M calls). A block is entered every 16 guest instructions. In
+  perf's samples of the blocks the TLB's look-ups are a quarter, loads and stores of the register file 17.5 %,
+  copies between host registers that the JIT makes 16.5 %, and the frame's pushes and pops 5.7 %. Guest calls as
+  the host's calls are 5 % faster than as jumps (`IL_NOCALLS=1`); longer regions are not faster; two threads of the
+  JIT halve the stretches interpreted while code waits, and make the first round faster.
 - What the engine still leaves to kwemu here: 35 M instructions in 3.5 M calls with regions (FP arithmetic of
   awk's with operands or results it does not make, and code waiting for its region), each call a way out and back
   of some µs. Before the FP and SIMD moves were made (DUP, MOVI, FMOV in musl's string functions) the shell loop
@@ -1183,14 +1225,18 @@ tier, for hot code, compiled in the background, which is how it runs here under 
 kwemu's interpreter, whose way out and back of some µs a stretch is now the larger cost. On x64 the engine's own
 translator is cheaper and its code as good or better, so CIL is for the hosts it makes no code for: on arm64 this is
 an engine that runs where only kwemu runs now, and on x64 it says what such an engine would be. What would make it
-better there: kwemu's interpreter reached without a way out of the engine for every stretch (or an interpreter of
-the engine's own), and the rest of FP and vector arithmetic.
+better there: what goes on in a block, where nine tenths of the time is (registers loaded and stored, the TLB),
+kwemu's interpreter reached without a way out of the engine for every stretch (or an interpreter of the engine's
+own), and the rest of FP arithmetic.
 
 Diagnostics: `IL_REGION=n` (regions of n instructions at most, made the first time too; 0: none), `IL_NOLOOP=1`,
 `IL_NOCALLS=1`, `IL_SPLIT=0` and `IL_WRITEBACK=1` turn off, for comparison, regions, the loops, the calls, the pairs'
 halves looked up apart, and registers stored as written (stored on every way out instead);
-`NUNKERNEL_CPU_IL_THREADS` the JIT's threads for blocks compiled in the background (one by default),
-`NUNKERNEL_CPU_IL_STRETCH=n` the least the interpreter runs of code not made yet (longer stretches were not faster).
+`NUNKERNEL_CPU_IL_THREADS` the JIT's threads for blocks compiled in the background (by default half the cores,
+one to four), `NUNKERNEL_CPU_IL_STRETCH=n` the least the interpreter runs of code not made yet (longer stretches
+were not faster); `NUNKERNEL_CPU_TIMES=1` times `kw_run`, the engine, its blocks and kwemu's interpreter (`-v`
+prints them), and `IL_COUNT=1` has every method count its entries where the machine code counts its host
+instructions (`-v` prints the count as theirs).
 
 ## What is left
 

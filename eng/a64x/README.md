@@ -36,7 +36,7 @@ run (the count says how much of a set of words is covered). `--lazy-flags` tests
 reader needs it, `--fpsr` compares FPSR too, `--shared` tests the engine as it is for a CPU among several (locked
 atomic instructions, exclusives as a compare-and-swap); `FUZZ_SIMD=1` draws words of the FP and SIMD class only,
 `FUZZ_SINGLE=1` one instruction a test, `FUZZ_BRIEF=1` prints a line per kind of difference, `FUZZ_SHOW=word` a
-test's registers.
+test's registers, `FUZZ_TOP=n` (with `--words`) so many of the words not run as machine code, not 30.
 
 The unit tests replay such runs without Unicorn (`tests/Nunkernel.GuestCpu.Test/GoldenTests.cs`), against digests
 recorded here. When the set of translated instructions changes, the tests drawn change with it; make the files again,
@@ -46,6 +46,9 @@ once the comparison itself is clean:
 G=../../tests/Nunkernel.GuestCpu.Test/Golden
 dotnet bin/Release/net10.0/a64x.dll --fuzz 300000 --seed 1001 --fpsr --record $G/fuzz.txt
 FUZZ_SIMD=1 dotnet bin/Release/net10.0/a64x.dll --fuzz 300000 --seed 2002 --fpsr --record $G/fuzz-vectors.txt
+# blocks made as CIL: fewer tests (each is a method for the JIT), the same files on any host
+NUNKERNEL_CPU_BACKEND=il dotnet bin/Release/net10.0/a64x.dll --fuzz 20000 --seed 1001 --fpsr --record $G/fuzz-il.txt
+NUNKERNEL_CPU_BACKEND=il FUZZ_SIMD=1 dotnet bin/Release/net10.0/a64x.dll --fuzz 20000 --seed 2002 --fpsr --record $G/fuzz-il-vectors.txt
 ```
 
 `gen-programs.py` makes `tests/Nunkernel.GuestCpu.Test/Programs.cs` from `Programs.s` there (needs
@@ -58,6 +61,7 @@ FUZZ_SIMD=1 dotnet bin/Release/net10.0/a64x.dll --fuzz 300000 --seed 2002 --fpsr
 | `Fuzz.cs` | Unicorn beside the engine on random tests (the tests themselves: `FuzzCases.cs` of the unit tests) |
 | `gen-programs.py` | The unit tests' programs from their assembly source |
 | `bench/kb.c` | The integer micro-benchmarks (GPL-2.0-or-later: partly unkernel's `kbench.c`) |
+| `bench/kv.c` | The AdvSIMD integer micro-benchmarks (aarch64 only) |
 | `bench/gen-cold.py` | Writes the cold-code benchmark |
 | `bench/count.sh` | The count of host instructions in generated code for `kb`, for one checkout or several (a measure that is the same every run) |
 | `bench/sdk-bench.sh`, `bench/qemu-system.py` | The .NET SDK workload, and the script that ran it under QEMU's system mode |

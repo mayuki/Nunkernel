@@ -2,7 +2,6 @@ using System.Buffers.Binary;
 using System.Numerics;
 using System.Reflection;
 using System.Reflection.Emit;
-using System.Runtime.Intrinsics.Arm;
 using System.Runtime.Intrinsics.X86;
 
 namespace Nunkernel.GuestCpu;
@@ -22,8 +21,12 @@ internal sealed unsafe partial class IlTranslator
     private static readonly MethodInfo s_bswap32 = typeof(BinaryPrimitives).GetMethod(nameof(BinaryPrimitives.ReverseEndianness), [typeof(uint)])!;
     private static readonly MethodInfo s_bswap16 = typeof(BinaryPrimitives).GetMethod(nameof(BinaryPrimitives.ReverseEndianness), [typeof(ushort)])!;
     private static readonly MethodInfo s_mulHigh = typeof(Bmi2.X64).GetMethod(nameof(Bmi2.X64.MultiplyNoFlags), [typeof(ulong), typeof(ulong)])!;
-    private static readonly MethodInfo s_umulh = typeof(ArmBase.Arm64).GetMethod(nameof(ArmBase.Arm64.MultiplyHigh), [typeof(ulong), typeof(ulong)])!;
-    private static readonly MethodInfo s_smulh = typeof(ArmBase.Arm64).GetMethod(nameof(ArmBase.Arm64.MultiplyHigh), [typeof(long), typeof(long)])!;
+    private static readonly MethodInfo s_umulh = typeof(IlTranslator).GetMethod(nameof(UMulHigh), BindingFlags.NonPublic | BindingFlags.Static)!;
+    private static readonly MethodInfo s_smulh = typeof(IlTranslator).GetMethod(nameof(SMulHigh), BindingFlags.NonPublic | BindingFlags.Static)!;
+
+    // Math.BigMul's high half: on arm64 its UMULH and SMULH
+    private static ulong UMulHigh(ulong a, ulong b) => Math.BigMul(a, b, out _);
+    private static long SMulHigh(long a, long b) => Math.BigMul(a, b, out _);
 
     private void Call(MethodInfo m) => il.Emit(OpCodes.Call, m);
 
@@ -483,14 +486,13 @@ internal sealed unsafe partial class IlTranslator
     private bool Dp3(uint w, bool emit)
     {
         int op31 = (int)(w >> 21) & 7;
-        if (op31 is 2 or 6 && !Bmi2.X64.IsSupported && !ArmBase.Arm64.IsSupported) return false;
         if (!emit) return true;
         bool sf = (w >> 31) != 0, neg = ((w >> 15) & 1) != 0;
         int rm = (int)(w >> 16) & 31, ra = (int)(w >> 10) & 31, rn = (int)(w >> 5) & 31, rd = (int)w & 31;
         if (rd == 31) return true;
         if (op31 is 2 or 6 && !Bmi2.X64.IsSupported)
         {
-            // An arm64 host: UMULH and SMULH are its own
+            // Another host than x64 (arm64: UMULH and SMULH are its own)
             LdX(rn); LdX(rm); Call(op31 == 2 ? s_smulh : s_umulh); StX(rd);
             return true;
         }

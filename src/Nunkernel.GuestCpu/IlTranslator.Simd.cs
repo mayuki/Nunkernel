@@ -41,7 +41,7 @@ internal sealed unsafe partial class IlTranslator
         if ((w & 0x9FE08400) == 0x0E000400) return Copy(w, emit);
         if ((w & 0x9FF80C00) == 0x0F000400) return ModifiedImmediate(w, emit);
         if ((w & 0x9F20FC00) == 0x0E201C00) return VectorLogic(w, emit);
-        return false;
+        return AdvSimd(w, emit);
     }
 
     // ---- the register file's FP and SIMD registers ----

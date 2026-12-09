@@ -34,6 +34,10 @@ public sealed unsafe partial class CpuEngine
     private long _ilBlocks;
     private const long IlBlocksMost = 1 << 18;
     private ulong _lastMissPc = ulong.MaxValue, _lastMissAddress;
+    // (diagnostics: NUNKERNEL_CPU_TIMES=1 times the blocks' code apart from the engine's own work between them)
+    private static readonly bool s_times = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_TIMES") == "1";
+    internal long BlockTicks;
+
     /// <summary>Diagnostics: the ways out of blocks made as CIL, by reason.</summary>
     internal readonly long[] ExitsByReason = new long[16];
 
@@ -128,8 +132,8 @@ public sealed unsafe partial class CpuEngine
     }
 
     /// <summary>
-    /// The JIT's thread for blocks compiled in the background, one for every engine of the process
-    /// (<c>NUNKERNEL_CPU_IL_THREADS</c>: more): a JIT's compile is a few hundred µs of one core.
+    /// The JIT's threads for blocks compiled in the background, for every engine of the process: half the cores, one
+    /// to four (<c>NUNKERNEL_CPU_IL_THREADS</c>: another number). A JIT's compile is a millisecond of one core.
     /// </summary>
     private static class IlCompiler
     {
@@ -138,7 +142,8 @@ public sealed unsafe partial class CpuEngine
         private static BlockingCollection<Action> Start()
         {
             var work = new BlockingCollection<Action>();
-            int threads = int.TryParse(Environment.GetEnvironmentVariable("NUNKERNEL_CPU_IL_THREADS"), out int n) && n > 0 ? n : 1;
+            // (two on this study's host of four cores: the first round of a workload waited half as long for its code)
+            int threads = int.TryParse(Environment.GetEnvironmentVariable("NUNKERNEL_CPU_IL_THREADS"), out int n) && n > 0 ? n : Math.Clamp(Environment.ProcessorCount / 2, 1, 4);
             for (int i = 0; i < threads; i++)
                 new Thread(() => { foreach (Action a in work.GetConsumingEnumerable()) a(); }) { IsBackground = true, Name = "CIL blocks" }.Start();
             return work;
@@ -251,7 +256,9 @@ public sealed unsafe partial class CpuEngine
             nint host = block.Entry;
         enter:
             *(int*)(_state + SRetDepth) = 0; // (no frame of a guest call is left: their return addresses go)
+            long t0 = s_times ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             int reason = ((delegate*<byte*, byte*, long, int>)host)(regs, _state, budget);
+            if (s_times) BlockTicks += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
             budget = *(long*)(_state + SBudget);
             if (_bounced) EndBounce();
             _nativeExits++;

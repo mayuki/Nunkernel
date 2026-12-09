@@ -546,13 +546,14 @@ internal sealed unsafe partial class IlTranslator
         il = dm.GetILGenerator(256 + instructions * 64);
         Array.Clear(_x); Array.Clear(_st);
         _fa = _fb = _fr = _fv = null; _t0 = _t1 = _t2 = _ea = _h = _te = _ti = _h2 = _ea2 = null;
-        _cold.Clear(); _selfCells.Clear(); _linked.Clear();
+        _cold.Clear(); _selfCells.Clear(); _linked.Clear(); _vtemps.Clear();
         _preload = 0;
         foreach (Body b in _bodies) { b.Label = il.DefineLabel(); b.HasStop = b.HasReload = false; }
 
         // Entry: the budget covers the whole block (and no interrupt is pending, nor anything from another CPU)
         Label stop = Cold(() => Exit(CpuEngine.ExitBudget, pc, new Snap(0, FK.Stored, true, 0)));
         StopUnless(stop, head.Count);
+        if (s_countEntries) { SAddr(CpuEngine.SHost); SAddr(CpuEngine.SHost); E(OpCodes.Ldind_I8); I8(1); E(OpCodes.Add); E(OpCodes.Stind_I8); }
         Label preload = il.DefineLabel();
         // A region: entry, the registers loaded (at the method's end, where its code has said which), its blocks
         if (_region) E(OpCodes.Br, preload);
@@ -619,6 +620,9 @@ internal sealed unsafe partial class IlTranslator
         block.DepsAt = _e.ArenaAdd(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_deps));
         return block;
     }
+
+    // (diagnostics: IL_COUNT=1 has every method count its entries, in the state's count of host instructions)
+    private static readonly bool s_countEntries = Environment.GetEnvironmentVariable("IL_COUNT") == "1";
 
     /// <summary>Diagnostics: the blocks of the methods made, which regions make more than one each.</summary>
     public long RegionBodies;

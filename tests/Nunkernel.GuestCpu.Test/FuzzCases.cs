@@ -24,13 +24,16 @@ internal sealed unsafe class FuzzCases : IGuestPages, IDisposable
     private readonly Random _rng;
     private readonly uint[]? _words;
     private readonly bool _single, _vectorsOnly;
+    private readonly CpuBackend _backend;
 
     /// <param name="words">Instruction words to draw from; null: random ones.</param>
     /// <param name="single">One instruction a test.</param>
     /// <param name="vectorsOnly">Random words of the FP and SIMD class only.</param>
-    public FuzzCases(int seed, uint[]? words = null, bool single = false, bool vectorsOnly = false)
+    /// <param name="backend">What the engines make blocks as; null: the default (NUNKERNEL_CPU_BACKEND).</param>
+    public FuzzCases(int seed, uint[]? words = null, bool single = false, bool vectorsOnly = false, CpuBackend? backend = null)
     {
         _rng = new Random(seed); _words = words; _single = single; _vectorsOnly = vectorsOnly;
+        _backend = backend ?? new CpuEngineOptions().Backend;
         new Span<byte>(Memory, (int)MemorySize).Clear();
         _rng.NextBytes(new Span<byte>(Memory + DataBase, (int)DataSize));
     }
@@ -49,7 +52,7 @@ internal sealed unsafe class FuzzCases : IGuestPages, IDisposable
     public CpuEngine NewEngine(bool lazyFlags, int[]? mapped = null, bool shared = false) => new(new CpuEngineOptions
     {
         NoChain = true, AlwaysSaveFlags = !lazyFlags, Mapped = mapped ?? [31, 0, 1, 8, 9, 19, 20, 2, 10, 21],
-        Peers = shared ? new CpuEnginePeers() : null,
+        Peers = shared ? new CpuEnginePeers() : null, Backend = _backend,
     }, this);
 
     // ---- what to run ----
@@ -392,6 +395,8 @@ internal sealed unsafe class FuzzCases : IGuestPages, IDisposable
     /// Runs count tests and gives a digest of every <paramref name="chunk"/> of them: of how each came back, of its
     /// registers afterwards, and of the data at the chunk's end.
     /// </summary>
+    public CpuBackend Backend => _backend;
+
     public List<string> Digests(long count, int chunk, bool lazyFlags, bool shared = false)
     {
         var digests = new List<string>();

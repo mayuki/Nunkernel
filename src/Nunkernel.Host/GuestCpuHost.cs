@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Nunkernel.GuestCpu;
 using Nunkernel.Runtime.Execution;
@@ -12,7 +13,8 @@ namespace Nunkernel.Host;
 /// <param name="InterpreterCalls">Calls of the interpreter for them.</param>
 /// <param name="Untranslated">The instructions without a translation that the interpreter was called for most (the first of a run), by their word with the register fields cleared, and how often.</param>
 public sealed record GuestCpuStatistics(
-    CpuEngineStatistics Engine, long Runs, long NativeInstructions, long Interpreted, long InterpreterCalls, IReadOnlyList<(uint Word, long Count)> Untranslated);
+    CpuEngineStatistics Engine, long Runs, long NativeInstructions, long Interpreted, long InterpreterCalls, IReadOnlyList<(uint Word, long Count)> Untranslated,
+    TimeSpan InEngine = default, TimeSpan InInterpreter = default, TimeSpan InRun = default);
 
 /// <summary>
 /// The guest's CPU on the host's side (docs/guest-cpu-engine.md): where the kernel calls kwemu's run loop, the host
@@ -115,7 +117,9 @@ internal sealed unsafe class GuestCpuHost : IDisposable
             CpuEngineStatistics engine = default;
             foreach (Core c in cores) engine += c.Engine.Statistics;
             return new(engine, cores.Sum(c => c.Runs), cores.Sum(c => c.Native), cores.Sum(c => c.Interpreted), cores.Sum(c => c.InterpreterCalls),
-                [.. untranslated.Select(p => (Word: p.Key, Count: p.Value)).OrderByDescending(p => p.Count).Take(40)]);
+                [.. untranslated.Select(p => (Word: p.Key, Count: p.Value)).OrderByDescending(p => p.Count).Take(40)],
+                Stopwatch.GetElapsedTime(0, cores.Sum(c => c.EngineTicks)), Stopwatch.GetElapsedTime(0, cores.Sum(c => c.InterpreterTicks)),
+                Stopwatch.GetElapsedTime(0, cores.Sum(c => c.RunTicks)));
         }
     }
 
@@ -217,6 +221,7 @@ internal sealed unsafe class GuestCpuHost : IDisposable
         public readonly CpuEngine Engine;
         public readonly Dictionary<uint, long> Untranslated = [], HandedBack = [];
         public long Runs, Native, Interpreted, InterpreterCalls;
+        public long EngineTicks, InterpreterTicks, RunTicks; // (NUNKERNEL_CPU_TIMES=1)
         public ulong FlushFrom;
         private readonly byte* _mem;
         private readonly ulong _memSize;
@@ -285,8 +290,20 @@ internal sealed unsafe class GuestCpuHost : IDisposable
             return Seat.Interpret(Address, regsAddress);
         }
 
+        // (diagnostics: NUNKERNEL_CPU_TIMES=1 times the engine, the interpreter's calls for it, and kw_run as a whole)
+        private static readonly bool s_times = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_TIMES") == "1";
+
         /// <summary>kw_run: runs guest code from regs until an event, which is the result.</summary>
         public int Run(long regsAddress)
+        {
+            if (!s_times) return RunCore(regsAddress);
+            long t = Stopwatch.GetTimestamp();
+            int ev = RunCore(regsAddress);
+            RunTicks += Stopwatch.GetTimestamp() - t;
+            return ev;
+        }
+
+        private int RunCore(long regsAddress)
         {
             Runs++;
             byte* cpu = _mem + Address;
@@ -311,7 +328,9 @@ internal sealed unsafe class GuestCpuHost : IDisposable
             while (true)
             {
                 long before = budget;
+                long t0 = s_times ? Stopwatch.GetTimestamp() : 0;
                 CpuExit exit = Engine.Run((byte*)regs, ref budget);
+                if (s_times) EngineTicks += Stopwatch.GetTimestamp() - t0;
                 long ran = before - budget;
                 *(long*)(cpu + CpuIcount) += ran;
                 Native += ran;
@@ -416,7 +435,9 @@ internal sealed unsafe class GuestCpuHost : IDisposable
                 long part = Math.Min(count, budget);
                 *nzcv = CpuEngine.NzcvFromFlags(Engine.Flags);
                 *(long*)(cpu + CpuBudget) = part;
+                long t1 = s_times ? Stopwatch.GetTimestamp() : 0;
                 int ev = Interpret(regsAddress);
+                if (s_times) InterpreterTicks += Stopwatch.GetTimestamp() - t1;
                 long done = part - *(long*)(cpu + CpuBudget);
                 budget -= done;
                 Interpreted += done;
