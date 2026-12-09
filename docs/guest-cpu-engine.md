@@ -45,7 +45,7 @@ kernel (Wasm → CIL)                               host (C#)
          │                                            ▼
          │                                  blocks of machine code, jumping to one another, until
          │                                    · a system call ───────────────► the event, made by the host
-         │                                    · the budget does not cover the next block ─► kwemu ends the slice
+         │                                    · the budget does not cover the next block ─► the event, by the host
          │                                    · an access to a page the guest may not access so ─► the event, by the host
          │                                    · an instruction without a translation, or one that hands itself
          │                                      back (a NaN, a conversion that may not fit)
@@ -61,7 +61,7 @@ tell the host first. kwemu's JIT is off. Nothing of the kernel is patched or reb
 kernel is byte for byte what it was.
 
 **The contract is kwemu's** (`include/kw_emu.h`): the register file where the kernel has it (`struct kw_regs`),
-the instruction budget counted down exactly, events with the registers at an instruction boundary, page tables
+the instruction budget counted down by every instruction, events with the registers at an instruction boundary, page tables
 (the Sv48 layout) that the CPU reads and never writes. The host walks them as kwemu does, and where an entry
 lacks a bit the access is kwemu's, which raises the fault.
 
@@ -119,8 +119,11 @@ does, is covered because both mappings are the same page of memory.
 What is weaker than kwemu, and said in `GuestCpuHost`: a store into code takes effect when the code's page is
 next entered from another page, at the next IC IVAU of it or at a flush of its mapping, not at the next
 instruction: as on hardware, which asks for the IC IVAU. NZCV in an event's registers is what the guest's code can
-still read (flags that the code sets again before it reads them may be older ones). An instruction set option
-that kwemu has switched off is not switched off in the engine.
+still read (flags that the code sets again before it reads them may be older ones). A slice of 4,096
+instructions or more (the kernel's are of 200,000) may end before its budget is used up, by fewer instructions
+than a block has: the host makes the event where the next block does not fit, instead of having kwemu run what is
+left one instruction at a time; the budget that is left and the count of instructions are exact. An instruction
+set option that kwemu has switched off is not switched off in the engine.
 
 **Several CPUs.** An SMP kernel is an instance of the kernel per CPU on one memory, each in threads of its own, and
 each CPU has an engine of its own here, with its own code, TLBs and slots (`GuestCpuHost.Seat`,
@@ -146,18 +149,18 @@ lasts, and a garbage collection in the host must not wait for every CPU's thread
 
 **What it runs.** All of the integer instructions; LDAR, STLR, LDAPR, CAS, SWP and the LD\<op\> atomics, LDXR
 and STXR; loads and stores of B, H, S, D and Q registers in every addressing form, LD1 and ST1 of registers and
-of single elements, LD1R; DC ZVA, the cache cleaning forms, IC IVAU, barriers, MRS and MSR of TPIDR_EL0, MRS of
-FPCR, DCZID_EL0 and CTR_EL0, SVC. Scalar FP: arithmetic, fused multiply-add, compares and conditional compares,
+of single elements, LD1R; DC ZVA, the cache cleaning forms, IC IVAU, barriers, MRS and MSR of TPIDR_EL0, NZCV,
+FPCR and FPSR, MRS of DCZID_EL0 and CTR_EL0, SVC. Scalar FP: arithmetic, fused multiply-add, compares and conditional compares,
 conditional select, the conversions to and from integers, the rounding instructions, the moves. AdvSIMD:
 immediates, DUP, INS, UMOV, SMOV, the logical instructions, add and subtract, compares, maxima and minima,
 multiplication, the pairwise forms, saturating add and subtract, shifts by an immediate and by a register, the
-widening and narrowing instructions, ZIP, UZP, TRN, EXT, TBL of one register, CNT, REV, XTN and the saturating
+widening and narrowing instructions, ZIP, UZP, TRN, EXT, TBL of one register and of two, CNT, REV, XTN and the saturating
 narrows, the reductions. With the host's extensions: AES (AES-NI), SHA-1 and SHA-256 (SHA-NI), PMULL
-(PCLMULQDQ). Not yet: the pairs of exclusives and CASP, vector floating point, LD2 to LD4, TBL of several
-registers, MSR of FPCR and FPSR, MRS and MSR of NZCV. On the SDK workload the interpreter is called 18,000 times
-for those and for what is handed back, and runs 7,000 instructions. (Loads and stores in two pages were another
-370,000 calls before the engine ran them: nine in ten a Q register or a pair in the runtime's copying and clearing
-of memory.)
+(PCLMULQDQ). Not yet: the pairs of exclusives and CASP, vector floating point, LD2 to LD4, TBL of three and four
+registers and TBX, MRS of the ID registers. On the SDK workload the interpreter is called 12,000 times
+for those and for what is handed back, and runs 600 instructions. (Loads and stores in two pages were another
+370,000 calls before the engine ran them, nine in ten a Q register or a pair in the runtime's copying and clearing
+of memory; the moves of NZCV, FPSR and FPCR, with which the runtime keeps them around its own work, 4,700.)
 
 ### Measured
 
@@ -223,6 +226,54 @@ guest's memory itself, 18% the instructions' own arithmetic. Nine tenths of it i
 half of it in 1,500. A guest instruction costs 1.0 ns on average there (1.1 ns on the host at 2.1 GHz, where
 kwemu and the shell workloads take half as long again: this code waits for memory more than it computes), three times what it costs in a small
 hot loop.
+
+### The hot blocks
+
+What a second pass over the code that stays hot could gain was measured before one was built: a profile's samples
+laid on the blocks of the code cache (`NUNKERNEL_CPU_DUMP`), and for one run counters in generated code. Nine
+tenths of generated code's time is in 8,200 of the 1.3 M blocks, 4.9 MB of code. Those blocks:
+
+- **are short**: 20 guest instructions on average. Of their instructions 27% are loads, 13% stores, 14%
+  conditional branches, 20% arithmetic, 10% moves and 9% compares; one in twenty ends the block (a call, a return,
+  a jump). The script's hot code is not loops over arrays: it is calls, and pointers followed.
+- **take 4.9 host instructions for a guest instruction** (5.2 before the first two changes below):
+
+  | Host instructions a guest instruction | For |
+  |---|---|
+  | 1.7 | The look into the TLB: 0.24 looks a guest instruction, seven instructions each |
+  | 0.15 | What a group's check found to add, kept for its other accesses |
+  | 0.65 | Moves between host registers and the register file |
+  | 0.29 | The budget: its check at a block's start and its count stretch by stretch |
+  | 0.21 | NZCV stored where a later reader may not find it in the host's flags, and read back |
+  | 0.17 | The jump cache |
+  | 1.8 | The guest's own work: its memory accesses (0.47), arithmetic, moves and branches |
+
+- **look into the TLB for half of their loads and stores** (0.24 of 0.40): a pointer that was just loaded is
+  another page to ask for, and no access before it has asked. By base register: 22% of the accesses are through
+  SP and 5% through the frame pointer, 49% through the other registers that have a host register, 23% through
+  registers of the file.
+
+What followed from it:
+
+- **Kept.** The index of the TLB's entry by RORX (one instruction for a copy and a shift), and a group's addend
+  left in RCX between two accesses of the group that follow each other: 5.2 to 4.9 host instructions.
+- **Tried and not kept.** A group through SP is in the page of the group through SP before it 98 times in 100
+  (97 for the frame pointer; for single accesses 93 and 95; through any register 82 for groups and 49 for single
+  accesses, 16 through X8, which carries one pointer after another). An entry for that page saves three of a
+  check's nine instructions. Its first form took an address at the top of the address space for a page while the
+  entry was empty (`eng/a64x --fuzz` found it at once); the exact form, with the limits in memory and zero while
+  the entry is empty, came to 4.89 from 4.92 and was dropped.
+- **Not built.** 16% of the single accesses' looks are through a register whose value the block's own code fixes
+  (ADRP, MOVZ and MOVK): the entry's place and the page to compare are then known when the block is made, four
+  instructions for seven. About 1.5% of the hot blocks' instructions.
+- **Registers.** The nine guest registers with a host register cover 64% of the hot blocks' references to
+  registers, the best nine by that count 66%, eleven 72%. A block's own best nine would cover 91%, but a block
+  that borrows a host register stores and loads on its way in and on every way out: about four moves, for a
+  register that a block of 20 instructions refers to three times.
+
+So a second pass over a hot block or loop has little to take away here. What costs is one look into the TLB for
+every pointer followed and one block's worth of bookkeeping for every 20 instructions, and neither depends on
+how well a block is translated.
 
 ### Tested
 
@@ -528,23 +579,23 @@ to 3.8 times, most of it from floating point and vectors as the host's.
 
 By what the profile above says, in the order of what each could give:
 
-1. **A second pass over the code that stays hot.** Nine tenths of generated code's time is in 8,200 blocks. What
-   costs there is what one pass over a block cannot remove: a look into the TLB per group of accesses per
-   execution, 22 of the guest's 31 registers in memory, a block's worth of code per branch target (53 bytes of
-   x64 a guest instruction with its stubs, and a front end that waits for it). A translation of a hot loop or
-   trace as a whole (its registers in host registers for as long as it runs, the look-ups of what does not change
-   in it made once, its blocks laid out in the order they run) is the classic answer and would be a tier of its
-   own. It is the only step left that could give tenths rather than hundredths.
-2. **Leaving generated code** (6.4 M times in the script): TLB fills (1.9 M: a walk of the page tables in machine
-   code would make one a few dozen instructions), indirect branches that the jump cache does not have (1.6 M),
-   links (1.1 M). Guest returns after any of these go through the jump cache, because the stack of host return
-   addresses is given up at every exit; kept across the exits that change no mapping, the host would predict them.
+1. **The look into the TLB**, a third of the hot blocks' host instructions with what is around it (The hot
+   blocks, above). One look is seven instructions and cannot be fewer by much; what can still go are looks that
+   are not needed: through a register whose value the block's code fixes (1.5% of the instructions), and through
+   registers that hold their value from block to block, if two more host registers were had for it (R14, by
+   keeping the register file in the engine's state, and R15, by counting the budget in memory). A second pass
+   over hot blocks, as a tier of its own, would not change this: see there.
+2. **Leaving generated code** (6.6 M times in the script): TLB fills (2.0 M: a walk of the page tables in machine
+   code would make one a few dozen instructions, for about 1% of the script's time), indirect branches that the
+   jump cache does not have (1.6 M), links (1.2 M). Guest returns after any of these go through the jump cache,
+   because the stack of host return addresses is given up at every exit; kept across the exits that change no
+   mapping, the host would predict them.
 3. **Translating** (3.6 s of the 39): the guest's JIT makes its code anew in every process, and the engine after
    it. A cache by content would need translations that do not depend on where the code lies.
 4. **Code shared by the CPUs**: every CPU translates what it runs. One cache for all would need its links, its
    slots and its invalidation to be safe between threads.
-5. **The instructions still interpreted**: vector floating point, LD2 to LD4, the pairs of exclusives. Rare in
-   what ran here.
+5. **The instructions still interpreted**: vector floating point, LD2 to LD4, the pairs of exclusives, MRS of
+   the ID registers. 570 calls of the interpreter in the script.
 6. **Other hosts**: Windows, arm64.
 
 ## What is not known
@@ -553,8 +604,8 @@ By what the profile above says, in the order of what each could give:
   engine. Their JITs make code the same way (new pages, IC IVAU, patches), but nothing here measured them.
 - Workloads that are faster on several CPUs with kwemu: the SDK script is not, and nothing else was measured on
   the engine with more than one.
-- How much a second, optimizing tier would give on code like the SDK's, where most instructions run in code that
-  is not hot for long.
+- What a second, optimizing tier would give where guest code does stay in loops (numeric code, a JIT's own
+  compiled loops): the SDK's hot code has none to speak of, and nothing else was profiled so.
 - Windows on Arm and macOS: no measurement here is from an arm64 host.
 
 ## Reproducing

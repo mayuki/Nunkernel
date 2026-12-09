@@ -213,8 +213,62 @@ internal sealed unsafe class FuzzCases : IGuestPages, IDisposable
             return 3;
         }
         if (!_single && !_vectorsOnly && _words is null && _rng.Next(6) == 0 && room > 10) return FrameTest(at);
+        if (!_single && !_vectorsOnly && _words is null && _rng.Next(8) == 0 && room > 12) return ConstantTest(at);
         n = Math.Min(n, room - 2);
         for (int i = 0; i < n; i++) at[i] = RandomWord(e);
+        at[n] = Udf;
+        return n;
+    }
+
+    /// <summary>
+    /// Accesses through a register that the code itself gives its value, as code reaches statics and tables: MOVZ
+    /// and MOVK or ADRP, then loads and stores at constant offsets, with the register copied, moved by an
+    /// immediate, or given something else in between. (The translator knows such an address when it makes the block.)
+    /// </summary>
+    private int ConstantTest(uint* at)
+    {
+        ulong pc = (ulong)((byte*)at - Memory);
+        // Somewhere in the data, now and then just before a page's end
+        ulong target = DataBase + 0x2000 + (ulong)_rng.Next((int)DataSize - 0x4000) & ~7UL;
+        if (_rng.Next(4) == 0) target = (target | 0xFFF) - (ulong)_rng.Next(12);
+        uint b = (uint)_rng.Next(31);
+        int n = 0;
+        if (_rng.Next(3) == 0)
+        {
+            // ADRP and ADD
+            long pages = (long)(target >> 12) - (long)(pc >> 12);
+            at[n++] = 0x90000000 | (uint)(pages & 3) << 29 | (uint)(pages >> 2 & 0x7FFFF) << 5 | b;
+            at[n++] = 0x91000000 | (uint)(target & 0xFFF) << 10 | b << 5 | b;
+        }
+        else
+        {
+            at[n++] = 0xD2A00000 | (uint)(target >> 16 & 0xFFFF) << 5 | b;   // MOVZ, shifted by 16
+            at[n++] = 0xF2800000 | (uint)(target & 0xFFFF) << 5 | b;         // MOVK
+        }
+        int more = _rng.Next(3, 8);
+        for (int i = 0; i < more; i++)
+        {
+            uint rt = (uint)_rng.Next(31), load = (uint)_rng.Next(2), other = (uint)_rng.Next(31), w;
+            if (_rng.Next(10) == 0) rt = b; // (a load into the base: its value is not known any more)
+            switch (_rng.Next(13))
+            {
+                case 0: w = 0xF9000000 | load << 22 | (uint)_rng.Next(16) << 10 | b << 5 | rt; break;                     // LDR, STR X
+                case 1: w = 0xB9000000 | load << 22 | (uint)_rng.Next(32) << 10 | b << 5 | rt; break;                     // W
+                case 2: w = (_rng.Next(2) == 0 ? 0x39000000u : 0x79000000u) | load << 22 | (uint)_rng.Next(64) << 10 | b << 5 | rt; break; // B, H
+                case 3: w = 0xF8000000 | load << 22 | ((uint)_rng.Next(-64, 64) & 0x1FF) << 12 | b << 5 | rt; break;      // LDUR, STUR
+                case 4: w = (_rng.Next(3) switch { 0 => 0x39800000u, 1 => 0x79C00000u, _ => 0xB9800000u }) | (uint)_rng.Next(16) << 10 | b << 5 | rt; break; // LDRSB, LDRSH to W, LDRSW
+                case 5: w = (_rng.Next(2) == 0 ? 0x91000000 : 0xD1000000) | (uint)_rng.Next(40) << 10 | b << 5 | b; break; // the base moves by an immediate
+                case 6: w = 0x91000000 | (uint)_rng.Next(64) << 10 | b << 5 | other; b = other; break;                    // another register at a distance
+                case 7: w = 0xAA0003E0 | b << 16 | other; b = other; break;                                              // MOV: another register, the same value
+                case 8: w = 0xF2800000 | (uint)_rng.Next(3) << 21 | (uint)_rng.Next(0x10000) << 5 | b; break;             // MOVK: another value, known as well
+                case 9: w = 0x8B000000 | other << 16 | b << 5 | b; break;                                                // ADD of a register: not known any more
+                case 10: w = 0xF8400400 | (uint)_rng.Next(2) << 11 | ((uint)_rng.Next(-4, 4) * 8 & 0x1FF) << 12 | b << 5 | rt; break; // a load with the base written back
+                case 11: w = 0xEB00001F | other << 16 | b << 5; break;                                                   // CMP: flags across the accesses
+                default: w = 0xF8206800 | load << 22 | other << 16 | b << 5 | rt; break;                                 // LDR, STR with a register as index
+            }
+            if (Unpredictable(w)) { i--; continue; }
+            at[n++] = w;
+        }
         at[n] = Udf;
         return n;
     }

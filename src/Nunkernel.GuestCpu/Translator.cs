@@ -380,6 +380,7 @@ internal unsafe sealed partial class Translator
         _hostFlags = false; _memFlags = true; a.FlagsDirty = true;
         _fpcrChecked = false;
         _rcxGroup = -1;
+        _known = 0;
 
         // Entry: the budget covers the whole block (and no interrupt is pending).
         a.AluI(CMP, true, _rb, _count);
@@ -413,7 +414,9 @@ internal unsafe sealed partial class Translator
             _insnStart = a.P;
             // (what the instruction before left in RCX, if it was an access of a group: the next one may want the same)
             _rcxWas = _rcxGroup; _rcxGroup = -1;
-            i += Emit(_insn[i], pc + (ulong)i * 4, i);
+            int made = Emit(_insn[i], pc + (ulong)i * 4, i);
+            for (int k = 0; k < made; k++) Follow(_insn[i + k], pc + (ulong)(i + k) * 4);
+            i += made;
         }
 
         if (!ended)
@@ -930,6 +933,87 @@ internal unsafe sealed partial class Translator
         return miss;
     }
 
+    // The guest registers whose values the block's code so far has fixed (ADRP, ADR, MOVZ and its kin, and what is
+    // made of those by an immediate or a move), and the values: an access through one is at an address known now.
+    private uint _known;
+    private readonly ulong[] _value = new ulong[32];
+
+    /// <summary>After an instruction's code is made: what it does to the registers with known values.</summary>
+    private void Follow(uint w, ulong pc)
+    {
+        int rd = (int)w & 31, rn = (int)(w >> 5) & 31, rm = (int)(w >> 16) & 31;
+        void Set(int r, ulong value) { _known |= 1u << r; _value[r] = value; }
+        if ((w & 0x1F000000) == 0x10000000)
+        {
+            // ADR and ADRP
+            if (rd == 31) return;
+            long imm = Sext((w >> 5 & 0x7FFFF) << 2 | w >> 29 & 3, 21);
+            Set(rd, (w >> 31) != 0 ? (pc & ~0xFFFUL) + (ulong)(imm << 12) : pc + (ulong)imm);
+            return;
+        }
+        if ((w & 0x1F800000) == 0x12800000)
+        {
+            // MOVN, MOVZ; MOVK of a known value
+            if (rd == 31) return;
+            bool sf = (w >> 31) != 0;
+            int opc = (int)(w >> 29) & 3, pos = (int)(w >> 21 & 3) * 16;
+            ulong imm16 = w >> 5 & 0xFFFF, value;
+            if (opc == 3)
+            {
+                if ((_known & 1u << rd) == 0) return;
+                value = _value[rd] & ~(0xFFFFUL << pos) | imm16 << pos;
+            }
+            else if (opc == 1) { _known &= ~(1u << rd); return; }
+            else value = opc == 0 ? ~(imm16 << pos) : imm16 << pos;
+            Set(rd, sf ? value : value & 0xFFFFFFFF);
+            return;
+        }
+        if ((w & 0x3F800000) == 0x11000000 && (w >> 31) != 0 && rd != 31)
+        {
+            // ADD and SUB of an immediate, 64 bits, without flags, to a register that is not SP
+            if (rn != 31 && (_known & 1u << rn) != 0)
+            {
+                ulong imm = (ulong)(w >> 10 & 0xFFF) << ((w >> 22 & 1) != 0 ? 12 : 0);
+                Set(rd, (w >> 30 & 1) != 0 ? _value[rn] - imm : _value[rn] + imm);
+            }
+            else _known &= ~(1u << rd);
+            return;
+        }
+        if ((w & 0xFFE0FFE0) == 0xAA0003E0 && rd != 31)
+        {
+            // MOV Xd, Xm
+            if (rm != 31 && (_known & 1u << rm) != 0) Set(rd, _value[rm]); else _known &= ~(1u << rd);
+            return;
+        }
+        uint written = Writes(w);
+        if (written != uint.MaxValue && GroupAccess(w, out int b, out _, out _, out _, out int writeBack) && writeBack != 0) written |= 1u << b;
+        _known = written == uint.MaxValue ? 0 : _known & ~written;
+    }
+
+    /// <summary>
+    /// The check of an access at a guest address that is known when the block is made: the TLB entry's place and the
+    /// page to compare with are constants. Leaves the page in RDX and what to add in RCX: the bytes are at
+    /// [RCX + RDX + the address's offset in its page]. False, and no code: not such an access (in two pages, or
+    /// no TLB to look into here).
+    /// </summary>
+    private bool ProbeAt(ulong address, int bytes, bool write, ulong pc)
+    {
+        if (!_soft || _bounce || _cold || address >> 48 != 0 || (address & 0xFFF) + (ulong)bytes > 4096) return false;
+        int entry = (write ? CpuEngine.STlbW : CpuEngine.STlbR) + (int)(address >> 12 & (ulong)(_opt.TlbEntries - 1)) * 16;
+        a.MovRI(RDX, address & ~0xFFFUL);
+        a.CmpRM(true, RDX, R13, entry);
+        byte* other = a.Jcc(CcNE);
+        a.MovRM(true, RCX, R13, entry + 8);
+        // A miss: as any, with the address where the engine looks for it
+        byte* hot = ToCold();
+        Patch32(other, a.P);
+        a.MovRI(RAX, address);
+        int info = (write ? 1 : 0) | bytes << 1 | (_segmentEnd + 1 - _index) << 16;
+        _misses.Add(((nint)a.Jmp(), info, pc, (nint)_insnStart));
+        ToHot(hot);
+        return true;
+    }
+
     /// <summary>RCX = where the TLB's entry for the guest address in RAX is, from the TLB's start.</summary>
     private void TlbIndex()
     {
@@ -957,7 +1041,12 @@ internal unsafe sealed partial class Translator
             ulong addr = pc + (ulong)(Sext((w >> 5) & 0x7FFFF, 19) << 2);
             int size = opc == 1 ? 3 : 2;
             int d = DstZ(rt, RCX);
-            if (_soft)
+            if (ProbeAt(addr, 1 << size, false, pc))
+            {
+                d = DstZ(rt, RAX);
+                a.Load(size, opc == 2, true, d, RCX, RDX, (int)(addr & 0xFFF));
+            }
+            else if (_soft)
             {
                 a.MovRI(RAX, addr);
                 Probe(1 << size, false, pc);
@@ -1039,6 +1128,19 @@ internal unsafe sealed partial class Translator
             if (opc == 2 && size == 3) return; // PRFM
             bool store = opc == 0, signed = opc >= 2, to64 = opc == 2;
             int mode = 0, disp; // 0 offset, 1 post-index, 3 pre-index
+            if (rn != 31 && (_known & 1u << rn) != 0 && (((w >> 24) & 1) != 0 || (((w >> 21) & 1) == 0 && ((w >> 10) & 1) == 0)))
+            {
+                // Through a register whose value the block's code has fixed, at a constant offset and without a
+                // change of the register: the address is known now
+                long offset = ((w >> 24) & 1) != 0 ? (long)((w >> 10) & 0xFFF) << size : Sext((w >> 12) & 0x1FF, 9);
+                ulong address = _value[rn] + (ulong)offset;
+                if (ProbeAt(address, 1 << size, store, pc))
+                {
+                    if (store) a.Store(size, SrcZ(rt, RAX), RCX, RDX, (int)(address & 0xFFF));
+                    else { int d = DstZ(rt, RAX); a.Load(size, signed, to64, d, RCX, RDX, (int)(address & 0xFFF)); CommitZ(rt, d); }
+                    return;
+                }
+            }
             int b = Src(rn, RAX);
             if (((w >> 24) & 1) != 0) disp = (int)((w >> 10) & 0xFFF) << size;
             else if (((w >> 21) & 1) != 0)
