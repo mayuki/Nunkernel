@@ -56,6 +56,8 @@ internal unsafe sealed class Arm64Translator : ITranslator
     private readonly List<(nint At, int Reg, int Info, ulong Pc, nint Resume)> _misses = [];
     private readonly List<(nint At, int Info, ulong Pc)> _handBacks = [];
     private readonly List<(nint At, bool Reload)> _indirect = [];
+    private readonly List<(nint At, nint Back)> _deep = [];                  // a guest call that finds the stack of calls full
+    private readonly List<nint> _others = [];                               // a guest return that is not the last call's
     private readonly List<nint> _stops = [];
 
     private struct Guard
@@ -276,7 +278,7 @@ internal unsafe sealed class Arm64Translator : ITranslator
         _pc0 = pc; _page = page; _source = page.Source;
         _m = page.Map; _map = _m.Host;
         Array.Clear(_refers);
-        _taken.Clear(); _guards.Clear(); _links.Clear(); _guarded.Clear(); _misses.Clear(); _handBacks.Clear(); _indirect.Clear(); _stops.Clear();
+        _taken.Clear(); _guards.Clear(); _links.Clear(); _guarded.Clear(); _misses.Clear(); _handBacks.Clear(); _indirect.Clear(); _deep.Clear(); _others.Clear(); _stops.Clear();
         ulong pageEnd = (pc | 0xFFF) + 1;
         _count = 0;
         bool ended = false, unsupported = false;
@@ -411,7 +413,9 @@ internal unsafe sealed class Arm64Translator : ITranslator
         {
             Patch((byte*)at, a.P);
             if (reg != S0) a.MovRR(true, S0, reg);
-            a.Bl(_m.TlbMiss);
+            // (X30 says which access it is. Not by a BL: that would be a call the host never sees return.)
+            PatchAdr(a.Adr(Lr), a.P + 4);
+            a.B(_m.TlbMiss);
             var site = (CpuEngine.MissSite*)a.P;
             a.P += sizeof(CpuEngine.MissSite);
             site->Info = info;
@@ -425,11 +429,25 @@ internal unsafe sealed class Arm64Translator : ITranslator
             a.Str(2, S0, State, CpuEngine.SInfo);
             Exit(CpuEngine.ExitHandBack, backPc);
         }
+        foreach (nint at in _others)
+        {
+            Patch((byte*)at, a.P);
+            IndirectJump();
+        }
         foreach (var (at, reload) in _indirect)
         {
             Patch((byte*)at, a.P);
             if (reload) a.Ldr(3, S0, S1, JcLow); // (the pc again, from the jump cache's entry, which had it)
             a.B(_m.IndirectMiss);
+        }
+        foreach (var (at, back) in _deep)
+        {
+            // Guest calls nested deeper than their stack: it starts anew, and the returns that find nothing of
+            // theirs there go through the jump cache
+            Patch((byte*)at, a.P);
+            a.Ldr(3, S2, State, CpuEngine.SSpBase);
+            a.MovToSp(S2);
+            a.B((byte*)back);
         }
     }
 
@@ -502,19 +520,20 @@ internal unsafe sealed class Arm64Translator : ITranslator
     /// branch goes to the block where it reaches it, or else to a B behind this block's code. Into another page the
     /// jump is guarded by that page's slot, as on x64.
     /// </summary>
-    private void DirectJump(ulong target, uint conditional = 0)
+    private void DirectJump(ulong target, uint conditional = 0, bool call = false)
     {
         if (target >> 12 != _pc0 >> 12)
         {
             if (conditional != 0) _guards.Add(((nint)a.Branch(conditional), target));
-            else Guarded(target);
+            else Guarded(target, call);
             return;
         }
         nint host = _opt.NoChain ? 0 : target == _pc0 ? (nint)_entry : _e.EntryInPage(_page, target);
         if (conditional == 0)
         {
-            if (host != 0) a.B((byte*)host);
-            else _links.Add(((nint)a.Branch(WordB), target));
+            if (host == 0) _links.Add(((nint)a.Branch(call ? WordBl : WordB), target));
+            else if (call) a.Bl((byte*)host);
+            else a.B((byte*)host);
             return;
         }
         byte* at = a.Branch(conditional);
@@ -522,7 +541,7 @@ internal unsafe sealed class Arm64Translator : ITranslator
         else _taken.Add(((nint)at, target, host));
     }
 
-    private void Guarded(ulong target)
+    private void Guarded(ulong target, bool call = false)
     {
         uint pageId = 0;
         nint host = _opt.NoChain ? 0 : _e.EntryAcross(target, out pageId);
@@ -533,7 +552,9 @@ internal unsafe sealed class Arm64Translator : ITranslator
         a.EorRR(false, S0, S0, S1);
         g.Fail = (nint)a.Branch(WordCbz(false, S0, nonzero: true));
         g.Jump = (nint)a.P;
-        if (host != 0) a.B((byte*)host); else a.Branch(WordB);
+        if (host == 0) a.Branch(call ? WordBl : WordB);
+        else if (call) a.Bl((byte*)host);
+        else a.B((byte*)host);
         _guarded.Add(g);
     }
 
@@ -559,17 +580,37 @@ internal unsafe sealed class Arm64Translator : ITranslator
         a.Br(S3);
     }
 
+    /// <summary>
+    /// A guest call is a host call, so that the host predicts the guest's return: the guest's return address (in a
+    /// register) and where the host's call returns to are pushed on the host's stack, for the guest's RET to find.
+    /// Gives the ADR of the host's return address, to fill in where the call's instruction ends. Uses S2.
+    /// </summary>
+    private byte* PushReturn(int address)
+    {
+        a.Ldr(3, S2, State, CpuEngine.SSpLimit);
+        a.SubFromSp(S2, S2);
+        byte* deep = a.Branch(WordTbz(S2, 63, nonzero: true));
+        _deep.Add(((nint)deep, (nint)a.P));
+        byte* back = a.Adr(S2);
+        a.StpPre(address, S2, Sp, -16);
+        return back;
+    }
+
     private void Branch(uint w, ulong pc)
     {
+        bool callRet = _e.CallRet && !_opt.NoChain;
         if ((w & 0x7C000000) == 0x14000000)
         {
-            if ((w >> 31) != 0)
-            {
-                int d = Dst(30, S0);
-                a.MovI(d, pc + 4);
-                Commit(30, d);
-            }
-            DirectJump(BranchTarget(pc, w));
+            ulong target = BranchTarget(pc, w);
+            if ((w >> 31) == 0) { DirectJump(target); return; }
+            int d = Dst(30, S0);
+            a.MovI(d, pc + 4);
+            Commit(30, d);
+            if (!callRet) { DirectJump(target); return; }
+            byte* back = PushReturn(d);
+            DirectJump(target, call: true);
+            PatchAdr(back, a.P);
+            DirectJump(pc + 4); // where the callee's return lands
         }
         else if ((w & 0xFF000010) == 0x54000000)
         {
@@ -582,13 +623,34 @@ internal unsafe sealed class Arm64Translator : ITranslator
         else if ((w & 0xFF9FFC1F) == 0xD61F0000)
         {
             int rn = (int)(w >> 5) & 31;
+            int kind = (int)(w >> 21) & 3; // 0 BR, 1 BLR, 2 RET
             int t = SrcZ(rn, S0);
             if (t != S0) a.MovRR(true, S0, t);
-            if (((w >> 21) & 3) == 1)
+            if (kind == 1)
             {
                 int d = Dst(30, S1);
                 a.MovI(d, pc + 4);
                 Commit(30, d);
+                if (callRet)
+                {
+                    byte* back = PushReturn(d);
+                    byte* toJump = a.Branch(WordBl);
+                    PatchAdr(back, a.P);
+                    DirectJump(pc + 4);
+                    Patch(toJump, a.P);
+                }
+            }
+            else if (kind == 2 && callRet)
+            {
+                // The return address that the matching call pushed: the host's own return goes where that call
+                // returns to
+                // returns to. (Another return address: through the jump cache, behind the block's code.)
+                a.Ldp(S1, S2, Sp, 0);
+                a.EorRR(true, S1, S1, S0);
+                _others.Add((nint)a.Branch(WordCbz(true, S1, nonzero: true)));
+                a.AddI12(true, Sp, Sp, 16);
+                a.Ret(S2);
+                return;
             }
             IndirectJump();
         }

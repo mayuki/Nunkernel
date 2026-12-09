@@ -120,8 +120,9 @@ public sealed unsafe partial class CpuEngine
         a.Msr(Arm64Asm.Fpcr, 1);
         Arm64Asm.Patch(same, a.P);
         for (int v = 0; v < 32; v += 2) a.StpQ(v, v + 1, S1, 288 + 16 * v);
+        // Whatever guest calls had pushed goes, and the entry under them that no return matches
         a.Ldr(3, 1, State, SSpBase);
-        a.MovToSp(1);
+        a.AddI12(true, Sp, 1, 16);
         a.MovRR(false, 0, S0);
         for (int i = 0; i < 4; i++) a.LdpD(8 + 2 * i, 9 + 2 * i, Sp, 96 + 16 * i);
         for (int i = 0; i < 5; i++) a.Ldp(19 + 2 * i, 20 + 2 * i, Sp, 16 + 16 * i);
@@ -138,7 +139,7 @@ public sealed unsafe partial class CpuEngine
         a.MovI(S0, ExitIndirect);
         a.B(map.ExitWithPc);
 
-        // S0 = the guest address; reached by BL, so that X30 says which access it is: what follows the BL
+        // S0 = the guest address, X30 = which access it is: where what the engine needs to know of it lies
         map.TlbMiss = a.P;
         a.Str(3, S0, State, SInfo2);
         a.Str(3, Arm64Asm.Lr, State, SResume);
@@ -152,8 +153,19 @@ public sealed unsafe partial class CpuEngine
         for (int i = 0; i < 4; i++) a.StpD(8 + 2 * i, 9 + 2 * i, Sp, 96 + 16 * i);
         a.MovRR(true, State, 1);
         a.Str(3, 0, State, A64Regs);
+        // The bottom of the stack of guest calls: an entry that no return address matches. And how far down
+        // guest calls may push: so much from here, and no further than the floor of the thread's stack
+        a.MovI(S0, ulong.MaxValue);
+        a.StpPre(S0, Arm64Asm.Zr, Sp, -16);
         a.MovFromSp(S0);
         a.Str(3, S0, State, SSpBase);
+        a.MovI(9, CallStackBytes);
+        a.SubRR(true, 9, S0, 9);
+        a.MovI(10, SSpFloor);
+        a.LdrRR(3, 10, State, 10);
+        a.CmpRR(true, 9, 10);
+        a.Csel(9, 9, 10, Arm64Asm.Hi);
+        a.Str(3, 9, State, SSpLimit);
         a.MovRR(true, S1, 0);
         a.MovRR(true, S3, 2);
         if (Opt.FixedOffset) a.MovRR(true, Arm64Asm.TlbR, 3);
@@ -190,7 +202,9 @@ public sealed unsafe partial class CpuEngine
 
     private int EnterArm64(byte* regs, nint host)
     {
+        if (OperatingSystem.IsWindows()) *(nuint*)(_state + SSpFloor) = StackFloor();
         if (Emulated is null) return Map.Enter(regs, _state, (byte*)host, (byte*)Opt.FixedOffsetBase);
+        *(nuint*)(_state + SSpFloor) = Emulated.StackFloor;
         if (regs != _emulatedRegs)
         {
             Emulated.Map(regs, 800);
@@ -207,7 +221,8 @@ public sealed unsafe partial class CpuEngine
     private void LinkArm64(Site site, byte* target)
     {
         byte* at = (byte*)site.PatchAt;
-        Arm64Asm.WriteB(at, target);
+        // (a B or a BL keeps being what it is: a guest call's is the host's call)
+        if ((*(uint*)at & 0x7C000000) == 0x14000000) Arm64Asm.Patch(at, target); else Arm64Asm.WriteB(at, target);
         CodeWritten(at, at + 4);
         byte* cond = (byte*)site.CondAt;
         if (cond != null && Arm64Asm.Reaches(cond, target))

@@ -418,7 +418,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     public static bool ReturnsAreChecked { get; } = OperatingSystem.IsWindows() && ShadowStackPolicy();
 
     /// <summary>Guest calls and returns as the host's own: what the options ask for, where the host allows it.</summary>
-    internal bool CallRet => Opt.CallRet && !ReturnsAreChecked && !Arm;
+    internal bool CallRet => Opt.CallRet && !ReturnsAreChecked;
 
     private int _stubCalls, _stubReturns;
 
@@ -426,7 +426,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     /// The calls and returns of the host's in the code of the blocks made so far. Without <see cref="CallRet"/>
     /// there are none: the one return that is left is the exit's, which meets the call that entered the engine.
     /// </summary>
-    internal (int Calls, int Returns) HostCallsInBlocks => (A.Calls - _stubCalls, A.Returns - _stubReturns);
+    internal (int Calls, int Returns) HostCallsInBlocks => Arm ? (A64.Calls - _stubCalls, A64.Returns - _stubReturns) : (A.Calls - _stubCalls, A.Returns - _stubReturns);
 
     private static bool ShadowStackPolicy()
     {
@@ -680,9 +680,9 @@ public sealed unsafe partial class CpuEngine : IDisposable
         }
         byte* hot = HotP;
         HotP = _stubP;
-        (int calls, int returns) = (A.Calls, A.Returns);
+        (int calls, int returns) = Arm ? (A64.Calls, A64.Returns) : (A.Calls, A.Returns);
         map.Enter = (delegate* unmanaged<byte*, byte*, byte*, byte*, int>)(Arm ? EmitStubsArm64(map) : EmitStubs(map));
-        _stubCalls += A.Calls - calls; _stubReturns += A.Returns - returns;
+        _stubCalls += (Arm ? A64.Calls : A.Calls) - calls; _stubReturns += (Arm ? A64.Returns : A.Returns) - returns;
         CodeWritten(_stubP, HotP);
         _stubP = HotP;
         if (hot != null) HotP = hot;

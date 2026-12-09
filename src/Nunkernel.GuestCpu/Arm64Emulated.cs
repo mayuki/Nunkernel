@@ -13,7 +13,7 @@ internal sealed unsafe partial class Arm64Emulated : IDisposable
 {
     private const string Unicorn = "libunicorn.so.2";
     private const int X0 = 199, X30 = 2, Sp = 4, Pc = 260;
-    private const int StackBytes = 1 << 16;
+    private const int StackBytes = 1 << 18;
     // Guest memory is given in pieces of this size around each page that the engine comes to know: the emulator
     // takes a while for every piece, and a guest's pages lie together
     private const long ChunkBytes = 2 << 20;
@@ -22,6 +22,9 @@ internal sealed unsafe partial class Arm64Emulated : IDisposable
     private readonly byte* _stack;
     private readonly List<(ulong Start, ulong End)> _mapped = [];
     private ulong _lastChunk = ulong.MaxValue;
+
+    /// <summary>The lowest address of the emulated CPU's stack that guest calls may push to.</summary>
+    public nuint StackFloor => (nuint)_stack + (1 << 14);
 
     /// <summary>Whether there is a Unicorn to load.</summary>
     public static bool IsAvailable { get; } = OperatingSystem.IsLinux() && NativeLibrary.TryLoad(Unicorn, typeof(Arm64Emulated).Assembly, null, out _);

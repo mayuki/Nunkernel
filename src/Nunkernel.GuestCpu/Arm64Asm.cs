@@ -14,11 +14,13 @@ internal unsafe sealed class Arm64Asm
     public const int S0 = 16, S1 = 17, S2 = 24, S3 = 30, Lr = 30;
     public const int Budget = 25, TlbW = 26, TlbR = 27, State = 28, Zr = 31, Sp = 31;
 
-    public const int Eq = 0, Ne = 1;
+    public const int Eq = 0, Ne = 1, Hi = 8;
 
     public byte* P;
     /// <summary>How many instructions were written, wherever (for <see cref="CpuEngineOptions.CountHostInstructions"/>).</summary>
     public long Written;
+    /// <summary>How many BL and RET were written: the calls and returns of the host's own.</summary>
+    public int Calls, Returns;
 
     public void Emit(uint w)
     {
@@ -95,6 +97,10 @@ internal unsafe sealed class Arm64Asm
         => Emit(0x8B200000 | (uint)m << 16 | (uint)option << 13 | (uint)shift << 10 | (uint)n << 5 | (uint)d);
 
     public void SubRR(bool sf, int d, int n, int m) => Emit(Sf(sf) | 0x4B000000 | (uint)m << 16 | (uint)n << 5 | (uint)d);
+    /// <summary>d = SP - m.</summary>
+    public void SubFromSp(int d, int m) => Emit(0xCB2063E0 | (uint)m << 16 | (uint)d);
+    /// <summary>d = n if the condition holds, else m.</summary>
+    public void Csel(int d, int n, int m, int cond) => Emit(0x9A800000 | (uint)m << 16 | (uint)cond << 12 | (uint)n << 5 | (uint)d);
     public void EorRR(bool sf, int d, int n, int m) => Emit(Sf(sf) | 0x4A000000 | (uint)m << 16 | (uint)n << 5 | (uint)d);
     public void OrrRR(bool sf, int d, int n, int m) => Emit(Sf(sf) | 0x2A000000 | (uint)m << 16 | (uint)n << 5 | (uint)d);
     public void AndRR(bool sf, int d, int n, int m) => Emit(Sf(sf) | 0x0A000000 | (uint)m << 16 | (uint)n << 5 | (uint)d);
@@ -200,20 +206,35 @@ internal unsafe sealed class Arm64Asm
     // ---- branches ----
 
     public void B(byte* target) => Emit(0x14000000 | Imm26(P, target));
-    public void Bl(byte* target) => Emit(0x94000000 | Imm26(P, target));
+    public void Bl(byte* target) { Calls++; Emit(0x94000000 | Imm26(P, target)); }
     public void Br(int n) => Emit(0xD61F0000 | (uint)n << 5);
-    public void Ret(int n = Lr) => Emit(0xD65F0000 | (uint)n << 5);
+    public void Ret(int n = Lr) { Returns++; Emit(0xD65F0000 | (uint)n << 5); }
+    /// <summary>d = an address near the code, filled in later (<see cref="PatchAdr"/>).</summary>
+    public byte* Adr(int d)
+    {
+        byte* at = P;
+        Emit(0x10000000 | (uint)d);
+        return at;
+    }
+
+    public static void PatchAdr(byte* at, byte* target)
+    {
+        long delta = target - at;
+        if (delta is < -(1L << 20) or >= 1L << 20) throw new InvalidOperationException($"an ADR of {delta} bytes");
+        *(uint*)at = *(uint*)at & 0x9F00001F | ((uint)delta & 3) << 29 | ((uint)(delta >> 2) & 0x7FFFF) << 5;
+    }
     public void Brk(int number) => Emit(0xD4200000 | (uint)number << 5);
 
     /// <summary>A branch whose target is filled in later (<see cref="Patch"/>): the word as it is, with an empty target.</summary>
     public byte* Branch(uint word)
     {
         byte* at = P;
+        if ((word & 0xFC000000) == WordBl) Calls++;
         Emit(word);
         return at;
     }
 
-    public const uint WordB = 0x14000000;
+    public const uint WordB = 0x14000000, WordBl = 0x94000000;
     public static uint WordBCond(int cond) => 0x54000000 | (uint)cond;
     public static uint WordCbz(bool sf, int t, bool nonzero = false) => Sf(sf) | (nonzero ? 0x35000000u : 0x34000000u) | (uint)t;
     public static uint WordTbz(int t, int bit, bool nonzero = false)

@@ -101,8 +101,7 @@ public unsafe class EngineTests
             m.RunToEnd(program);
         }
         var (calls, returns) = m.Engine.HostCallsInBlocks;
-        // (the arm64 back end has no calls of the host's for the guest's yet)
-        if (hostCalls && !CpuEngine.ReturnsAreChecked && !m.Engine.Arm) Assert.True(calls > 0 && returns > 0, $"{calls} calls and {returns} returns");
+        if (hostCalls && !CpuEngine.ReturnsAreChecked) Assert.True(calls > 0 && returns > 0, $"{calls} calls and {returns} returns");
         else Assert.Equal((0, 0), (calls, returns));
     }
 
