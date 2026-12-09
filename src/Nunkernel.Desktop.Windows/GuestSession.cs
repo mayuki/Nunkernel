@@ -24,6 +24,12 @@ internal sealed record SessionOptions
     /// there (virglrenderer; without it, or without this, there is no card and GL apps render in software).
     /// </summary>
     public bool Gl { get; init; } = true;
+    /// <summary>
+    /// The guest's code runs on the host's own engine instead of kwemu's JIT, as with the CLI's <c>--cpu-native</c>
+    /// (<see cref="LinuxMachineOptions.EnableGuestCpu"/>, docs/guest-cpu-engine.md): AArch64 translated straight
+    /// to x64 machine code, with an engine for every guest CPU. Experimental, and off unless asked for.
+    /// </summary>
+    public bool CpuNative { get; init; }
 }
 
 /// <summary>
@@ -71,6 +77,7 @@ internal sealed class GuestSession(CompositorHost host) : IAsyncDisposable
             EnableShm = true,
             // 3D or no card at all: a card without it would only be a display nothing shows
             Gpu = options.Gl ? new VirtioGpuOptions { Virgl = VirglMode.Required } : null,
+            EnableGuestCpu = options.CpuNative,
             Precompile = options.Precompile,
             PrecompilerOptions = new KernelPrecompilerOptions { Progress = p => Log?.Invoke($"[host] precompile: {p.Stage}") },
             Network = _network,
@@ -89,6 +96,8 @@ internal sealed class GuestSession(CompositorHost host) : IAsyncDisposable
         Log?.Invoke($"[host] booting ({options.MemoryMiB} MiB, {_machine.Cpus} CPU{(_machine.Cpus == 1 ? "" : "s")}, data disk {dataDisk})");
         await _machine.StartAsync(cancellationToken).ConfigureAwait(false);
         Log?.Invoke($"[host] {_machine.Banner}");
+        // (Where there is no engine, the kernel's host has said why, and kwemu runs the guest's code as ever)
+        if (_machine.GuestCpuStatistics is not null) Log?.Invoke("[host] guest code runs as machine code of the host's own engine (--cpu-native)");
 
         var shm = _machine.Shm ?? throw new InvalidOperationException("the kernel has no kwshm device");
         var buffers = new KwshmBufferSource(shm);
@@ -136,6 +145,15 @@ internal sealed class GuestSession(CompositorHost host) : IAsyncDisposable
     {
         await _cts.CancelAsync().ConfigureAwait(false);
         _listener?.Dispose();
+        // What the engine did, for the log (the CLI's -v says the same at its end)
+        if (_machine?.GuestCpuStatistics is { } cpu)
+        {
+            var e = cpu.Engine;
+            Log?.Invoke($"[host] cpu: {cpu.NativeInstructions:N0} instructions as machine code, {cpu.Interpreted:N0} interpreted in {cpu.InterpreterCalls:N0} calls; " +
+                $"{e.Blocks:N0} blocks of {e.Instructions:N0} instructions translated in {e.TranslateTime.TotalMilliseconds:F0} ms, {(e.CodeBytes + e.StubBytes) / (1024 * 1024):N0} MiB of code; " +
+                $"{e.NativeExits:N0} exits from machine code ({e.LinkExits:N0} to link, {e.IndirectMisses:N0} indirect, {e.TlbFills:N0} TLB fills, {e.HandBacks:N0} handed back); " +
+                $"{e.Switches:N0} changes of the address space ({e.BroughtBack:N0} entries brought back in {e.SwitchTime.TotalMilliseconds:F0} ms)");
+        }
         if (_machine is not null) await _machine.DisposeAsync().ConfigureAwait(false);
         _network?.Dispose();
         _cts.Dispose();

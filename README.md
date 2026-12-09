@@ -210,6 +210,7 @@ rasterization on `virgl`. Without the library, or with `--no-gl`, apps render in
 | `--data FILE` | The data disk (default above) |
 | `--no-precompile` | Run the kernel compiled at start-up instead of the precompiled one |
 | `--no-gl` | No graphics card for the guest: GL apps render in software (by default they render on the host's GPU when virglrenderer is there) |
+| `--cpu-native` | Guest code runs on the host's own engine instead of kwemu's JIT, as with the CLI's `--cpu-native` (experimental; the log says when it does, and what the engine did when the app closes; see docs/guest-cpu-engine.md, The engine on Windows) |
 | `--verbose` | Log the compositor's protocol traces (window, pointer and state changes) |
 | `--control` | Listen on the named pipe `nunkernel-desktop` for commands from scripts: `run`, `exec CMD`, `windows`, `screenshot DIR`, `stats`, `counters`, `type TEXT`, `key NAME`, `click X Y`, `wheel X Y VALUE120 [COUNT [INTERVAL]]` |
 

@@ -655,7 +655,11 @@ kernel, and the Node.js script, which prints what it prints otherwise.
 Left for a Windows machine: Windows itself where Wine stood in for it, and a process that has a shadow stack
 (that the policy reads as on, and that nothing in generated code then trips it). On one, the same tests say:
 `dotnet run --project tests/Nunkernel.GuestCpu.Test -c Release`, `dotnet run --project tests/Nunkernel.Test -c
-Release -- -class "*GuestCpuTests"`, and then the CLI with `--cpu-native -v`.
+Release -- -class "*GuestCpuTests"`, and then the CLI with `--cpu-native -v`. The desktop app
+(`Nunkernel.Desktop.Windows`) takes `--cpu-native` too: its log says that guest code runs on the engine, and
+whether the process has a shadow stack, when the guest is up, and what the engine did when the app closes; the
+`counters` of its control pipe have the engine's among them. (Built here, for Windows; not run: it is a WPF
+app.)
 
 ### Diagnostics
 

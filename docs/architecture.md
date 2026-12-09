@@ -1084,7 +1084,8 @@ transfers through the relay's pipes). A protocol error ends the app's connection
   once per frame while an app waits for one).
 
 **The Windows desktop app** (`Nunkernel.Desktop.Windows`, WPF) boots Debian with the relay, kwshm and the network
-(`--cpus N` on the SMP kernel: see Several CPUs) and, where the host can and `--no-gl` does not say otherwise, the
+(`--cpus N` on the SMP kernel: see Several CPUs; `--cpu-native` for the guest CPU engine in place of kwemu's JIT:
+guest-cpu-engine.md) and, where the host can and `--no-gl` does not say otherwise, the
 graphics card with 3D (`VirglMode.Required`: without 3D the guest gets no card, and its init starts the relay
 without dmabufs, as before). It listens on vsock port 1023 and shows what the compositor maps:
 
