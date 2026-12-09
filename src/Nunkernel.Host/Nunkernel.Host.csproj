@@ -3,6 +3,7 @@
   <ItemGroup>
     <ProjectReference Include="..\Nunkernel.Runtime\Nunkernel.Runtime.csproj" />
     <ProjectReference Include="..\Nunkernel.Runtime.Native\Nunkernel.Runtime.Native.csproj" />
+    <ProjectReference Include="..\Nunkernel.GuestCpu\Nunkernel.GuestCpu.csproj" />
   </ItemGroup>
 
   <!-- Guest GL's native libraries, once fetched (eng/fetch-virglrenderer.*): beside the application, where the

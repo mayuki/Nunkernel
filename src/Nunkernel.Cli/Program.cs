@@ -151,6 +151,7 @@ await using var machine = LinuxMachine.Create(new LinuxMachineOptions
     EnableJitSimd = !opts.NoJitSimd,
     EnableJitNative = opts.JitNative,
     EnableJitTiered = opts.JitTiered,
+    EnableGuestCpu = opts.CpuNative,
     SplitKernelFunctions = !opts.NoKernelSplit,
     Precompile = opts.Precompile,
     PrecompilerOptions = new KernelPrecompilerOptions { Progress = PrecompileProgress() },
@@ -303,6 +304,15 @@ static void PrintStatistics(LinuxMachine machine, Stopwatch sw)
             $"{j.Live} live (max {j.MaxLive}), {j.Freed} freed, {j.Discarded} discarded, {j.Unloaded} unloaded, {j.Failed} failed");
     if (j.NativeCompiled + j.NativeFallbacks > 0)
         Console.Error.WriteLine($"[host] jit: {j.NativeCompiled} compiled to machine code ({j.NativeCodeBytes / 1024} KiB, {j.NativeMilliseconds:F0} ms, max {j.MaxNativeMilliseconds:F2} ms), {j.NativeFallbacks} to CIL, {j.Promoted} promoted to CIL");
+    if (machine.GuestCpuStatistics is { } c)
+    {
+        var e = c.Engine;
+        long all = c.NativeInstructions + c.Interpreted;
+        Console.Error.WriteLine($"[host] cpu: {c.NativeInstructions:N0} instructions as machine code, {c.Interpreted:N0} interpreted ({100.0 * c.Interpreted / Math.Max(1, all):F2}%) in {c.InterpreterCalls:N0} calls; {c.Runs:N0} runs, {e.NativeExits:N0} exits from machine code ({e.LinkExits:N0} to link, {e.IndirectMisses:N0} indirect, {e.TlbFills:N0} TLB fills, {e.HandBacks:N0} handed back)");
+        Console.Error.WriteLine($"[host] cpu: {e.Blocks:N0} blocks of {e.Instructions:N0} instructions translated in {e.TranslateTime.TotalMilliseconds:F0} ms, {e.CodeBytes / 1024:N0} KiB of code and {e.StubBytes / 1024:N0} KiB of stubs; {e.Invalidated:N0} blocks invalidated, {e.PageRefills:N0} page slots filled, {e.CacheFlushes} cache flushes");
+        if (c.Untranslated.Count > 0)
+            Console.Error.WriteLine("[host] cpu: untranslated instructions (word with its register fields cleared, times): " + string.Join(", ", c.Untranslated.Select(u => $"{u.Word:x8} {u.Count:N0}")));
+    }
 }
 
 static Action<KernelPrecompileProgress> PrecompileProgress()
@@ -372,6 +382,7 @@ internal sealed record CliOptions
     public bool NoJitSimd { get; init; }
     public bool JitNative { get; init; }
     public bool JitTiered { get; init; }
+    public bool CpuNative { get; init; }
     public bool NoKernelSplit { get; init; }
     public bool Precompile { get; init; }
     public bool CheckedMemory { get; init; }
@@ -417,6 +428,9 @@ internal sealed record CliOptions
                              (a spike; x64 Linux only; by default it is compiled to CIL in the background)
           --jit-tiered       the guest JIT's code runs as machine code first, and its hot modules are compiled to
                              CIL in the background (a spike; x64 Linux only)
+          --cpu-native       run the guest's code on the host's own engine instead of kwemu's JIT: AArch64
+                             translated straight to machine code, kwemu's interpreter for what has no translation
+                             (experimental; x64 Linux and one CPU only)
           --no-kernel-split  compile every function of the kernel in one method: the JIT then leaves the largest
                              unoptimized, kwemu's interpreter among them (by default they are split; a precompiled
                              kernel has them whole either way, crossgen2 optimizes them whatever their size)
@@ -483,6 +497,7 @@ internal sealed record CliOptions
                     "--no-jit-simd" => o with { NoJitSimd = true },
                     "--jit-native" => o with { JitNative = true },
                     "--jit-tiered" => o with { JitTiered = true },
+                    "--cpu-native" => o with { CpuNative = true },
                     "--no-kernel-split" => o with { NoKernelSplit = true },
                     "--precompile" => o with { Precompile = true },
                     "--checked-memory" => o with { CheckedMemory = true },
