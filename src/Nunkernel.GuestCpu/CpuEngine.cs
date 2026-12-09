@@ -210,6 +210,10 @@ public sealed unsafe partial class CpuEngine : IDisposable
         public byte* Source;
         public SourcePage Of = null!;
         public readonly List<Block> Blocks = [];
+        // The page's blocks by where they start and their form, and (rarely there) those that were unlinked: the
+        // engine looks a block up at every exit, and a page's own few are nearer than all of them together
+        public readonly Dictionary<int, Block> ByPc = [];
+        public Dictionary<int, Block>? Dead;
     }
 
     /// <summary>
@@ -275,7 +279,6 @@ public sealed unsafe partial class CpuEngine : IDisposable
     private readonly PageCode?[] _slotPage = new PageCode?[SlotCount];
     private readonly Dictionary<(ulong Vpage, nint Source), PageCode> _pageCodes = [];
     private readonly Dictionary<nint, SourcePage> _bySource = [];
-    private readonly Dictionary<ulong, Block> _blocks = [];
     private uint[] _arena = new uint[1 << 16];
     private int _arenaUsed;
     private uint _nextPageId = 1;
@@ -337,7 +340,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     {
         File.WriteAllBytes(path + ".hot", new ReadOnlySpan<byte>(_code, (int)(A.P - _code)));
         File.WriteAllBytes(path + ".cold", new ReadOnlySpan<byte>(_hotEnd, (int)(ColdP - _hotEnd)));
-        File.WriteAllLines(path + ".blocks", _blocks.Values.Where(b => b.Entry != 0).OrderBy(b => b.Entry)
+        File.WriteAllLines(path + ".blocks", _pageCodes.Values.SelectMany(p => p.Blocks).Where(b => b.Entry != 0).OrderBy(b => b.Entry)
             .Select(b => $"{b.Entry:x} {b.Pc:x} {b.Count} {string.Join(",", _arena.AsSpan(b.SourceAt, b.Count).ToArray().Select(w => w.ToString("x8")))}"));
     }
 
@@ -697,7 +700,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         if (first == null || second == null) return 0;
         PageCode? page = PageAt(pc >> 12);
         if (page is null) return 0;
-        if (!_blocks.TryGetValue(Key(page.Id, pc, Form.Bounced), out Block? block))
+        if (!page.ByPc.TryGetValue(Key(pc, Form.Bounced), out Block? block))
         {
             if (CacheFull) return 0; // (the interpreter this once: the next block made empties the cache)
             block = Make(pc, page, Form.Bounced);
@@ -735,14 +738,14 @@ public sealed unsafe partial class CpuEngine : IDisposable
 
     // ---- code by page ----
 
-    private static ulong Key(uint pageId, ulong pc, Form form = Form.Grouped) => (ulong)pageId << 12 | (ulong)form << 10 | (pc >> 2) & 0x3FF;
+    private static int Key(ulong pc, Form form = Form.Grouped) => (int)form << 10 | (int)(pc >> 2) & 0x3FF;
 
     /// <summary>The block at pc if its page may run now; fills the page's slot when it is empty.</summary>
     private Block? Lookup(ulong pc)
     {
         if ((pc & 3) != 0) return null;
         PageCode? page = PageAt(pc >> 12);
-        return page is not null && _blocks.TryGetValue(Key(page.Id, pc), out Block? block) ? block : null;
+        return page is not null && page.ByPc.TryGetValue(Key(pc), out Block? block) ? block : null;
     }
 
     private PageCode? PageAt(ulong vpage)
@@ -823,7 +826,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         _invalidated++;
         PageCode page = b.Page;
         page.Blocks.RemoveAt(index);
-        _blocks.Remove(Key(page.Id, b.Pc, b.Form));
+        page.ByPc.Remove(Key(b.Pc, b.Form));
         if (b.Entry != 0)
         {
             // Its entry becomes a jump out; a block made for this pc later takes the jump over.
@@ -838,7 +841,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
             A.P = (byte*)b.Entry;
             A.JmpTo(gone);
             A.P = hot;
-            _dead[Key(page.Id, b.Pc, b.Form)] = b;
+            (page.Dead ??= [])[Key(b.Pc, b.Form)] = b;
         }
         if (page.Blocks.Count == 0 && !HasBlocks((nint)page.Source)) _codeSources.Remove((nint)page.Source);
     }
@@ -874,7 +877,6 @@ public sealed unsafe partial class CpuEngine : IDisposable
     private bool _noPage;
     private long _faults, _unprotected;
 
-    private readonly Dictionary<ulong, Block> _dead = [];
     private readonly HashSet<nint> _codeSources = [];
 
     /// <summary>
@@ -886,7 +888,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         if ((pc & 3) != 0) return TranslateResult.NotExecutable;
         PageCode? page = PageAt(pc >> 12);
         if (page is null) return TranslateResult.NotExecutable;
-        if (_blocks.TryGetValue(Key(page.Id, pc), out Block? block))
+        if (page.ByPc.TryGetValue(Key(pc), out Block? block))
         {
             ExitCount = block.InterpCount; ExitWord = block.FirstWord;
             return block.Entry != 0 ? TranslateResult.Native : TranslateResult.Interpreted;
@@ -919,12 +921,12 @@ public sealed unsafe partial class CpuEngine : IDisposable
         block.Form = form;
         // (made from something else than the page's snapshot holds: the page has changed, and its blocks need a look)
         if (page.Of.SnapshotValid && !Same(block, page.Of.Snapshot)) page.Of.SnapshotValid = false;
-        _blocks.Add(Key(page.Id, pc, form), block);
+        page.ByPc.Add(Key(pc, form), block);
         page.Blocks.Add(block);
         if (block.Entry == 0) return block;
         _translatedBlocks++;
         _translatedInsns += block.Count;
-        if (_dead.Count != 0 && _dead.Remove(Key(page.Id, pc, form), out Block? dead))
+        if (page.Dead is not null && page.Dead.Remove(Key(pc, form), out Block? dead))
         {
             block.Dead = dead;
             for (Block? d = dead; d is not null; d = d.Dead) Asm.Patch32((byte*)d.Entry + 1, (byte*)block.Entry);
@@ -939,7 +941,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     {
         PageCode? page = PageAt(pc >> 12);
         if (page is null) return 0;
-        if (_blocks.TryGetValue(Key(page.Id, pc, Form.Plain), out Block? block)) return block.Entry;
+        if (page.ByPc.TryGetValue(Key(pc, Form.Plain), out Block? block)) return block.Entry;
         if (CacheFull) { FlushCode(); return 0; }
         return Make(pc, page, Form.Plain).Entry;
     }
@@ -971,7 +973,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
 
     /// <summary>The code of a block of the page being translated, if there is one (for a jump within the page).</summary>
     internal nint EntryInPage(PageCode page, ulong pc)
-        => _blocks.TryGetValue(Key(page.Id, pc), out Block? b) ? b.Entry : 0;
+        => page.ByPc.TryGetValue(Key(pc), out Block? b) ? b.Entry : 0;
 
     /// <summary>The code of a block of another page and its page's id, if that page's slot is filled now.</summary>
     internal nint EntryAcross(ulong pc, out uint pageId)
@@ -981,7 +983,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         int index = (int)(vpage & (SlotCount - 1));
         PageCode? page = _slotPage[index];
         if (page is null || page.Vpage != vpage || Slot(index) == 0 || (pc & 3) != 0) return 0;
-        if (!_blocks.TryGetValue(Key(page.Id, pc), out Block? b) || b.Entry == 0) return 0;
+        if (!page.ByPc.TryGetValue(Key(pc), out Block? b) || b.Entry == 0) return 0;
         pageId = page.Id;
         return b.Entry;
     }
@@ -993,7 +995,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         A.P = _hotStart;
         ColdP = _coldStart;
         FreeSnapshots();
-        _blocks.Clear(); _dead.Clear(); _pageCodes.Clear(); _bySource.Clear(); _codeSources.Clear();
+        _pageCodes.Clear(); _bySource.Clear(); _codeSources.Clear();
         Sites.Clear(); PlainSites.Clear();
         _arenaUsed = 0;
         Array.Clear(_slotPage);
