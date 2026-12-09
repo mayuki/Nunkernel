@@ -25,9 +25,12 @@ namespace Nunkernel.GuestCpu;
 internal sealed unsafe partial class IlTranslator
 {
     private static readonly Type[] s_sig = [typeof(byte*), typeof(byte*), typeof(long)];
-    private static readonly MethodInfo s_methodHandle = typeof(DynamicMethod).GetMethod("GetMethodDescriptor", BindingFlags.NonPublic | BindingFlags.Instance)
-        ?? throw new PlatformNotSupportedException("DynamicMethod.GetMethodDescriptor is not there: the IL backend needs it for a block's function pointer");
-    private static readonly Func<DynamicMethod, RuntimeMethodHandle> s_handle = s_methodHandle.CreateDelegate<Func<DynamicMethod, RuntimeMethodHandle>>();
+    // (A dynamic method's handle, for its function pointer: the runtime's own, which it does not make public)
+    private static readonly Func<DynamicMethod, RuntimeMethodHandle>? s_handle = typeof(DynamicMethod)
+        .GetMethod("GetMethodDescriptor", BindingFlags.NonPublic | BindingFlags.Instance)?.CreateDelegate<Func<DynamicMethod, RuntimeMethodHandle>>();
+
+    /// <summary>Whether the runtime gives what blocks made as CIL need (a dynamic method's function pointer).</summary>
+    public static bool Available => s_handle is not null;
 
     // struct kw_regs, from its start (the native code works 128 bytes into it)
     private const int RPc = 256, RFpcr = 268, RFpsr = 272, RTpidr = 280, RV = 288;
@@ -558,7 +561,7 @@ internal sealed unsafe partial class IlTranslator
         }
         IlBytes += il.ILOffset;
         long t1 = Stopwatch.GetTimestamp();
-        RuntimeMethodHandle handle = s_handle(dm);
+        RuntimeMethodHandle handle = s_handle!(dm);
         RuntimeHelpers.PrepareMethod(handle);
         nint entry = handle.GetFunctionPointer();
         long t2 = Stopwatch.GetTimestamp();
@@ -969,7 +972,8 @@ internal sealed unsafe partial class IlTranslator
             int op2 = (int)(w >> 5) & 7;
             if (op2 is not (4 or 5 or 6)) return false;
             // DSB, DMB, ISB: nothing for one CPU; with several, a full barrier but for the kinds x64 keeps by itself
-            if (emit && _shared && (op2 == 4 || (op2 == 5 && ((w >> 8) & 3) is not (1 or 2))))
+            // (on another host than x64, which keeps no order of its own, every barrier is one)
+            if (emit && _shared && (!System.Runtime.Intrinsics.X86.X86Base.IsSupported || op2 == 4 || (op2 == 5 && ((w >> 8) & 3) is not (1 or 2))))
                 il.Emit(OpCodes.Call, typeof(Interlocked).GetMethod(nameof(Interlocked.MemoryBarrier))!);
             return true;
         }

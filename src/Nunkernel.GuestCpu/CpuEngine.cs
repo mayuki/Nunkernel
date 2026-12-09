@@ -381,6 +381,12 @@ public sealed unsafe partial class CpuEngine : IDisposable
     /// conventions at its entry, mmap or VirtualAlloc for its memory), and its code uses LZCNT, TZCNT and, for
     /// vectors and floating point, AVX2.
     /// </summary>
+    /// <summary>
+    /// Whether this process can have an engine whose blocks are made as CIL (<see cref="CpuBackend.Il"/>), on any
+    /// architecture: a 64-bit runtime that compiles dynamic methods.
+    /// </summary>
+    public static bool IlSupported => Environment.Is64BitProcess && RuntimeFeature.IsDynamicCodeCompiled && IlTranslator.Available;
+
     public static bool IsSupported => RuntimeInformation.ProcessArchitecture == Architecture.X64 && (OperatingSystem.IsLinux() || OperatingSystem.IsWindows())
         && System.Runtime.Intrinsics.X86.Lzcnt.X64.IsSupported && System.Runtime.Intrinsics.X86.Bmi1.X64.IsSupported
         && System.Runtime.Intrinsics.X86.Avx2.IsSupported;
@@ -423,31 +429,46 @@ public sealed unsafe partial class CpuEngine : IDisposable
 
     public CpuEngine(CpuEngineOptions options, IGuestPages pages)
     {
-        if (!IsSupported) throw new PlatformNotSupportedException("the guest CPU engine makes x64 code (with AVX2, LZCNT, BMI1), for Linux and Windows");
+        bool il = options.Backend == CpuBackend.Il;
+        if (il ? !IlSupported : !IsSupported)
+            throw new PlatformNotSupportedException(il ? "blocks made as CIL need a 64-bit runtime that compiles dynamic methods" : "the guest CPU engine makes x64 code (with AVX2, LZCNT, BMI1), for Linux and Windows");
         if (options.TlbEntries is < 16 or > TlbSize || (options.TlbEntries & (options.TlbEntries - 1)) != 0) throw new ArgumentException("the TLB's entries: a power of two from 16 to 65536");
         Opt = options;
         _pages = pages;
         _ageRead = new byte[Opt.TlbEntries]; _ageWrite = new byte[Opt.TlbEntries];
         _lifeRead = new byte[Opt.TlbEntries]; _lifeWrite = new byte[Opt.TlbEntries];
-        _state = (byte*)MapMemory(StateSize, exec: false, commit: true);
-        _code = (byte*)MapMemory((nuint)options.CodeCacheBytes, exec: true, commit: !OperatingSystem.IsWindows());
-        _codeEnd = _code + options.CodeCacheBytes;
-        _hotEnd = _code + options.CodeCacheBytes / 16 * 11; // (a guest instruction is 28 bytes of code and 13 of stubs)
-        A.P = _code;
-        ColdP = _hotEnd;
-        // Windows charges memory when it is committed, used or not: there the cache is committed as it fills
-        _hotCommitted = OperatingSystem.IsWindows() ? _code : _hotEnd;
-        _coldCommitted = OperatingSystem.IsWindows() ? _hotEnd : _codeEnd;
-        CommitCode();
-        // The ways in and out, one set for each register map: the first now, the others as address spaces ask for them
-        _stubP = A.P;
-        _stubEnd = _stubP + Math.Min(StubBytes, options.CodeCacheBytes / 64);
-        uint guests = 0;
-        for (int i = 0; i < Math.Min(options.Mapped.Length, HostRegisters); i++) guests |= 1u << options.Mapped[i];
-        Map = _lives.Map = MapOf(guests, options.Mapped)!;
-        A.P = _stubEnd;
-        _hotStart = A.P;
-        _coldStart = ColdP;
+        if (il)
+        {
+            // Blocks made as CIL: no machine code of the engine's own, so no cache for it and no ways in and out,
+            // nothing of x64 (CpuEngine.Il.cs). The one register map is a name for the pages' code.
+            _state = (byte*)NativeMemory.AlignedAlloc(StateSize, 4096);
+            NativeMemory.Clear(_state, StateSize);
+            Map = _lives.Map = new RegisterMap { Id = 0 };
+            Array.Fill(Map.Host, -1);
+            _maps.Add(Map);
+        }
+        else
+        {
+            _state = (byte*)MapMemory(StateSize, exec: false, commit: true);
+            _code = (byte*)MapMemory((nuint)options.CodeCacheBytes, exec: true, commit: !OperatingSystem.IsWindows());
+            _codeEnd = _code + options.CodeCacheBytes;
+            _hotEnd = _code + options.CodeCacheBytes / 16 * 11; // (a guest instruction is 28 bytes of code and 13 of stubs)
+            A.P = _code;
+            ColdP = _hotEnd;
+            // Windows charges memory when it is committed, used or not: there the cache is committed as it fills
+            _hotCommitted = OperatingSystem.IsWindows() ? _code : _hotEnd;
+            _coldCommitted = OperatingSystem.IsWindows() ? _hotEnd : _codeEnd;
+            CommitCode();
+            // The ways in and out, one set for each register map: the first now, the others as address spaces ask for them
+            _stubP = A.P;
+            _stubEnd = _stubP + Math.Min(StubBytes, options.CodeCacheBytes / 64);
+            uint guests = 0;
+            for (int i = 0; i < Math.Min(options.Mapped.Length, HostRegisters); i++) guests |= 1u << options.Mapped[i];
+            Map = _lives.Map = MapOf(guests, options.Mapped)!;
+            A.P = _stubEnd;
+            _hotStart = A.P;
+            _coldStart = ColdP;
+        }
         _translator = new Translator(this);
         if (options.Backend == CpuBackend.Il) _il = new IlTranslator(this, _translator);
         *(uint*)(_state + SMxcsrClean) = 0x1F80; // every exception masked, round to nearest, no flags
@@ -459,7 +480,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     }
 
     /// <summary>Where generated code is, for a profiler's samples: the address and the bytes.</summary>
-    public (nint Address, long Bytes) CodeRange => ((nint)_code, Opt.CodeCacheBytes);
+    public (nint Address, long Bytes) CodeRange => _il is not null ? (0, 0) : ((nint)_code, Opt.CodeCacheBytes);
 
     /// <summary>
     /// Diagnostics: the generated code as it is now (path.hot, path.cold: raw bytes from <see cref="CodeRange"/>'s
@@ -468,6 +489,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     /// </summary>
     public void DumpCode(string path)
     {
+        if (_il is not null) return; // (blocks made as CIL: the runtime has their code)
         File.WriteAllBytes(path + ".hot", new ReadOnlySpan<byte>(_code, (int)(A.P - _code)));
         File.WriteAllBytes(path + ".cold", new ReadOnlySpan<byte>(_hotEnd, (int)(ColdP - _hotEnd)));
         File.WriteAllLines(path + ".blocks", _pageCodes.Values.SelectMany(p => p.Blocks).Where(b => b.Entry != 0).OrderBy(b => b.Entry)
@@ -1270,7 +1292,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
 
     private Block Make(ulong pc, PageCode page, Form form)
     {
-        CommitCode();
+        if (_il is null) CommitCode();
         long t0 = Stopwatch.GetTimestamp();
         Translating = page;
         Block block = _il is not null ? _il.Translate(pc, page, form) : _translator.Translate(pc, page, form);
@@ -1891,6 +1913,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         Opt.Peers?.Remove(this);
         FreeSnapshots();
         DisposeIl();
+        if (_il is not null) { NativeMemory.AlignedFree(_state); return; }
         UnmapMemory((nint)_state, StateSize);
         UnmapMemory((nint)_code, (nuint)Opt.CodeCacheBytes);
     }

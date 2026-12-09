@@ -201,12 +201,13 @@ public sealed class KernelHost : IDisposable
         }
         if (options.EnableGuestCpu)
         {
-            if (!GuestCpuHost.IsSupported) Log("[host] the guest CPU engine makes x64 code (with AVX2, LZCNT, BMI1), for Linux and Windows: kwemu runs the guest's code");
+            if (!GuestCpuHost.IsSupported) Log("[host] the guest CPU engine needs a 64-bit runtime that compiles dynamic methods (or makes x64 code, with AVX2, LZCNT, BMI1): kwemu runs the guest's code");
             else if (!module.Exports.Any(e => e.Name == KernelCpuHooks.RunExport)) Log("[host] the kernel is not prepared for the guest CPU engine (KernelCpuHooks.Rewrite): kwemu runs the guest's code");
             else
             {
                 _cpu = new GuestCpuHost(severalCpus: Cpus > 1);
                 _cpuSeat = _cpu.NewSeat();
+                if (_cpu.MakesCil) Log("[host] the guest CPU engine makes its blocks as CIL for the runtime's JIT (docs/guest-cpu-engine.md, Blocks made as CIL)");
                 if (GuestCpuHost.ReturnsAreChecked) Log("[host] this process has a shadow stack: the guest CPU engine makes the guest's calls and returns jumps (docs/guest-cpu-engine.md, The engine on Windows)");
             }
         }

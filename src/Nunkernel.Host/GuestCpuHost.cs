@@ -82,11 +82,16 @@ internal sealed unsafe class GuestCpuHost : IDisposable
             AdaptRegisters = Env("NUNKERNEL_CPU_MAP") is null && Env("NUNKERNEL_CPU_ADAPT") != "0",
             Peers = severalCpus ? new CpuEnginePeers() : null,
             PollInterrupts = severalCpus,
+            // Where the engine makes no x64 code (an arm64 host), its blocks are CIL for the runtime's JIT
+            Backend = CpuEngine.IsSupported ? defaults.Backend : CpuBackend.Il,
         };
     }
 
     /// <summary>Whether this process can have the engine: it makes x64 code, for Linux and for Windows.</summary>
-    public static bool IsSupported => CpuEngine.IsSupported;
+    public static bool IsSupported => CpuEngine.IsSupported || CpuEngine.IlSupported;
+
+    /// <summary>Whether the engine's blocks are CIL for the runtime's JIT here (<see cref="CpuBackend.Il"/>), and not x64 code of its own.</summary>
+    public bool MakesCil => _options.Backend == CpuBackend.Il;
 
     /// <summary>
     /// Whether the host checks returns against a shadow stack (Windows, on CPUs that have one): the engine then
