@@ -162,6 +162,8 @@ public sealed unsafe partial class CpuEngine : IDisposable
     internal const int OffPc = 256 - RegsBias, OffNzcv = 264 - RegsBias, OffFpcr = 268 - RegsBias, OffFpsr = 272 - RegsBias, OffTpidr = 280 - RegsBias;
     internal static int Vreg(int n) => 288 - RegsBias + 16 * n;
     internal const int FpsrQc = 1 << 27;
+    // What MSR keeps of FPSR (QC, IDC, IXC, UFC, OFC, DZC, IOC) and of FPCR (AHP, DN, FZ, the rounding mode): kwemu's
+    internal const int FpsrMask = 0x0800009F, FpcrMask = 0x07C00000;
 
     // The engine's state, from R13.
     internal const int SFlags = 0, SBudget = 8, SIrq = 16, SInfo = 24, SInfo2 = 32, SResume = 40, SSpBase = 48, SSpLimit = 56, SScratch = 64;

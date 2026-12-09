@@ -123,14 +123,24 @@ internal unsafe sealed partial class Translator
         }
         if ((w & 0x00208C00) == 0x00000000 && !u)
         {
-            // TBL with one table register: the host's shuffle gives zero for an index with its top bit set, and
-            // a saturating add puts that bit on every index past the table
-            if (size != 0 || ((w >> 12) & 7) != 0) return Fc.Unknown;
+            // TBL with one table register, or two: the host's shuffle gives zero for an index with its top bit set,
+            // and a saturating add puts that bit on every index past the table. The second register's part is the
+            // same with 16 taken from the indices first (which also puts the bit on those of the first).
+            if (size != 0 || ((w >> 12) & 7) > 2 || ((w >> 12) & 1) != 0) return Fc.Unknown;
             if (!emit) return Fc.None;
+            bool two = ((w >> 13) & 3) == 1;
             Ld(X1, rm);
-            OpC(P66, M0F, 0xDC, X1, X1, Rep(0x70, 8), Rep(0x70, 8));
+            OpC(P66, M0F, 0xDC, X2, X1, Rep(0x70, 8), Rep(0x70, 8));
             Ld(X0, rn);
-            a.V(P66, M38, 0x00, X0, X0, X1);
+            a.V(P66, M38, 0x00, X0, X0, X2);
+            if (two)
+            {
+                OpC(P66, M0F, 0xF8, X1, X1, Rep(0x10, 8), Rep(0x10, 8));
+                OpC(P66, M0F, 0xDC, X1, X1, Rep(0x70, 8), Rep(0x70, 8));
+                Ld(X2, (rn + 1) & 31);
+                a.V(P66, M38, 0x00, X2, X2, X1);
+                a.V(P66, M0F, 0xEB, X0, X0, X2);
+            }
             StQ(rd, X0, q);
             return Fc.None;
         }

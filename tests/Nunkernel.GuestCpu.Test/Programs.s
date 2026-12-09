@@ -175,6 +175,20 @@ Across: // loads and stores at x1, which is four bytes before a page's end
         ldur    w8, [x1, #2]
         udf     #0
 
+Status: // NZCV and the FP status as registers: x0 = NZCV after a compare of x1 and x2, set again from x3 and read as x4 and by a branch (x5);
+        // FPSR set from x6 and read as x7 after a division of d1 by d2; FPCR set from x8 and read as x9
+        cmp     x1, x2
+        mrs     x0, nzcv
+        msr     nzcv, x3
+        mrs     x4, nzcv
+        cset    x5, vs
+        msr     fpsr, x6
+        fdiv    d0, d1, d2
+        mrs     x7, fpsr
+        msr     fpcr, x8
+        mrs     x9, fpcr
+        udf     #0
+
 CallFar: // x0 = what the function at x10's page start + 0x100 leaves there, called by a branch across pages
         bl      Far
         add     x0, x0, #1000

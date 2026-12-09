@@ -115,6 +115,9 @@ internal unsafe sealed partial class Translator
                 if ((w & 0xFFFFF01F) == 0xD503301F) return ((w >> 5) & 7) is 4 or 5 or 6 ? Fc.None : Fc.Unknown; // DSB, DMB, ISB
                 if ((w & 0xFFDFFFE0) == 0xD51BD040) return Fc.None;                                     // MSR and MRS of TPIDR_EL0
                 if ((w & 0xFFFFFFE0) is 0xD53B4400 or 0xD53B00E0 or 0xD53B0020) return Fc.None;           // MRS of FPCR, DCZID_EL0, CTR_EL0
+                if ((w & 0xFFFFFFE0) == 0xD53B4200) return Fc.Reads | Fc.Clob;                          // MRS of NZCV
+                if ((w & 0xFFFFFFE0) == 0xD51B4200) return Fc.Sets;                                     // MSR of NZCV
+                if ((w & 0xFFFFFFE0) is 0xD53B4420 or 0xD51B4420 or 0xD51B4400) return Fc.Clob;           // MRS and MSR of FPSR, MSR of FPCR
                 if ((w & 0xFFFFFFE0) == 0xD50B7420) return Fc.Clob;                                     // DC ZVA
                 if ((w & 0xFFFFFFE0) is 0xD50B7A20 or 0xD50B7B20 or 0xD50B7E20) return _soft ? Fc.Clob : Fc.None; // DC CVAC, CVAU, CIVAC
                 return Fc.Unknown;

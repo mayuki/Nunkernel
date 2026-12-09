@@ -136,6 +136,28 @@ public unsafe class EngineTests
         Assert.Equal(0x10u, m.Fpsr); // inexact: the division and the conversion
     }
 
+    [Theory]
+    [InlineData(5, 3, 0x2u)]  // 5 - 3: C
+    [InlineData(3, 5, 0x8u)]  // 3 - 5: N
+    [InlineData(4, 4, 0x6u)]  // equal: Z and C
+    public void TheFlagsAndTheFpStatusAreRegistersToo(long x1, long x2, uint nzcv)
+    {
+        using var m = NewMachine();
+        m.X(1) = (ulong)x1; m.X(2) = (ulong)x2;
+        m.X(3) = 0x1234_5678_9000_0FFF;      // N and V, and bits that are not NZCV's
+        m.X(6) = 0xFFFF_FFFF_FFFF_FFE0;      // of FPSR only QC and IDC stay: no flag of an operation
+        m.D(1) = 1.0; m.D(2) = 0.0;          // a division by zero
+        m.X(8) = 0xFFFF_FFFF_0040_0000;      // of FPCR: round towards plus infinity (and no bit above the 32)
+        m.RunToEnd(Programs.Status);
+        Assert.Equal((ulong)nzcv << 28, m.X(0));
+        Assert.Equal(0x9000_0000UL, m.X(4));
+        Assert.Equal(1UL, m.X(5));
+        Assert.Equal(0x9u, m.Nzcv);
+        Assert.Equal(0x0800_0082UL, m.X(7)); // QC and IDC as set, and DZC of the division
+        Assert.Equal(0x0800_0082u, m.Fpsr);
+        Assert.Equal(0x0040_0000UL, m.X(9));
+    }
+
     [Fact]
     public void ANaNResultIsTheInterpreters()
     {

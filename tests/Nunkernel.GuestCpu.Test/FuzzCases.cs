@@ -81,6 +81,8 @@ internal sealed unsafe class FuzzCases : IGuestPages, IDisposable
         (0x4E284800, 2), (0x4E285800, 2), (0x4E286800, 2), (0x4E287800, 2),                                                    // AESE, AESD, AESMC, AESIMC
         (0x0EE0E000, 3), (0x4EE0E000, 3),                                                                                      // PMULL, PMULL2 of 64 bits
         (0x0D408000, 2), (0x4D40C400, 2), (0x4D008400, 2), (0xD50B7520, 0),                                                    // LD1 of an element, LD1R, ST1; IC IVAU
+        (0xD53B4200, 1), (0xD51B4200, 1), (0xD53B4420, 1),                                                                     // MRS and MSR of NZCV, MRS of FPSR
+        (0x4E002000, 3), (0x0E002000, 3), (0x4E000000, 3),                                                                     // TBL of two registers, and of one
     ];
 
     private ulong Pointer()
@@ -153,7 +155,7 @@ internal sealed unsafe class FuzzCases : IGuestPages, IDisposable
             {
                 // Instructions that random words rarely are: the crypto extensions, the element forms of LD1
                 var (template, registers) = s_rare[_rng.Next(s_rare.Length)];
-                w = template | (uint)_rng.Next(32) | (uint)_rng.Next(32) << 5 | (registers == 3 ? (uint)_rng.Next(32) << 16 : 0);
+                w = template | (uint)_rng.Next(32) | (registers == 1 ? 0 : (uint)_rng.Next(32) << 5) | (registers == 3 ? (uint)_rng.Next(32) << 16 : 0);
             }
             else
             {
@@ -171,6 +173,7 @@ internal sealed unsafe class FuzzCases : IGuestPages, IDisposable
     public static bool Unpredictable(uint w)
     {
         if ((w & 0xFFFFFFE0) == 0xD53B0020) return true; // CTR_EL0 is each CPU's own
+        if ((w & 0xFFFFFFE0) is 0xD51B4420 or 0xD51B4400) return true; // MSR of FPSR and FPCR: which bits stay is each CPU's own (EngineTests has kwemu's)
         if (((w >> 25) & 5) != 4) return false;
         uint cls = (w >> 28) & 3, rn = (w >> 5) & 31, rt = w & 31, rt2 = (w >> 10) & 31;
         bool vec = ((w >> 26) & 1) != 0, load = ((w >> 22) & 1) != 0;

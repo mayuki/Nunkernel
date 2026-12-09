@@ -160,6 +160,80 @@ internal unsafe sealed partial class Translator
             a.MovRI(d, (w & 0xFFFFFFE0) == 0xD53B00E0 ? 4UL : 0x8444C004UL);
             Commit(rt, d);
         }
+        else if ((w & 0xFFFFFFE0) == 0xD53B4200)
+        {
+            // MRS of NZCV: the host's flags are the guest's as after a compare (CF is not C), taken by LAHF and SETO
+            EnsureFlags(pc);
+            a.Lahf(); a.SetoAl();
+            a.MovRR(false, RCX, RAX);
+            a.Shift(SHR, false, RCX, 8);
+            a.MovRR(false, RDX, RCX);
+            a.AluI(AND, false, RDX, 0xC0);   // N and Z
+            a.Shift(SHL, false, RDX, 24);
+            a.AluI(XOR, false, RCX, 1);      // C
+            a.AluI(AND, false, RCX, 1);
+            a.Shift(SHL, false, RCX, 29);
+            a.Alu(OR, false, RDX, RCX);
+            a.AluI(AND, false, RAX, 1);      // V
+            a.Shift(SHL, false, RAX, 28);
+            a.Alu(OR, false, RDX, RAX);
+            SetReg(rt, RDX, w: false);
+        }
+        else if ((w & 0xFFFFFFE0) == 0xD51B4200)
+        {
+            // MSR of NZCV: into the stored form (CpuEngine.FlagsFromNzcv), which is where the next reader finds it
+            int t = SrcZ(rt, RAX);
+            if (t != RAX) a.MovRR(false, RAX, t);
+            a.Shift(SHR, false, RAX, 28);
+            a.MovRR(false, RCX, RAX);
+            a.AluI(AND, false, RCX, 1);      // V, in AL's place
+            a.MovRR(false, RDX, RAX);
+            a.Shift(SHR, false, RDX, 2);
+            a.Shift(SHL, false, RDX, 14);    // N and Z, where AH has SF and ZF
+            a.Shift(SHR, false, RAX, 1);
+            a.AluI(AND, false, RAX, 1);
+            a.AluI(XOR, false, RAX, 1);      // CF is not C
+            a.Shift(SHL, false, RAX, 8);
+            a.Alu(OR, false, RAX, RDX);
+            a.Alu(OR, false, RAX, RCX);
+            a.AluI(OR, false, RAX, 0x200);
+            a.MovM16R(R13, CpuEngine.SFlags, RAX);
+            _hostFlags = false; _memFlags = true;
+        }
+        else if ((w & 0xFFFFFFE0) == 0xD53B4420)
+        {
+            // MRS of FPSR: with the flags that generated code has raised since it was entered, which are the host's
+            a.Stmxcsr(R13, CpuEngine.SMxcsr);
+            a.MovRM(false, RAX, R13, CpuEngine.SMxcsr);
+            a.MovRR(false, RCX, RAX);
+            a.AluI(AND, false, RCX, 1);
+            a.Shift(SHR, false, RAX, 1);
+            a.AluI(AND, false, RAX, 0x1E);
+            a.Alu(OR, false, RAX, RCX);
+            a.AluMR(OR, false, R14, CpuEngine.OffFpsr, RAX);
+            if (rt == 31) return;
+            int d = Dst(rt, RAX);
+            a.MovRM(false, d, R14, CpuEngine.OffFpsr);
+            Commit(rt, d);
+        }
+        else if ((w & 0xFFFFFFE0) == 0xD51B4420)
+        {
+            // MSR of FPSR: its flags, and none of the host's from before
+            int t = SrcZ(rt, RAX);
+            if (t != RAX) a.MovRR(false, RAX, t);
+            a.AluI(AND, false, RAX, CpuEngine.FpsrMask);
+            a.MovMR(false, R14, CpuEngine.OffFpsr, RAX);
+            a.Ldmxcsr(R13, CpuEngine.SMxcsrClean);
+        }
+        else if ((w & 0xFFFFFFE0) == 0xD51B4400)
+        {
+            // MSR of FPCR. The block's FP instructions look at it again: anything but 0 makes them the interpreter's
+            int t = SrcZ(rt, RAX);
+            if (t != RAX) a.MovRR(false, RAX, t);
+            a.AluI(AND, false, RAX, CpuEngine.FpcrMask);
+            a.MovMR(false, R14, CpuEngine.OffFpcr, RAX);
+            _fpcrChecked = false;
+        }
         else if (_shared && (w & 0xFFFFF01F) == 0xD503301F && (((w >> 5) & 7) == 4 || (((w >> 5) & 7) == 5 && ((w >> 8) & 3) is not (1 or 2))))
         {
             // DSB, and DMB but for the kinds that order loads before what follows, or stores before stores, which x64

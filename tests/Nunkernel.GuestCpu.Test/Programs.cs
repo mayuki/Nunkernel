@@ -23,7 +23,8 @@ internal static class Programs
     public const int Announce = 0x1dc;
     public const int Barriers = 0x1e8;
     public const int Across = 0x200;
-    public const int CallFar = 0x220;
+    public const int Status = 0x220;
+    public const int CallFar = 0x24c;
     public const int Far = 0x1100;
 
     public static readonly (int At, uint[] Words)[] Runs =
@@ -184,10 +185,22 @@ internal static class Programs
             0x3cc00022, //  214: ldur q2, [x1]
             0xb8402028, //  218: ldur w8, [x1, #2]
             0x00000000, //  21c: udf #0
+            // Status
+            0xeb02003f, //  220: cmp x1, x2
+            0xd53b4200, //  224: mrs x0, nzcv
+            0xd51b4203, //  228: msr nzcv, x3
+            0xd53b4204, //  22c: mrs x4, nzcv
+            0x9a9f77e5, //  230: cset x5, vs
+            0xd51b4426, //  234: msr fpsr, x6
+            0x1e621820, //  238: fdiv d0, d1, d2
+            0xd53b4427, //  23c: mrs x7, fpsr
+            0xd51b4408, //  240: msr fpcr, x8
+            0xd53b4409, //  244: mrs x9, fpcr
+            0x00000000, //  248: udf #0
             // CallFar
-            0x940003b8, //  220: bl 1100 <Far>
-            0x910fa000, //  224: add x0, x0, #0x3e8
-            0x00000000, //  228: udf #0
+            0x940003ad, //  24c: bl 1100 <Far>
+            0x910fa000, //  250: add x0, x0, #0x3e8
+            0x00000000, //  254: udf #0
         ]),
         (0x1100,
         [
