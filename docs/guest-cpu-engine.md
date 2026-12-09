@@ -786,7 +786,9 @@ to 4 times, most of it from floating point and vectors as the host's.
 
 ## What is left
 
-By what the profile above says, in the order of what each could give:
+Candidates for later work. By what the profiles above say, in the order of what each could give (for a browser
+the second and third come first; the second is the one to leave until the kernel's source can be read beside
+it):
 
 1. **The look into the TLB**, a third of the hot blocks' host instructions with what is around it (The hot
    blocks, above). One look is seven instructions and cannot be fewer by much; what could still go are looks
@@ -803,9 +805,11 @@ By what the profile above says, in the order of what each could give:
    would be a wrong page read or written, where now it is at worst a page looked up for nothing.
 3. **Leaving generated code** (6.7 M times in the SDK script): TLB fills (2.0 M: a walk of the page tables in
    machine code would make one a few dozen instructions, for about 1% of the script's time), indirect branches
-   that the jump cache does not have (1.6 M), links (1.2 M). Guest returns after any of these go through the jump cache,
-   because the stack of host return addresses is given up at every exit; kept across the exits that change no
-   mapping, the host would predict them.
+   that the jump cache does not have (1.6 M), links (1.2 M). Guest returns after any of these go through the jump
+   cache, because the stack of host return addresses is given up at every exit; kept across the exits that change
+   no mapping, the host would predict them. In a Speedometer run: 5 M TLB fills, 3 M links, 1 M indirect
+   branches, and 0.8 M accesses in two pages, each of which leaves generated code twice (a copy that crosses a
+   page could be made in generated code when both pages are in the TLB).
 4. **Translating** (3.7 s of the 38): the guest's JIT makes its code anew in every process, and the engine after
    it. A cache by content would need translations that do not depend on where the code lies.
 5. **Code shared by the CPUs**: every CPU translates what it runs. One cache for all would need its links, its
@@ -813,7 +817,7 @@ By what the profile above says, in the order of what each could give:
 6. **The instructions still interpreted** (What it runs, above): 12,000 calls in a Speedometer run (CRC32
    first among them), a few hundred in the SDK's and Node's scripts. What is handed back is ten times that in
    Speedometer: FP results that are NaNs, which JavaScript has many of.
-7. **Other hosts**: Windows, arm64.
+7. **Other hosts**: arm64 (Windows x64: below, The engine on Windows).
 
 ## What is not known
 
@@ -825,6 +829,11 @@ By what the profile above says, in the order of what each could give:
 - What a second, optimizing tier would give where guest code does stay in loops (numeric code, a JIT's own
   compiled loops): the SDK's hot code has none to speak of, and nothing else was profiled so.
 - Windows on Arm and macOS: no measurement here is from an arm64 host.
+- Speedometer as the performance branch ran it (its main at 693a8c6): the scores here are of 3.1 as published,
+  and one iteration a run; with WebKit's repository at hand the same scripts run that tree. Several iterations
+  a run would narrow the spread of a score, which is a tenth here.
+- kwemu's interpreter alone (`--no-jit`) on the Node.js and browser workloads: only its JIT was run beside the
+  engine there.
 
 ## Reproducing
 
