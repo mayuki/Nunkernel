@@ -427,6 +427,7 @@ public sealed class KernelHost : IDisposable
         _shm.Close();
         _wake.Set();
         if (_instance is not null && _memory is not null) HostProfile.KwemuStats(_instance, _memory, [_jit.EmitBuffer, .. Secondaries.Select(cpu => cpu.Jit.EmitBuffer)]);
+        if (_cpu is not null && Environment.GetEnvironmentVariable("NUNKERNEL_CPU_UNTRANSLATED") is { Length: > 0 } untranslated) _cpu.WriteUntranslated(untranslated);
         if (_memory is not null) KwCacheProfile.Report(_memory);
         HostProfile.Report();
         _exited.TrySetResult(result);

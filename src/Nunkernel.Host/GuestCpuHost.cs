@@ -10,7 +10,7 @@ namespace Nunkernel.Host;
 /// <param name="NativeInstructions">Guest instructions that ran as machine code.</param>
 /// <param name="Interpreted">Guest instructions that kwemu's interpreter ran for the engine: those without a translation and those handed back.</param>
 /// <param name="InterpreterCalls">Calls of the interpreter for them.</param>
-/// <param name="Untranslated">The instructions without a translation that ran most, by their word with the register fields cleared, and how often.</param>
+/// <param name="Untranslated">The instructions without a translation that the interpreter was called for most (the first of a run), by their word with the register fields cleared, and how often.</param>
 public sealed record GuestCpuStatistics(
     CpuEngineStatistics Engine, long Runs, long NativeInstructions, long Interpreted, long InterpreterCalls, IReadOnlyList<(uint Word, long Count)> Untranslated);
 
@@ -56,7 +56,15 @@ internal sealed unsafe class GuestCpuHost : IGuestPages, IDisposable
     public static bool IsSupported => RuntimeInformation.ProcessArchitecture == Architecture.X64 && OperatingSystem.IsLinux();
 
     public GuestCpuStatistics Statistics => new(_engine.Statistics, _runs, _native, _interpreted, _interpreterCalls,
-        [.. _untranslated.OrderByDescending(p => p.Value).Take(40).Select(p => (p.Key, p.Value))]);
+        [.. _untranslated.GroupBy(p => p.Key & ~0x1F03FFu, p => p.Value).Select(g => (Word: g.Key, Count: g.Sum()))
+            .OrderByDescending(p => p.Count).Take(40)]);
+
+    /// <summary>
+    /// Diagnostics (NUNKERNEL_CPU_UNTRANSLATED=file): every instruction word that began a run of untranslated
+    /// instructions and how many times, a line each, for a disassembler to sum by instruction.
+    /// </summary>
+    public void WriteUntranslated(string path)
+        => File.WriteAllLines(path, _untranslated.OrderByDescending(p => p.Value).Select(p => $"{p.Key:x8} {p.Value}"));
 
     /// <summary>The instantiated kernel: its memory, and kwemu's own run loop.</summary>
     public void Attach(WasmInstance instance)
@@ -140,8 +148,8 @@ internal sealed unsafe class GuestCpuHost : IGuestPages, IDisposable
                         uint word = _engine.ExitWord;
                         // IC IVAU: the guest announces new code at the address in Xt
                         if ((word & 0xFFFFFFE0) == 0xD50B7520 && (word & 31) != 31) codeChangedAt = regs[word & 31];
-                        ref long n = ref CollectionsMarshal.GetValueRefOrAddDefault(_untranslated, word & ~0x1F03FFu, out _);
-                        n += count;
+                        ref long n = ref CollectionsMarshal.GetValueRefOrAddDefault(_untranslated, word, out _);
+                        n++;
                         break;
                     }
                 case CpuExit.HandBack:
