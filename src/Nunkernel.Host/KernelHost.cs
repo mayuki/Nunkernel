@@ -96,8 +96,8 @@ public sealed record KernelOptions
     /// Run the guest's code on the host's own engine (experimental, off by default; docs/guest-cpu-engine.md):
     /// AArch64 translated straight to machine code the first time it is reached, with kwemu's interpreter for what
     /// has no translation and kwemu's JIT off. The kernel must have been prepared for it
-    /// (<see cref="KernelCpuHooks.Rewrite"/>, which LinuxMachine does); x64 only (Linux and Windows, with AVX2), and
-    /// ignored elsewhere. With an SMP kernel every CPU has an engine of its own.
+    /// (<see cref="KernelCpuHooks.Rewrite"/>, which LinuxMachine does); x64 (with AVX2) and arm64, on Linux and
+    /// Windows, and ignored elsewhere. With an SMP kernel every CPU has an engine of its own.
     /// </summary>
     public bool EnableGuestCpu { get; init; }
     /// <summary>
@@ -201,7 +201,7 @@ public sealed class KernelHost : IDisposable
         }
         if (options.EnableGuestCpu)
         {
-            if (!GuestCpuHost.IsSupported) Log("[host] the guest CPU engine makes x64 code (with AVX2, LZCNT, BMI1), for Linux and Windows: kwemu runs the guest's code");
+            if (!GuestCpuHost.IsSupported) Log("[host] the guest CPU engine makes x64 code (with AVX2, LZCNT, BMI1) and arm64 code, for Linux and Windows: kwemu runs the guest's code");
             else if (!module.Exports.Any(e => e.Name == KernelCpuHooks.RunExport)) Log("[host] the kernel is not prepared for the guest CPU engine (KernelCpuHooks.Rewrite): kwemu runs the guest's code");
             else
             {

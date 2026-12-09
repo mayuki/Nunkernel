@@ -73,7 +73,7 @@ unsafe
         if (record is not null)
         {
             if (differ != 0 || words is not null || lazyFlags) { Console.Error.WriteLine("[fuzz] not recorded: a golden file is of random words with NZCV always stored, all of which Unicorn agreed with"); return 1; }
-            Fuzz.Record(record, seed, fuzz, Environment.GetEnvironmentVariable("FUZZ_SIMD") is not null);
+            Fuzz.Record(record, seed, fuzz, Environment.GetEnvironmentVariable("FUZZ_SIMD") is not null, host);
         }
         return differ;
     }

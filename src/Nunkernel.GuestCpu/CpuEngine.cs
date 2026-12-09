@@ -1057,7 +1057,8 @@ public sealed unsafe partial class CpuEngine : IDisposable
         Buffer.MemoryCopy(second, window + head, BounceBytes - head, BounceBytes - head);
         new ReadOnlySpan<byte>(window, BounceBytes).CopyTo(_bounceWas);
         *(long*)(_state + SBounceAddend) = (long)window - (long)low;
-        *(long*)(_state + A64BounceAddend) = (long)window - (long)low; // (where arm64's code reaches it)
+        // (where arm64's code reaches it: the same bytes are x64's constants)
+        if (Arm) *(long*)(_state + A64BounceAddend) = (long)window - (long)low;
         _bounced = true; _bounceWrite = write; _bounceFirst = first; _bounceSecond = second; _bounceHead = head;
         _twoPages++;
         return block.Entry;

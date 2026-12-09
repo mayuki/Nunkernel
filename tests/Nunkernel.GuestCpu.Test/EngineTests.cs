@@ -9,7 +9,7 @@ public unsafe class EngineTests
 
     private static TestMachine NewMachine(CpuEngineOptions? options = null)
     {
-        Assert.SkipUnless(CpuEngine.IsSupported, "the engine makes x64 code (AVX2, BMI), for Linux and Windows");
+        Assert.SkipUnless(CpuEngine.IsSupported, "the engine makes x64 code (AVX2, BMI) and arm64 code, for Linux and Windows");
         return new TestMachine(options);
     }
 
@@ -101,7 +101,8 @@ public unsafe class EngineTests
             m.RunToEnd(program);
         }
         var (calls, returns) = m.Engine.HostCallsInBlocks;
-        if (hostCalls && !CpuEngine.ReturnsAreChecked) Assert.True(calls > 0 && returns > 0, $"{calls} calls and {returns} returns");
+        // (the arm64 back end has no calls of the host's for the guest's yet)
+        if (hostCalls && !CpuEngine.ReturnsAreChecked && !m.Engine.Arm) Assert.True(calls > 0 && returns > 0, $"{calls} calls and {returns} returns");
         else Assert.Equal((0, 0), (calls, returns));
     }
 
@@ -478,6 +479,16 @@ public unsafe class EngineTests
         m.D(1) = 0;
         m.V(0) = 0x5555; m.V(0, 1) = 0x6666;
         m.Pc = Code + Programs.FloatNaN;
+        if (m.Engine.Arm)
+        {
+            // An arm64 host makes the NaN itself, by the architecture's own rules: nothing is handed back
+            Assert.Equal(CpuExit.Unsupported, m.Run(out long both));
+            Assert.Equal(2, both);
+            Assert.Equal(0x7FF8000000000000UL, m.V(0));
+            Assert.Equal(0UL, m.V(0, 1));
+            Assert.Equal(1u, m.Fpsr & 1); // an invalid operation
+            return;
+        }
         Assert.Equal(CpuExit.HandBack, m.Run(out long used));
         Assert.Equal(1, used);
         Assert.Equal(7UL, m.X(0));

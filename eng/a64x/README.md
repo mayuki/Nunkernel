@@ -1,9 +1,10 @@
 # a64x: a harness for the guest CPU engine
 
-`src/Nunkernel.GuestCpu` translates AArch64 user code to x64 machine code ([docs/guest-cpu-engine.md](../../docs/guest-cpu-engine.md)).
+`src/Nunkernel.GuestCpu` translates AArch64 user code to the host's machine code, x64 or arm64
+([docs/guest-cpu-engine.md](../../docs/guest-cpu-engine.md)).
 This program runs that engine without a kernel: on static, freestanding AArch64 programs whose system calls are
 `write`, `clock_gettime` and `exit`, to measure it, and beside Unicorn, to check it. It began as the prototype of
-the design and is not part of the solution. Linux x64 only.
+the design and is not part of the solution. Linux only.
 
 ```bash
 dotnet build -c Release
@@ -46,6 +47,32 @@ FUZZ_SIMD=1 dotnet bin/Release/net10.0/a64x.dll --fuzz 300000 --seed 2002 --fpsr
 
 `gen-programs.py` makes `tests/Nunkernel.GuestCpu.Test/Programs.cs` from `Programs.s` there (needs
 `aarch64-linux-gnu-as`).
+
+## The arm64 back end without an arm64 machine
+
+`--host arm64` has the engine make arm64 code on an x64 machine and run it on an emulated CPU: Unicorn again, given
+the process's memory at its own addresses (`src/Nunkernel.GuestCpu/Arm64Emulated.cs`). Every option above applies,
+at a hundredth of the speed, and `NUNKERNEL_CPU_HOST=arm64` does the same for anything else that makes an engine
+(the CLI with `--cpu-native`, the unit tests). The arm64 back end's golden files are recorded so:
+
+```bash
+dotnet bin/Release/net10.0/a64x.dll --host arm64 --fuzz 300000 --seed 1001 --fpsr --record $G/fuzz-arm64.txt
+FUZZ_SIMD=1 dotnet bin/Release/net10.0/a64x.dll --host arm64 --fuzz 300000 --seed 2002 --fpsr --record $G/fuzz-vectors-arm64.txt
+```
+
+An emulated CPU has no caller whose registers must come back. For that the harness runs as an arm64 process
+under QEMU's user mode, on the linux-arm64 .NET runtime (the SDK that `eng/fetch-guest-sdk.sh` fetches has one;
+`gcc-aarch64-linux-gnu` brings the sysroot; Unicorn's linux-aarch64 wheel the reference emulator):
+
+```bash
+export DOTNET_TieredCompilation=0   # with tiering and several host CPUs the runtime itself falls over under QEMU's user mode
+Q="qemu-aarch64-static -L /usr/aarch64-linux-gnu -E LD_LIBRARY_PATH=<the arm64 libunicorn.so.2's folder> <linux-arm64 SDK>/dotnet"
+$Q bin/Release/net10.0/a64x.dll bench/out/kb.a64 sort 1
+$Q bin/Release/net10.0/a64x.dll --fuzz 100000 --seed 11 --fpsr
+```
+
+`FUZZ_ALONE=1` runs the tests without the reference (whether the engine gets through them at all), `FUZZ_TRACE=1`
+prints each test's words before it runs (for a test that takes the process down).
 
 | File | |
 |---|---|

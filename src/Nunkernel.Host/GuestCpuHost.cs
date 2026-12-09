@@ -85,7 +85,7 @@ internal sealed unsafe class GuestCpuHost : IDisposable
         };
     }
 
-    /// <summary>Whether this process can have the engine: it makes x64 code, for Linux and for Windows.</summary>
+    /// <summary>Whether this process can have the engine: it makes x64 code and arm64 code, for Linux and for Windows.</summary>
     public static bool IsSupported => CpuEngine.IsSupported;
 
     /// <summary>
