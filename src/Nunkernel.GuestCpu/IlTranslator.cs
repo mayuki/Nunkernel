@@ -453,7 +453,7 @@ internal sealed unsafe partial class IlTranslator
             for (int k = 0; k < 24; k++, p += 4)
             {
                 uint w = Word(p);
-                Fc c = _native.ClassOf(w);
+                Fc c = ((w >> 25) & 7) == 7 && Insn(w, emit: false) ? Classify(w) : _native.ClassOf(w);
                 if ((c & Fc.Reads) != 0) return true;
                 if ((c & Fc.Sets) != 0) return false;
                 if ((c & Fc.Unknown) != 0) return true;
@@ -477,6 +477,9 @@ internal sealed unsafe partial class IlTranslator
     /// <summary>What an instruction is to the block: Unknown where this translator has none for it.</summary>
     private Fc Classify(uint w)
     {
+        // FP and SIMD: this translator's own say, for the machine code's depends on the host's vector extensions
+        // (none on arm64). What it has of them neither reads NZCV nor ends a block, and FCMP sets it.
+        if (((w >> 25) & 7) == 7) return !Insn(w, emit: false) ? Fc.Unknown : (w & 0xFFA0FC07) == 0x1E202000 ? Fc.Sets : Fc.None;
         Fc c = _native.ClassOf(w);
         if ((c & Fc.Unknown) != 0 || !Insn(w, emit: false)) return Fc.Unknown;
         return c;
