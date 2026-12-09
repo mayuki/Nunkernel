@@ -50,11 +50,15 @@ internal unsafe sealed partial class Translator
 
         if ((w & 0x9F000400) == 0x0F000400)
             return ((w >> 23) & 1) != 0 ? Fc.Unknown : ((w >> 19) & 15) == 0 ? ModifiedImmediate(w, emit) : ShiftImmediate(w, emit);
-        if ((w & 0x9F000400) == 0x0F000000) return ByElement(w, emit);
+        if ((w & 0x9F000400) == 0x0F000000) return ByElement(w, pc, emit);
         if ((w & 0x1F000000) != 0x0E000000) return Fc.Unknown;
         if ((w & 0x00200400) == 0x00200400) return ThreeSame(w, pc, emit);
         if ((w & 0x00200C00) == 0x00200000) return ThreeDifferent(w, emit);
-        if ((w & 0x003E0C00) == 0x00200800) return TwoRegister(w, emit);
+        if ((w & 0x003E0C00) == 0x00200800)
+        {
+            Fc two = TwoRegister(w, emit);
+            return two != Fc.Unknown ? two : VectorFp2(w, pc, emit);
+        }
         if ((w & 0x003E0C00) == 0x00300800) return AcrossLanes(w, emit);
         if ((w & 0x00E08400) == 0x00000400) return Copy(w, emit);
 
@@ -434,6 +438,82 @@ internal unsafe sealed partial class Translator
                     St(rd, X0);
                     return Fc.None;
                 }
+            case 0x12:
+                // MLA, MLS of words and doublewords
+                if (size is 0 or 3) return Fc.Unknown;
+                if (!emit) return Fc.None;
+                Ld(X0, rn);
+                Tab(size == 1 ? 0xD5 : 0x240, X0, X0, rm);
+                if (u) { Ld(X1, rd); TabR(s_sub[size], X0, X1, X0); } else Tab(s_add[size], X0, X0, rd);
+                StQ(rd, X0, q);
+                return Fc.None;
+            case 0x0E or 0x0F:
+                // SABD, UABD: the larger less the smaller; SABA, UABA: that, added to the register
+                if (size == 3) return Fc.Unknown;
+                if (!emit) return Fc.None;
+                Ld(X0, rn);
+                Tab((u ? s_umax : s_smax)[size], X1, X0, rm);
+                Tab((u ? s_umin : s_smin)[size], X0, X0, rm);
+                TabR(s_sub[size], X0, X1, X0);
+                if (opcode == 0x0F) Tab(s_add[size], X0, X0, rd);
+                StQ(rd, X0, q);
+                return Fc.None;
+            case 0x00 or 0x02:
+                {
+                    // SHADD, UHADD: half the sum; SRHADD, URHADD: rounded up. Of 32 bits: what both have plus (or
+                    // what either has less) half of what one has. Bytes and words: the host has the unsigned rounded
+                    // one, which is one more than the other where one operand is odd; signed ones moved into the
+                    // unsigned range and back.
+                    if (size == 3) return Fc.Unknown;
+                    if (!emit) return Fc.None;
+                    bool round = opcode == 2;
+                    Ld(X0, rn); Ld(X1, rm);
+                    if (size == 2)
+                    {
+                        a.V(P66, M0F, 0xEF, X2, X0, X1);
+                        ShiftImm(u ? 2 : 4, 2, X2, X2, 1);
+                        a.V(P66, M0F, round ? 0xEB : 0xDB, X0, X0, X1);
+                        TabR((round ? s_sub : s_add)[2], X0, X0, X2);
+                        StQ(rd, X0, q);
+                        return Fc.None;
+                    }
+                    int bits = 8 << size;
+                    ulong bias = Rep(1UL << (bits - 1), bits), one = Rep(1, bits);
+                    if (!u) { OpC(P66, M0F, 0xEF, X0, X0, bias, bias); OpC(P66, M0F, 0xEF, X1, X1, bias, bias); }
+                    a.V(P66, M0F, size == 0 ? 0xE0 : 0xE3, X2, X0, X1);
+                    if (!round)
+                    {
+                        a.V(P66, M0F, 0xEF, X0, X0, X1);
+                        OpC(P66, M0F, 0xDB, X0, X0, one, one);
+                        TabR(s_sub[size], X2, X2, X0);
+                    }
+                    if (!u) OpC(P66, M0F, 0xEF, X2, X2, bias, bias);
+                    StQ(rd, X2, q);
+                    return Fc.None;
+                }
+            case 0x01 or 0x05 when size == 2 && !u:
+                {
+                    // SQADD, SQSUB of 32 bits. The plain result left the range where the operands' signs are the
+                    // same (for a difference: not the same) and the result's is not the first one's; then it is the
+                    // end of the range on the first operand's side.
+                    if (!emit) return Fc.Clob;
+                    bool minus = opcode == 5;
+                    LdQ(X0, rn, q); LdQ(X1, rm, q);
+                    TabR((minus ? s_sub : s_add)[2], X2, X0, X1);
+                    a.V(P66, M0F, 0xEF, X3, X0, X2);
+                    a.V(P66, M0F, 0xEF, X1, minus ? X0 : X2, X1);
+                    a.V(P66, M0F, 0xDB, X3, X3, X1);
+                    ShiftImm(4, 2, X3, X3, 31);
+                    ShiftImm(4, 2, X0, X0, 31);
+                    OpC(P66, M0F, 0xEF, X0, X0, Rep(0x7FFFFFFF, 32), Rep(0x7FFFFFFF, 32));
+                    a.VI(P66, M3A, 0x4C, X0, X2, X0, X3 << 4);
+                    Test(X3);
+                    byte* inside = a.Jcc8(CcE);
+                    a.AluMI(OR, false, R14, CpuEngine.OffFpsr, CpuEngine.FpsrQc);
+                    a.Here8(inside);
+                    St(rd, X0);
+                    return Fc.Clob;
+                }
             case 0x01 or 0x05:
                 {
                     // SQADD, UQADD, SQSUB, UQSUB of bytes and words: the host saturates as A64 does; where the
@@ -453,7 +533,7 @@ internal unsafe sealed partial class Translator
                     StQ(rd, X1, q);
                     return Fc.Clob;
                 }
-            default: return Fc.Unknown;
+            default: return opcode >= 0x18 ? VectorFp3(w, pc, emit) : Fc.Unknown;
         }
     }
 
@@ -476,10 +556,11 @@ internal unsafe sealed partial class Translator
     /// Multiplications by one element of a register (MUL, MLA, MLS, and the widening ones with and without a sum):
     /// the element in every place first, and then as for two vectors.
     /// </summary>
-    private Fc ByElement(uint w, bool emit)
+    private Fc ByElement(uint w, ulong pc, bool emit)
     {
         bool q = ((w >> 30) & 1) != 0, u = ((w >> 29) & 1) != 0;
         int size = (int)(w >> 22) & 3, opcode = (int)(w >> 12) & 15, rn = (int)(w >> 5) & 31, rd = (int)w & 31;
+        if (opcode is 1 or 5 or 9) return FpByElement(w, pc, emit);
         int h = (int)(w >> 11) & 1, l = (int)(w >> 21) & 1, m = (int)(w >> 20) & 1, rm = (int)(w >> 16) & 15, index;
         if (size == 1) index = h << 2 | l << 1 | m;
         else if (size == 2) { index = h << 1 | l; rm |= m << 4; }
@@ -617,6 +698,38 @@ internal unsafe sealed partial class Translator
                         invert = opcode == 0x09;
                     }
                     if (invert) { Ones(X1); a.V(P66, M0F, 0xEF, X0, X0, X1); }
+                    StQ(rd, X0, q);
+                    return Fc.None;
+                }
+            case 0x13 when u:
+                // SHLL, SHLL2: widened, and shifted left by the narrow width
+                if (size == 3) return Fc.Unknown;
+                if (!emit) return Fc.None;
+                a.VM(P66, M38, 0x30 + (size == 0 ? 0 : size == 1 ? 3 : 5), X0, 0, R14, -1, Vr(rn) + (q ? 8 : 0));
+                ShiftImm(6, size + 1, X0, X0, 8 << size);
+                St(rd, X0);
+                return Fc.None;
+            case 0x02 or 0x06:
+                {
+                    // SADDLP, UADDLP: neighbours summed into elements of twice the width; SADALP, UADALP: added to
+                    // the register. The host multiplies neighbours and sums them: by ones.
+                    if (size == 3 || (size == 2 && !u)) return Fc.Unknown;
+                    if (!emit) return Fc.None;
+                    Ld(X0, rn);
+                    if (size == 0)
+                    {
+                        ulong ones = Rep(1, 8);
+                        if (u) OpC(P66, M38, 0x04, X0, X0, ones, ones);
+                        else { a.VM(PF3, M0F, 0x6F, X1, 0, R13, -1, _e.Constant(ones, ones)); a.V(P66, M38, 0x04, X0, X1, X0); }
+                    }
+                    else if (size == 1 && !u) OpC(P66, M0F, 0xF5, X0, X0, Rep(1, 16), Rep(1, 16));
+                    else
+                    {
+                        ShiftImm(2, size + 1, X1, X0, 8 << size);
+                        LowHalves(size, X0);
+                        TabR(s_add[size + 1], X0, X0, X1);
+                    }
+                    if (opcode == 6) Tab(s_add[size + 1], X0, X0, rd);
                     StQ(rd, X0, q);
                     return Fc.None;
                 }
@@ -1171,6 +1284,7 @@ internal unsafe sealed partial class Translator
     {
         bool u = ((w >> 29) & 1) != 0;
         int size = (int)(w >> 22) & 3, rm = (int)(w >> 16) & 31, rn = (int)(w >> 5) & 31, rd = (int)w & 31;
+        if ((w & 0xDF000400) == 0x5F000000) return FpByElement(w, pc, emit);
         if ((w & 0xFFE0FC00) == 0x5E000400)
         {
             // MOV of an element to a scalar

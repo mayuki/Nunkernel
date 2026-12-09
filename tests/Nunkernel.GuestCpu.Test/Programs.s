@@ -241,6 +241,22 @@ Poly:   // multiplications by an element, with sums, as a MAC's inner loop has t
         rshrn   v7.8b, v0.8h, #4
         udf     #0
 
+Floats: // vectors of four singles: v2 = v0 + v1, v3 = v0 * v1, v4 += v0 * v1 (fused), v5 = the smaller, v6 = where v0 is above v1,
+        // v7 = v0 as integers toward zero, v8 = v9's unsigned integers as singles, v10 = v0 rounded with halves away from zero,
+        // v13 = v0 by v1's third; x0 = d11 rounded so, d12 = x1 counting 65536ths
+        fadd    v2.4s, v0.4s, v1.4s
+        fmul    v3.4s, v0.4s, v1.4s
+        fmla    v4.4s, v0.4s, v1.4s
+        fmin    v5.4s, v0.4s, v1.4s
+        fcmgt   v6.4s, v0.4s, v1.4s
+        fcvtzs  v7.4s, v0.4s
+        ucvtf   v8.4s, v9.4s
+        frinta  v10.4s, v0.4s
+        fmul    v13.4s, v0.4s, v1.s[2]
+        fcvtas  x0, d11
+        scvtf   d12, x1, #16
+        udf     #0
+
 CallFar: // x0 = what the function at x10's page start + 0x100 leaves there, called by a branch across pages
         bl      Far
         add     x0, x0, #1000

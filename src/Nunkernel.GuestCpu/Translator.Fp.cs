@@ -110,7 +110,8 @@ internal unsafe sealed partial class Translator
             St(rd, X0);
             return Fc.Clob;
         }
-        if ((w & 0x7F200000) != 0x1E200000) return Fc.Unknown; // conversions with fixed point
+        if ((w & 0x7F200000) == 0x1E000000) return FixedPoint(w, pc, emit);
+        if ((w & 0x7F200000) != 0x1E200000) return Fc.Unknown;
         if ((w & 0xFC00) == 0) return FpInteger(w, pc, emit);
         if ((w >> 31) != 0 || type > 1) return Fc.Unknown;
 
@@ -189,6 +190,15 @@ internal unsafe sealed partial class Translator
                                 St(rd, X0);
                                 return Fc.Clob;
                             }
+                        case 12:
+                            // FRINTA: to the nearest, a half away from zero
+                            if (!emit) return Fc.Clob;
+                            GuardFpcr(pc);
+                            LdLow(X0, rn, dbl);
+                            RoundAway(dbl);
+                            NanCheck(dbl, pc);
+                            St(rd, X0);
+                            return Fc.Clob;
                         default: return Fc.Unknown;
                     }
                 }
@@ -298,6 +308,19 @@ internal unsafe sealed partial class Translator
             St(rd, X0);
             return unsigned && sf ? Fc.Clob : Fc.None;
         }
+        if (opcode is 4 or 5)
+        {
+            // FCVTAS, FCVTAU: rounded as FRINTA rounds, and that converted; inexact where the rounding changed the value
+            if (rmode != 0) return Fc.Unknown;
+            if (!emit) return Fc.Clob;
+            GuardFpcr(pc);
+            LdLow(X0, rn, dbl);
+            a.V(P66, M0F, 0x6F, X5, 0, X0);
+            RoundAway(dbl);
+            FpToInteger(3, opcode == 5, sf, dbl, before: X5);
+            SetReg(rd, RAX);
+            return Fc.Clob;
+        }
         {
             // FCVT{N,P,M,Z}{S,U}
             if (opcode > 1) return Fc.Unknown;
@@ -308,6 +331,26 @@ internal unsafe sealed partial class Translator
             SetReg(rd, RAX);
             return Fc.Clob;
         }
+    }
+
+    /// <summary>
+    /// SCVTF and UCVTF of an integer that counts fractions (its lowest bits are below the binary point): the integer
+    /// converted, which rounds once, and that scaled by a power of two, which is exact.
+    /// </summary>
+    private Fc FixedPoint(uint w, ulong pc, bool emit)
+    {
+        uint type = (w >> 22) & 3, rmode = (w >> 19) & 3, opcode = (w >> 16) & 7;
+        bool sf = (w >> 31) != 0, dbl = type == 1, unsigned = opcode == 3;
+        int scale = (int)(w >> 10) & 63, fraction = 64 - scale, rd = (int)w & 31, rn = (int)(w >> 5) & 31;
+        if (type > 1 || rmode != 0 || opcode is not (2 or 3) || (!sf && scale < 32)) return Fc.Unknown; // (FCVTZS, FCVTZU)
+        if (!emit) return Fc.Clob;
+        GuardFpcr(pc);
+        IntegerToFp(SrcZ(rn, RAX), sf, unsigned, dbl, pc);
+        a.MovRI(RAX, dbl ? (ulong)(1023 - fraction) << 52 : (ulong)(127 - fraction) << 23);
+        FromGpr(X1, RAX, dbl);
+        a.V(dbl ? PF2 : PF3, M0F, 0x59, X0, X0, X1);
+        St(rd, X0);
+        return Fc.Clob;
     }
 
     /// <summary>
@@ -331,7 +374,7 @@ internal unsafe sealed partial class Translator
     /// blocks, since a guest's JIT converts what it has and looks at the result afterwards. The first comparison
     /// leaves a margin at both ends, where the rounding decides; what turns out to be inside after all goes back.
     /// </summary>
-    private void FpToInteger(int rmode, bool unsigned, bool sf, bool dbl)
+    private void FpToInteger(int rmode, bool unsigned, bool sf, bool dbl, int before = -1)
     {
         int pp = dbl ? PF2 : PF3, cmp = dbl ? P66 : P0;
         // the smallest value of the integer: -2^31 or -2^63, or zero
@@ -350,6 +393,14 @@ internal unsafe sealed partial class Translator
         a.VMFlags(cmp, M0F, 0x2E, X0, R13, _e.Constant(high, 0));
         byte* above = a.Jcc(CcAE);
         byte* inside = a.P;
+        if (before >= 0)
+        {
+            // (the value was rounded by the caller, from what that register holds: inexact if that changed it)
+            a.VFlags(cmp, M0F, 0x2E, X0, before);
+            byte* same = a.Jcc8(CcE);
+            a.AluMI(OR, false, R14, CpuEngine.OffFpsr, CpuEngine.FpsrIxc);
+            a.Here8(same);
+        }
         if (rmode != 3) a.VI(P66, M3A, dbl ? 0x0B : 0x0A, X0, X0, X0, rmode switch { 0 => 0, 1 => 2, _ => 1 });
         if (unsigned && sf)
         {

@@ -295,6 +295,37 @@ public unsafe class EngineTests
     }
 
     [Fact]
+    public void VectorsOfFloatsAreTheHostsVectors()
+    {
+        using var m = NewMachine();
+        float[] a = [1.5f, -2.5f, 3.25f, -0.4f], b = [2.0f, 0.5f, -1.0f, 8.0f], c = [10f, 20f, 30f, 0.1f];
+        uint[] n = [0, 1, 0x8000_0081, 0xFFFF_FFFF];
+        MemoryMarshal.Cast<float, byte>(a).CopyTo(m.VBytes(0));
+        MemoryMarshal.Cast<float, byte>(b).CopyTo(m.VBytes(1));
+        MemoryMarshal.Cast<float, byte>(c).CopyTo(m.VBytes(4));
+        MemoryMarshal.Cast<uint, byte>(n).CopyTo(m.VBytes(9));
+        m.D(11) = 2.5; m.X(1) = 0x1_8000;
+        m.RunToEnd(Programs.Floats);
+        Span<float> F(int v) => MemoryMarshal.Cast<byte, float>(m.VBytes(v));
+        for (int i = 0; i < 4; i++)
+        {
+            Assert.Equal(a[i] + b[i], F(2)[i]);
+            Assert.Equal(a[i] * b[i], F(3)[i]);
+            Assert.Equal(MathF.FusedMultiplyAdd(a[i], b[i], c[i]), F(4)[i]);
+            Assert.Equal(MathF.Min(a[i], b[i]), F(5)[i]);
+            Assert.Equal(a[i] > b[i] ? uint.MaxValue : 0, MemoryMarshal.Cast<byte, uint>(m.VBytes(6))[i]);
+            Assert.Equal((int)a[i], MemoryMarshal.Cast<byte, int>(m.VBytes(7))[i]);
+            Assert.Equal((float)n[i], F(8)[i]);
+            Assert.Equal(MathF.Round(a[i], MidpointRounding.AwayFromZero), F(10)[i]);
+            Assert.Equal(a[i] * b[2], F(13)[i]);
+        }
+        Assert.True(float.IsNegative(F(10)[3])); // -0.4 rounds to a zero that keeps the sign
+        Assert.Equal(3UL, m.X(0));
+        Assert.Equal(1.5, m.D(12));
+        Assert.Equal(0x10u, m.Fpsr); // inexact: the conversions that dropped a fraction, and the unsigned one that rounded
+    }
+
+    [Fact]
     public void ANaNResultIsTheInterpreters()
     {
         using var m = NewMachine();

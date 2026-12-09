@@ -87,6 +87,12 @@ internal sealed unsafe class FuzzCases : IGuestPages, IDisposable
         (0xCE608C00, 3), (0xCE000000, 4), (0xCE200000, 4), (0xCE800000, 5),                                                    // RAX1, EOR3, BCAX, XAR
         (0x1E780000, 2), (0x9E780000, 2), (0x1E790000, 2), (0x9E790000, 2), (0x1E380000, 2), (0x9E390000, 2),                  // FCVTZS, FCVTZU
         (0x1E600000, 2), (0x9E680000, 2), (0x1E710000, 2), (0x5EE1B800, 2), (0x7EE1B800, 2), (0x5EA1B800, 2),                  // FCVTNS, FCVTPS, FCVTMU; in the register
+        (0x1E264000, 2), (0x1E664000, 2), (0x1E240000, 2), (0x9E640000, 2), (0x1E650000, 2),                                   // FRINTA, FCVTAS, FCVTAU
+        (0x1E028000, 4), (0x1E438000, 4), (0x9E020000, 5), (0x9E430000, 5), (0x9E420000, 5),                                   // SCVTF, UCVTF with a binary point
+        (0x4F809000, 3), (0x0F801000, 3), (0x4FC05000, 3), (0x5F809000, 3), (0x5FC01000, 3),                                   // FMUL, FMLA, FMLS by an element
+        (0x0D002000, 2), (0x4D402000, 2), (0x0D20A000, 2), (0x4D60A400, 2),                                                    // ST3, LD3, ST4, LD4 of one element
+        (0x4E21D800, 2), (0x6E21D800, 2), (0x4EA1B800, 2), (0x6EA1B800, 2), (0x6E21A800, 2), (0x6E218800, 2),                  // SCVTF, UCVTF, FCVTZS, FCVTZU, FCVTNU, FRINTA of vectors
+        (0x0EA00C00, 3), (0x4EA02C00, 3), (0x2EA13800, 2), (0x6E202800, 2), (0x6E206800, 2), (0x6E207400, 3),                  // SQADD, SQSUB of 32 bits, SHLL, UADDLP, UADALP, UABD
     ];
 
     private ulong Pointer()
@@ -186,6 +192,8 @@ internal sealed unsafe class FuzzCases : IGuestPages, IDisposable
     {
         if ((w & 0xFFFFFFE0) == 0xD53B0020) return true; // CTR_EL0 is each CPU's own
         if ((w & 0xFFFFFFE0) is 0xD51B4420 or 0xD51B4400) return true; // MSR of FPSR and FPCR: which bits stay is each CPU's own (EngineTests has kwemu's)
+        // Half-precision forms of two registers: Unicorn 2.1 stops the process at those it does not know
+        if ((w & 0x9F7E0C00) == 0x0E780800 || (w & 0xDF7E0C00) == 0x5E780800) return true;
         if (((w >> 25) & 5) != 4) return false;
         uint cls = (w >> 28) & 3, rn = (w >> 5) & 31, rt = w & 31, rt2 = (w >> 10) & 31;
         bool vec = ((w >> 26) & 1) != 0, load = ((w >> 22) & 1) != 0;

@@ -593,39 +593,49 @@ internal unsafe sealed partial class Translator
 
     private Fc ClassifyStruct(uint w) => (w & 0xBF000000) == 0x0D000000 ? SingleStruct(w, 0, emit: false) : StructKind(w, out _, out _);
 
-    /// <summary>LD1 and ST1 of one element of a register, and LD1R, which fills the register with what it loads.</summary>
+    /// <summary>
+    /// LD1.. LD4 and ST1.. ST4 of one element: the element of one register, or the same element of up to four in a
+    /// row; and LD1R, which fills the register with what it loads.
+    /// </summary>
     private Fc SingleStruct(uint w, ulong pc, bool emit)
     {
         bool q = ((w >> 30) & 1) != 0, post = ((w >> 23) & 1) != 0, load = ((w >> 22) & 1) != 0;
         int rm = (int)(w >> 16) & 31, opcode = (int)(w >> 13) & 7, s = (int)(w >> 12) & 1, size = (int)(w >> 10) & 3;
         int rn = (int)(w >> 5) & 31, rt = (int)w & 31;
-        if (((w >> 21) & 1) != 0 || (!post && rm != 0)) return Fc.Unknown; // (two and four registers)
+        if (!post && rm != 0) return Fc.Unknown;
+        int regs = ((opcode & 1) << 1 | (int)(w >> 21) & 1) + 1;
         int scale, index = 0;
         bool replicate = false;
-        switch (opcode)
+        switch (opcode >> 1)
         {
             case 0: scale = 0; index = (q ? 8 : 0) | s << 2 | size; break;
-            case 2 when (size & 1) == 0: scale = 1; index = (q ? 4 : 0) | s << 1 | size >> 1; break;
-            case 4 when size == 0: scale = 2; index = (q ? 2 : 0) | s; break;
-            case 4 when size == 1 && s == 0: scale = 3; index = q ? 1 : 0; break;
-            case 6 when load && s == 0: scale = size; replicate = true; break;
+            case 1 when (size & 1) == 0: scale = 1; index = (q ? 4 : 0) | s << 1 | size >> 1; break;
+            case 2 when size == 0: scale = 2; index = (q ? 2 : 0) | s; break;
+            case 2 when size == 1 && s == 0: scale = 3; index = q ? 1 : 0; break;
+            case 3 when load && s == 0 && regs == 1: scale = size; replicate = true; break;
             default: return Fc.Unknown;
         }
         if (!emit) return Fc.Clob;
         BaseToRax(rn);
-        var (bas, idx) = Access(1 << scale, !load, pc);
-        int element = CpuEngine.Vreg(rt) + (index << scale);
+        var (bas, idx) = Access(regs << scale, !load, pc);
         if (replicate)
         {
             a.VM(P66, M38, scale switch { 0 => 0x78, 1 => 0x79, 2 => 0x58, _ => 0x59 }, X0, 0, bas, idx, 0);
             StQ(rt, X0, q);
         }
-        else if (load) { a.Load(scale, false, false, RCX, bas, idx, 0); a.Store(scale, RCX, R14, -1, element); }
-        else { a.Load(scale, false, false, RCX, R14, -1, element); a.Store(scale, RCX, bas, idx, 0); }
+        else
+        {
+            for (int r = 0; r < regs; r++)
+            {
+                int element = CpuEngine.Vreg((rt + r) & 31) + (index << scale);
+                if (load) { a.Load(scale, false, false, RCX, bas, idx, r << scale); a.Store(scale, RCX, R14, -1, element); }
+                else { a.Load(scale, false, false, RCX, R14, -1, element); a.Store(scale, RCX, bas, idx, r << scale); }
+            }
+        }
         if (post)
         {
             int b = Src(rn, RAX);
-            if (rm == 31) a.Lea(true, b, b, 1 << scale);
+            if (rm == 31) a.Lea(true, b, b, regs << scale);
             else a.LeaIdx(true, b, b, Src(rm, RCX), 0, 0);
             Commit(rn, b);
         }
@@ -669,7 +679,6 @@ internal unsafe sealed partial class Translator
         int T(int r) => (rt + r) & 31;
         void FromMemory(int x, int at) => a.VM(PF3, M0F, 0x6F, x, 0, bas, idx, at);
         void ToMemory(int x, int at) => a.VM(PF3, M0F, 0x7F, x, 0, bas, idx, at);
-        const int X4 = 4, X5 = 5;
 
         if (q && regs == 2 && load)
         {

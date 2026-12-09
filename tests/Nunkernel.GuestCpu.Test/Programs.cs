@@ -28,7 +28,8 @@ internal static class Programs
     public const int InTurn = 0x270;
     public const int Sha512 = 0x2a0;
     public const int Poly = 0x2c4;
-    public const int CallFar = 0x2f4;
+    public const int Floats = 0x2f4;
+    public const int CallFar = 0x324;
     public const int Far = 0x1100;
 
     public static readonly (int At, uint[] Words)[] Runs =
@@ -247,10 +248,23 @@ internal static class Programs
             0x4f1e1426, //  2e8: ssra v6.8h, v1.8h, #2
             0x0f0c8c07, //  2ec: rshrn v7.8b, v0.8h, #4
             0x00000000, //  2f0: udf #0
+            // Floats
+            0x4e21d402, //  2f4: fadd v2.4s, v0.4s, v1.4s
+            0x6e21dc03, //  2f8: fmul v3.4s, v0.4s, v1.4s
+            0x4e21cc04, //  2fc: fmla v4.4s, v0.4s, v1.4s
+            0x4ea1f405, //  300: fmin v5.4s, v0.4s, v1.4s
+            0x6ea1e406, //  304: fcmgt v6.4s, v0.4s, v1.4s
+            0x4ea1b807, //  308: fcvtzs v7.4s, v0.4s
+            0x6e21d928, //  30c: ucvtf v8.4s, v9.4s
+            0x6e21880a, //  310: frinta v10.4s, v0.4s
+            0x4f81980d, //  314: fmul v13.4s, v0.4s, v1.s[2]
+            0x9e640160, //  318: fcvtas x0, d11
+            0x9e42c02c, //  31c: scvtf d12, x1, #16
+            0x00000000, //  320: udf #0
             // CallFar
-            0x94000383, //  2f4: bl 1100 <Far>
-            0x910fa000, //  2f8: add x0, x0, #0x3e8
-            0x00000000, //  2fc: udf #0
+            0x94000377, //  324: bl 1100 <Far>
+            0x910fa000, //  328: add x0, x0, #0x3e8
+            0x00000000, //  32c: udf #0
         ]),
         (0x1100,
         [
