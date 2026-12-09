@@ -1,0 +1,19 @@
+<!doctype html><html><head><meta charset="utf-8"><title>js</title></head><body><pre id="o"></pre><script>
+// plain JavaScript in a page: calls, objects, strings, typed arrays, regular expressions, JSON
+const out = [];
+function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+out.push(fib(30));
+const a = []; for (let i = 0; i < 300000; i++) a.push({ k: (i * 2654435761) >>> 0, s: 'v' + (i % 997) });
+a.sort((x, y) => x.k - y.k); out.push(a[1234].s, a[299999].k);
+const m = new Map(); for (const e of a) m.set(e.s, (m.get(e.s) || 0) + 1); out.push(m.size);
+let s = ''; for (let i = 0; i < 40000; i++) s += String.fromCharCode(97 + i % 26) + (i % 10); out.push(s.length, s.split('a').length, s.replace(/[aeiou]\d/g, 'X').indexOf('XX'));
+const f = new Float64Array(400000); for (let i = 0; i < f.length; i++) f[i] = Math.sin(i * 0.001) * Math.sqrt(i + 1);
+let acc = 0; for (let i = 0; i < f.length; i++) acc += f[i] * 1.000001; out.push(acc.toFixed(6));
+const u = new Uint8Array(1 << 20); for (let i = 0; i < u.length; i++) u[i] = (i * 31) & 255;
+let h = 2166136261 >>> 0; for (let i = 0; i < u.length; i++) { h ^= u[i]; h = Math.imul(h, 16777619) >>> 0; } out.push(h);
+const j = JSON.stringify(a.slice(0, 20000)); out.push(j.length, JSON.parse(j).length);
+let r = 0; for (let i = 0; i < 200000; i++) r += Math.round(i * 0.37) + (i * 1.5 | 0) + Math.floor(i / 7); out.push(r);
+class P { constructor(x, y) { this.x = x; this.y = y; } add(o) { return new P(this.x + o.x, this.y + o.y); } }
+let p = new P(0, 0); for (let i = 0; i < 500000; i++) p = p.add(new P(i & 7, 1)); out.push(p.x, p.y);
+document.getElementById('o').textContent = out.join(' ');
+</script></body></html>

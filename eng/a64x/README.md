@@ -54,3 +54,5 @@ FUZZ_SIMD=1 dotnet bin/Release/net10.0/a64x.dll --fuzz 300000 --seed 2002 --fpsr
 | `bench/kb.c` | The integer micro-benchmarks (GPL-2.0-or-later: partly unkernel's `kbench.c`) |
 | `bench/gen-cold.py` | Writes the cold-code benchmark |
 | `bench/sdk-bench.sh`, `bench/qemu-system.py` | The .NET SDK workload, and the script that ran it under QEMU's system mode |
+| `bench/node/` | The Node.js workload (`node-bench.sh` and its scripts; `crypto-parts.js` times the parts of the crypto one) |
+| `bench/browser/` | The browser workload: `fetch.sh` gets Debian's headless Chromium for the guest (with `debclosure.py`), `br.sh` starts it there, `browser-bench.sh` loads the pages |

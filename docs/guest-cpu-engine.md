@@ -16,21 +16,28 @@ the host's side that translates the guest's AArch64 code straight to x64 machine
   times. On the study's host QEMU's user mode took 120 s for the script, Nunkernel with kwemu 154 s and the x64
   SDK on the host itself 6.8 s; by the same proportion the engine is at about three times QEMU's speed and six
   times the native time (not measured side by side).
+- **Node.js and a browser gain as much or more.** A script of Node.js 22 (its start, plain JavaScript, npm,
+  OpenSSL through `crypto`, zlib, code compiled and run once, workers) takes 35.5 s with kwemu's JIT and 8 to 10 s
+  on the engine. A headless Chromium 156 that loads pages of JavaScript, of DOM, style and layout and of a canvas,
+  and takes a screenshot, takes 164 s and 27 s (23 s on two guest CPUs): nine times for layout and for the
+  screenshot, where the most code runs. What the programs print is the same on both, down to the checksum of the
+  canvas after every drawing step and the bytes of the screenshot.
 - **Not a new interpreter, and not another emulator of the usual kind.** kwemu's interpreter was already good at
   what only an interpreter can do, and QEMU 8.2 ran the workload no faster than kwemu did. What was missing was a
   tier that kwemu cannot have, because kwemu is Wasm inside the kernel and can only make more Wasm, which costs the
   host 12 ms a module to compile: machine code made from the guest's instructions themselves, in one pass, at a
   quarter of a microsecond an instruction, so that code is translated the first time it is reached.
-- **All of the guest's instructions but 600 run as machine code** on that workload (28.8 G of them): the
-  integer set, the atomics, exclusives, scalar floating point, the AdvSIMD instructions and the crypto extensions
-  that a profile of the interpreter's work showed, each added by that profile.
+- **All of the guest's instructions but a few hundred run as machine code** on the SDK workload (165 of
+  28.8 G; 1,500 of Node's 15 G, half a million of the browser's 27.7 G): the integer set, the atomics, exclusives,
+  floating point of scalars and of vectors, the AdvSIMD instructions and the crypto extensions that a profile of
+  the interpreter's work showed for each of the three, each added by that profile.
 - **The engine computes what the architecture says**, checked against Unicorn (QEMU's CPU) instruction by
   instruction: tens of millions of random tests with random registers and memory agree in every register, flag,
-  FPSR bit and byte of memory. Where x64 and A64 differ (NaNs, conversions out of range, the underflow flag) the
-  translated instruction notices and leaves that case to kwemu's interpreter.
-- **Several guest CPUs** (`--cpus N`, the SMP kernel) have an engine each: the script takes on two CPUs what it
-  takes on one (as it does with kwemu's JIT), and CoreCLR's runtime checks pass with its threads spread over
-  them.
+  FPSR bit and byte of memory. Where x64 and A64 differ (NaNs, the underflow flag) the translated instruction
+  notices and leaves that case to kwemu's interpreter.
+- **Several guest CPUs** (`--cpus N`, the SMP kernel) have an engine each: the SDK script takes on two CPUs what
+  it takes on one (as it does with kwemu's JIT), the browser, with its processes and threads, a sixth less, and
+  CoreCLR's runtime checks pass with its threads spread over them.
 - **kwemu stays**: as the interpreter for the instructions without a translation and for the cases handed back,
   as the maker of every event the kernel sees but system calls and page faults, and as the whole CPU on hosts
   the engine does not cover (it makes x64 code for Linux with AVX2).
@@ -145,21 +152,38 @@ code of such an engine:
 - A store into code by one CPU is not seen by another before the IC IVAU: as on hardware.
 
 Generated code is called as any unmanaged function, with the runtime's transition: it runs for as long as a slice
-lasts, and a garbage collection in the host must not wait for every CPU's thread to come back.
+lasts, and a garbage collection in the host must not wait for every CPU's thread to come back. It is entered
+through `vzeroupper`. The host's own code may leave the upper halves of the YMM registers in use (the runtime's
+copies and searches do), and generated code has 128-bit instructions in both encodings, with VEX and, for the SHA
+extension, which has no other, without: while those halves are in use the CPU pays for every change between the
+two. Before that, SHA-256 and SHA-1 in the guest took fifty times as long once some host code had run that left
+them so (in Node's script, from its zlib step on), and kwemu's JIT was the faster of the two at hashing.
 
 **What it runs.** All of the integer instructions; LDAR, STLR, LDAPR, CAS, SWP and the LD\<op\> atomics, LDXR
-and STXR; loads and stores of B, H, S, D and Q registers in every addressing form, LD1 and ST1 of registers and
-of single elements, LD1R; DC ZVA, the cache cleaning forms, IC IVAU, barriers, MRS and MSR of TPIDR_EL0, NZCV,
-FPCR and FPSR, MRS of DCZID_EL0 and CTR_EL0, SVC. Scalar FP: arithmetic, fused multiply-add, compares and conditional compares,
-conditional select, the conversions to and from integers, the rounding instructions, the moves. AdvSIMD:
-immediates, DUP, INS, UMOV, SMOV, the logical instructions, add and subtract, compares, maxima and minima,
-multiplication, the pairwise forms, saturating add and subtract, shifts by an immediate and by a register, the
-widening and narrowing instructions, ZIP, UZP, TRN, EXT, TBL of one register and of two, CNT, REV, XTN and the saturating
-narrows, the reductions. With the host's extensions: AES (AES-NI), SHA-1 and SHA-256 (SHA-NI), PMULL
-(PCLMULQDQ). Not yet: the pairs of exclusives and CASP, vector floating point, LD2 to LD4, TBL of three and four
-registers and TBX, MRS of the ID registers. On the SDK workload the interpreter is called 12,000 times
-for those and for what is handed back, and runs 600 instructions. (Loads and stores in two pages were another
-370,000 calls before the engine ran them, nine in ten a Q register or a pair in the runtime's copying and clearing
+and STXR; loads and stores of B, H, S, D and Q registers in every addressing form; LD1.. LD4 and ST1.. ST4 of
+registers and of single elements, LD1R; DC ZVA, the cache cleaning forms, IC IVAU, barriers, MRS and MSR of
+TPIDR_EL0, NZCV, FPCR and FPSR, MRS of DCZID_EL0 and CTR_EL0, SVC. Scalar FP: arithmetic, fused multiply-add,
+compares and conditional compares, conditional select, the conversions to and from integers (also of a value the
+integer cannot hold: the range's end and "invalid", zero for a NaN, made away from the blocks, since a guest's
+JIT converts what it has and looks at the result afterwards), SCVTF and UCVTF with a binary point, the rounding
+instructions, the moves. AdvSIMD: immediates, DUP, INS, UMOV, SMOV, the logical instructions, add and subtract,
+compares, maxima and minima, multiplication (also by an element, and with a sum), absolute differences, the
+halving additions, the pairwise forms, saturating add and subtract, shifts by an immediate (also those that add
+to the register, round, or insert) and by a register, the widening and narrowing instructions, ZIP, UZP, TRN,
+EXT, TBL of one register and of two, CNT, REV, XTN and the saturating narrows, the reductions of integers.
+Vectors of floats: arithmetic, FMLA and FMLS, maxima and minima, comparisons, FABS, FNEG, FSQRT, the rounding
+instructions, the conversions to and from integers of 32 bits (of 64: SCVTF and the FCVTs), FCVTL, FCVTN, FMUL,
+FMLA and FMLS by an element. FRINTA and FCVTAS round halves away from zero, for which the host has no mode: the
+value is cut off, and one added where what was cut is a half or more, both steps exact. With the host's
+extensions: AES (AES-NI), SHA-1 and SHA-256 (SHA-NI), PMULL (PCLMULQDQ). SHA-512 has none on the hosts at hand
+and is rotations and sums in the scratch registers; SHA-3's four instructions are shifts of vectors.
+
+Not yet: the pairs of exclusives and CASP, FCVTZS and FCVTZU with a binary point, the reductions of floats
+(FADDP of a pair, FMAXV, FMINV), the estimates (FRECPE and kin), CRC32 and CRC32C, TBL of three and four
+registers and TBX, MRS of the ID registers. The interpreter is called for
+those and for what is handed back: 12,000 times in the SDK script (165 instructions), 16,000 times in Node's
+(1,500), 357,000 times in the browser's (0.5 M). (Loads and stores in two pages were another 370,000 calls in the
+SDK script before the engine ran them, nine in ten a Q register or a pair in the runtime's copying and clearing
 of memory; the moves of NZCV, FPSR and FPCR, with which the runtime keeps them around its own work, 4,700.)
 
 ### Measured
@@ -227,6 +251,80 @@ a seventh is the register file, an eighth the guest's memory itself, a sixth the
 tenths of it is in 8,200 of the 1.3 M blocks, half of it in 1,500. A guest instruction costs 1.0 ns on average
 there (1.1 ns on the host at 2.1 GHz, where kwemu and the shell workloads take half as long again: this code waits
 for memory more than it computes), three times what it costs in a small hot loop.
+
+### Node.js
+
+Node.js 22.12 (`node-v22.12.0-linux-arm64` from nodejs.org, mounted into the Debian guest; V8 12.4),
+`eng/a64x/bench/node/node-bench.sh`: the version, a one-line script, a script of plain JavaScript three times
+(calls, maps, a sort, strings and a regular expression, JSON, typed arrays, promises), `npm --version`, `npm ls
+-g`, hashes, AES-GCM, an EC key pair with a signature and PBKDF2 over 8 MiB through `crypto`, gzip and brotli,
+3,000 functions made from text and run twice with a tokenizer over its own source, and two workers with the main
+thread on a shared counter. `--distro debian --mem 2048 --precompile`, seconds:
+
+| | Version | One line | The script (three runs) | `npm --version` | `npm ls -g` | crypto | zlib | Compiling | Workers | Whole |
+|---|---|---|---|---|---|---|---|---|---|---|
+| kwemu (JIT) | 0.18 | 0.45 | 2.85, 2.07, 2.08 | 1.89 | 11.4 | 1.19 | 7.87 | 3.93 | 1.39 | 35.5 |
+| `--cpu-native` | 0.16 | 0.45 | 0.95, 0.52, 0.51 | 0.57 | 3.0 | 0.28 | 1.46 | 0.54 | 0.32 | 8.9 |
+
+Four runs on the engine took 8.2 to 9.9 s (`npm ls` alone 2.5 to 3.5 s: it reads many small files through the
+mounted directory). Every step prints the same on both. The engine ran 15.1 G instructions as machine code and
+1,500 by the interpreter in 16,000 calls; 225,000 blocks of 2.4 M instructions were translated in 1.0 s; of 1.5 M
+exits 0.44 M filled a TLB entry, 0.40 M linked a jump and 0.11 M were indirect branches.
+
+When Node first ran on the engine the script took 9.5 s without the step that lists npm's packages, with 9.8 M
+instructions interpreted in 7.7 M calls and 279,000 handed back; three kinds of instruction were nearly all of
+it. V8 converts a double to an integer by FCVTZS and looks afterwards whether the result is the range's end
+(273,000 hand-backs of such values). OpenSSL uses the SHA-512 instructions when the CPU says it has them, as
+kwemu's does (7.3 M calls), and its ChaCha20 and Poly1305 are NEON code with multiplications by an element and
+SLI (9.8 M calls for 8 MiB). The parts of the crypto step, and some more of OpenSSL's own machine code, in
+milliseconds (`crypto-parts.js`; 8 MiB each for the hashes and ciphers):
+
+| | SHA-256 | SHA-1 | SHA-512 | MD5 | SHA3-256 | AES-256-GCM | ChaCha20-Poly1305 | PBKDF2, 20,000 rounds | RSA-1024 key |
+|---|---|---|---|---|---|---|---|---|---|
+| kwemu (JIT) | 131 | 60 | 222 | 41 | 55 | 187 | 289 | 148 | 289 |
+| `--cpu-native` | 26 | 12 | 38 | 18 | 40 | 33 to 49 | 47 | 19 to 27 | 73 |
+
+(Before `vzeroupper` at the entry of generated code, SHA-256 took 1,338 ms and SHA-1 314 ms in every process after
+the zlib step: see above.)
+
+### A browser
+
+Chromium 156 as Debian 13 packages it (`chromium-headless-shell`): the 87 packages it needs beyond those of the
+guest's image, unpacked on the host into a directory that the guest mounts (`eng/a64x/bench/browser/fetch.sh`;
+nothing is installed in the guest), run with `--headless --no-sandbox --disable-gpu`, so Skia draws in software.
+`browser-bench.sh` loads five pages from files, each in a browser started anew, and prints what the page's script
+left in the document: a page with one line of script; plain JavaScript (as Node's script, in a page); the DOM,
+style and layout (1,500 flex rows, a grid of 1,200 cells, 150 justified paragraphs, a table from markup,
+selectors, twenty changes of width each followed by a layout, computed styles); a canvas (400 translucent
+circles, gradients, 300 stroked curves, rotated text, scaled images, a blur) whose pixels are hashed after every
+step; a screenshot of the layout page at 1280 by 2000 as PNG; and the JavaScript page again. `--mem 3072`,
+seconds:
+
+| | One line | JavaScript | DOM and layout | Canvas | Screenshot | JavaScript again | Whole |
+|---|---|---|---|---|---|---|---|
+| kwemu (JIT) | 4.96 | 9.12 | 65.4 | 6.36 | 69.3 | 8.28 | 164.1 |
+| kwemu (JIT), `--cpus 2` | 3.37 | 8.90 | 57.8 | 5.35 | 72.2 | 6.83 | 155.0 |
+| `--cpu-native`, before the instructions below | 4.18 | 3.61 | 8.94 | 4.11 | 10.5 | 3.15 | 34.7 |
+| `--cpu-native` | 4.49 | 3.14 | 7.24 | 1.78 | 7.87 | 2.44 | 27.2 |
+| `--cpu-native --cpus 2` | 4.14 | 2.59 | 5.83 | 1.39 | 5.92 | 2.97 | 23.1 |
+
+(A second run on the engine: 27.1 s.) The numbers the pages compute, the five checksums of the canvas and the
+459,072 bytes of the screenshot are the same in every row. A browser's start is a second faster at most: it is
+many processes that each map 200 MB of code and run little of it. The pages that run the most code gain most,
+because kwemu compiles what stays hot and interprets the rest, and a layout or a screenshot is a great deal of
+code that each runs a few times.
+
+On its first run there the engine left 88 M instructions to the interpreter, in 31 M calls: Skia rasterizes
+with vectors of four singles (FADD, FMUL, FMLA, FMIN, the comparisons, UCVTF and SCVTF, FCVTZS), Blink rounds
+halves away from zero wherever it places something (FRINTA, FCVTAS) and counts its layout units in 64ths (SCVTF
+with a binary point), and the rest was SQADD and SQSUB of 32 bits, SHLL, MLA, UABD, the pairwise widening sums
+and ST3 of single bytes. With those translated the engine ran 27.7 G instructions as machine code and 0.5 M by
+the interpreter in 357,000 calls (FCVTZS with a binary point, CRC32, FADDP of a pair, FMAXV and FMINV), and
+handed 29,000 back (a third of them divisions of two singles, most of the rest stores). 448,000 blocks of 5.4 M
+instructions were translated in 2.1 s into 137 MiB of code and 74 MiB of stubs. Of 10.5 M exits from generated
+code 5.2 M filled a TLB entry and 2.6 M linked a jump; 2.8 M page slots were filled. The kernel flushed the
+mappings 31,000 times: a browser is processes that take turns, and after each turn the TLBs and the slots fill
+again.
 
 ### The hot blocks
 
@@ -297,6 +395,10 @@ how well a block is translated.
 - **Under the kernel** (`tests/Nunkernel.Test/GuestCpuTests.cs`): a shell workload against kwemu's interpreter,
   processes on two CPUs against one, and CoreCLR's runtime checks (threads, tasks, GC, exceptions, its JIT, SIMD,
   crypto, files, processes, sockets) on one CPU and on two.
+- **Whole programs against kwemu** (by hand, with the scripts of `eng/a64x/bench`): every step of the Node.js
+  script prints on the engine what it prints with kwemu's JIT, and so does the browser, whose canvas is hashed
+  after each of five drawing steps and whose screenshot is the same file byte for byte: floats in vectors,
+  rounding, conversions and blending, as a rasterizer strings them together.
 - Lock-step against Unicorn on whole programs (`eng/a64x --lockstep`), as the prototype had it.
 
 ### Diagnostics
@@ -585,25 +687,28 @@ By what the profile above says, in the order of what each could give:
    through registers that hold their value from block to block (SP, the frame pointer), if host registers were
    had to keep what was found (R14, by keeping the register file in the engine's state, and R15, by counting the
    budget in memory). A second pass over hot blocks, as a tier of its own, would not change this: see there.
-2. **Leaving generated code** (6.7 M times in the script): TLB fills (2.0 M: a walk of the page tables in machine
-   code would make one a few dozen instructions, for about 1% of the script's time), indirect branches that the
-   jump cache does not have (1.6 M), links (1.2 M). Guest returns after any of these go through the jump cache,
+2. **Leaving generated code** (6.7 M times in the SDK script): TLB fills (2.0 M: a walk of the page tables in
+   machine code would make one a few dozen instructions, for about 1% of the script's time; the browser's script
+   has 5.2 M of them among 10.5 M exits, because its processes take turns and every turn starts with empty TLBs:
+   entries kept by address space would be worth more there), indirect branches that the jump cache does not have
+   (1.6 M), links (1.2 M). Guest returns after any of these go through the jump cache,
    because the stack of host return addresses is given up at every exit; kept across the exits that change no
    mapping, the host would predict them.
 3. **Translating** (3.7 s of the 38): the guest's JIT makes its code anew in every process, and the engine after
    it. A cache by content would need translations that do not depend on where the code lies.
 4. **Code shared by the CPUs**: every CPU translates what it runs. One cache for all would need its links, its
    slots and its invalidation to be safe between threads.
-5. **The instructions still interpreted**: vector floating point, LD2 to LD4, the pairs of exclusives, MRS of
-   the ID registers. 570 calls of the interpreter in the script.
+5. **The instructions still interpreted** (What it runs, above): 357,000 calls of the interpreter in the
+   browser's script, FCVTZS with a binary point first among them; a few hundred in the others.
 6. **Other hosts**: Windows, arm64.
 
 ## What is not known
 
-- Node.js and a browser: only .NET (CoreCLR, the SDK, a Kestrel server's start) and C programs have run on the
-  engine. Their JITs make code the same way (new pages, IC IVAU, patches), but nothing here measured them.
-- Workloads that are faster on several CPUs with kwemu: the SDK script is not, and nothing else was measured on
-  the engine with more than one.
+- A browser with a window: the measurements are of a headless Chromium that draws in software into memory.
+  Compositing through the guest's GPU device, video, WebAssembly and pages from the network were not run; nor
+  was Firefox, or a Node.js server under load.
+- Why two guest CPUs give the browser a sixth and not more: its processes mostly wait for each other in this
+  script, and each CPU's engine translates for itself (788,000 blocks on two CPUs for 448,000 on one).
 - What a second, optimizing tier would give where guest code does stay in loops (numeric code, a JIT's own
   compiled loops): the SDK's hot code has none to speak of, and nothing else was profiled so.
 - Windows on Arm and macOS: no measurement here is from an arm64 host.
@@ -613,6 +718,11 @@ By what the profile above says, in the order of what each could give:
 - The engine in the kernel: `dotnet run --project src/Nunkernel.Cli -c Release -- --cpu-native -v ...` (x64
   Linux; elsewhere the option does nothing). The SDK workload: `eng/a64x/bench/sdk-bench.sh /sdk /tmp/w` in the
   guest (`--distro debian --mem 2048 --mount <linux-arm64 SDK>:/sdk:ro`).
+- Node.js: `sh /b/node/node-bench.sh /node` in the guest (`--distro debian --mem 2048 --mount <unpacked
+  node-v22-linux-arm64>:/node:ro --mount eng/a64x/bench:/b:ro`).
+- The browser: `eng/a64x/bench/browser/fetch.sh INSTALLED OUT` on the host, with the guest's package list (the
+  script says how to print it), then `sh /b/browser/browser-bench.sh` in the guest (`--distro debian --mem 3072
+  --mount OUT/root:/br:ro --mount eng/a64x/bench:/b:ro`).
 - The tests: `dotnet run --project tests/Nunkernel.GuestCpu.Test`, and `GuestCpuTests` in `tests/Nunkernel.Test`.
 - `eng/a64x` (README.md there): `--fuzz N` against Unicorn (`libunicorn.so.2` on `LD_LIBRARY_PATH`; `pip install
   unicorn` brings one), `--lockstep`, `--translate-all FILE` for the translator's speed, and the study's
