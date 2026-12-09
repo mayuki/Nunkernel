@@ -22,6 +22,9 @@ the host's side that translates the guest's AArch64 code straight to x64 machine
   and takes a screenshot, takes 164 s and 27 s (23 s on two guest CPUs): nine times for layout and for the
   screenshot, where the most code runs. What the programs print is the same on both, down to the checksum of the
   canvas after every drawing step and the bytes of the screenshot.
+- **Speedometer** (3.1, one iteration, in Debian's headless Chromium, by the performance branch's scripts) scores
+  0.79 on the engine and 0.18 with kwemu's JIT: 4.3 to 4.7 times in each of three rounds, and a run takes 72 s
+  for 278 s. A quarter of the engine's run is what follows the 41,000 changes of the address space in it.
 - **Not a new interpreter, and not another emulator of the usual kind.** kwemu's interpreter was already good at
   what only an interpreter can do, and QEMU 8.2 ran the workload no faster than kwemu did. What was missing was a
   tier that kwemu cannot have, because kwemu is Wasm inside the kernel and can only make more Wasm, which costs the
@@ -325,6 +328,51 @@ instructions were translated in 2.1 s into 137 MiB of code and 74 MiB of stubs. 
 code 5.2 M filled a TLB entry and 2.6 M linked a jump; 2.8 M page slots were filled. The kernel flushed the
 mappings 31,000 times: a browser is processes that take turns, and after each turn the TLBs and the slots fill
 again.
+
+### Speedometer
+
+The performance branch measured a browser by Speedometer (`dotnet-guest-performance.md`, Another workload: a
+browser), and its scripts are here now (`eng/browser-bench`, from df62ee3 of `claude/stoic-feynman-o5ngnw`, with a
+host kind `engine` for `--cpu-native`). The method is that document's: Debian's `chromium` (156.0.8078.129, the
+whole browser with `--headless`, not the headless shell of the section above) installed by apt on a data disk that
+every run attaches with `--snapshot`; the Speedometer tree mounted and served on the guest's loopback by
+`sp-run.py`, which starts the benchmark when the page is ready and takes its metrics; one iteration of the twenty
+default suites; `--mem 2048`, one guest CPU; the hosts in turns, three rounds. One thing differs. That document
+ran Speedometer's main at 693a8c6, a checkout of WebKit's repository, which this work could not read; the tree
+here is Speedometer 3.1 as browserbench.org publishes it, the same twenty suites by name, made by running the
+benchmark once on the container's own Chromium with `SP_UPSTREAM` (then `sp-run.py` keeps every file the run
+asks for). So the scores are not that document's, and only the rows of this table compare:
+
+| Host | Runs | Score | Against kwemu's JIT | To the page ready | A run, boot included | Host's peak RSS |
+|---|---|---|---|---|---|---|
+| kwemu (JIT) | 3 | 0.178 (0.175–0.186) | 1 | 18.2 s | 278 s | 1,325 MiB |
+| `--cpu-native` | 3 | 0.794 (0.751–0.876) | 4.45 | 7.8 s | 72 s | 2,126 MiB |
+| Chromium 158 on the container itself (Playwright's x64 build) | 3 | 16.1 (15.9–16.2) | 90 | 0.2 s | 3.6 s | |
+
+The score is 1000 divided by the geometric mean of the suites' times in ms. Within each round the engine's score
+is 4.29, 4.31 and 4.72 times kwemu's. By suite it is 3.2 (TodoMVC-Svelte-Complex-DOM) to 6.4 times
+(Charts-chartjs) as fast; the three suites with charts, the two news sites and TodoMVC-Lit gain more than five
+times. Emulated, the browser runs at a 20th of its speed on the container itself on the engine and at a 90th on
+kwemu's JIT. The engine's host takes 0.8 GiB more: a run's code and stubs are 546 MiB, and the TLBs and slots are
+tables of fixed size.
+
+What the engine did in a run: 41.0 G instructions as machine code and 2.7 M by the interpreter in 2.0 M calls
+(FCVTZS with a binary point 0.77 M, FADDP of a pair 0.44 M, SQRDMULH by an element 0.36 M, TBL of four registers
+0.18 M, SQRSHRN 0.09 M), 110,000 handed back; 1.1 M blocks of 13.1 M instructions translated in 4.6 s into 352 MiB
+of code and 194 MiB of stubs; 19,700 blocks invalidated and 5,000 pages of code stored into, which is V8 writing
+its own code. And 36 M exits from generated code, four times as many for an instruction as in the SDK script:
+15.2 M to fill a TLB entry, 10.4 M to link a jump, 4.1 M indirect branches, with 12 M page slots filled.
+
+Those exits are what a browser's processes cost. The kernel changed the CPU's address space 41,000 times in the
+run (630 times a second; beside that it flushed 540,000 ranges of 1.5 pages on average, which cost little, and
+everything 2,800 times), and each change empties the TLBs and the slots: 370 TLB entries and 300 slots are then
+filled again, each slot with a walk of the page tables and a comparison of the page of code with its snapshot. A
+profile of the host puts 49% of a run in generated code and 46% in the host's managed code, where the SDK script
+has 63% and 18%: the comparison of pages alone is 7%, finding blocks and pages by their tables 10%, and with the
+walks and the bookkeeping of the TLB about a quarter of the run follows from the switches. Entries kept for each
+address space would take most of that away. They need to know that the kernel tells of every change to an
+address space that is not the CPU's at the time: its flushes come without an address space (`kw_flush_tlb_range`
+of a CPU), and its code was not at hand to see what it does for those; so they were not built.
 
 ### The hot blocks
 
@@ -687,20 +735,24 @@ By what the profile above says, in the order of what each could give:
    through registers that hold their value from block to block (SP, the frame pointer), if host registers were
    had to keep what was found (R14, by keeping the register file in the engine's state, and R15, by counting the
    budget in memory). A second pass over hot blocks, as a tier of its own, would not change this: see there.
-2. **Leaving generated code** (6.7 M times in the SDK script): TLB fills (2.0 M: a walk of the page tables in
-   machine code would make one a few dozen instructions, for about 1% of the script's time; the browser's script
-   has 5.2 M of them among 10.5 M exits, because its processes take turns and every turn starts with empty TLBs:
-   entries kept by address space would be worth more there), indirect branches that the jump cache does not have
-   (1.6 M), links (1.2 M). Guest returns after any of these go through the jump cache,
+2. **A change of the address space**, for a browser: a quarter of a Speedometer run follows from the 41,000
+   changes in it, each of which empties the TLBs and the page slots (Speedometer, above). TLB entries and slots
+   kept for each address space, and brought back when it is the CPU's again, would leave the walks of the page
+   tables for what changed; that needs the kernel's word that it tells a CPU of every change to an address space
+   that is not that CPU's at the time, or a look at its code for it.
+3. **Leaving generated code** (6.7 M times in the SDK script): TLB fills (2.0 M: a walk of the page tables in
+   machine code would make one a few dozen instructions, for about 1% of the script's time), indirect branches
+   that the jump cache does not have (1.6 M), links (1.2 M). Guest returns after any of these go through the jump cache,
    because the stack of host return addresses is given up at every exit; kept across the exits that change no
    mapping, the host would predict them.
-3. **Translating** (3.7 s of the 38): the guest's JIT makes its code anew in every process, and the engine after
+4. **Translating** (3.7 s of the 38): the guest's JIT makes its code anew in every process, and the engine after
    it. A cache by content would need translations that do not depend on where the code lies.
-4. **Code shared by the CPUs**: every CPU translates what it runs. One cache for all would need its links, its
+5. **Code shared by the CPUs**: every CPU translates what it runs. One cache for all would need its links, its
    slots and its invalidation to be safe between threads.
-5. **The instructions still interpreted** (What it runs, above): 357,000 calls of the interpreter in the
-   browser's script, FCVTZS with a binary point first among them; a few hundred in the others.
-6. **Other hosts**: Windows, arm64.
+6. **The instructions still interpreted** (What it runs, above): 2.0 M calls of the interpreter in a
+   Speedometer run and 357,000 in the browser's script, FCVTZS with a binary point first among them in both; a
+   few hundred in the others.
+7. **Other hosts**: Windows, arm64.
 
 ## What is not known
 
@@ -723,6 +775,11 @@ By what the profile above says, in the order of what each could give:
 - The browser: `eng/a64x/bench/browser/fetch.sh INSTALLED OUT` on the host, with the guest's package list (the
   script says how to print it), then `sh /b/browser/browser-bench.sh` in the guest (`--distro debian --mem 3072
   --mount OUT/root:/br:ro --mount eng/a64x/bench:/b:ro`).
+- Speedometer: `eng/browser-bench/install.sh` makes the data disk with Debian's Chromium (the guest needs its
+  network for that), `SP_UPSTREAM=https://browserbench.org/Speedometer3.1/ SP_CHROMIUM=<a Chromium> python3
+  eng/browser-bench/sp-run.py TREE iterationCount=1` on the host makes the tree (and is the row of the host's own
+  browser), and `SPEEDOMETER=TREE eng/browser-bench/run.sh kwemu=nunkernel engine=engine` runs the rounds and
+  prints the table.
 - The tests: `dotnet run --project tests/Nunkernel.GuestCpu.Test`, and `GuestCpuTests` in `tests/Nunkernel.Test`.
 - `eng/a64x` (README.md there): `--fuzz N` against Unicorn (`libunicorn.so.2` on `LD_LIBRARY_PATH`; `pip install
   unicorn` brings one), `--lockstep`, `--translate-all FILE` for the translator's speed, and the study's
