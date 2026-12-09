@@ -109,6 +109,7 @@ internal unsafe sealed partial class Translator
                 if ((w & 0x7E000000) == 0x34000000 || (w & 0x7E000000) == 0x36000000) return Fc.CondBr | Fc.Clob;
                 if ((w & 0xFF9FFC1F) == 0xD61F0000 && ((w >> 21) & 3) != 3) return Fc.End;
                 if ((w & 0xFFE0001F) == 0xD4000001) return _opt.SvcExits ? Fc.End : Fc.Unknown;
+                if ((w & 0xFFFFFFE0) == 0xD50B7520) return Fc.End;                                      // IC IVAU: the engine's to see
                 if ((w & 0xFFFFF01F) == 0xD503201F) return Fc.None;                                     // hints
                 if ((w & 0xFFFFF01F) == 0xD503301F) return ((w >> 5) & 7) is 4 or 5 or 6 ? Fc.None : Fc.Unknown; // DSB, DMB, ISB
                 if ((w & 0xFFDFFFE0) == 0xD51BD040) return Fc.None;                                     // MSR and MRS of TPIDR_EL0
@@ -450,8 +451,8 @@ internal unsafe sealed partial class Translator
         return block;
     }
 
-    /// <summary>IC IVAU and CLREX: the interpreter's, and the host must see each one (the engine's code and its monitor depend on them).</summary>
-    internal static bool HostSees(uint w) => (w & 0xFFFFFFE0) == 0xD50B7520 || (w & 0xFFFFF0FF) == 0xD503305F;
+    /// <summary>CLREX: the interpreter's, and the host must see each one (the engine's monitor depends on it).</summary>
+    internal static bool HostSees(uint w) => (w & 0xFFFFF0FF) == 0xD503305F;
 
     private byte* ToCold()
     {
@@ -810,6 +811,13 @@ internal unsafe sealed partial class Translator
                 a.Here8(other);
             }
             IndirectJump();
+        }
+        else if ((w & 0xFFFFFFE0) == 0xD50B7520)
+        {
+            a.MovMR(true, R13, CpuEngine.SInfo2, SrcZ((int)w & 31, RAX));
+            MovPc(pc + 4);
+            a.MovRI(RAX, CpuEngine.ExitCode);
+            a.JmpTo(_e.ExitCommon);
         }
         else if ((w & 0xFFE0001F) == 0xD4000001)
         {

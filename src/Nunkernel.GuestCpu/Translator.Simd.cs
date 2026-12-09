@@ -40,6 +40,7 @@ internal unsafe sealed partial class Translator
     {
         if (!_avx2) return Fc.Unknown;
         if ((w & 0x5F000000) == 0x1E000000 || (w & 0xFF000000) == 0x1F000000) return ScalarFp(w, pc, i, emit);
+        if ((w & 0xFFE08C00) == 0x5E000000 || (w & 0xFFFFCC00) == 0x5E280800 || (w & 0xFFFFCC00) == 0x4E284800) return Crypto(w, emit);
         if ((w & 0xDF000000) is 0x5E000000 or 0x5F000000) return SimdScalar(w, pc, emit);
         if ((w & 0x80000000) != 0 || ((w >> 28) & 1) != 0) return Fc.Unknown;
 
@@ -464,7 +465,16 @@ internal unsafe sealed partial class Translator
     {
         bool q = ((w >> 30) & 1) != 0, u = ((w >> 29) & 1) != 0;
         int size = (int)(w >> 22) & 3, rm = (int)(w >> 16) & 31, opcode = (int)(w >> 12) & 15, rn = (int)(w >> 5) & 31, rd = (int)w & 31;
-        if (size == 3) return Fc.Unknown;
+        if (size == 3)
+        {
+            // PMULL, PMULL2 of 64 bits: the host's carry-less multiplication
+            if (opcode != 14 || u || !_clmul) return Fc.Unknown;
+            if (!emit) return Fc.None;
+            Ld(X0, rn);
+            a.VMI(P66, M3A, 0x44, X0, X0, R14, -1, Vr(rm), q ? 0x11 : 0x00);
+            St(rd, X0);
+            return Fc.None;
+        }
         int half = q ? 8 : 0, bits = 8 << size;
         int extend = (u ? 0x30 : 0x20) + (size == 0 ? 0 : size == 1 ? 3 : 5);
         switch (opcode)
@@ -759,6 +769,143 @@ internal unsafe sealed partial class Translator
                     St(rd, X0);
                     return Fc.None;
                 }
+            default: return Fc.Unknown;
+        }
+    }
+
+    /// <summary>
+    /// AES and SHA by the host's own instructions for them. The two architectures cut the algorithms differently:
+    /// A64's AESE is the host's last round on the state with the key already in, SHA-256's four rounds are the
+    /// host's two taken twice on the state in the host's order of words, SHA-1's rounds are the host's without the
+    /// constant that the host adds and A64's caller has added already.
+    /// </summary>
+    private Fc Crypto(uint w, bool emit)
+    {
+        int rm = (int)(w >> 16) & 31, rn = (int)(w >> 5) & 31, rd = (int)w & 31, opcode = (int)(w >> 12) & 7;
+        if ((w & 0xFFFFCC00) == 0x4E284800)
+        {
+            if (!_aes) return Fc.Unknown;
+            if (!emit) return Fc.None;
+            opcode &= 3;
+            if (opcode < 2)
+            {
+                // AESE, AESD: the last round of the state with the key in it, and no key after
+                Ld(X0, rd);
+                Op(P66, M0F, 0xEF, X0, X0, rn);
+                Zero(X1);
+                a.V(P66, M38, opcode == 0 ? 0xDD : 0xDF, X0, X0, X1);
+            }
+            else if (opcode == 2)
+            {
+                // AESMC: the columns mixed, which the host has only inside a round: the round's other steps undone first
+                Ld(X0, rn);
+                Zero(X1);
+                a.V(P66, M38, 0xDF, X0, X0, X1);
+                a.V(P66, M38, 0xDC, X0, X0, X1);
+            }
+            else Op(P66, M38, 0xDB, X0, 0, rn); // AESIMC
+            St(rd, X0);
+            return Fc.None;
+        }
+        if ((w & 0xFFFFCC00) == 0x5E280800)
+        {
+            switch (opcode & 3)
+            {
+                case 0:
+                    // SHA1H: a rotation
+                    if (!emit) return Fc.Clob;
+                    a.MovRM(false, RAX, R14, Vr(rn));
+                    a.Shift(ROL, false, RAX, 30);
+                    FromGpr(X0, RAX, false);
+                    St(rd, X0);
+                    return Fc.Clob;
+                case 1:
+                    // SHA1SU1: T = Vd ^ (Vn >> 32); each word rotated by one, the last also with T's first by two
+                    if (!emit) return Fc.None;
+                    Ld(X0, rd); Ld(X1, rn);
+                    a.VI(P66, M0F, 0x73, 3, X1, X1, 4);
+                    a.V(P66, M0F, 0xEF, X0, X0, X1);
+                    ShiftImm(6, 2, X1, X0, 1); ShiftImm(2, 2, X2, X0, 31);
+                    a.V(P66, M0F, 0xEB, X1, X1, X2);
+                    ShiftImm(6, 2, X2, X0, 2); ShiftImm(2, 2, X3, X0, 30);
+                    a.V(P66, M0F, 0xEB, X2, X2, X3);
+                    a.VI(P66, M0F, 0x73, 7, X2, X2, 12);
+                    a.V(P66, M0F, 0xEF, X1, X1, X2);
+                    St(rd, X1);
+                    return Fc.None;
+                case 2:
+                    // SHA256SU0
+                    if (!_sha) return Fc.Unknown;
+                    if (!emit) return Fc.None;
+                    Ld(X0, rd); Ld(X1, rn);
+                    a.Sse38(0xCC, X0, X1);
+                    St(rd, X0);
+                    return Fc.None;
+                default: return Fc.Unknown;
+            }
+        }
+        switch (opcode)
+        {
+            case 0 or 1 or 2:
+                {
+                    // SHA1C, SHA1P, SHA1M: four rounds on a, b, c, d (the host has a in the top word), with e and
+                    // the first word of the schedule in the top word of the other operand
+                    if (!_sha) return Fc.Unknown;
+                    if (!emit) return Fc.None;
+                    ulong k = opcode switch { 0 => 0x5A827999, 1 => 0x6ED9EBA1, _ => 0x8F1BBCDC };
+                    Ld(X1, rd);
+                    a.VI(P66, M0F, 0x70, X1, 0, X1, 0x1B);
+                    Ld(X2, rm);
+                    OpC(P66, M0F, 0xFA, X2, X2, k << 32 | k, k << 32 | k);
+                    a.VI(P66, M0F, 0x70, X2, 0, X2, 0x1B);
+                    LdLow(X3, rn, false);
+                    a.VI(P66, M0F, 0x73, 7, X3, X3, 12);
+                    a.V(P66, M0F, 0xFE, X2, X2, X3);
+                    a.Sse3A(0xCC, X1, X2, opcode);
+                    a.VI(P66, M0F, 0x70, X0, 0, X1, 0x1B);
+                    St(rd, X0);
+                    return Fc.None;
+                }
+            case 3:
+                // SHA1SU0: (the upper half of Vd, the lower of Vn) ^ Vd ^ Vm
+                if (!emit) return Fc.None;
+                Ld(X0, rd); Ld(X1, rn);
+                a.VI(P66, M3A, 0x0F, X1, X1, X0, 8);
+                a.V(P66, M0F, 0xEF, X1, X1, X0);
+                Op(P66, M0F, 0xEF, X1, X1, rm);
+                St(rd, X1);
+                return Fc.None;
+            case 4 or 5:
+                {
+                    // SHA256H, SHA256H2: a..d and e..h (one of them Vd, the other Vn) as the host's two registers
+                    // (f e b a and h g d c from the bottom), four rounds, and the half that is asked for back
+                    if (!_sha) return Fc.Unknown;
+                    if (!emit) return Fc.None;
+                    bool first = opcode == 4;
+                    Ld(X1, first ? rd : rn); Ld(X2, first ? rn : rd);
+                    a.VI(P66, M0F, 0x70, X1, 0, X1, 0x1B);
+                    a.VI(P66, M0F, 0x70, X2, 0, X2, 0x1B);
+                    a.V(P66, M0F, 0x6D, X3, X2, X1);
+                    a.V(P66, M0F, 0x6C, 4, X2, X1);
+                    Ld(X0, rm);
+                    a.Sse38(0xCB, 4, X3);
+                    a.VI(P66, M0F, 0x70, X0, 0, X0, 0x0E);
+                    a.Sse38(0xCB, X3, 4);
+                    a.V(P66, M0F, first ? 0x6D : 0x6C, X0, 4, X3);
+                    a.VI(P66, M0F, 0x70, X0, 0, X0, 0x1B);
+                    St(rd, X0);
+                    return Fc.None;
+                }
+            case 6:
+                // SHA256SU1: the host's second schedule step, on Vd plus the words of Vn and Vm that come next
+                if (!_sha) return Fc.Unknown;
+                if (!emit) return Fc.None;
+                Ld(X1, rm);
+                a.VMI(P66, M3A, 0x0F, X2, X1, R14, -1, Vr(rn), 4);
+                Op(P66, M0F, 0xFE, X0, X2, rd);
+                a.Sse38(0xCD, X0, X1);
+                St(rd, X0);
+                return Fc.None;
             default: return Fc.Unknown;
         }
     }

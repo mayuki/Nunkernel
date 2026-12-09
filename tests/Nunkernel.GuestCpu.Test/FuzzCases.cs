@@ -72,6 +72,15 @@ internal sealed unsafe class FuzzCases : IGuestPages, IDisposable
         0x3FC00000, 0x40200000,
     ];
 
+    private static readonly (uint Template, int Registers)[] s_rare =
+    [
+        (0x5E000000, 3), (0x5E001000, 3), (0x5E002000, 3), (0x5E003000, 3), (0x5E004000, 3), (0x5E005000, 3), (0x5E006000, 3), // SHA1C.. SHA256SU1
+        (0x5E280800, 2), (0x5E281800, 2), (0x5E282800, 2),                                                                     // SHA1H, SHA1SU1, SHA256SU0
+        (0x4E284800, 2), (0x4E285800, 2), (0x4E286800, 2), (0x4E287800, 2),                                                    // AESE, AESD, AESMC, AESIMC
+        (0x0EE0E000, 3), (0x4EE0E000, 3),                                                                                      // PMULL, PMULL2 of 64 bits
+        (0x0D408000, 2), (0x4D40C400, 2), (0x4D008400, 2), (0xD50B7520, 0),                                                    // LD1 of an element, LD1R, ST1; IC IVAU
+    ];
+
     private ulong Pointer()
     {
         ulong p = DataBase + 0x4000 + (ulong)_rng.NextInt64((long)DataSize - 0x8000);
@@ -137,6 +146,12 @@ internal sealed unsafe class FuzzCases : IGuestPages, IDisposable
                     if ((m & 2) != 0) w ^= (uint)_rng.Next(32) << 5;
                     if (m == 7) w ^= (uint)_rng.Next(32) << 16;
                 }
+            }
+            else if (_rng.Next(24) == 0)
+            {
+                // Instructions that random words rarely are: the crypto extensions, the element forms of LD1
+                var (template, registers) = s_rare[_rng.Next(s_rare.Length)];
+                w = template | (uint)_rng.Next(32) | (uint)_rng.Next(32) << 5 | (registers == 3 ? (uint)_rng.Next(32) << 16 : 0);
             }
             else
             {

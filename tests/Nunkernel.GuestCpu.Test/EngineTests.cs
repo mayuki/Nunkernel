@@ -182,13 +182,12 @@ public unsafe class EngineTests
         *(uint*)m.At(m.X(5)) = (uint)m.X(4);
         m.Engine.Revalidate(m.Engine.HandBackStore);
         m.Pc += 4;
-        // IC IVAU has no translation: the engine is told what it says
-        Assert.Equal(CpuExit.Unsupported, m.Run(out _));
-        Assert.Equal(0xD50B7525u, m.Engine.ExitWord);
-        m.Engine.CodeChanged(m.X(5));
-        m.Pc += 4;
+        // IC IVAU is the engine's own: it checks the page's code, and says that code was announced
+        Assert.False(m.Engine.TakeCodeAnnounced());
         Assert.Equal(CpuExit.Unsupported, m.Run(out _));
         Assert.Equal(0u, m.Engine.ExitWord);
+        Assert.True(m.Engine.TakeCodeAnnounced());
+        Assert.False(m.Engine.TakeCodeAnnounced());
         Assert.Equal(18UL, m.X(0));
         Assert.True(m.Engine.Statistics.Invalidated > 0, "no block was invalidated");
     }

@@ -242,6 +242,11 @@ internal unsafe sealed class Asm
     /// <summary>ucomiss/ucomisd and the like set the host's flags.</summary>
     public void VFlags(int pp, int map, int op, int reg, int rm) { V(pp, map, op, reg, 0, rm); FlagsDirty = true; }
 
+    /// <summary>op xmm, xmm of the 0F 38 map without a prefix: the SHA extension, which has no VEX form.</summary>
+    public void Sse38(int op, int reg, int rm) { Rex(false, reg, 0, rm); B(0x0F); B(0x38); B(op); ModRR(reg, rm); }
+    /// <summary>op xmm, xmm, imm8 of the 0F 3A map without a prefix (SHA1RNDS4).</summary>
+    public void Sse3A(int op, int reg, int rm, int imm) { Rex(false, reg, 0, rm); B(0x0F); B(0x3A); B(op); ModRR(reg, rm); B(imm); }
+
     public void VMFlags(int pp, int map, int op, int reg, int bas, int disp) { VM(pp, map, op, reg, 0, bas, -1, disp); FlagsDirty = true; }
 
     public static void Patch32(byte* at, byte* target) => *(int*)at = checked((int)(target - (at + 4)));

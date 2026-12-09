@@ -13,7 +13,8 @@ namespace Nunkernel.Host;
 /// host, and its body is kept as one more function, exported as <see cref="RunExport"/>: the host runs what it has
 /// native code for and calls kwemu's interpreter for the rest (<see cref="GuestCpuHost"/>).</item>
 /// <item><c>kw_set_pgd</c>, <c>kw_flush_tlb_all</c> (or the <c>Cpu.flushAll</c> it is inlined to) and
-/// <c>kw_flush_tlb_range</c> call the host and go on as before.</item>
+/// <c>kw_flush_tlb_range</c> call the host, with their CPU, and go on as before. The flush of everything is also
+/// exported (<see cref="FlushExport"/>): the host calls it where kwemu must forget what it decoded.</item>
 /// </list>
 /// The host is reached through an import the kernel has already, <c>kw_host_jit_compile</c>, with a slot number that
 /// kwemu never uses: its JIT is off when the host runs guest code, so the import is free, and nothing else in the
@@ -24,8 +25,15 @@ public static class KernelCpuHooks
     /// <summary>The export of kwemu's own run loop in a rewritten kernel: (cpu, regs) -> event.</summary>
     public const string RunExport = "nunkernel_kw_run";
 
+    /// <summary>The export of kwemu's flush of a CPU's TLBs in a rewritten kernel: (cpu). It calls the host like any flush.</summary>
+    public const string FlushExport = "nunkernel_kw_flush";
+
     /// <summary>Slot numbers of <c>kw_host_jit_compile</c> that are calls from the rewritten functions.</summary>
-    public const int SlotRun = -0x4E4B0001, SlotFlushAll = -0x4E4B0002, SlotFlushRange = -0x4E4B0003;
+    /// <remarks>
+    /// <see cref="SlotRun"/>: (cpu, regs), the result is the event. <see cref="SlotFlushAll"/>: (cpu).
+    /// <see cref="SlotFlushFrom"/> and then <see cref="SlotFlushTo"/>: (cpu, start) and (cpu, end) of a range.
+    /// </remarks>
+    public const int SlotRun = -0x4E4B0001, SlotFlushAll = -0x4E4B0002, SlotFlushFrom = -0x4E4B0003, SlotFlushTo = -0x4E4B0004;
 
     private static readonly string[] s_run = [".La64.tier.run", "kw_run"];
     private static readonly string[] s_flushAll = ["kw_set_pgd", "kw_flush_tlb_all", ".Lemu.kwemu.Cpu.flushAll"];
@@ -144,6 +152,10 @@ public static class KernelCpuHooks
             reason = "it does not have kw_set_pgd, kw_flush_tlb_all (or Cpu.flushAll) and kw_flush_tlb_range as functions";
             return null;
         }
+        // The flush for the host to call: of one CPU, and of nothing but its TLBs
+        int flushExport = new[] { "kw_flush_tlb_all", ".Lemu.kwemu.Cpu.flushAll" }.Select(Defined)
+            .FirstOrDefault(d => d >= 0 && Is(d, I64) && types[funcTypes[d]].Results.Length == 0, -1);
+        if (flushExport < 0) { reason = "its flush of a CPU's TLBs is not (cpu)"; return null; }
 
         // Call the host: kw_host_jit_compile(a, b, slot, 0), its result dropped unless it is the function's own.
         byte[] Call(int slot, bool drop, params int[] locals)
@@ -175,11 +187,14 @@ public static class KernelCpuHooks
                     WriteU32(payload, (uint)funcTypes[run]);
                     break;
                 case 7:
-                    WriteU32(payload, ReadU32(wasm, ref p) + 1);
+                    WriteU32(payload, ReadU32(wasm, ref p) + 2);
                     payload.AddRange(wasm[p..end]);
                     WriteName(payload, RunExport);
                     payload.Add(0);
                     WriteU32(payload, (uint)(importedFunctions + funcTypes.Count));
+                    WriteName(payload, FlushExport);
+                    payload.Add(0);
+                    WriteU32(payload, (uint)(importedFunctions + flushExport));
                     break;
                 case 10:
                     WriteU32(payload, (uint)bodies.Count + 1);
@@ -199,7 +214,12 @@ public static class KernelCpuHooks
                             int q = bodyStart;
                             for (uint n = ReadU32(wasm, ref q); n > 0; n--) { ReadU32(wasm, ref q); q++; }
                             body.AddRange(wasm[bodyStart..q]);
-                            body.AddRange(f == flushRange && Is(f, I64, I64, I64) ? Call(SlotFlushRange, drop: true, 1, 2) : Call(SlotFlushAll, drop: true));
+                            if (f == flushRange && Is(f, I64, I64, I64))
+                            {
+                                body.AddRange(Call(SlotFlushFrom, drop: true, 0, 1));
+                                body.AddRange(Call(SlotFlushTo, drop: true, 0, 2));
+                            }
+                            else body.AddRange(Call(SlotFlushAll, drop: true, 0));
                             body.AddRange(wasm[q..bodyEnd]);
                         }
                         else body.AddRange(wasm[bodyStart..bodyEnd]);

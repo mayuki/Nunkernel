@@ -120,7 +120,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     internal const int STlbR = SJc + JcSize * JcEntry, STlbW = STlbR + TlbSize * 16;
     internal const int StateSize = STlbW + TlbSize * 16;
 
-    internal const int ExitLink = 1, ExitIndirect = 2, ExitSyscall = 3, ExitBudget = 4, ExitUnsupported = 5, ExitTlbMiss = 6, ExitGone = 7, ExitHandBack = 8, ExitPlain = 9;
+    internal const int ExitLink = 1, ExitIndirect = 2, ExitSyscall = 3, ExitBudget = 4, ExitUnsupported = 5, ExitTlbMiss = 6, ExitGone = 7, ExitHandBack = 8, ExitPlain = 9, ExitCode = 10;
     internal const int MissOfGroup = 1 << 13;
 
     /// <summary>
@@ -292,6 +292,19 @@ public sealed unsafe partial class CpuEngine : IDisposable
         }
     }
 
+    private bool _codeAnnounced;
+
+    /// <summary>
+    /// Whether generated code has run an IC IVAU since this was asked last. The engine has seen to its own code;
+    /// whoever else keeps something made from the guest's code (the interpreter its decoded blocks) hears it here.
+    /// </summary>
+    public bool TakeCodeAnnounced()
+    {
+        bool announced = _codeAnnounced;
+        _codeAnnounced = false;
+        return announced;
+    }
+
     /// <summary>The word generated code reads for a pending interrupt (<see cref="CpuEngineOptions.PollInterrupts"/>).</summary>
     public uint* InterruptWord
     {
@@ -443,6 +456,12 @@ public sealed unsafe partial class CpuEngine : IDisposable
                         Asm.Patch32((byte*)site.PatchAt, (byte*)host);
                         goto enter;
                     }
+                case ExitCode:
+                    // IC IVAU has retired: the guest announces new code at the address
+                    CodeChanged(*(ulong*)(_state + SInfo2));
+                    _codeAnnounced = true;
+                    if (Opt.NoChain) return CpuExit.Block;
+                    continue;
                 case ExitHandBack:
                     // The instruction at pc found a case that is the interpreter's (a misaligned atomic access, say)
                     budget += *(int*)(_state + SInfo) >> 8;
