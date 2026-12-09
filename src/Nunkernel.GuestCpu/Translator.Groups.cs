@@ -32,6 +32,7 @@ internal unsafe sealed partial class Translator
     private readonly int[] _regGroup = new int[32], _regDelta = new int[32];
     private readonly List<(nint Jcc, int Info, ulong Pc, nint Resume, int Refund)> _groupMisses = [];
     private bool _plain;
+    private bool _bounce; // one instruction alone, its memory the engine's window
 
     /// <summary>A load or store that can be of a group: through a base register at a constant offset.</summary>
     private static bool GroupAccess(uint w, out int rn, out int offset, out int bytes, out bool store, out int writeBack)

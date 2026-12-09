@@ -324,14 +324,16 @@ internal unsafe sealed partial class Translator
     /// Makes the block that starts at pc from the page's words: its code, or, when its first instruction has no
     /// translation, how many instructions in a row are the interpreter's.
     /// </summary>
-    public CpuEngine.Block Translate(ulong pc, CpuEngine.PageCode page, bool plain = false)
+    public CpuEngine.Block Translate(ulong pc, CpuEngine.PageCode page, CpuEngine.Form form = CpuEngine.Form.Grouped)
     {
-        _pc0 = pc; _page = page; _source = page.Source; _plain = plain;
+        bool plain = form != CpuEngine.Form.Grouped;
+        _pc0 = pc; _page = page; _source = page.Source; _plain = plain; _bounce = form == CpuEngine.Form.Bounced;
+        int most = _bounce ? 1 : _opt.MaxBlock;
         _count = 0;
         _deps.Clear(); _live.Clear(); _links.Clear(); _guards.Clear(); _misses.Clear(); _handBacks.Clear(); _groupMisses.Clear();
         bool ended = false, unsupported = false;
         ulong pageEnd = (pc | 0xFFF) + 1;
-        for (ulong p = pc; p < pageEnd && _count < _opt.MaxBlock; p += 4)
+        for (ulong p = pc; p < pageEnd && _count < most; p += 4)
         {
             uint w = *(uint*)(_source + (p & 0xFFF));
             Fc c = Classify(w);
@@ -344,7 +346,7 @@ internal unsafe sealed partial class Translator
             // Untranslated instructions fall through or raise an event, so a run of them is the interpreter's in one
             // go. It stops before an IC IVAU that is not its first: the host must see each of those.
             int run = 1;
-            for (ulong p = pc + 4; p < pageEnd && run < _opt.MaxBlock; p += 4, run++)
+            for (ulong p = pc + 4; p < pageEnd && run < most; p += 4, run++)
             {
                 uint w = *(uint*)(_source + (p & 0xFFF));
                 if ((Classify(w) & Fc.Unknown) == 0 || HostSees(w)) break;
@@ -408,6 +410,13 @@ internal unsafe sealed partial class Translator
             {
                 MovPc(next);
                 a.MovRI(RAX, CpuEngine.ExitUnsupported);
+                a.JmpTo(_e.ExitCommon);
+            }
+            else if (_bounce)
+            {
+                // The engine has the window's bytes to put back before anything else runs
+                MovPc(next);
+                a.MovRI(RAX, CpuEngine.ExitBounce);
                 a.JmpTo(_e.ExitCommon);
             }
             else DirectJump(next);
@@ -862,6 +871,18 @@ internal unsafe sealed partial class Translator
     /// </summary>
     private byte* Probe(int bytes, bool write, ulong pc, bool ownMiss = false)
     {
+        if (_bounce)
+        {
+            // The instruction's memory is the engine's window (CpuEngine.Bounce). Bytes that are not in it are not
+            // this instruction's as the engine knew it: then the interpreter has it, and nothing has happened yet.
+            a.AluRM(ADD, true, RAX, R13, CpuEngine.SBounceAddend);
+            a.Lea(true, RCX, RAX, -CpuEngine.SBounce);
+            a.Alu(SUB, true, RCX, R13);
+            a.AluI(CMP, true, RCX, CpuEngine.BounceBytes - bytes);
+            byte* outside = a.Jcc(CcA);
+            if (!ownMiss) HandBackJump(outside, pc);
+            return outside;
+        }
         int tlb = write ? CpuEngine.STlbW : CpuEngine.STlbR;
         a.MovRR(true, RCX, RAX);
         a.Shift(SHR, true, RCX, 8);

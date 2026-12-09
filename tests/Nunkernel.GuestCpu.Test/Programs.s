@@ -165,6 +165,16 @@ Barriers: // x0 = [x2] after a store-release, between full barriers
         ldar    x0, [x2]
         udf     #0
 
+Across: // loads and stores at x1, which is four bytes before a page's end
+        str     x2, [x1]
+        ldr     x3, [x1]
+        stp     x6, x7, [x1, #-8]
+        ldp     x4, x5, [x1, #-8]
+        stp     q0, q1, [x1, #-16]
+        ldur    q2, [x1]
+        ldur    w8, [x1, #2]
+        udf     #0
+
 CallFar: // x0 = what the function at x10's page start + 0x100 leaves there, called by a branch across pages
         bl      Far
         add     x0, x0, #1000

@@ -234,7 +234,7 @@ public unsafe class EngineTests
     }
 
     [Fact]
-    public void AnAccessAcrossTwoPagesIsTheInterpreters()
+    public void AnAccessInTwoPagesThatFaultsIsTheInterpreters()
     {
         // Which of the two pages faults, and what of the access happens before, is not the engine's to say
         using var m = NewMachine();
@@ -245,11 +245,46 @@ public unsafe class EngineTests
         Assert.Equal(Code + Programs.Load + 8, m.Pc);
         Assert.Equal(99UL, m.X(2));
 
-        // Mapped, it is still not one page of the TLB: the interpreter's again, with the engine's memory untouched
+        // One of the two there, for a store: still the interpreter's, and nothing is stored
         m.Map(0x7000_0000, TestMachine.SparePage, write: true);
-        m.Map(0x7000_1000, TestMachine.SparePage + 1, write: true);
+        new Span<byte>(m.Page(TestMachine.SparePage), 4096).Fill(0xEE);
+        m.X(2) = 0x1122_3344_5566_7788;
+        m.Pc = Code + Programs.Across;
         Assert.Equal(CpuExit.HandBack, m.Run(out _));
-        Assert.Equal(Code + Programs.Load + 8, m.Pc);
+        Assert.Equal(Code + Programs.Across, m.Pc);
+        Assert.Equal(-1, new ReadOnlySpan<byte>(m.Page(TestMachine.SparePage), 4096).IndexOfAnyExcept((byte)0xEE));
+    }
+
+    [Fact]
+    public void AnAccessInTwoPagesRunsOnACopyOfTheirBytes()
+    {
+        using var m = NewMachine();
+        // Two pages that follow each other for the guest and not in memory
+        const int First = TestMachine.SparePage + 2, Second = TestMachine.SparePage;
+        m.Map(0x7000_0000, First, write: true);
+        m.Map(0x7000_1000, Second, write: true);
+        new Span<byte>(m.Page(First), 4096).Fill(0xA5);
+        new Span<byte>(m.Page(Second), 4096).Fill(0x5A);
+        m.X(1) = 0x7000_0FFC;
+        m.X(2) = 0x1122_3344_5566_7788; m.X(6) = 0x0101_0202_0303_0404; m.X(7) = 0x0A0B_0C0D_0E0F_1011;
+        for (int i = 0; i < 16; i++) { m.VBytes(0)[i] = (byte)(0x20 + i); m.VBytes(1)[i] = (byte)(0x40 + i); }
+
+        m.RunToEnd(Programs.Across);
+
+        Assert.Equal(0x1122_3344_5566_7788UL, m.X(3));
+        Assert.Equal(0x0101_0202_0303_0404UL, m.X(4));
+        Assert.Equal(0x0A0B_0C0D_0E0F_1011UL, m.X(5));
+        Assert.Equal(m.VBytes(1).ToArray(), m.VBytes(2).ToArray());
+        Assert.Equal(0x4544_4342u, (uint)m.X(8)); // two bytes of each page, of q1's as it was stored
+        Assert.Equal(7, m.Engine.Statistics.TwoPageAccesses);
+        // What the two pages hold: the last store's 32 bytes around the boundary, and nothing else changed
+        byte[] first = new byte[4096], second = new byte[4096];
+        Array.Fill(first, (byte)0xA5); Array.Fill(second, (byte)0x5A);
+        for (int i = 0; i < 16; i++) first[0xFEC + i] = (byte)(0x20 + i);
+        for (int i = 0; i < 4; i++) first[0xFFC + i] = (byte)(0x40 + i);
+        for (int i = 4; i < 16; i++) second[i - 4] = (byte)(0x40 + i);
+        Assert.Equal(first, new ReadOnlySpan<byte>(m.Page(First), 4096).ToArray());
+        Assert.Equal(second, new ReadOnlySpan<byte>(m.Page(Second), 4096).ToArray());
     }
 
     [Fact]

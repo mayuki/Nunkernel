@@ -120,14 +120,14 @@ public sealed class CpuEnginePeers
 public readonly record struct CpuEngineStatistics(
     long Blocks, long Instructions, long CodeBytes, long StubBytes, TimeSpan TranslateTime, long NativeExits, long LinkExits,
     long IndirectMisses, long TlbFills, long HandBacks, long Invalidated, long PageRefills, long CacheFlushes, long Flushes, long Faults, long StoresIntoCode,
-    long Announced = 0, long PagesChecked = 0)
+    long Announced = 0, long PagesChecked = 0, long TwoPageAccesses = 0)
 {
     /// <summary>The counters of two engines together.</summary>
     public static CpuEngineStatistics operator +(CpuEngineStatistics a, CpuEngineStatistics b) => new(
         a.Blocks + b.Blocks, a.Instructions + b.Instructions, a.CodeBytes + b.CodeBytes, a.StubBytes + b.StubBytes, a.TranslateTime + b.TranslateTime,
         a.NativeExits + b.NativeExits, a.LinkExits + b.LinkExits, a.IndirectMisses + b.IndirectMisses, a.TlbFills + b.TlbFills, a.HandBacks + b.HandBacks,
         a.Invalidated + b.Invalidated, a.PageRefills + b.PageRefills, a.CacheFlushes + b.CacheFlushes, a.Flushes + b.Flushes, a.Faults + b.Faults,
-        a.StoresIntoCode + b.StoresIntoCode, a.Announced + b.Announced, a.PagesChecked + b.PagesChecked);
+        a.StoresIntoCode + b.StoresIntoCode, a.Announced + b.Announced, a.PagesChecked + b.PagesChecked, a.TwoPageAccesses + b.TwoPageAccesses);
 }
 
 /// <summary>
@@ -153,7 +153,8 @@ public sealed unsafe partial class CpuEngine : IDisposable
 {
     // (A slot is found by the low bits of its virtual page's number. With 65,536 of them half of the fills of a
     // compiler run were for two pages in use that wanted the same one: code lies 256 MiB apart often enough.)
-    internal const int JcSize = 65536, TlbSize = 65536, SlotCount = 1 << 20;
+    // (And 262,144 entries of the jump cache: with 65,536 half of its misses were for branches that wanted another's.)
+    internal const int JcSize = 1 << 18, TlbSize = 65536, SlotCount = 1 << 20;
 
     // The guest's register file (struct kw_regs), from R14, which points 128 bytes into it.
     internal const int RegsBias = 128;
@@ -175,9 +176,11 @@ public sealed unsafe partial class CpuEngine : IDisposable
     internal const int SSlots = SGroup + GroupSlots * 8, SJc = SSlots + SlotCount * 4, JcEntry = 32;
     // The data TLBs: an entry is the page's guest address (all ones: none) and what to add to an address in it
     internal const int STlbR = SJc + JcSize * JcEntry, STlbW = STlbR + TlbSize * 16;
-    internal const int StateSize = STlbW + TlbSize * 16;
+    // A window of guest memory for an access that lies in two pages (Bounce), and what to add to a guest address in it
+    internal const int SBounce = STlbW + TlbSize * 16, BounceBytes = 128, BounceBefore = 32, SBounceAddend = SBounce + BounceBytes;
+    internal const int StateSize = SBounceAddend + 8;
 
-    internal const int ExitLink = 1, ExitIndirect = 2, ExitSyscall = 3, ExitBudget = 4, ExitUnsupported = 5, ExitTlbMiss = 6, ExitGone = 7, ExitHandBack = 8, ExitPlain = 9, ExitCode = 10;
+    internal const int ExitLink = 1, ExitIndirect = 2, ExitSyscall = 3, ExitBudget = 4, ExitUnsupported = 5, ExitTlbMiss = 6, ExitGone = 7, ExitHandBack = 8, ExitPlain = 9, ExitCode = 10, ExitBounce = 11;
     internal const int MissOfGroup = 1 << 13;
 
     /// <summary>
@@ -216,6 +219,12 @@ public sealed unsafe partial class CpuEngine : IDisposable
         public int Checks;
     }
 
+    /// <summary>
+    /// The forms a block's code can have: with its accesses in groups (Translator.Groups.cs), with every access
+    /// checked on its own, and one instruction alone whose memory is the engine's window (<see cref="Bounce"/>).
+    /// </summary>
+    internal enum Form : byte { Grouped, Plain, Bounced }
+
     internal sealed class Block
     {
         public PageCode Page = null!;
@@ -223,7 +232,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         public nint Entry;            // 0: no code, InterpCount instructions from Pc are the interpreter's
         public int Count, InterpCount;
         public uint FirstWord;
-        public bool Plain;            // the form that checks every access on its own
+        public Form Form;
         public int SourceAt, DepsAt, DepsCount; // in the arena: Count words, then DepsCount pairs of (offset in the page, word)
         public Block? Dead;           // a block of this pc before, whose entry jumps to this one's
     }
@@ -331,7 +340,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     internal int BudgetReg => Opt.FixedOffset ? Asm.R12 : Asm.R15;
 
     public CpuEngineStatistics Statistics => new(_translatedBlocks, _translatedInsns, A.P - _hotStart, ColdP - _coldStart,
-        Stopwatch.GetElapsedTime(0, _translateTicks), _nativeExits, _linkExits, _indirectMisses, _tlbFills, _handBacks, _invalidated, _refills, _cacheFlushes, _flushes, _faults, _unprotected, _announcedPages, _checks);
+        Stopwatch.GetElapsedTime(0, _translateTicks), _nativeExits, _linkExits, _indirectMisses, _tlbFills, _handBacks, _invalidated, _refills, _cacheFlushes, _flushes, _faults, _unprotected, _announcedPages, _checks, _twoPages);
 
     // ---- NZCV, as generated code keeps it when it is not in the host's flags ----
 
@@ -528,6 +537,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
             *(long*)(_state + SBudget) = budget;
             int reason = _enter(regs + RegsBias, _state, (byte*)host, (byte*)Opt.FixedOffsetBase);
             budget = *(long*)(_state + SBudget);
+            if (_bounced) EndBounce();
             // FPSR's cumulative flags: invalid, divide by zero, overflow, underflow, inexact, as the host's MXCSR has them
             uint raised = *(uint*)(_state + SMxcsr) & 0x3D;
             if (raised != 0) *(uint*)(regs + 272) |= (raised & 1) | (raised >> 1 & 0x1E);
@@ -585,10 +595,19 @@ public sealed unsafe partial class CpuEngine : IDisposable
                             _faults++;
                             return CpuExit.Fault;
                         }
+                        // In two pages: the instruction alone, on a copy of the bytes around the boundary
+                        if ((info & MissOfGroup) == 0 && size <= BounceBytes / 2 && Bounce(pc, address, size, write) is not 0 and var alone)
+                        {
+                            host = alone;
+                            goto enter;
+                        }
                         // The interpreter's (of a group: its first access, and the block starts again behind it)
                         _handBacks++;
                         return CpuExit.HandBack;
                     }
+                case ExitBounce:
+                    if (Opt.NoChain) return CpuExit.Block;
+                    continue;
                 case ExitPlain:
                     {
                         // A group's range is in two pages: on in the plain form, and by a jump from now on
@@ -629,9 +648,70 @@ public sealed unsafe partial class CpuEngine : IDisposable
         }
     }
 
+    // ---- an access in two pages ----
+
+    private bool _bounced, _bounceWrite;
+    private byte* _bounceFirst, _bounceSecond;
+    private int _bounceHead;
+    private long _twoPages;
+    private readonly byte[] _bounceWas = new byte[BounceBytes];
+
+    /// <summary>
+    /// A load or store whose bytes lie in two pages has no host address: the two pages are wherever they are. Such
+    /// an instruction runs alone (a block of its own, <see cref="Form.Bounced"/>) on a window of the engine's, into
+    /// which the bytes around the page boundary are copied before; whatever the instruction changed in the window
+    /// goes to the pages afterwards (<see cref="EndBounce"/>), byte by byte, so that nothing is written that the
+    /// instruction did not write. Gives the block's code, or 0 when the interpreter must have the instruction: a
+    /// page that the guest may not access so (the fault is the interpreter's to raise), or no translation.
+    /// </summary>
+    private nint Bounce(ulong pc, ulong address, int size, bool write)
+    {
+        ulong low = address - BounceBefore, boundary = (address | 0xFFF) + 1;
+        if (address + (ulong)size <= boundary || low >> 12 != address >> 12) return 0;
+        byte* first = address >> 48 == 0 ? _pages.ResolveData(address >> 12, write) : null;
+        byte* second = boundary >> 48 == 0 ? _pages.ResolveData(boundary >> 12, write) : null;
+        if (first == null || second == null) return 0;
+        PageCode? page = PageAt(pc >> 12);
+        if (page is null) return 0;
+        if (!_blocks.TryGetValue(Key(page.Id, pc, Form.Bounced), out Block? block))
+        {
+            if (CacheFull) return 0; // (the interpreter this once: the next block made empties the cache)
+            block = Make(pc, page, Form.Bounced);
+        }
+        if (block.Entry == 0) return 0;
+        if (write)
+        {
+            if (_codeSources.Contains((nint)first)) Unprotect(first);
+            if (_codeSources.Contains((nint)second)) Unprotect(second);
+        }
+        byte* window = _state + SBounce;
+        int head = (int)(boundary - low);
+        first += low & 0xFFF;
+        Buffer.MemoryCopy(first, window, head, head);
+        Buffer.MemoryCopy(second, window + head, BounceBytes - head, BounceBytes - head);
+        new ReadOnlySpan<byte>(window, BounceBytes).CopyTo(_bounceWas);
+        *(long*)(_state + SBounceAddend) = (long)window - (long)low;
+        _bounced = true; _bounceWrite = write; _bounceFirst = first; _bounceSecond = second; _bounceHead = head;
+        _twoPages++;
+        return block.Entry;
+    }
+
+    /// <summary>The window's changed bytes go to the two pages (see <see cref="Bounce"/>).</summary>
+    private void EndBounce()
+    {
+        _bounced = false;
+        if (!_bounceWrite) return;
+        byte* window = _state + SBounce;
+        for (int i = 0; i < BounceBytes; i++)
+            if (window[i] != _bounceWas[i])
+            {
+                if (i < _bounceHead) _bounceFirst[i] = window[i]; else _bounceSecond[i - _bounceHead] = window[i];
+            }
+    }
+
     // ---- code by page ----
 
-    private static ulong Key(uint pageId, ulong pc, bool plain = false) => (ulong)pageId << 11 | (plain ? 1UL << 10 : 0) | (pc >> 2) & 0x3FF;
+    private static ulong Key(uint pageId, ulong pc, Form form = Form.Grouped) => (ulong)pageId << 12 | (ulong)form << 10 | (pc >> 2) & 0x3FF;
 
     /// <summary>The block at pc if its page may run now; fills the page's slot when it is empty.</summary>
     private Block? Lookup(ulong pc)
@@ -719,7 +799,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         _invalidated++;
         PageCode page = b.Page;
         page.Blocks.RemoveAt(index);
-        _blocks.Remove(Key(page.Id, b.Pc, b.Plain));
+        _blocks.Remove(Key(page.Id, b.Pc, b.Form));
         if (b.Entry != 0)
         {
             // Its entry becomes a jump out; a block made for this pc later takes the jump over.
@@ -734,7 +814,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
             A.P = (byte*)b.Entry;
             A.JmpTo(gone);
             A.P = hot;
-            _dead[Key(page.Id, b.Pc, b.Plain)] = b;
+            _dead[Key(page.Id, b.Pc, b.Form)] = b;
         }
         if (page.Blocks.Count == 0 && !HasBlocks((nint)page.Source)) _codeSources.Remove((nint)page.Source);
     }
@@ -793,7 +873,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
             page = PageAt(pc >> 12);
             if (page is null) return TranslateResult.NotExecutable;
         }
-        block = Make(pc, page, plain: false);
+        block = Make(pc, page, Form.Grouped);
         if (block.Entry == 0)
         {
             ExitCount = block.InterpCount; ExitWord = block.FirstWord;
@@ -804,23 +884,23 @@ public sealed unsafe partial class CpuEngine : IDisposable
 
     private bool CacheFull => _hotEnd - A.P < 1 << 16 || _codeEnd - ColdP < 1 << 16;
 
-    private Block Make(ulong pc, PageCode page, bool plain)
+    private Block Make(ulong pc, PageCode page, Form form)
     {
         long t0 = Stopwatch.GetTimestamp();
         Translating = page;
-        Block block = _translator.Translate(pc, page, plain);
+        Block block = _translator.Translate(pc, page, form);
         _translateTicks += Stopwatch.GetTimestamp() - t0;
         block.Page = page;
         block.Pc = pc;
-        block.Plain = plain;
+        block.Form = form;
         // (made from something else than the page's snapshot holds: the page has changed, and its blocks need a look)
         if (page.Of.SnapshotValid && !Same(block, page.Of.Snapshot)) page.Of.SnapshotValid = false;
-        _blocks.Add(Key(page.Id, pc, plain), block);
+        _blocks.Add(Key(page.Id, pc, form), block);
         page.Blocks.Add(block);
         if (block.Entry == 0) return block;
         _translatedBlocks++;
         _translatedInsns += block.Count;
-        if (_dead.Remove(Key(page.Id, pc, plain), out Block? dead))
+        if (_dead.Remove(Key(page.Id, pc, form), out Block? dead))
         {
             block.Dead = dead;
             for (Block? d = dead; d is not null; d = d.Dead) Asm.Patch32((byte*)d.Entry + 1, (byte*)block.Entry);
@@ -835,9 +915,9 @@ public sealed unsafe partial class CpuEngine : IDisposable
     {
         PageCode? page = PageAt(pc >> 12);
         if (page is null) return 0;
-        if (_blocks.TryGetValue(Key(page.Id, pc, plain: true), out Block? block)) return block.Entry;
+        if (_blocks.TryGetValue(Key(page.Id, pc, Form.Plain), out Block? block)) return block.Entry;
         if (CacheFull) { FlushCode(); return 0; }
-        return Make(pc, page, plain: true).Entry;
+        return Make(pc, page, Form.Plain).Entry;
     }
 
     private readonly Dictionary<(ulong, ulong), int> _constants = [];
