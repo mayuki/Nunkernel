@@ -55,7 +55,11 @@ internal sealed unsafe class GuestCpuHost : IGuestPages, IDisposable
     {
         // (NUNKERNEL_CPU_CACHE_MB: the size of the code cache, for diagnostics)
         int megabytes = int.TryParse(Environment.GetEnvironmentVariable("NUNKERNEL_CPU_CACHE_MB"), out int mb) ? mb : 512;
-        _engine = new CpuEngine(new CpuEngineOptions { SvcExits = true, CodeCacheBytes = megabytes << 20 }, this);
+        // (NUNKERNEL_CPU_MAP: the guest registers held in host registers, as 31,8,9,..., to try others)
+        var options = new CpuEngineOptions { SvcExits = true, CodeCacheBytes = megabytes << 20 };
+        if (Environment.GetEnvironmentVariable("NUNKERNEL_CPU_MAP") is { Length: > 0 } map)
+            options = new CpuEngineOptions { SvcExits = true, CodeCacheBytes = megabytes << 20, Mapped = [.. map.Split(',').Select(int.Parse)] };
+        _engine = new CpuEngine(options, this);
         if (_countHandBacks) Console.Error.WriteLine($"[host] cpu: generated code at {_engine.CodeRange.Address:x}, {_engine.CodeRange.Bytes >> 20} MiB");
     }
 

@@ -765,7 +765,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         if (p == -1) throw new OutOfMemoryException($"mmap of {size} bytes failed ({Marshal.GetLastPInvokeError()})");
         nint aligned = (p + (2 << 20) - 1) & ~(nint)((2 << 20) - 1);
         if (aligned != p) munmap(p, (nuint)(aligned - p));
-        if (Environment.GetEnvironmentVariable("NUNKERNEL_HUGEPAGES") != "0") madvise(aligned, size, MADV_HUGEPAGE);
+        if (Environment.GetEnvironmentVariable("NUNKERNEL_CPU_HUGEPAGES") != "0") madvise(aligned, size, MADV_HUGEPAGE);
         return aligned;
     }
 
