@@ -29,6 +29,13 @@ internal unsafe sealed class Arm64Translator : ITranslator
     [Flags]
     private enum Rf : byte { Read = 1, Write = 2, Sp = 4 }
 
+    // What a host instruction is for, for the count by kind (CpuEngineOptions.CountKinds): the guest's own
+    // instruction (copied, or the one its translation comes down to); a look into the TLB or another check of an
+    // access; making an address; a guest register that no host register holds, loaded or stored; the budget; what
+    // a transfer takes beside its branch (a guard, the jump cache, a call's return address); what is emulated.
+    internal const int Kinds = 7;
+    private const int Own = 0, Looks = 1, Address = 2, Register = 3, Charge = 4, Transfer = 5, Emulated = 6;
+
     private readonly CpuEngine _e;
     private readonly Arm64Asm a;
     private readonly CpuEngineOptions _opt;
@@ -54,7 +61,7 @@ internal unsafe sealed class Arm64Translator : ITranslator
     private readonly List<(nint At, ulong Target)> _guards = [];            // a conditional branch into another page
     private readonly List<(nint At, ulong Target)> _links = [];             // a jump to a block of the page that is not made yet
     private readonly List<Guard> _guarded = [];                             // a jump into another page
-    private readonly List<(nint At, int Reg, int Info, ulong Pc, nint Resume)> _misses = [];
+    private readonly List<(nint At, int Reg, int Info, ulong Pc, nint Resume, int Aligned)> _misses = [];
     private readonly List<(nint At, int Info, ulong Pc)> _handBacks = [];
     private readonly List<(nint At, bool Reload)> _indirect = [];
     private readonly List<(nint At, nint Back)> _deep = [];                  // a guest call that finds the stack of calls full
@@ -223,8 +230,18 @@ internal unsafe sealed class Arm64Translator : ITranslator
     {
         _refers[g]++;
         if (_map[g] >= 0) return _map[g];
+        int was = As(Register);
         a.Ldr(3, scratch, State, File(g));
+        a.Kind = was;
         return scratch;
+    }
+
+    /// <summary>What is written from here on is of a kind; gives the kind before, to go back to.</summary>
+    private int As(int kind)
+    {
+        int was = a.Kind;
+        a.Kind = kind;
+        return was;
     }
 
     /// <summary>As <see cref="Src"/>, where 31 is the zero register.</summary>
@@ -236,7 +253,10 @@ internal unsafe sealed class Arm64Translator : ITranslator
     private void Commit(int g, int h)
     {
         _refers[g]++;
-        if (_map[g] < 0) a.Str(3, h, State, File(g));
+        if (_map[g] >= 0) return;
+        int was = As(Register);
+        a.Str(3, h, State, File(g));
+        a.Kind = was;
     }
 
     /// <summary>The instruction itself, with each general register it names in the host register that holds it.</summary>
@@ -268,7 +288,9 @@ internal unsafe sealed class Arm64Translator : ITranslator
                 h = scratch[k];
                 if ((how & Rf.Read) != 0 && (loaded >> k & 1) == 0)
                 {
+                    int was = As(Register);
                     a.Ldr(3, h, State, File(g));
+                    a.Kind = was;
                     loaded |= 1u << k;
                 }
                 if ((how & Rf.Write) != 0) written |= 1u << k;
@@ -276,8 +298,10 @@ internal unsafe sealed class Arm64Translator : ITranslator
             w = w & ~(31u << at) | (uint)h << at;
         }
         a.Emit(w);
+        a.Kind = Register;
         for (int k = 0; k < used; k++)
             if ((written >> k & 1) != 0) a.Str(3, scratch[k], State, File(guest[k]));
+        a.Kind = Own;
     }
 
     // ---- a block ----
@@ -332,6 +356,7 @@ internal unsafe sealed class Arm64Translator : ITranslator
         // Entry: the budget covers the whole block, and nothing waits for this CPU. A block of one stretch is
         // charged here; the way out gives it back.
         bool charged = stretches == 1;
+        a.Kind = Charge;
         if (charged) a.AddI12(true, Budget, Budget, (uint)_count, sub: true);
         else a.AddI12(true, S0, Budget, (uint)_count, sub: true);
         _stops.Add((nint)a.Branch(WordTbz(charged ? Budget : S0, 63, nonzero: true)));
@@ -357,14 +382,17 @@ internal unsafe sealed class Arm64Translator : ITranslator
             if (_segment[i] != 0)
             {
                 if (i != 0) CountStretch();
+                a.Kind = Charge;
                 if (!charged) a.AddI12(true, Budget, Budget, (uint)_segment[i], sub: true);
                 _segmentEnd = i + _segment[i] - 1;
             }
             _index = i;
             _insnStart = a.P;
             _s1Was = _s1Group; _s1Group = -1;
+            a.Kind = Own;
             Emit(_insn[i], pc + (ulong)i * 4);
         }
+        a.Kind = Transfer; // (a block that ends where no jump of the guest's does)
         if (!ended)
         {
             ulong next = pc + (ulong)_count * 4;
@@ -373,6 +401,7 @@ internal unsafe sealed class Arm64Translator : ITranslator
             else DirectJump(next);
         }
         CountStretch(last: true);
+        a.Kind = Own;
         Behind(pc, charged);
 
         var block = new CpuEngine.Block { Entry = (nint)_entry, Count = _count, FirstWord = _insn[0] };
@@ -423,9 +452,28 @@ internal unsafe sealed class Arm64Translator : ITranslator
             else Leave(0, 0, target, at);
         }
         foreach (var (at, target) in _links) Patch((byte*)at, Leave(at, 0, target, 0));
-        foreach (var (at, reg, info, missPc, resume) in _misses)
+        foreach (var (at, reg, info, missPc, resume, aligned) in _misses)
         {
             Patch((byte*)at, a.P);
+            if (aligned != 0)
+            {
+                // The look took the address for a multiple of the access's size, and it is not one, or the entry
+                // is of another page. S2 = the entry's word again; S3 = the page of the access's last byte: the
+                // entry's own, and the access is the look's after all.
+                a.EorRR(true, S2, S2, S3);
+                a.AddI12(true, S3, reg, (uint)(aligned - 1));
+                a.AndI(true, S3, S3, ~0xFFFUL);
+                a.EorRR(true, S2, S2, S3);
+                byte* miss = a.Branch(WordCbz(true, S2, nonzero: true));
+                if (_opt.CountKinds)
+                {
+                    a.Ldr(3, S2, State, CpuEngine.A64Unaligned);
+                    a.AddI12(true, S2, S2, 1);
+                    a.Str(3, S2, State, CpuEngine.A64Unaligned);
+                }
+                a.B((byte*)at + 4);
+                Patch(miss, a.P);
+            }
             if (reg != S0) a.MovRR(true, S0, reg);
             // (X30 says which access it is. Not by a BL: that would be a call the host never sees return.)
             PatchAdr(a.Adr(Lr), a.P + 4);
@@ -494,9 +542,11 @@ internal unsafe sealed class Arm64Translator : ITranslator
     /// <summary>Out of generated code, with the reason and the pc to go on at.</summary>
     private void Exit(int reason, ulong pc)
     {
+        int was = As(Transfer);
         a.MovI(S1, pc);
         a.MovI(S0, (ulong)reason);
         a.B(_x.ExitWithPc);
+        a.Kind = was;
     }
 
     /// <summary>
@@ -514,20 +564,39 @@ internal unsafe sealed class Arm64Translator : ITranslator
         return at;
     }
 
-    // Where the stretch being made adds its host instructions to the engine's count (CpuEngineOptions.CountHostInstructions)
+    // Where the stretch being made adds its host instructions to the engine's count (CpuEngineOptions.CountHostInstructions),
+    // and, counted by kind, to each kind's
     private byte* _counted;
     private long _countedFrom;
+    private readonly nint[] _countedOf = new nint[Kinds];
+    private readonly long[] _countedFromOf = new long[Kinds];
 
     private void CountStretch(bool last = false)
     {
         if (!_opt.CountHostInstructions) return;
-        if (_counted != null) *(uint*)_counted |= checked((uint)(a.Written - _countedFrom)) << 10; // (the ADD's immediate, twelve bits)
+        if (_counted != null)
+        {
+            *(uint*)_counted |= checked((uint)(a.Written - _countedFrom)) << 10; // (the ADD's immediate, twelve bits)
+            if (_opt.CountKinds)
+                for (int k = 0; k < Kinds; k++) *(uint*)_countedOf[k] |= checked((uint)(a.WrittenOf[k] - _countedFromOf[k])) << 10;
+        }
         _counted = null;
         if (last) return;
         a.Ldr(3, S0, State, CpuEngine.A64Host);
         _counted = a.P;
         a.AddI12(true, S0, S0, 0);
         a.Str(3, S0, State, CpuEngine.A64Host);
+        if (_opt.CountKinds)
+        {
+            for (int k = 0; k < Kinds; k++)
+            {
+                a.Ldr(3, S0, State, CpuEngine.A64Kinds + 8 * k);
+                _countedOf[k] = (nint)a.P;
+                a.AddI12(true, S0, S0, 0);
+                a.Str(3, S0, State, CpuEngine.A64Kinds + 8 * k);
+            }
+            Array.Copy(a.WrittenOf, _countedFromOf, Kinds);
+        }
         _countedFrom = a.Written;
     }
 
@@ -588,11 +657,13 @@ internal unsafe sealed class Arm64Translator : ITranslator
         nint host = _opt.NoChain ? 0 : _e.EntryAcross(target, out pageId);
         if (host != 0 && (host = (nint)_e.Near(a.P, (byte*)host)) == 0) pageId = 0;
         var g = new Guard { Target = target, Host = host, PageId = pageId };
+        int was = As(Transfer);
         g.LoadSlot = (nint)a.LdrLiteral(true, S0);
         a.Ldr(2, S0, S0, 0);
         g.LoadId = (nint)a.LdrLiteral(false, S1);
         a.EorRR(false, S0, S0, S1);
         g.Fail = (nint)a.Branch(WordCbz(false, S0, nonzero: true));
+        a.Kind = was;
         g.Jump = (nint)a.P;
         if (host == 0) a.Branch(call ? WordBl : WordB);
         else if (call) a.Bl((byte*)host);
@@ -607,6 +678,7 @@ internal unsafe sealed class Arm64Translator : ITranslator
     private void IndirectJump()
     {
         if (_opt.NoChain) { a.B(_x.IndirectMiss); return; }
+        int was = As(Transfer);
         a.Ubfx(S1, S0, 2, System.Numerics.BitOperations.Log2(CpuEngine.JcSize));
         a.AddRR(true, S1, State, S1, 5);
         a.AddI12(true, S1, S1, JcHigh, shifted: true);
@@ -619,6 +691,7 @@ internal unsafe sealed class Arm64Translator : ITranslator
         a.Ldr(2, S0, S1, JcLow + 16);
         a.EorRR(false, S2, S2, S0);
         _indirect.Add(((nint)a.Branch(WordCbz(false, S2, nonzero: true)), true));
+        a.Kind = was;
         a.Br(S3);
     }
 
@@ -629,12 +702,14 @@ internal unsafe sealed class Arm64Translator : ITranslator
     /// </summary>
     private byte* PushReturn(int address)
     {
+        int was = As(Transfer);
         a.Ldr(3, S2, State, CpuEngine.SSpLimit);
         a.SubFromSp(S2, S2);
         byte* deep = a.Branch(WordTbz(S2, 63, nonzero: true));
         _deep.Add(((nint)deep, (nint)a.P));
         byte* back = a.Adr(S2);
         a.StpPre(address, S2, Sp, -16);
+        a.Kind = was;
         return back;
     }
 
@@ -645,13 +720,16 @@ internal unsafe sealed class Arm64Translator : ITranslator
         {
             ulong target = BranchTarget(pc, w);
             if ((w >> 31) == 0) { DirectJump(target); return; }
+            a.Kind = Transfer;
             int d = Dst(30, S0);
             a.MovI(d, pc + 4);
             Commit(30, d);
+            a.Kind = Own;
             if (!callRet) { DirectJump(target); return; }
             byte* back = PushReturn(d);
             DirectJump(target, call: true);
             PatchAdr(back, a.P);
+            a.Kind = Transfer;
             DirectJump(pc + 4); // where the callee's return lands
         }
         else if ((w & 0xFF000010) == 0x54000000)
@@ -667,6 +745,7 @@ internal unsafe sealed class Arm64Translator : ITranslator
             int rn = (int)(w >> 5) & 31;
             int kind = (int)(w >> 21) & 3; // 0 BR, 1 BLR, 2 RET
             int t = SrcZ(rn, S0);
+            a.Kind = Transfer;
             if (t != S0) a.MovRR(true, S0, t);
             if (kind == 1)
             {
@@ -685,20 +764,22 @@ internal unsafe sealed class Arm64Translator : ITranslator
             else if (kind == 2 && callRet)
             {
                 // The return address that the matching call pushed: the host's own return goes where that call
-                // returns to
                 // returns to. (Another return address: through the jump cache, behind the block's code.)
                 a.Ldp(S1, S2, Sp, 0);
                 a.EorRR(true, S1, S1, S0);
                 _others.Add((nint)a.Branch(WordCbz(true, S1, nonzero: true)));
                 a.AddI12(true, Sp, Sp, 16);
+                a.Kind = Own;
                 a.Ret(S2);
                 return;
             }
+            a.Kind = Own;
             IndirectJump();
         }
         else if ((w & 0xFFFFFFE0) == 0xD50B7520)
         {
             // IC IVAU: the engine's to see
+            a.Kind = Transfer;
             a.Str(3, SrcZ((int)w & 31, S0), State, CpuEngine.SInfo2);
             Exit(CpuEngine.ExitCode, pc + 4);
         }
@@ -714,6 +795,7 @@ internal unsafe sealed class Arm64Translator : ITranslator
         if ((w & 0xFFDFFFE0) == 0xD51BD040)
         {
             // TPIDR_EL0 is the host thread's own: the guest's is in the engine's state
+            a.Kind = Emulated;
             if (((w >> 21) & 1) == 0) a.Str(3, SrcZ(rt, S0), State, CpuEngine.A64Tpidr);
             else if (rt != 31)
             {
@@ -735,14 +817,19 @@ internal unsafe sealed class Arm64Translator : ITranslator
         {
             // MSR of FPCR: the bits kwemu keeps. (The others are traps of floating-point exceptions and modes that
             // kwemu's CPU does not have: none may reach the host's.)
-            a.AndI(false, S0, SrcZ(rt, S0), CpuEngine.FpcrMask);
+            int t = SrcZ(rt, S0);
+            a.Kind = Emulated;
+            a.AndI(false, S0, t, CpuEngine.FpcrMask);
+            a.Kind = Own;
             a.Msr(Fpcr, S0);
         }
         else if ((w & 0xFFFFFFE0) == 0xD51B4420)
         {
             int t = SrcZ(rt, S0);
+            a.Kind = Emulated;
             a.MovI(S1, CpuEngine.FpsrMask);
             a.AndRR(false, S0, t, S1);
+            a.Kind = Own;
             a.Msr(Fpsr, S0);
         }
         else if ((w & 0xFFFFFFE0) is 0xD53B00E0 or 0xD53B0020)
@@ -757,9 +844,12 @@ internal unsafe sealed class Arm64Translator : ITranslator
         {
             // DC ZVA: the 64 bytes around the address, which no page boundary divides. (The host's own DC ZVA
             // may clear more, or be forbidden.)
-            a.AndI(true, S0, SrcZ(rt, S0), ~63UL);
+            int t = SrcZ(rt, S0);
+            a.Kind = Address;
+            a.AndI(true, S0, t, ~63UL);
             int add = Probe(S0, 64, true, pc);
             a.AddRR(true, S0, S0, add);
+            a.Kind = Emulated;
             for (int i = 0; i < 4; i++) a.Stp(Zr, Zr, S0, 16 * i);
         }
         else if ((w & 0xFFFFFFE0) is 0xD50B7A20 or 0xD50B7B20 or 0xD50B7E20)
@@ -782,7 +872,7 @@ internal unsafe sealed class Arm64Translator : ITranslator
     /// S2 and S3 are used. On a miss the engine fills the TLB and runs the instruction's code again from its
     /// start, or has the interpreter run the instruction: nothing of it may have happened before the check.
     /// </summary>
-    private int Probe(int reg, int bytes, bool write, ulong pc)
+    private int Probe(int reg, int bytes, bool write, ulong pc, bool aligned = false)
     {
         if (!_soft) return TlbR;
         // What the stretch was charged for this instruction and those behind it comes back if the interpreter runs it
@@ -791,6 +881,7 @@ internal unsafe sealed class Arm64Translator : ITranslator
         {
             // The instruction's memory is the engine's window. Bytes that are not in it are not this instruction's
             // as the engine knew it: then the interpreter has it, and nothing has happened yet.
+            a.Kind = Looks;
             a.Ldr(3, S1, State, CpuEngine.A64BounceAddend);
             a.AddRR(true, S2, reg, S1);
             a.MovI(S3, (ulong)_e.BounceWindow);
@@ -799,29 +890,48 @@ internal unsafe sealed class Arm64Translator : ITranslator
             a.OrrRR(true, S2, S2, S3);
             a.LsrI(true, S2, S2, System.Numerics.BitOperations.Log2(CpuEngine.BounceBytes));
             _handBacks.Add(((nint)a.Branch(WordCbz(true, S2, nonzero: true)), (_segmentEnd + 1 - _index) << 8, pc));
+            a.Kind = Own;
             return S1;
         }
-        _misses.Add(((nint)Look(reg, bytes, write), reg, info, pc, (nint)_insnStart));
+        aligned &= bytes > 1 && _opt.AlignedLooks;
+        _misses.Add(((nint)Look(reg, bytes, write, aligned), reg, info, pc, (nint)_insnStart, aligned ? bytes : 0));
         return S1;
     }
 
     /// <summary>
     /// The look into the TLB itself: S1 = what to add to the address in a register, S3 = the page of the access's
     /// last byte; gives the branch that is taken when the entry is not of that page. S2 is used.
+    /// <para>
+    /// The aligned kind, for an access of a power of two of bytes, is an instruction less: the address's page
+    /// and its bits below the size are compared with the entry at once, so an address that is not a multiple of
+    /// the size takes the branch as well, with S2 = the entry's word ^ S3. What is behind the branch then looks
+    /// as the other kind does.
+    /// </para>
     /// </summary>
-    private byte* Look(int reg, int bytes, bool write)
+    private byte* Look(int reg, int bytes, bool write, bool aligned = false)
+    {
+        int was = As(Looks);
+        try { return LookItself(reg, bytes, write, aligned); }
+        finally { a.Kind = was == Looks ? Own : was; }
+    }
+
+    private byte* LookItself(int reg, int bytes, bool write, bool aligned)
     {
         a.Ubfx(S1, reg, 12, _tlbBits);
         a.AddRR(true, S1, write ? TlbW : TlbR, S1, 4);
         a.Ldp(S2, S1, S1, 0);
         // (the whole of the entry's word is compared: an empty entry is all ones, which is no page's address)
-        int last = reg;
-        if (bytes > 1)
+        if (aligned) a.AndI(true, S3, reg, ~0xFFFUL | (uint)(bytes - 1));
+        else
         {
-            a.AddI12(true, S3, reg, (uint)(bytes - 1));
-            last = S3;
+            int last = reg;
+            if (bytes > 1)
+            {
+                a.AddI12(true, S3, reg, (uint)(bytes - 1));
+                last = S3;
+            }
+            a.AndI(true, S3, last, ~0xFFFUL);
         }
-        a.AndI(true, S3, last, ~0xFFFUL);
         a.EorRR(true, S2, S2, S3);
         return a.Branch(WordCbz(true, S2, nonzero: true));
     }
@@ -831,9 +941,14 @@ internal unsafe sealed class Arm64Translator : ITranslator
     {
         if (bytes == 1) return;
         int info = (_segmentEnd + 1 - _index) << 8;
-        if (bytes == 2) { _handBacks.Add(((nint)a.Branch(WordTbz(reg, 0, nonzero: true)), info, pc)); return; }
-        a.Ubfx(S1, reg, 0, bytes == 4 ? 2 : bytes == 8 ? 3 : 4);
-        _handBacks.Add(((nint)a.Branch(WordCbz(true, S1, nonzero: true)), info, pc));
+        int was = As(Looks);
+        if (bytes == 2) _handBacks.Add(((nint)a.Branch(WordTbz(reg, 0, nonzero: true)), info, pc));
+        else
+        {
+            a.Ubfx(S1, reg, 0, bytes == 4 ? 2 : bytes == 8 ? 3 : 4);
+            _handBacks.Add(((nint)a.Branch(WordCbz(true, S1, nonzero: true)), info, pc));
+        }
+        a.Kind = was;
     }
 
     /// <summary>The base register (31: SP) moves by an amount, after the access.</summary>
@@ -842,9 +957,13 @@ internal unsafe sealed class Arm64Translator : ITranslator
         if (imm == 0) return;
         _refers[rn]++;
         if (_map[rn] >= 0) { a.AddI(_map[rn], _map[rn], imm); return; }
+        a.Kind = Register;
         a.Ldr(3, S2, State, File(rn));
+        a.Kind = Own;
         a.AddI(S2, S2, imm);
+        a.Kind = Register;
         a.Str(3, S2, State, File(rn));
+        a.Kind = Own;
     }
 
     /// <summary>A load or store of one register at [n + m]: the form with a register offset, of the same size and kind as the guest's instruction.</summary>
@@ -869,10 +988,13 @@ internal unsafe sealed class Arm64Translator : ITranslator
     /// <summary>
     /// The access of an instruction that is of a group: accesses through one base register at constant offsets,
     /// within a few hundred bytes. The group's first access checks that the whole range lies in one page of the
-    /// TLB (for stores if the group has one: what may be written may be read) and keeps what to add to a guest
-    /// address; the others only add it. Where the range is in two pages, or a load's check for the group's
-    /// stores finds a page that may not be written, the block goes on in its plain form, which checks every
-    /// access on its own.
+    /// TLB (for stores if the group has one: what may be written may be read), and the others go without a look.
+    /// What the group keeps for them is one of two things, whichever makes its accesses of fewer instructions
+    /// (<see cref="ChooseForm"/>): the host address of a place in the range, where each access is its own
+    /// instruction with the offset it has from there, and reads no base register at all; or what to add to a guest
+    /// address, where each access is at the base register and that, as an access outside a group is. Where the
+    /// range is in two pages, or a load's check for the group's stores finds a page that may not be written, the
+    /// block goes on in its plain form, which checks every access on its own.
     /// </summary>
     private void GroupedAccess(uint w, ulong pc)
     {
@@ -880,40 +1002,110 @@ internal unsafe sealed class Arm64Translator : ITranslator
         var (lo, hi, first, stores) = _known.GroupAt(g);
         Translator.GroupAccess(w, out int rn, out int offset, out _, out bool store, out int writeBack);
         int slot = CpuEngine.SGroup + 8 * g;
-        int b = Src(rn, S0), address = b;
-        long adjust = offset; // the access is at the address register's value plus this
+        bool pair = ((w >> 28) & 3) == 2;
+        int b = -1; // the host register with the base register's value, where it is read
+        long adjust = offset; // the access is at that register's value plus this
         if (first == i)
         {
-            long start = lo - _groupRel[i];
+            // (the base register's value is the group's base here: nothing has moved it yet)
+            b = Src(rn, S0);
             int from = b;
-            if (start != 0)
+            if (lo != 0)
             {
-                a.AddI(S0, b, start);
+                a.Kind = Address;
+                a.AddI(S0, b, lo);
+                a.Kind = Own;
                 from = S0;
-                if (b == S0) adjust -= start; // (the base register's own value is gone: the range's start is at hand)
             }
             int refund = _segmentEnd + 1 - _index;
             int info = (stores ? 1 : 0) | (hi - lo) << 1 | CpuEngine.MissOfGroup | (stores && !store ? CpuEngine.MissOfOthers : 0) | refund << 16;
             _groupMisses.Add(((nint)Look(from, hi - lo, stores), from, info, pc, (nint)_insnStart, refund));
+            ChooseForm(g, lo, _map[rn] < 0);
+            a.Kind = Address;
+            if (_groupHost[g])
+            {
+                // S1 = what to add to a guest address: from here on the host address of the place in the range
+                a.AddRR(true, S1, from, S1);
+                if (_groupPlace[g] != lo) a.AddI(S1, S1, _groupPlace[g] - lo);
+            }
             a.Str(3, S1, State, slot);
+            // (an access at what S1 is added to is at the range's start, which is at hand)
+            b = from;
+            adjust -= lo;
         }
-        else if (_s1Was != g) a.Ldr(3, S1, State, slot);
-
-        int rt = (int)w & 31;
-        bool vec = ((w >> 26) & 1) != 0;
-        if (((w >> 28) & 3) == 2)
+        else
         {
-            // A pair: at the host address of the base, with the offset where the instruction has room for it
+            if (_s1Was != g)
+            {
+                a.Kind = Address;
+                a.Ldr(3, S1, State, slot);
+            }
+            if (!_groupHost[g])
+            {
+                a.Kind = Own;
+                b = Src(rn, S0);
+            }
+        }
+        a.Kind = Own;
+
+        int rt = (int)w & 31, rt2 = (int)(w >> 10) & 31, at;
+        bool vec = ((w >> 26) & 1) != 0;
+        long distance;
+        if (_groupHost[g])
+        {
+            at = S1;
+            distance = _groupRel[i] + offset - _groupPlace[g];
+        }
+        else if (pair)
+        {
+            // (a pair has no form with a register for an offset)
+            a.Kind = Address;
+            a.AddRR(true, S0, b, S1);
+            a.Kind = Own;
+            at = S0;
+            distance = adjust;
+        }
+        else
+        {
+            // The access as one outside a group is: at the guest address, and what S1 holds
+            if (adjust != 0)
+            {
+                a.Kind = Address;
+                a.AddI(S0, b, adjust);
+                a.Kind = Own;
+                b = S0;
+            }
+            uint size = w >> 30, opc = (w >> 22) & 3;
+            bool load = vec ? (opc & 1) != 0 : opc != 0;
+            if (vec) a.Emit(AccessWord(size, true, opc, rt, b, S1));
+            else if (load)
+            {
+                int d = LoadInto(rt, S2);
+                a.Emit(AccessWord(size, false, opc, d, b, S1));
+                Loaded(rt, d);
+            }
+            else a.Emit(AccessWord(size, false, opc, SrcZ(rt, S2), b, S1));
+            WriteBack(rn, writeBack);
+            _s1Group = g;
+            return;
+        }
+
+        // The access itself, at a host address and so far from it: by the instruction's own offset where that
+        // holds the distance, else from an address made of the two
+        if (!Holds(w, distance))
+        {
+            a.Kind = Address;
+            a.AddI(S0, at, distance);
+            a.Kind = Own;
+            at = S0;
+            distance = 0;
+        }
+        if (pair)
+        {
             uint opc = w >> 30;
             bool load = ((w >> 22) & 1) != 0;
-            int rt2 = (int)(w >> 10) & 31, scale = vec ? 2 + (int)opc : opc == 2 ? 3 : 2;
-            a.AddRR(true, S0, address, S1);
-            if ((adjust & ((1 << scale) - 1)) != 0 || adjust >> scale is < -64 or > 63)
-            {
-                a.AddI(S0, S0, adjust);
-                adjust = 0;
-            }
-            uint word = w & 0xFE400000 | 0x01000000 | ((uint)(adjust >> scale) & 0x7F) << 15 | (uint)S0 << 5;
+            int scale = vec ? 2 + (int)opc : opc == 2 ? 3 : 2;
+            uint word = w & 0xFE400000 | 0x01000000 | ((uint)(distance >> scale) & 0x7F) << 15 | (uint)at << 5;
             if (vec) a.Emit(word | (uint)rt2 << 10 | (uint)rt);
             else if (load)
             {
@@ -931,22 +1123,69 @@ internal unsafe sealed class Arm64Translator : ITranslator
         {
             uint size = w >> 30, opc = (w >> 22) & 3;
             bool load = vec ? (opc & 1) != 0 : opc != 0;
-            if (adjust != 0)
-            {
-                a.AddI(S0, address, adjust);
-                address = S0;
-            }
-            if (vec) a.Emit(AccessWord(size, true, opc, rt, address, S1));
+            int scale = vec && (opc & 2) != 0 ? 4 : (int)size;
+            // The form with a scaled offset, or the one with a small offset of any kind
+            uint form = distance >= 0 && (distance & ((1 << scale) - 1)) == 0 && distance >> scale < 4096
+                ? 0x39000000 | (uint)(distance >> scale) << 10
+                : 0x38000000 | ((uint)distance & 0x1FF) << 12;
+            uint word = size << 30 | form | (vec ? 1u << 26 : 0) | opc << 22 | (uint)at << 5;
+            if (vec) a.Emit(word | (uint)rt);
             else if (load)
             {
                 int d = LoadInto(rt, S2);
-                a.Emit(AccessWord(size, false, opc, d, address, S1));
+                a.Emit(word | (uint)d);
                 Loaded(rt, d);
             }
-            else a.Emit(AccessWord(size, false, opc, SrcZ(rt, S2), address, S1));
+            else a.Emit(word | (uint)SrcZ(rt, S2));
         }
         WriteBack(rn, writeBack);
         _s1Group = g;
+    }
+
+    // What a group keeps for its accesses: the host address of a place in its range (and where from the group's
+    // base that place is), or what to add to a guest address
+    private readonly bool[] _groupHost = new bool[CpuEngine.GroupSlots];
+    private readonly long[] _groupPlace = new long[CpuEngine.GroupSlots];
+
+    /// <summary>Whether an access's own form with an offset holds a distance: a pair's seven bits, scaled; a single register's twelve, scaled, or nine of any kind.</summary>
+    private static bool Holds(uint w, long distance)
+    {
+        bool vec = ((w >> 26) & 1) != 0;
+        if (((w >> 28) & 3) == 2)
+        {
+            uint size = w >> 30;
+            int s = vec ? 2 + (int)size : size == 2 ? 3 : 2;
+            return (distance & ((1 << s) - 1)) == 0 && distance >> s is >= -64 and <= 63;
+        }
+        int scale = vec && ((w >> 22) & 2) != 0 ? 4 : (int)(w >> 30);
+        return distance >= 0 && (distance & ((1 << scale) - 1)) == 0 && distance >> scale < 4096 || distance is >= -256 and < 256;
+    }
+
+    /// <summary>
+    /// Decides what a group keeps, at its first access, by the instructions its accesses come to beyond the
+    /// accesses themselves. With a host address: one to make it, one more where it is not of the range's start,
+    /// and one for each access whose own offset does not hold its distance. With what to add to a guest address:
+    /// one for each pair, one for each other access at an offset, and one to read the base register for each
+    /// access where no host register has it.
+    /// </summary>
+    private void ChooseForm(int g, int lo, bool displaced)
+    {
+        int adds = 0, farFromBase = 0, farFromStart = 0;
+        for (int j = _index; j < _count; j++)
+        {
+            if (_groupOf[j] != g) continue;
+            uint w = _insn[j];
+            Translator.GroupAccess(w, out _, out int offset, out _, out _, out _);
+            long distance = _groupRel[j] + offset;
+            if (!Holds(w, distance)) farFromBase++;
+            if (!Holds(w, distance - lo)) farFromStart++;
+            // (the first access has the range's start at hand)
+            if (((w >> 28) & 3) == 2 || offset != 0 && !(j == _index && offset == lo)) adds++;
+            if (displaced && j != _index) adds++;
+        }
+        int fromStart = 1 + farFromStart, fromBase = 1 + (lo != 0 ? 1 : 0) + farFromBase;
+        _groupHost[g] = Math.Min(fromStart, fromBase) <= adds;
+        _groupPlace[g] = fromBase < fromStart ? 0 : lo;
     }
 
     /// <summary>A general register that a load gives a value: the access's word names what this returns, and <see cref="Loaded"/> follows the access.</summary>
@@ -979,16 +1218,22 @@ internal unsafe sealed class Arm64Translator : ITranslator
         else
         {
             // A register offset, extended and scaled as the instruction says
-            int rm = (int)(w >> 16) & 31;
-            a.AddExtended(S0, b, SrcZ(rm, S1), (int)(w >> 13) & 7, ((w >> 12) & 1) != 0 ? scale : 0);
+            int rm = (int)(w >> 16) & 31, m = SrcZ(rm, S1);
+            a.Kind = Address;
+            a.AddExtended(S0, b, m, (int)(w >> 13) & 7, ((w >> 12) & 1) != 0 ? scale : 0);
+            a.Kind = Own;
             address = S0;
         }
         if (imm != 0)
         {
+            a.Kind = Address;
             a.AddI(S0, b, imm);
+            a.Kind = Own;
             address = S0;
         }
-        int add = Probe(address, bytes, !load, pc);
+        // (what compiled code loads and stores of a general register is nearly always at a multiple of its size;
+        // sixteen bytes of a vector register are often at a multiple of eight only)
+        int add = Probe(address, bytes, !load, pc, aligned: bytes <= 8);
         if (vec) a.Emit(AccessWord(size, true, opc, rt, address, add));
         else if (load)
         {
@@ -1009,8 +1254,11 @@ internal unsafe sealed class Arm64Translator : ITranslator
         ulong address = pc + (ulong)(Sext((w >> 5) & 0x7FFFF, 19) << 2);
         // The same load from a register: of four or eight bytes, or LDRSW; of S, D or Q
         (uint size, uint kind) = vec ? (opc == 2 ? 0u : opc + 2, opc == 2 ? 3u : 1u) : (opc == 1 ? 3u : 2u, opc == 2 ? 2u : 1u);
+        a.Kind = Address;
         a.MovI(S0, address);
-        int add = Probe(S0, vec ? 4 << (int)opc : opc == 1 ? 8 : 4, false, pc);
+        a.Kind = Own;
+        int bytes = vec ? 4 << (int)opc : opc == 1 ? 8 : 4;
+        int add = Probe(S0, bytes, false, pc, aligned: (address & (ulong)(bytes - 1)) == 0);
         if (vec) a.Emit(AccessWord(size, true, kind, rt, S0, add));
         else
         {
@@ -1030,11 +1278,15 @@ internal unsafe sealed class Arm64Translator : ITranslator
         int b = Src(rn, S0), address = b;
         if (mode != 1 && imm7 != 0)
         {
+            a.Kind = Address;
             a.AddI(S0, b, imm7);
+            a.Kind = Own;
             address = S0;
         }
         int add = Probe(address, 2 << scale, !load, pc);
+        a.Kind = Address;
         a.AddRR(true, S0, address, add);
+        a.Kind = Own;
         // The pair itself, at the host address and with no offset
         uint word = w & 0xFE400000 | 0x01000000 | (uint)S0 << 5;
         if (vec) a.Emit(word | (uint)rt2 << 10 | (uint)rt);
@@ -1072,7 +1324,9 @@ internal unsafe sealed class Arm64Translator : ITranslator
         }
         int b = Src(rn, S0);
         int add = Probe(b, bytes, !load, pc);
+        a.Kind = Address;
         a.AddRR(true, S0, b, add);
+        a.Kind = Own;
         a.Emit(w & ~(1u << 23 | 31u << 16 | 31u << 5) | (uint)S0 << 5);
         if (!post) return;
         if (rm == 31) { WriteBack(rn, bytes); return; }
@@ -1082,9 +1336,13 @@ internal unsafe sealed class Arm64Translator : ITranslator
         if (_map[rn] >= 0) a.AddRR(true, _map[rn], _map[rn], m);
         else
         {
+            a.Kind = Register;
             a.Ldr(3, S1, State, File(rn));
+            a.Kind = Own;
             a.AddRR(true, S1, S1, m);
+            a.Kind = Register;
             a.Str(3, S1, State, File(rn));
+            a.Kind = Own;
         }
     }
 
@@ -1105,8 +1363,10 @@ internal unsafe sealed class Arm64Translator : ITranslator
         RequireAligned(b, bytes, pc);
         if (((w >> 23) & 1) != 0)
         {
-            int add = Probe(b, bytes, !load || ((w >> 21) & 1) != 0, pc);
+            int add = Probe(b, bytes, !load || ((w >> 21) & 1) != 0, pc, aligned: true);
+            a.Kind = Address;
             a.AddRR(true, S1, b, add);
+            a.Kind = Own;
             uint word = w & ~(31u << 16 | 31u << 5 | 31u) | (uint)S1 << 5;
             if (((w >> 21) & 1) != 0)
             {
@@ -1128,16 +1388,21 @@ internal unsafe sealed class Arm64Translator : ITranslator
         {
             // (The monitor is open before the access: the interpreter, should it make the access for the engine,
             // has then left the engine's monitor as its own.)
+            a.Kind = Emulated;
             a.Str(3, b, State, CpuEngine.SExclAddr);
             a.MovI(S1, (ulong)bytes);
             a.Str(2, S1, State, CpuEngine.SExclSize);
-            int add = Probe(b, bytes, false, pc);
+            a.Kind = Own;
+            int add = Probe(b, bytes, false, pc, aligned: true);
             int d = rt == 31 ? S2 : Dst(rt, S2);
             a.Emit(AccessWord(size, false, 1, d, b, add));
+            a.Kind = Emulated;
             if (_shared) a.Str(3, d, State, CpuEngine.SExclValue); // what the store-exclusive must still find
+            a.Kind = Own;
             Loaded(rt, d);
             return;
         }
+        a.Kind = Emulated;
         a.Ldr(3, S1, State, CpuEngine.SExclAddr);
         a.EorRR(true, S1, S1, b);
         byte* other = a.Branch(WordCbz(true, S1, nonzero: true));
@@ -1146,19 +1411,29 @@ internal unsafe sealed class Arm64Translator : ITranslator
         byte* otherSize = a.Branch(WordCbz(false, S1, nonzero: true));
         byte* differs = null;
         {
-            int add = Probe(b, bytes, true, pc);
+            int add = Probe(b, bytes, true, pc, aligned: true);
             if (_shared)
             {
+                a.Kind = Emulated;
                 a.AddRR(true, S1, b, add);
                 a.Ldr(3, S2, State, CpuEngine.SExclValue);
                 a.MovRR(true, S3, S2);
                 // CASAL: S2 is what must be there, and is what was there afterwards
-                a.Emit(size << 30 | 0x08E0FC00 | (uint)S2 << 16 | (uint)S1 << 5 | (uint)SrcZ(rt, S0));
+                int t = SrcZ(rt, S0);
+                a.Kind = Own;
+                a.Emit(size << 30 | 0x08E0FC00 | (uint)S2 << 16 | (uint)S1 << 5 | (uint)t);
+                a.Kind = Emulated;
                 a.EorRR(true, S2, S2, S3);
                 differs = a.Branch(WordCbz(true, S2, nonzero: true));
             }
-            else a.Emit(AccessWord(size, false, 0, SrcZ(rt, S2), b, add));
+            else
+            {
+                int t = SrcZ(rt, S2);
+                a.Kind = Own;
+                a.Emit(AccessWord(size, false, 0, t, b, add));
+            }
         }
+        a.Kind = Emulated;
         int status = rs == 31 ? S2 : Dst(rs, S2);
         a.MovI(status, 0);
         byte* done = a.Branch(WordB);
@@ -1168,6 +1443,7 @@ internal unsafe sealed class Arm64Translator : ITranslator
         Patch(done, a.P);
         a.MovI(S1, ulong.MaxValue);
         a.Str(3, S1, State, CpuEngine.SExclAddr);
+        a.Kind = Own;
         if (rs != 31) Commit(rs, status);
     }
 
@@ -1178,8 +1454,10 @@ internal unsafe sealed class Arm64Translator : ITranslator
         bool acquire = (w & 0x3FFFFC00) == 0x38BFC000; // LDAPR: a load
         int b = Src(rn, S0);
         RequireAligned(b, bytes, pc);
-        int add = Probe(b, bytes, !acquire, pc);
+        int add = Probe(b, bytes, !acquire, pc, aligned: true);
+        a.Kind = Address;
         a.AddRR(true, S1, b, add);
+        a.Kind = Own;
         uint word = w & ~(31u << 16 | 31u << 5 | 31u) | (uint)S1 << 5;
         int s = acquire ? Zr : SrcZ(rs, S2);
         int d = LoadInto(rt, S3);

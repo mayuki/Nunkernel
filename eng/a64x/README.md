@@ -14,6 +14,7 @@ dotnet bin/Release/net10.0/a64x.dll --fixed-offset bench/out/kb.a64     # the sa
 dotnet bin/Release/net10.0/a64x.dll bench/out/cold.a64 16               # 40,000 functions, sixteen passes
 bench/count.sh                                                          # kb's host instructions a guest instruction, by part
 NUNKERNEL_CPU_COUNT=1 dotnet bin/Release/net10.0/a64x.dll bench/out/kb.a64   # the same count for any run (A64X_DUMP=prefix: the code)
+NUNKERNEL_CPU_COUNT=kinds dotnet bin/Release/net10.0/a64x.dll --host arm64 bench/out/kb.a64   # arm64: also by what the instructions are for
 dotnet bin/Release/net10.0/a64x.dll --translate-all FILE.so             # the translator's own speed on a real binary
 
 export LD_LIBRARY_PATH=...                             # where libunicorn.so.2 is (pip install unicorn: site-packages/unicorn/lib)

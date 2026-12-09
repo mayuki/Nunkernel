@@ -82,7 +82,20 @@ public sealed class CpuEngineOptions
     /// which no time is on a host that others share. Off unless asked for (NUNKERNEL_CPU_COUNT=1): the counting is
     /// three instructions more for every stretch.
     /// </summary>
-    public bool CountHostInstructions { get; init; } = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_COUNT") == "1";
+    public bool CountHostInstructions { get; init; } = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_COUNT") is "1" or "kinds";
+    /// <summary>
+    /// With <see cref="CountHostInstructions"/>, on the arm64 back end: the count by what the instructions are for
+    /// (the guest's own, the looks into the TLB, addresses, guest registers that no host register holds, the
+    /// budget, transfers, what is emulated): <see cref="CpuEngineStatistics.HostInstructionsOf"/>
+    /// (NUNKERNEL_CPU_COUNT=kinds). It is three instructions more for every kind and stretch.
+    /// </summary>
+    public bool CountKinds { get; init; } = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_COUNT") == "kinds";
+    /// <summary>
+    /// On the arm64 back end, an access of two, four or eight bytes is looked for in the TLB as one at a multiple
+    /// of its size, with an instruction less; one that is elsewhere takes a branch to a look that makes no such
+    /// assumption (NUNKERNEL_CPU_ALIGNED=0: every look is of that kind).
+    /// </summary>
+    public bool AlignedLooks { get; init; } = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_ALIGNED") != "0";
     /// <summary>
     /// The guest registers that host registers hold are chosen again for each address space by what its code
     /// refers to (<see cref="Mapped"/> is where each starts): the code of a JavaScript engine wants other
@@ -177,8 +190,12 @@ public readonly record struct CpuEngineStatistics(
     long Blocks, long Instructions, long CodeBytes, long StubBytes, TimeSpan TranslateTime, long NativeExits, long LinkExits,
     long IndirectMisses, long TlbFills, long HandBacks, long Invalidated, long PageRefills, long CacheFlushes, long Flushes, long Faults, long StoresIntoCode,
     long Announced = 0, long PagesChecked = 0, long TwoPageAccesses = 0, long Switches = 0, long BroughtBack = 0, TimeSpan SwitchTime = default,
-    long HostInstructions = 0, long RegisterMaps = 0, long MapChanges = 0, long Veneers = 0)
+    long HostInstructions = 0, long RegisterMaps = 0, long MapChanges = 0, long Veneers = 0,
+    long CodeFlushes = 0, TimeSpan CodeFlushTime = default, long[]? HostInstructionsOf = null, long UnalignedLooks = 0)
 {
+    /// <summary>What the kinds of <see cref="HostInstructionsOf"/> are, in its order.</summary>
+    public static readonly string[] KindNames = ["the guest's own", "looks into the TLB", "addresses", "registers in the engine's state", "the budget", "transfers", "emulated"];
+
     /// <summary>The counters of two engines together.</summary>
     public static CpuEngineStatistics operator +(CpuEngineStatistics a, CpuEngineStatistics b) => new(
         a.Blocks + b.Blocks, a.Instructions + b.Instructions, a.CodeBytes + b.CodeBytes, a.StubBytes + b.StubBytes, a.TranslateTime + b.TranslateTime,
@@ -186,7 +203,10 @@ public readonly record struct CpuEngineStatistics(
         a.Invalidated + b.Invalidated, a.PageRefills + b.PageRefills, a.CacheFlushes + b.CacheFlushes, a.Flushes + b.Flushes, a.Faults + b.Faults,
         a.StoresIntoCode + b.StoresIntoCode, a.Announced + b.Announced, a.PagesChecked + b.PagesChecked, a.TwoPageAccesses + b.TwoPageAccesses,
         a.Switches + b.Switches, a.BroughtBack + b.BroughtBack, a.SwitchTime + b.SwitchTime, a.HostInstructions + b.HostInstructions,
-        Math.Max(a.RegisterMaps, b.RegisterMaps), a.MapChanges + b.MapChanges, a.Veneers + b.Veneers);
+        Math.Max(a.RegisterMaps, b.RegisterMaps), a.MapChanges + b.MapChanges, a.Veneers + b.Veneers,
+        a.CodeFlushes + b.CodeFlushes, a.CodeFlushTime + b.CodeFlushTime,
+        a.HostInstructionsOf is null ? b.HostInstructionsOf : b.HostInstructionsOf is null ? a.HostInstructionsOf : [.. a.HostInstructionsOf.Zip(b.HostInstructionsOf, (x, y) => x + y)],
+        a.UnalignedLooks + b.UnalignedLooks);
 }
 
 /// <summary>
@@ -526,7 +546,8 @@ public sealed unsafe partial class CpuEngine : IDisposable
 
     public CpuEngineStatistics Statistics => new(_translatedBlocks, _translatedInsns, HotP - _hotStart - _skipped, ColdP - _coldStart,
         Stopwatch.GetElapsedTime(0, _translateTicks), _nativeExits, _linkExits, _indirectMisses, _tlbFills, _handBacks, _invalidated, _refills, _cacheFlushes, _flushes, _faults, _unprotected, _announcedPages, _checks, _twoPages,
-        _switches, _broughtBack, Stopwatch.GetElapsedTime(0, _switchTicks), *(long*)(_state + (Arm ? A64Host : SHost)), _maps.Count, _mapChanges, _veneersMade);
+        _switches, _broughtBack, Stopwatch.GetElapsedTime(0, _switchTicks), *(long*)(_state + (Arm ? A64Host : SHost)), _maps.Count, _mapChanges, _veneersMade,
+        _codeFlushes, Stopwatch.GetElapsedTime(0, _codeFlushTicks), HostInstructionsOf, Arm && Opt.CountKinds ? *(long*)(_state + A64Unaligned) : 0);
 
     // ---- NZCV, as generated code keeps it when it is not in the host's flags ----
 

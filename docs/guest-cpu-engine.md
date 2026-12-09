@@ -55,7 +55,7 @@ the host's side that translates the guest's AArch64 code straight to x64 machine
   a host instruction, so what works on registers is copied, what names memory or the pc is rewritten, and NZCV,
   floating point and vectors are the host's own. It was run on an emulated arm64 CPU and as an arm64 process
   under QEMU's user mode, where it computes what the x64 back end computes, in 2 to 4 host instructions a guest
-  instruction for x64's 3 to 5 on the harness's kernels and 4.0 for 5.2 on a run of Node.js. On an arm64
+  instruction for x64's 3 to 5 on the harness's kernels and 3.7 for 5.2 on a run of Node.js. On an arm64
   machine it has run on Windows on Arm; nothing was timed there.
 - **kwemu stays**: as the interpreter for the instructions without a translation and for the cases handed back,
   as the maker of every event the kernel sees but system calls and page faults, and as the whole CPU on hosts
@@ -769,7 +769,9 @@ interpreter was called for and how often (and `file.handback`: the translated in
 `NUNKERNEL_CPU_MAP`, `NUNKERNEL_CPU_TLB`, `NUNKERNEL_CPU_GROUPS=0`, `NUNKERNEL_CPU_CACHE_MB` and
 `NUNKERNEL_CPU_HUGEPAGES=0` try other register maps, TLB sizes, no access groups, another code cache and small
 pages; `NUNKERNEL_CPU_COUNT=1` has generated code count its host instructions (Counting host instructions,
-above), `NUNKERNEL_CPU_ADAPT=0` leaves every address space the first register map, and `NUNKERNEL_CPU_ADAPT_AFTER`
+above) and `NUNKERNEL_CPU_COUNT=kinds`, on the arm64 back end, also by what they are for, with the accesses that
+were not at a multiple of their size (`NUNKERNEL_CPU_ALIGNED=0`: no look assumes that they are),
+`NUNKERNEL_CPU_ADAPT=0` leaves every address space the first register map, and `NUNKERNEL_CPU_ADAPT_AFTER`
 and `NUNKERNEL_CPU_ADAPT_BLOCKS` say after how many instructions a map is looked at and how many blocks a new
 address space waits for; `NUNKERNEL_CPU_ARM64_REGION_KB` and `NUNKERNEL_CPU_ARM64_REACH_KB` give the arm64 back
 end's cache smaller regions and its jumps a shorter reach, so that veneers are made without gigabytes of code
@@ -1158,19 +1160,33 @@ guest:  ldr x0, [x1, #16]           host:
         ubfx  x17, x16, #12, #16          the entry's index
         add   x17, x27, x17, lsl #4
         ldp   x24, x17, [x17]             the entry's page, and what to add
+        and   x30, x16, #~0xFF8           the address's page, and its three lowest bits
+        eor   x24, x24, x30
+        cbnz  x24, other                  CBNZ leaves the flags alone
+        ldr   x0, [x16, x17]              the addend as the index register
+
+other:  eor   x24, x24, x30               the entry's page again
         add   x30, x16, #7
         and   x30, x30, #~0xFFF           the page of the last byte
         eor   x24, x24, x30
-        cbnz  x24, miss                   CBNZ leaves the flags alone
-        ldr   x0, [x16, x17]              the addend as the index register
+        cbnz  x24, miss
+        b     back to the ldr
 ```
 
-Seven to nine instructions for a load or a store of one register (seven for a byte through a register alone),
-one more for a pair, an atomic or a vector structure, which have no form with an index register. The engine's
-own checks (this one, a guard's, the budget's, the jump cache's) are all made with CBZ, CBNZ and TBNZ, so NZCV
-stays in the host's flags from a block's entry to its exit and no instruction stores or restores it: the
-look-ahead that decides on x64 where the flags must be saved has nothing to decide here. An access in two pages
-runs alone on the engine's window, as on x64.
+Seven or eight instructions for a load or a store of a general register. An access of two, four or eight bytes
+is looked for as one at a multiple of its size, which compiled code's nearly always are: one AND keeps the
+address's page and the bits below the size, an entry's word has none of those bits, and so an address elsewhere
+takes the branch as a page that is not in the TLB does. Behind the branch the look is made that assumes nothing,
+the page of the access's last byte against the entry's, and it goes back to the access when that is the
+entry's page after all. On the run of Node.js below that happens 421 thousand times in 1.8 G guest instructions,
+six instructions each, for an instruction less in every other such look (`NUNKERNEL_CPU_ALIGNED=0`: every look is
+the one that assumes nothing). Sixteen bytes of a vector register, a pair and a vector structure are looked for
+with nothing assumed, in line: those are often at a multiple of eight only. A pair, an atomic and a vector
+structure take one instruction more, since they have no form with an index register. The engine's own checks
+(this one, a guard's, the budget's, the jump cache's) are all made with CBZ, CBNZ and TBNZ, so NZCV stays in the
+host's flags from a block's entry to its exit and no instruction stores or restores it: the look-ahead that
+decides on x64 where the flags must be saved has nothing to decide here. An access in two pages runs alone on
+the engine's window, as on x64.
 
 **Branches reach less far than x64's.** B reaches 128 MiB either way, B.cond, CBZ and CBNZ 1 MiB, TBZ and TBNZ
 32 KiB. So what a block's code branches to and rarely runs (the way out when the budget is used up, a miss of
@@ -1203,32 +1219,71 @@ would be a call the host never sees return.
 
 **Accesses in groups**, as on x64, and by the same analysis (the x64 translator finds a block's groups for
 both): the accesses through one base register at constant offsets, a frame's or an object's. The group's first
-access looks the whole range up, for stores if the group has one, and keeps what to add to a guest address; each
-of the others is its own instruction with one ADD before it, or none. Where the range lies in two pages, or a
-load's look for the group's stores finds a page that may not be written, the block goes on in its plain form.
+access looks the whole range up, for stores if the group has one, and the others have no look. What the group
+keeps for them is one of two things, whichever makes its accesses of fewer instructions, which is decided when
+the block is made. One is the host address of the range's start (or of what the base register pointed to): each
+access is then the guest's instruction with that address for its base and the offset it has from there, and
+reads no guest register for its address at all.
+
+```text
+guest:  stp x29, x30, [sp, #-48]!   host:
+        sub   x16, x12, #48               the range's start (x12 holds the guest's SP)
+        ...                               the look for its 40 bytes: seven instructions
+        add   x17, x16, x17               the host address of the range's start
+        str   x17, [x28, #group]          kept for an access behind another look
+        stp   x29, x13, [x17]             (x13 holds the guest's X30)
+        sub   x12, x12, #48
+guest:  stp x19, x20, [sp, #16]     host: stp x19, x20, [x17, #16]
+guest:  str x21, [sp, #32]          host: str x21, [x17, #32]
+```
+
+The other is what to add to a guest address, as an access outside a group has it: fewer instructions where the
+accesses are at the base register itself, as after a write-back or for a value that is read and stored again.
+Where the range lies in two pages, or a load's look for the group's stores finds a page that may not be
+written, the block goes on in its plain form.
 
 **What it counts.** Host instructions a guest instruction in the blocks' own code (`NUNKERNEL_CPU_COUNT=1`), on
 the kernels of `eng/a64x/bench/kb.c`, with the x64 back end beside it:
 
 | Kernel | x64 | arm64 | x64, fixed offset | arm64, fixed offset |
 |---|---|---|---|---|
-| mem (copies and fills) | 4.14 | 3.86 | 2.07 | 1.87 |
-| fib (calls) | 4.50 | 3.10 | 3.82 | 2.63 |
-| sha | 3.05 | 2.04 | 2.52 | 1.52 |
-| interp (a bytecode loop) | 5.24 | 4.14 | 3.49 | 2.44 |
-| hash (lists) | 4.73 | 3.62 | 3.33 | 2.28 |
-| sieve | 4.04 | 3.37 | 2.19 | 1.84 |
-| sort | 3.65 | 2.86 | 2.33 | 1.64 |
+| mem (copies and fills) | 4.14 | 3.66 | 2.07 | 1.87 |
+| fib (calls) | 4.50 | 2.97 | 3.82 | 2.63 |
+| sha | 3.05 | 1.95 | 2.52 | 1.52 |
+| interp (a bytecode loop) | 5.24 | 3.94 | 3.49 | 2.44 |
+| hash (lists) | 4.73 | 3.49 | 3.33 | 2.28 |
+| sieve | 4.04 | 3.36 | 2.19 | 1.84 |
+| sort | 3.65 | 2.68 | 2.33 | 1.64 |
 
 The fixed offset (guest memory at one distance from its addresses, which only the harness has) is the back end
-without the look into the TLB: 1.5 to 2.6, where one would be the guest's code itself. With the TLB it is 7 to
-33% below x64. Under the kernel, Debian's start and one run of the Node.js benchmark script (1.8 G guest
-instructions, the same output) take 4.0 host instructions a guest instruction for x64's 5.2. Before the
-groups it was 4.9: by the hot blocks' mix (two accesses in five instructions) the looks into the TLB, eight or
-nine instructions each, were about seven in ten of those. The plan that this section began as came to 3.5 by
-the same mix; what is between is mostly the single looks, for a pointer that was just loaded, which no group
-takes, here as on x64.
-A guest instruction is 17 to 31 bytes of code (x64: 24 to 41 with its stubs).
+without the look into the TLB: 1.5 to 2.6, where one would be the guest's code itself. With the TLB it is 12 to
+36% below x64. Under the kernel, Debian's start and one run of the Node.js benchmark script (1.8 G guest
+instructions, the same output) take 3.74 host instructions a guest instruction for x64's 5.24. By what the
+instructions are for (`NUNKERNEL_CPU_COUNT=kinds`, which the arm64 back end has: the assembler is told the kind
+of what it writes):
+
+| Host instructions a guest instruction | Node.js |
+|---|---|
+| The guest's own: copied, or the access itself | 1.04 |
+| Looks into the TLB | 1.37 |
+| Addresses: a base and its offset added, a group's address kept and read | 0.39 |
+| Guest registers that no host register holds: loads and stores of the engine's state | 0.13 |
+| The budget | 0.40 |
+| Transfers: jumps, guards, the jump cache, what a call pushes and a return compares | 0.42 |
+| Emulated | 0.00 |
+| | 3.74 |
+
+A look is six or seven instructions, so one guest instruction in five has one, a group's among them. Before the
+groups the run took 4.9, with them 4.0; a group's host address took the addresses from 0.51 to 0.39 and the
+looks at multiples of a size took the looks from 1.50 to 1.37. The plan that this section began as came to 3.5
+by the hot blocks' mix; what is between is mostly the single looks, for a pointer that was just loaded, which
+no group takes, here as on x64. The budget is charged where a block begins and again behind every conditional
+branch inside it, so that the count of guest instructions is exact wherever the block is left.
+A guest instruction is 16 to 22 bytes of code on the harness's programs and 33 on that run, with what lies
+behind the blocks (x64: 24 to 41 with its stubs).
+`-v` also says how often the instruction cache was told of new code: 259 thousand times on that run, once for
+every block and every link. What that costs is the host's to say (`-v` gives the time with the count), and is
+not measured on an arm64 machine.
 
 **What was run**, and what each run can and cannot show:
 
@@ -1261,9 +1316,17 @@ A guest instruction is 17 to 31 bytes of code (x64: 24 to 41 with its stubs).
 
 **What the first stage leaves** (in the order of what each should give):
 
-- **The addresses that code gives itself** (ADRP and its kin), whose look the x64 back end makes with constants;
-  and, with the registers an arm64 host has, the stack page's entry kept from block to block (the first of What
-  is left).
+- **The stack page's entry kept from block to block** (the first of What is left), for the accesses through SP
+  and the frame pointer that no group takes: a look of four instructions for six, with the entry in the
+  engine's state. The addresses that code gives itself (ADRP and its kin), whose look the x64 back end makes
+  with constants, give little here: an arm64 instruction compares no constant with memory, so a constant
+  address takes one instruction of the look away at most.
+- **The budget and the calls**, by the count above: a block with conditional branches inside it is charged
+  stretch by stretch, an instruction each after the two at its entry, where a block charged once would have a
+  branch out of its middle give the rest back on a way of its own; and three instructions look at the depth of
+  the stack before every call, which an entry could look at once for all the calls its budget allows.
+- **The instruction cache**, told once for every block and every link (`-v` says how often and for how long):
+  what that costs on an arm64 machine is to be measured there before anything is changed.
 - **One register for both TLBs**: with an entry for loads and an entry for stores side by side one base
   register would do, and a twenty-third guest register would have a host register (1 to 2% of the references).
 - **A host without LSE** (Armv8.0, such as the Cortex-A72): the atomic instructions are the interpreter's there,

@@ -629,6 +629,41 @@ public unsafe class EngineTests
         Assert.Equal(77UL, m.X(0));
     }
 
+    [Theory]
+    [InlineData(0x100, 0)]  // every access at a multiple of its size
+    [InlineData(0x101, 7)]  // none of them
+    [InlineData(0xFF0, 0)]  // up to a page's last byte
+    [InlineData(0xFF1, 7)]  // (the last of them is in two pages)
+    public void AnAccessIsTheSameWhereverInAPageItIs(int at, int unaligned)
+    {
+        // The arm64 back end looks for an access as one at a multiple of its size, and again when it is not
+        using var m = NewMachine(new CpuEngineOptions { CountHostInstructions = true, CountKinds = true });
+        m.Map(Data + 0x1000, TestMachine.SparePage, write: true);
+        new Span<byte>(m.Page(TestMachine.DataPage), 4096).Fill(0xA5);
+        new Span<byte>(m.Page(TestMachine.SparePage), 4096).Fill(0x5A);
+        m.X(1) = Data + (ulong)at;
+        m.X(2) = 0x8122_3344_5566_F788;
+
+        m.RunToEnd(Programs.Sizes);
+
+        Assert.Equal(0x8122_3344_5566_F788UL, m.X(3));
+        Assert.Equal(0x5566_F788UL, m.X(4));
+        Assert.Equal(0xF788UL, m.X(5));
+        // (the two bytes behind the two stored are the first page's, or the second's)
+        int behind = (at + 14 < 4096 ? 0xA5 : 0x5A) | (at + 15 < 4096 ? 0xA5 : 0x5A) << 8;
+        Assert.Equal((ulong)(0xF788 | behind << 16), m.X(6));
+        byte[] first = new byte[4096], second = new byte[4096];
+        Array.Fill(first, (byte)0xA5); Array.Fill(second, (byte)0x5A);
+        byte[] stored = [0x88, 0xF7, 0x66, 0x55, 0x44, 0x33, 0x22, 0x81, 0x88, 0xF7, 0x66, 0x55, 0x88, 0xF7];
+        for (int i = 0; i < stored.Length; i++)
+        {
+            if (at + i < 4096) first[at + i] = stored[i]; else second[at + i - 4096] = stored[i];
+        }
+        Assert.Equal(first, new ReadOnlySpan<byte>(m.Page(TestMachine.DataPage), 4096).ToArray());
+        Assert.Equal(second, new ReadOnlySpan<byte>(m.Page(TestMachine.SparePage), 4096).ToArray());
+        if (CpuEngine.DefaultHost == Architecture.Arm64) Assert.Equal(unaligned, m.Engine.Statistics.UnalignedLooks + m.Engine.Statistics.TwoPageAccesses);
+    }
+
     [Fact]
     public void AnAccessThatFaultsLeavesWithNothingOfItDone()
     {

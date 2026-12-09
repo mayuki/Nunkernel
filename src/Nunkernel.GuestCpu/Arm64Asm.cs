@@ -21,12 +21,16 @@ internal unsafe sealed class Arm64Asm
     public long Written;
     /// <summary>How many BL and RET were written: the calls and returns of the host's own.</summary>
     public int Calls, Returns;
+    /// <summary>What the instructions being written are for (a number of the translator's), and how many were written for each.</summary>
+    public int Kind;
+    public readonly long[] WrittenOf = new long[8];
 
     public void Emit(uint w)
     {
         *(uint*)P = w;
         P += 4;
         Written++;
+        WrittenOf[Kind]++;
     }
 
     /// <summary>A word that is not an instruction: a block's own data.</summary>

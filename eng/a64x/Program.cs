@@ -169,6 +169,10 @@ unsafe
     }
     if (st.HostInstructions != 0)
         Console.Error.WriteLine($"[a64x] {st.HostInstructions:N0} host instructions in the blocks' own code: {(double)st.HostInstructions / totalInsns:F4} a guest instruction");
+    if (st.HostInstructionsOf is { } of)
+        Console.Error.WriteLine("[a64x] of them, a guest instruction: " + string.Join(", ", of.Select((n, k) => $"{CpuEngineStatistics.KindNames[k]} {(double)n / totalInsns:F3}")));
+    if (st.UnalignedLooks != 0)
+        Console.Error.WriteLine($"[a64x] {st.UnalignedLooks:N0} accesses that were not at a multiple of their size, each six instructions that are not counted above");
     Console.Error.WriteLine($"[a64x] translated {st.Blocks:N0} blocks, {st.Instructions:N0} instructions, {st.CodeBytes:N0} bytes of {(host == Architecture.Arm64 ? "arm64" : "x64")} code " +
         $"({(double)st.CodeBytes / Math.Max(1, st.Instructions):F1} per instruction) and {st.StubBytes:N0} of stubs in {st.TranslateTime.TotalMilliseconds:F2} ms " +
         $"({st.TranslateTime.TotalMilliseconds * 1e6 / Math.Max(1, st.Instructions):F0} ns per instruction); {st.NativeExits:N0} exits from generated code, {st.TlbFills:N0} TLB fills" +

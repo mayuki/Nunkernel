@@ -48,7 +48,21 @@ public sealed unsafe partial class CpuEngine
     // a vector instruction is the guest's own). The guest registers that no host register holds, while generated
     // code runs; where the register file is; the host's FPCR; TPIDR_EL0; the host instructions counted.
     internal const int A64File = SConst, A64Regs = A64File + 32 * 8, A64HostFpcr = A64Regs + 8, A64Tpidr = A64HostFpcr + 8, A64Host = A64Tpidr + 8,
-        A64BounceAddend = A64Host + 8; // what to add to a guest address in the window of an access in two pages (SBounceAddend, within reach)
+        A64BounceAddend = A64Host + 8, // what to add to a guest address in the window of an access in two pages (SBounceAddend, within reach)
+        A64Kinds = A64BounceAddend + 8, // the host instructions counted, by what they are for (Arm64Translator.Kinds of them)
+        A64Unaligned = A64Kinds + 8 * Arm64Translator.Kinds; // the accesses counted that were not at a multiple of their size
+
+    /// <summary>The host instructions that generated code counted itself running, by what they are for (<see cref="CpuEngineOptions.CountKinds"/>); null: not counted so.</summary>
+    private long[]? HostInstructionsOf
+    {
+        get
+        {
+            if (!Arm || !Opt.CountKinds) return null;
+            var of = new long[Arm64Translator.Kinds];
+            for (int k = 0; k < of.Length; k++) of[k] = *(long*)(_state + A64Kinds + 8 * k);
+            return of;
+        }
+    }
 
     /// <summary>Where the window of an access in two pages is (<see cref="Bounce"/>).</summary>
     internal byte* BounceWindow => _state + SBounce;
@@ -409,10 +423,16 @@ public sealed unsafe partial class CpuEngine
     internal void CodeWritten(byte* from, byte* to)
     {
         if (!Arm || to <= from) return;
+        // (counted and timed: on Windows it is a call of the system's for every block and every link)
+        long start = System.Diagnostics.Stopwatch.GetTimestamp();
         if (Emulated is not null) Emulated.CodeWritten(from, to);
         else if (OperatingSystem.IsWindows()) FlushInstructionCache(GetCurrentProcess(), from, (nuint)(to - from));
         else __clear_cache(from, to);
+        _codeFlushTicks += System.Diagnostics.Stopwatch.GetTimestamp() - start;
+        _codeFlushes++;
     }
+
+    private long _codeFlushes, _codeFlushTicks;
 
     // (the compiler's runtime library, which the .NET runtime itself is linked against)
     [LibraryImport("libgcc_s.so.1")]

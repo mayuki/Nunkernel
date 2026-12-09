@@ -320,6 +320,12 @@ static void PrintStatistics(LinuxMachine machine, Stopwatch sw)
             Console.Error.WriteLine($"[host] cpu: {e.Veneers:N0} veneers, for jumps to blocks that a branch does not reach");
         if (e.HostInstructions != 0)
             Console.Error.WriteLine($"[host] cpu: {e.HostInstructions:N0} host instructions in the blocks' own code, {(double)e.HostInstructions / Math.Max(1, c.NativeInstructions):F4} a guest instruction (NUNKERNEL_CPU_COUNT)");
+        if (e.HostInstructionsOf is { } of)
+            Console.Error.WriteLine("[host] cpu: of them, a guest instruction: " + string.Join(", ", of.Select((n, k) => $"{Nunkernel.GuestCpu.CpuEngineStatistics.KindNames[k]} {(double)n / Math.Max(1, c.NativeInstructions):F3}")));
+        if (e.UnalignedLooks != 0)
+            Console.Error.WriteLine($"[host] cpu: {e.UnalignedLooks:N0} accesses that were not at a multiple of their size, each six instructions that are not counted above");
+        if (e.CodeFlushes != 0)
+            Console.Error.WriteLine($"[host] cpu: the instruction cache told of new code {e.CodeFlushes:N0} times, in {e.CodeFlushTime.TotalMilliseconds:F0} ms");
         if (c.Untranslated.Count > 0)
             Console.Error.WriteLine("[host] cpu: untranslated instructions (word with its register fields cleared, times): " + string.Join(", ", c.Untranslated.Select(u => $"{u.Word:x8} {u.Count:N0}")));
     }
