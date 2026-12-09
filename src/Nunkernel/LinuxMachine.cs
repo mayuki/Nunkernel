@@ -344,6 +344,13 @@ public sealed class LinuxMachine : IAsyncDisposable
     /// <summary>Counters of the guest JIT.</summary>
     public JitStatistics JitStatistics => _host.JitStatistics;
 
+    /// <summary>
+    /// What runs the guest's code, in a few words, for a log: "the guest CPU engine, x64 code" (or arm64), "kwemu's
+    /// JIT, compiled to CIL" (or to machine code), or "kwemu's interpreter". What was asked for and could not be had
+    /// is not it: the engine on a host without one leaves kwemu's JIT. Known once the machine has started.
+    /// </summary>
+    public string GuestCodeRunner => _host.GuestCodeRunner;
+
     /// <summary>Counters of the guest CPU engine, or null when kwemu runs the guest's code (<see cref="LinuxMachineOptions.EnableGuestCpu"/>).</summary>
     public GuestCpuStatistics? GuestCpuStatistics => _host.GuestCpuStatistics;
 

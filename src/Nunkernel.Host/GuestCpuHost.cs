@@ -89,6 +89,14 @@ internal sealed unsafe class GuestCpuHost : IDisposable
     public static bool IsSupported => CpuEngine.IsSupported;
 
     /// <summary>
+    /// The engine in a few words, for a log: the instruction set of the code it makes, and whether an emulated CPU
+    /// runs that code (NUNKERNEL_CPU_HOST, for testing).
+    /// </summary>
+    public static string Description
+        => $"the guest CPU engine, {(CpuEngine.DefaultHost == System.Runtime.InteropServices.Architecture.Arm64 ? "arm64" : "x64")} code"
+            + (CpuEngine.DefaultHostIsEmulated ? " on an emulated CPU (NUNKERNEL_CPU_HOST)" : "");
+
+    /// <summary>
     /// Whether the host checks returns against a shadow stack (Windows, on CPUs that have one): the engine then
     /// does without the host's calls and returns for the guest's (<see cref="CpuEngine.ReturnsAreChecked"/>).
     /// </summary>

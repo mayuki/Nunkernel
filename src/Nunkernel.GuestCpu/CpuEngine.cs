@@ -398,6 +398,12 @@ public sealed unsafe partial class CpuEngine : IDisposable
         _ => false,
     };
 
+    /// <summary>
+    /// Whether an engine of <see cref="DefaultHost"/> runs its code on an emulated CPU, not on the process's own:
+    /// arm64 code asked for where the process is not arm64 (<see cref="CpuEngineOptions.HostArchitecture"/>).
+    /// </summary>
+    public static bool DefaultHostIsEmulated => DefaultHost != RuntimeInformation.ProcessArchitecture;
+
     /// <summary>The instruction set an engine makes code of unless its options say otherwise.</summary>
     public static Architecture DefaultHost { get; } = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_HOST") switch
     {

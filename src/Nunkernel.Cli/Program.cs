@@ -176,6 +176,7 @@ catch (Exception ex)
 if (opts.Verbose && machine.Timings is { } t)
 {
     Console.Error.WriteLine($"[host] {machine.Banner}");
+    Console.Error.WriteLine($"[host] guest code: {machine.GuestCodeRunner}");
     Console.Error.WriteLine($"[host] parse {t.Parse.TotalMilliseconds:F0} ms, {(t.Precompiled ? "load the precompiled kernel" : "compile")} {t.Compile.TotalMilliseconds:F0} ms, instantiate {t.Instantiate.TotalMilliseconds:F0} ms");
 }
 
@@ -299,6 +300,9 @@ static void PrintStatistics(LinuxMachine machine, Stopwatch sw)
     Console.Error.WriteLine($"[host] {sw.Elapsed.TotalSeconds:F2} s, {st.TaskSwitches} task switches, {st.TasksStarted} tasks on {st.TaskThreads} threads, {st.Idles} idles"
         + (machine.Cpus > 1 ? $", {machine.CpusStarted} of {machine.Cpus} CPUs" : ""));
     var j = machine.JitStatistics;
+    // (a kernel whose kwemu never asked for the JIT it was offered ran on the interpreter alone)
+    Console.Error.WriteLine($"[host] guest code: {machine.GuestCodeRunner}"
+        + (j.Enabled && !j.Requested && machine.GuestCpuStatistics is null ? ", which the kernel never asked for: kwemu's interpreter ran it" : ""));
     if (j.Requested)
         Console.Error.WriteLine($"[host] jit: {j.Compiled} compiled ({j.Bytes / 1024} KiB of Wasm, {j.ILBytes / 1024} KiB of IL, {j.Split} split into {j.SplitRegions} regions, {j.Recompiled} recompiled, {j.Unoptimized} unoptimized, {j.Chained} chained, {j.Simd} with SIMD, {j.RegistersInMemory} registers in memory, {j.CompileMilliseconds:F0} ms in the background, max {j.MaxCompileMilliseconds:F1} ms), " +
             $"{j.Live} live (max {j.MaxLive}), {j.Freed} freed, {j.Discarded} discarded, {j.Unloaded} unloaded, {j.Failed} failed");

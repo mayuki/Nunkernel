@@ -758,7 +758,12 @@ app.)
 
 ### Diagnostics
 
-`-v` prints the engine's counters at the end. `NUNKERNEL_CPU_UNTRANSLATED=file` writes every instruction word the
+`-v` says what runs the guest's code, once the machine has started and again at the end: `[host] guest code: the
+guest CPU engine, x64 code` (or `arm64 code`, or `arm64 code on an emulated CPU (NUNKERNEL_CPU_HOST)`), and without
+the engine `kwemu's JIT, compiled to CIL` (or `to machine code`) or `kwemu's interpreter`. It is what runs, not
+what was asked for: `--cpu-native` on a host without an engine says kwemu's JIT, under the line that says why.
+The desktop app logs the same line, and `LinuxMachine.GuestCodeRunner` is where both have it from. `-v` also
+prints the engine's counters at the end. `NUNKERNEL_CPU_UNTRANSLATED=file` writes every instruction word the
 interpreter was called for and how often (and `file.handback`: the translated instructions handed back);
 `NUNKERNEL_CPU_DUMP=prefix` the generated code and its blocks, for a profiler's samples;
 `NUNKERNEL_CPU_MAP`, `NUNKERNEL_CPU_TLB`, `NUNKERNEL_CPU_GROUPS=0`, `NUNKERNEL_CPU_CACHE_MB` and

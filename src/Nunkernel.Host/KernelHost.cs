@@ -236,6 +236,13 @@ public sealed class KernelHost : IDisposable
         get { lock (_secondaries) return [.. _secondaries]; }
     }
 
+    /// <summary>
+    /// What runs the guest's code, in a few words: the guest CPU engine and the instruction set of its code
+    /// (<see cref="KernelOptions.EnableGuestCpu"/>; what it has no translation for is kwemu's interpreter's), kwemu's
+    /// JIT and what its modules are compiled to, or kwemu's interpreter alone. Known once the kernel is loaded.
+    /// </summary>
+    public string GuestCodeRunner => _cpu is not null ? GuestCpuHost.Description : _jit.Description;
+
     /// <summary>Counters of the guest CPU engine, of all CPUs together, or null when kwemu runs the guest's code (<see cref="KernelOptions.EnableGuestCpu"/>).</summary>
     public GuestCpuStatistics? GuestCpuStatistics => _cpu?.Statistics;
 

@@ -151,7 +151,7 @@ As upstream's CLI, it boots Alpine with networking by default. Started from a te
 | `--checked-memory` | Check every guest memory access against the bounds. By default 8 GiB of address space is reserved behind the guest memory and accesses are unchecked, which is markedly faster; an access out of bounds (a kernel or JIT bug) then ends the process with an access violation instead of the "trap" exit |
 | `--input "TEXT"` | Text to type into the console. `\n` is Enter, `^C` is Ctrl-C, `{N}` waits N seconds |
 | `--timeout SECONDS` | Stop after SECONDS (exit code 124) |
-| `-v`, `--verbose` | Timings, statistics (the guest JIT's too) and host diagnostics |
+| `-v`, `--verbose` | Timings, statistics (the guest JIT's too) and host diagnostics; and what runs the guest's code, at the start and at the end (`[host] guest code: kwemu's JIT, compiled to CIL`, `the guest CPU engine, x64 code`, ...) |
 | `--save-assembly PATH` | Compile the kernel to CIL, save it as an assembly and exit (what `eng/update-kernel` does for `kernel/unkernel.cil.dll`); with `--no-kernel-split`, with every function whole; with `--cpus` above 1, the SMP kernel (`kernel/unkernel.smp.cil.dll`) |
 
 ```bash
