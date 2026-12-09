@@ -376,6 +376,7 @@ internal unsafe sealed partial class Translator
         _entry = a.P;
         _hostFlags = false; _memFlags = true; a.FlagsDirty = true;
         _fpcrChecked = false;
+        _rcxGroup = -1;
 
         // Entry: the budget covers the whole block (and no interrupt is pending).
         a.AluI(CMP, true, _rb, _count);
@@ -407,6 +408,8 @@ internal unsafe sealed partial class Translator
             }
             _index = i;
             _insnStart = a.P;
+            // (what the instruction before left in RCX, if it was an access of a group: the next one may want the same)
+            _rcxWas = _rcxGroup; _rcxGroup = -1;
             i += Emit(_insn[i], pc + (ulong)i * 4, i);
         }
 
@@ -911,21 +914,29 @@ internal unsafe sealed partial class Translator
             return outside;
         }
         int tlb = write ? CpuEngine.STlbW : CpuEngine.STlbR;
-        a.MovRR(true, RCX, RAX);
-        a.Shift(SHR, true, RCX, 8);
-        a.AluI(AND, false, RCX, (_opt.TlbEntries - 1) << 4);
+        // What the stretch was charged for this instruction and those behind it comes back if the interpreter runs it.
+        int info = (write ? 1 : 0) | bytes << 1 | (_segmentEnd + 1 - _index) << 16;
+        byte* miss;
+        TlbIndex();
         if (bytes == 1) a.MovRR(true, RDX, RAX); else a.Lea(true, RDX, RAX, bytes - 1);
         a.AluI(AND, true, RDX, -4096);
         a.AluRMIdx(CMP, true, RDX, R13, RCX, 0, tlb);
-        byte* miss = a.Jcc(CcNE);
-        if (!ownMiss)
-        {
-            // What the stretch was charged for this instruction and those behind it comes back if the interpreter runs it.
-            int info = (write ? 1 : 0) | bytes << 1 | (_segmentEnd + 1 - _index) << 16;
-            _misses.Add(((nint)miss, info, pc, (nint)_insnStart));
-        }
+        miss = a.Jcc(CcNE);
+        if (!ownMiss) _misses.Add(((nint)miss, info, pc, (nint)_insnStart));
         a.AluRMIdx(ADD, true, RAX, R13, RCX, 0, tlb + 8);
         return miss;
+    }
+
+    /// <summary>RCX = where the TLB's entry for the guest address in RAX is, from the TLB's start.</summary>
+    private void TlbIndex()
+    {
+        if (_bmi2) a.Rorx(RCX, RAX, 8);
+        else
+        {
+            a.MovRR(true, RCX, RAX);
+            a.Shift(SHR, true, RCX, 8);
+        }
+        a.AluI(AND, false, RCX, (_opt.TlbEntries - 1) << 4);
     }
 
     private void LoadStore(uint w, ulong pc)

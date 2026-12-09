@@ -15,6 +15,7 @@ internal unsafe sealed partial class Translator
     private bool _fpcrChecked;
     private readonly bool _fma = System.Runtime.Intrinsics.X86.Fma.IsSupported;
     private readonly bool _avx2 = System.Runtime.Intrinsics.X86.Avx2.IsSupported;
+    private readonly bool _bmi2 = System.Runtime.Intrinsics.X86.Bmi2.X64.IsSupported && Environment.GetEnvironmentVariable("NUNKERNEL_CPU_BMI2") != "0";
     private readonly bool _aes = System.Runtime.Intrinsics.X86.Aes.IsSupported;
     private readonly bool _clmul = System.Runtime.Intrinsics.X86.Pclmulqdq.IsSupported;
     private readonly bool _sha = System.Runtime.Intrinsics.X86.X86Base.IsSupported && (System.Runtime.Intrinsics.X86.X86Base.CpuId(7, 0).Ebx & 1 << 29) != 0;

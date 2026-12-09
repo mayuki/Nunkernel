@@ -922,7 +922,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         if (block.Entry == 0) return block;
         _translatedBlocks++;
         _translatedInsns += block.Count;
-        if (_dead.Remove(Key(page.Id, pc, form), out Block? dead))
+        if (_dead.Count != 0 && _dead.Remove(Key(page.Id, pc, form), out Block? dead))
         {
             block.Dead = dead;
             for (Block? d = dead; d is not null; d = d.Dead) Asm.Patch32((byte*)d.Entry + 1, (byte*)block.Entry);

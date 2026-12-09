@@ -34,6 +34,9 @@ internal unsafe sealed partial class Translator
     private readonly List<(nint Jcc, int Info, ulong Pc, nint Resume, int Refund)> _groupMisses = [];
     private bool _plain;
     private bool _bounce; // one instruction alone, its memory the engine's window
+    // The group whose addend RCX holds behind the instruction just made (-1: none), and behind the one before it. An
+    // access that only adds is never where the engine comes back to after a miss, so it may count on the register.
+    private int _rcxGroup = -1, _rcxWas = -1;
 
     /// <summary>A load or store that can be of a group: through a base register at a constant offset.</summary>
     private static bool GroupAccess(uint w, out int rn, out int offset, out int bytes, out bool store, out int writeBack)
@@ -200,9 +203,7 @@ internal unsafe sealed partial class Translator
             int b = Src(rn, RAX);
             a.Lea(true, RDX, b, group.Hi - rel - 1);
             a.Lea(true, RAX, b, group.Lo - rel);
-            a.MovRR(true, RCX, RAX);
-            a.Shift(SHR, true, RCX, 8);
-            a.AluI(AND, false, RCX, (_opt.TlbEntries - 1) << 4);
+            TlbIndex();
             a.AluI(AND, true, RDX, -4096);
             a.AluRMIdx(CMP, true, RDX, R13, RCX, 0, tlb);
             byte* miss = a.Jcc(CcNE);
@@ -212,7 +213,7 @@ internal unsafe sealed partial class Translator
             int info = (stores ? 1 : 0) | (group.Hi - group.Lo) << 1 | CpuEngine.MissOfGroup | (stores && !store ? CpuEngine.MissOfOthers : 0) | refund << 16;
             _groupMisses.Add(((nint)miss, info, pc, (nint)_insnStart, refund));
         }
-        else a.MovRM(true, RCX, R13, slot);
+        else if (_rcxWas != g) a.MovRM(true, RCX, R13, slot);
 
         // The access itself: the guest address plus what RCX holds
         int bas = Src(rn, RAX);
@@ -267,6 +268,7 @@ internal unsafe sealed partial class Translator
             }
         }
         WriteBack(rn, writeBack != 0 ? writeBack : null);
+        _rcxGroup = g;
     }
 
     /// <summary>The cold ends of the block's group checks.</summary>
