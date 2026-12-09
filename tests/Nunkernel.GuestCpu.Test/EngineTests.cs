@@ -167,22 +167,14 @@ public unsafe class EngineTests
     }
 
     [Fact]
-    public void AStoreIntoTranslatedCodeIsHandedBackAndTheCodeMadeAgain()
+    public void CodeThatIsStoredIntoAndAnnouncedIsMadeAgain()
     {
         using var m = NewMachine();
         m.Map(Code, TestMachine.CodePage, write: true, execute: true);
         m.X(6) = 1;
         m.Pc = Code + Programs.SelfModifying;
-        ulong store = Code + Programs.SelfModifying + 0x24;
-        // The loop has run twice; the store into its page is not the engine's to make
-        Assert.Equal(CpuExit.HandBack, m.Run(out _));
-        Assert.Equal(store, m.Pc);
-        Assert.Equal(2UL, m.X(0));
-        Assert.True(m.Engine.HandBackStore == m.Page(TestMachine.CodePage));
-        *(uint*)m.At(m.X(5)) = (uint)m.X(4);
-        m.Engine.Revalidate(m.Engine.HandBackStore);
-        m.Pc += 4;
-        // IC IVAU is the engine's own: it checks the page's code, and says that code was announced
+        // The loop runs twice, the store into its page is made, and IC IVAU has the engine check the page's code:
+        // the block of the loop is not what the page holds any more
         Assert.False(m.Engine.TakeCodeAnnounced());
         Assert.Equal(CpuExit.Unsupported, m.Run(out _));
         Assert.Equal(0u, m.Engine.ExitWord);
@@ -193,12 +185,42 @@ public unsafe class EngineTests
     }
 
     [Fact]
-    public void AnAccessThatFaultsIsHandedBackWithNothingOfItDone()
+    public void AStoreIntoCodeFromAnotherPageIsSeenWhenTheCodeIsEntered()
     {
         using var m = NewMachine();
-        m.X(1) = 0x7000_0000; m.X(2) = 99; m.X(4) = 1; m.X(5) = 2;
+        const ulong Elsewhere = 0x50_0000;
+        m.Map(Code, TestMachine.CodePage, write: true, execute: true);
+        m.RunToEnd(Programs.One);
+        Assert.Equal(1UL, m.X(0));
+
+        // A program in another page stores into that code (its last store leaves 100 there), with no IC IVAU
+        var run = Programs.Runs[0];
+        new Span<uint>(run.Words, (Programs.Atomics - run.At) / 4, (Programs.Float - Programs.Atomics) / 4).CopyTo(new Span<uint>(m.Page(TestMachine.SparePage), 64));
+        m.Map(Elsewhere, TestMachine.SparePage, execute: true);
+        m.X(2) = Code + Programs.One;
+        m.Pc = Elsewhere;
+        Assert.Equal(CpuExit.Unsupported, m.Run(out _));
+        Assert.Equal(100UL, *(ulong*)m.At(Code + Programs.One));
+        Assert.True(m.Engine.Statistics.StoresIntoCode > 0);
+
+        // The code as it is now: no instruction
+        m.Pc = Code + Programs.One;
+        m.X(0) = 77;
+        Assert.Equal(CpuExit.Unsupported, m.Run(out long used));
+        Assert.Equal(100u, m.Engine.ExitWord);
+        Assert.Equal(0, used);
+        Assert.Equal(77UL, m.X(0));
+    }
+
+    [Fact]
+    public void AnAccessThatFaultsLeavesWithNothingOfItDone()
+    {
+        using var m = NewMachine();
+        m.X(1) = 0x7000_0123; m.X(2) = 99; m.X(4) = 1; m.X(5) = 2;
         m.Pc = Code + Programs.Load;
-        Assert.Equal(CpuExit.HandBack, m.Run(out long used));
+        Assert.Equal(CpuExit.Fault, m.Run(out long used));
+        Assert.Equal(0x7000_0123UL, m.Engine.FaultAddress);
+        Assert.False(m.Engine.FaultWrite);
         Assert.Equal(2, used);
         Assert.Equal(Code + Programs.Load + 8, m.Pc);
         Assert.Equal(7UL, m.X(0));
@@ -209,6 +231,25 @@ public unsafe class EngineTests
         m.Pc += 4;
         Assert.Equal(CpuExit.Unsupported, m.Run(out _));
         Assert.Equal(1UL, m.X(3));
+    }
+
+    [Fact]
+    public void AnAccessAcrossTwoPagesIsTheInterpreters()
+    {
+        // Which of the two pages faults, and what of the access happens before, is not the engine's to say
+        using var m = NewMachine();
+        m.X(1) = 0x7000_0FFC; m.X(2) = 99;
+        m.Pc = Code + Programs.Load;
+        Assert.Equal(CpuExit.HandBack, m.Run(out long used));
+        Assert.Equal(2, used);
+        Assert.Equal(Code + Programs.Load + 8, m.Pc);
+        Assert.Equal(99UL, m.X(2));
+
+        // Mapped, it is still not one page of the TLB: the interpreter's again, with the engine's memory untouched
+        m.Map(0x7000_0000, TestMachine.SparePage, write: true);
+        m.Map(0x7000_1000, TestMachine.SparePage + 1, write: true);
+        Assert.Equal(CpuExit.HandBack, m.Run(out _));
+        Assert.Equal(Code + Programs.Load + 8, m.Pc);
     }
 
     [Fact]

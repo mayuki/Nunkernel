@@ -299,6 +299,7 @@ internal sealed unsafe class FuzzCases : IGuestPages, IDisposable
         const long Budget = 1000;
         long budget = Budget;
         CpuExit exit = e.Run(Regs, ref budget);
+        if (exit == CpuExit.Fault) exit = CpuExit.HandBack; // (for a test both are: this instruction has not run)
         if (exit is not (CpuExit.Block or CpuExit.HandBack)) throw new InvalidOperationException($"the engine came back with {exit} at {((ulong*)Regs)[32]:x}");
         *(uint*)(Regs + OffNzcv) = CpuEngine.NzcvFromFlags(e.Flags);
         return (exit, (int)(Budget - budget));

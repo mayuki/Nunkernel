@@ -7,7 +7,9 @@ namespace Nunkernel.GuestCpu;
 // group are within a few hundred bytes of each other, so nearly always in one page, and then one look into the
 // TLB serves them all: the first access of the group checks the whole range and keeps what to add to a guest
 // address, the others only add it. That takes the look-up off the path from a base register to the value loaded
-// through it, and most of its instructions out of the block.
+// through it, and most of its instructions out of the block. Loads and stores are checked apart, the stores by
+// the first store: a page that may be read and not yet written (a clean page, a shared one) is common, and its
+// loads must not wait for the store's fault.
 //
 // When the range is not within one page (or its page is not in the TLB and cannot be: a fault is due, or the page
 // holds translated code), the block cannot go on like that. It continues in a plain translation of itself from that
@@ -20,8 +22,8 @@ internal unsafe sealed partial class Translator
     private struct Group
     {
         public int Lo, Hi;      // the bytes accessed, from the value of the base register where the group starts
-        public int Count, First;
-        public bool Write;
+        public int Count, First, FirstStore; // FirstStore: -1 without a store
+
     }
 
     private readonly Group[] _groups = new Group[CpuEngine.GroupSlots];
@@ -129,13 +131,14 @@ internal unsafe sealed partial class Translator
                 {
                     if (groups == _groups.Length) { ClearWritten(w); continue; }
                     g = groups++;
-                    _groups[g] = new Group { Lo = offset, Hi = offset + bytes, First = i };
+                    _groups[g] = new Group { Lo = offset, Hi = offset + bytes, First = i, FirstStore = -1 };
                     _regGroup[rn] = g; _regDelta[rn] = 0;
                     rel = offset;
                 }
                 ref Group group = ref _groups[g];
                 group.Lo = Math.Min(group.Lo, rel); group.Hi = Math.Max(group.Hi, rel + bytes);
-                group.Count++; group.Write |= store;
+                group.Count++;
+                if (store && group.FirstStore < 0) group.FirstStore = i;
                 _groupOf[i] = g; _groupRel[i] = _regDelta[rn];
                 _regDelta[rn] += writeBack;
                 ClearWritten(w);
@@ -161,13 +164,13 @@ internal unsafe sealed partial class Translator
             }
             ClearWritten(w);
         }
-        // A group of one access is no group; and in the others only the first access changes the host's flags
+        // A group of one access is no group; and in the others only the accesses that check change the host's flags
         for (int i = 0; i < _count; i++)
         {
             int g = _groupOf[i];
             if (g < 0) continue;
             if (_groups[g].Count < 2) _groupOf[i] = -1;
-            else if (_groups[g].First != i) _fc[i] &= ~Fc.Clob;
+            else if (_groups[g].First != i && _groups[g].FirstStore != i) _fc[i] &= ~Fc.Clob;
         }
 
         void ClearWritten(uint word)
@@ -185,10 +188,12 @@ internal unsafe sealed partial class Translator
         ref Group group = ref _groups[g];
         GroupAccess(w, out int rn, out int offset, out _, out _, out int writeBack);
         int slot = CpuEngine.SGroup + 8 * g;
-        if (group.First == i)
+        if (group.First == i || group.FirstStore == i)
         {
-            // The whole range in one page of the TLB: its last byte's page is the entry of its first byte's
-            int rel = _groupRel[i], tlb = group.Write ? CpuEngine.STlbW : CpuEngine.STlbR;
+            // The whole range in one page of the TLB: its last byte's page is the entry of its first byte's. The
+            // first store checks for the stores, the first access (if it is no store) for the loads.
+            GroupAccess(w, out _, out _, out _, out bool stores, out _);
+            int rel = _groupRel[i], tlb = stores ? CpuEngine.STlbW : CpuEngine.STlbR;
             int b = Src(rn, RAX);
             a.Lea(true, RDX, b, group.Hi - rel - 1);
             a.Lea(true, RAX, b, group.Lo - rel);
@@ -199,9 +204,9 @@ internal unsafe sealed partial class Translator
             a.AluRMIdx(CMP, true, RDX, R13, RCX, 0, tlb);
             byte* miss = a.Jcc(CcNE);
             a.MovRMIdx(true, RCX, R13, RCX, 0, tlb + 8);
-            a.MovMR(true, R13, slot, RCX);
+            if (group.First == i) a.MovMR(true, R13, slot, RCX);
             int refund = _segmentEnd + 1 - _index;
-            int info = (group.Write ? 1 : 0) | (group.Hi - group.Lo) << 1 | CpuEngine.MissOfGroup | refund << 16;
+            int info = (stores ? 1 : 0) | (group.Hi - group.Lo) << 1 | CpuEngine.MissOfGroup | refund << 16;
             _groupMisses.Add(((nint)miss, info, pc, (nint)_insnStart, refund));
         }
         else a.MovRM(true, RCX, R13, slot);

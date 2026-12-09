@@ -20,7 +20,7 @@ public sealed record GuestCpuStatistics(
 /// only for what the engine does not have: an instruction without a translation, an instruction that hands itself
 /// back (an access that faults or crosses a page, a store into translated code, floating point that the host does
 /// not compute as A64 does), and the end of a slice. The events the kernel sees are kwemu's, but for a system call
-/// and for the fault of a store-exclusive, which the host makes as kwemu does.
+/// and for the fault of an access within one page, which the host makes as kwemu does.
 /// </summary>
 /// <remarks>
 /// The kernel's Wasm is rewritten for it (<see cref="KernelCpuHooks"/>). The engine reads the guest's page tables
@@ -28,9 +28,9 @@ public sealed record GuestCpuStatistics(
 /// bit the access is kwemu's, which raises the fault), and drops what it knows at the kernel's flushes. Code is
 /// translated the first time it is reached; kwemu's own JIT is off.
 /// <para>
-/// What is weaker than kwemu: a store into code takes effect at once only where the engine has translated that
-/// code and makes the store itself; otherwise at the next IC IVAU of the code or flush of its mapping, as on
-/// hardware. NZCV in an event's registers is what the guest's code can still read: flags that the code is about to
+/// What is weaker than kwemu: a store into code takes effect when the code's page is next entered from another
+/// page, at the next IC IVAU of the code or at a flush of its mapping, not at the next instruction: as on hardware,
+/// which asks for the IC IVAU. NZCV in an event's registers is what the guest's code can still read: flags that the code is about to
 /// set again without reading them may be older ones. One CPU only: the atomic and exclusive instructions are
 /// translated as plain accesses, and the monitor of LDXR and STXR is the engine's own (closed at every entry from
 /// the kernel, which is where the kernel clears kwemu's).
@@ -42,7 +42,7 @@ public sealed record GuestCpuStatistics(
 /// </remarks>
 internal sealed unsafe class GuestCpuHost : IDisposable
 {
-    private const int EventBudget = 0, EventSyscall = 1, EventFault = 2, AccessWrite = 1;
+    private const int EventBudget = 0, EventSyscall = 1, EventFault = 2, AccessRead = 0, AccessWrite = 1;
     // struct kw_cpu's public fields
     private const int CpuPhysBase = 0, CpuPgd = 8, CpuIrqPending = 16, CpuBudget = 24, CpuIcount = 32, CpuEvKind = 40, CpuEvAccess = 44, CpuEvAddr = 48, CpuEvInsn = 56;
     private const int RegsNzcv = 264;
@@ -67,7 +67,7 @@ internal sealed unsafe class GuestCpuHost : IDisposable
         _options = new CpuEngineOptions
         {
             SvcExits = true,
-            CodeCacheBytes = (Env("NUNKERNEL_CPU_CACHE_MB") is { } mb ? int.Parse(mb) : 512) << 20,
+            CodeCacheBytes = Env("NUNKERNEL_CPU_CACHE_MB") is { } mb ? int.Parse(mb) << 20 : defaults.CodeCacheBytes,
             Mapped = Env("NUNKERNEL_CPU_MAP") is { } map ? [.. map.Split(',').Select(int.Parse)] : defaults.Mapped,
             TlbEntries = Env("NUNKERNEL_CPU_TLB") is { } tlb ? int.Parse(tlb) : defaults.TlbEntries,
             AccessGroups = Env("NUNKERNEL_CPU_GROUPS") != "0",
@@ -93,7 +93,7 @@ internal sealed unsafe class GuestCpuHost : IDisposable
                     engine.StubBytes + e.StubBytes, engine.TranslateTime + e.TranslateTime, engine.NativeExits + e.NativeExits,
                     engine.LinkExits + e.LinkExits, engine.IndirectMisses + e.IndirectMisses, engine.TlbFills + e.TlbFills,
                     engine.HandBacks + e.HandBacks, engine.Invalidated + e.Invalidated, engine.PageRefills + e.PageRefills,
-                    engine.CacheFlushes + e.CacheFlushes, engine.Flushes + e.Flushes);
+                    engine.CacheFlushes + e.CacheFlushes, engine.Flushes + e.Flushes, engine.Faults + e.Faults, engine.StoresIntoCode + e.StoresIntoCode);
             }
             return new(engine, cores.Sum(c => c.Runs), cores.Sum(c => c.Native), cores.Sum(c => c.Interpreted), cores.Sum(c => c.InterpreterCalls),
                 [.. untranslated.Select(p => (Word: p.Key, Count: p.Value)).OrderByDescending(p => p.Count).Take(40)]);
@@ -250,7 +250,6 @@ internal sealed unsafe class GuestCpuHost : IDisposable
 
                 // What comes now is the interpreter's: how many instructions of it
                 int count = 1;
-                byte* storedInto = null;
                 switch (exit)
                 {
                     case CpuExit.Stop:
@@ -268,6 +267,15 @@ internal sealed unsafe class GuestCpuHost : IDisposable
                         *(ulong*)(cpu + CpuEvAddr) = 0;
                         *(ulong*)(cpu + CpuEvInsn) = 0;
                         return EventSyscall;
+                    case CpuExit.Fault:
+                        // An access to a page that is not there for it: the event as kwemu makes it, pc at the instruction
+                        *nzcv = CpuEngine.NzcvFromFlags(Engine.Flags);
+                        *(long*)(cpu + CpuBudget) = budget;
+                        *(uint*)(cpu + CpuEvKind) = EventFault;
+                        *(uint*)(cpu + CpuEvAccess) = (uint)(Engine.FaultWrite ? AccessWrite : AccessRead);
+                        *(ulong*)(cpu + CpuEvAddr) = Engine.FaultAddress;
+                        *(ulong*)(cpu + CpuEvInsn) = 0;
+                        return EventFault;
                     case CpuExit.Unsupported:
                         {
                             count = Engine.ExitCount;
@@ -278,7 +286,6 @@ internal sealed unsafe class GuestCpuHost : IDisposable
                             break;
                         }
                     case CpuExit.HandBack:
-                        storedInto = Engine.HandBackStore;
                         if (Host._countHandBacks && (regs[32] & 3) == 0 && regs[32] >> 48 == 0 && ResolveExec(regs[32] >> 12) is var at && at != null)
                         {
                             ref long times = ref CollectionsMarshal.GetValueRefOrAddDefault(HandedBack, *(uint*)(at + (regs[32] & 0xFFF)), out _);
@@ -316,7 +323,6 @@ internal sealed unsafe class GuestCpuHost : IDisposable
                 budget -= done;
                 Interpreted += done;
                 InterpreterCalls++;
-                if (storedInto != null) Engine.Revalidate(storedInto);
                 if (ev != EventBudget || budget <= 0)
                 {
                     *(long*)(cpu + CpuBudget) = budget;
