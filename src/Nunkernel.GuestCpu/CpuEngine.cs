@@ -104,11 +104,12 @@ public sealed unsafe partial class CpuEngine : IDisposable
 
     // The engine's state, from R13.
     internal const int SFlags = 0, SBudget = 8, SIrq = 16, SInfo = 24, SInfo2 = 32, SResume = 40, SSpBase = 48, SSpLimit = 56, SScratch = 64;
-    internal const int SSlots = 128, SJcPc = SSlots + SlotCount * 4, SJcHost = SJcPc + JcSize * 8, SJcPair = SJcHost + JcSize * 8;
+    internal const int SExclAddr = 80, SExclSize = 88;   // the exclusive monitor: the address (all ones: closed) and the bytes
+    internal const int SSlots = 512, SJcPc = SSlots + SlotCount * 4, SJcHost = SJcPc + JcSize * 8, SJcPair = SJcHost + JcSize * 8;
     internal const int STlbRTag = SJcPair + JcSize * 4, STlbRAdd = STlbRTag + TlbSize * 8, STlbWTag = STlbRAdd + TlbSize * 8, STlbWAdd = STlbWTag + TlbSize * 8;
     internal const int StateSize = STlbWAdd + TlbSize * 8;
 
-    internal const int ExitLink = 1, ExitIndirect = 2, ExitSyscall = 3, ExitBudget = 4, ExitUnsupported = 5, ExitTlbMiss = 6, ExitGone = 7;
+    internal const int ExitLink = 1, ExitIndirect = 2, ExitSyscall = 3, ExitBudget = 4, ExitUnsupported = 5, ExitTlbMiss = 6, ExitGone = 7, ExitHandBack = 8;
 
     private static readonly int[] s_hostRegs = [Asm.RBX, Asm.RSI, Asm.RDI, Asm.R8, Asm.R9, Asm.R10, Asm.R11, Asm.RBP, Asm.R12];
 
@@ -186,6 +187,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         _coldStart = ColdP;
         _translator = new Translator(this);
         ClearTlb();
+        Monitor = null;
     }
 
     /// <summary>The host register that counts the instruction budget down.</summary>
@@ -214,6 +216,20 @@ public sealed unsafe partial class CpuEngine : IDisposable
     {
         get => *(ushort*)(_state + SFlags);
         set => *(ushort*)(_state + SFlags) = value;
+    }
+
+    /// <summary>
+    /// The exclusive monitor of LDXR and STXR as generated code keeps it: the address it is open on and the bytes, or
+    /// null when it is closed. One CPU: a store-exclusive passes when the monitor is open on exactly its bytes.
+    /// </summary>
+    public (ulong Address, int Bytes)? Monitor
+    {
+        get => *(ulong*)(_state + SExclAddr) == ulong.MaxValue ? null : (*(ulong*)(_state + SExclAddr), *(int*)(_state + SExclSize));
+        set
+        {
+            *(ulong*)(_state + SExclAddr) = value?.Address ?? ulong.MaxValue;
+            *(int*)(_state + SExclSize) = value?.Bytes ?? 0;
+        }
     }
 
     /// <summary>The word generated code reads for a pending interrupt (<see cref="CpuEngineOptions.PollInterrupts"/>).</summary>
@@ -325,7 +341,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
                         ulong address = *(ulong*)(_state + SInfo2);
                         int info = *(int*)(_state + SInfo);
                         bool write = (info & 1) != 0;
-                        int size = 1 << ((info >> 1) & 7);
+                        int size = (info >> 1) & 0x7F;
                         HandBackStore = null;
                         if ((address & 0xFFF) + (ulong)size <= 0x1000 && FillTlb(address, write))
                         {
@@ -337,6 +353,12 @@ public sealed unsafe partial class CpuEngine : IDisposable
                         _handBacks++;
                         return CpuExit.HandBack;
                     }
+                case ExitHandBack:
+                    // The instruction at pc found a case that is the interpreter's (a misaligned atomic access, say)
+                    budget += *(int*)(_state + SInfo) >> 8;
+                    HandBackStore = null;
+                    _handBacks++;
+                    return CpuExit.HandBack;
                 case ExitSyscall:
                     return CpuExit.Syscall;
                 case ExitBudget:
@@ -398,7 +420,8 @@ public sealed unsafe partial class CpuEngine : IDisposable
         for (int i = page.Blocks.Count - 1; i >= 0; i--)
         {
             Block b = page.Blocks[i];
-            bool same = new ReadOnlySpan<uint>(page.Source + (b.Pc & 0xFFF), b.Count).SequenceEqual(_arena.AsSpan(b.SourceAt, b.Count));
+            int words = b.Entry != 0 ? b.Count : b.InterpCount;
+            bool same = new ReadOnlySpan<uint>(page.Source + (b.Pc & 0xFFF), words).SequenceEqual(_arena.AsSpan(b.SourceAt, words));
             for (int d = 0; same && d < b.DepsCount; d++)
                 same = *(uint*)(page.Source + _arena[b.DepsAt + 2 * d]) == _arena[b.DepsAt + 2 * d + 1];
             if (!same) Invalidate(b, i);
@@ -477,6 +500,9 @@ public sealed unsafe partial class CpuEngine : IDisposable
         if (_codeSources.Add((nint)page.Source)) ClearTlb(read: false);
         return TranslateResult.Native;
     }
+
+    /// <summary>Whether the instruction has a translation (for the harness).</summary>
+    internal bool CanTranslate(uint word) => _translator.Supported(word);
 
     /// <summary>A place for a block's source words and what it read beside them, for <see cref="Check"/>.</summary>
     internal int ArenaAdd(ReadOnlySpan<uint> words)

@@ -9,14 +9,15 @@ namespace Nunkernel.GuestCpu;
 /// host's flags from the instruction that sets it to the ones that read it, and is stored only where a later reader
 /// could not find it there. A block is the instructions from an entry to the first unconditional transfer, within one
 /// page; conditional branches leave it by side exits, which are jumps straight to their targets' blocks.
-/// The integer instructions of A64 are translated (all that a compiler emits with -mgeneral-regs-only, except RBIT,
-/// REV16 and CLS); a block ends before anything else, and that instruction is the interpreter's.
+/// The integer instructions of A64 are translated, the atomics and the exclusives (for one CPU), and of FP and
+/// AdvSIMD the loads, the stores and what the guests at hand run most; a block ends before anything else, and that
+/// instruction is the interpreter's.
 /// </summary>
 /// <remarks>
 /// Exits are exact: wherever generated code is left, the register file holds what the instructions before the pc it
 /// names have done, and NZCV is stored unless nothing can read it before it is set again.
 /// </remarks>
-internal unsafe sealed class Translator
+internal unsafe sealed partial class Translator
 {
     [Flags]
     private enum Fc
@@ -91,10 +92,15 @@ internal unsafe sealed class Translator
                     case 5:
                         {
                             uint opc = (w >> 29) & 3;
+                            if ((w >> 31) == 0 && ((w >> 22) & 1) != 0) return Fc.Unknown;
                             return opc == 1 ? Fc.Unknown : opc == 3 ? Fc.Clob : Fc.None;
                         }
-                    case 6: return ((w >> 29) & 3) == 3 ? Fc.Unknown : Fc.Clob;
-                    case 7: return (w & 0x60200000) == 0 ? Fc.Clob : Fc.Unknown;
+                    case 6:
+                        if (((w >> 22) & 1) != w >> 31 || ((w >> 31) == 0 && ((w >> 10) & 0x20 | (w >> 16) & 0x20) != 0)) return Fc.Unknown;
+                        return ((w >> 29) & 3) == 3 ? Fc.Unknown : Fc.Clob;
+                    case 7:
+                        if (((w >> 22) & 1) != w >> 31 || ((w >> 31) == 0 && ((w >> 10) & 0x20) != 0)) return Fc.Unknown;
+                        return (w & 0x60200000) == 0 ? Fc.Clob : Fc.Unknown;
                     default: return Fc.Unknown;
                 }
             case 10 or 11: // branches, system
@@ -103,26 +109,20 @@ internal unsafe sealed class Translator
                 if ((w & 0x7E000000) == 0x34000000 || (w & 0x7E000000) == 0x36000000) return Fc.CondBr | Fc.Clob;
                 if ((w & 0xFF9FFC1F) == 0xD61F0000 && ((w >> 21) & 3) != 3) return Fc.End;
                 if ((w & 0xFFE0001F) == 0xD4000001) return _opt.SvcExits ? Fc.End : Fc.Unknown;
-                if ((w & 0xFFFFF01F) == 0xD503201F) return Fc.None;
+                if ((w & 0xFFFFF01F) == 0xD503201F) return Fc.None;                                     // hints
+                if ((w & 0xFFFFF01F) == 0xD503301F) return ((w >> 5) & 7) is 4 or 5 or 6 ? Fc.None : Fc.Unknown; // DSB, DMB, ISB
+                if ((w & 0xFFDFFFE0) == 0xD51BD040) return Fc.None;                                     // MSR and MRS of TPIDR_EL0
+                if ((w & 0xFFFFFFE0) == 0xD50B7420) return Fc.Clob;                                     // DC ZVA
+                if ((w & 0xFFFFFFE0) is 0xD50B7A20 or 0xD50B7B20 or 0xD50B7E20) return _soft ? Fc.Clob : Fc.None; // DC CVAC, CVAU, CIVAC
                 return Fc.Unknown;
             case 4 or 6 or 12 or 14: // loads and stores
-                {
-                    if (((w >> 26) & 1) != 0) return Fc.Unknown; // FP and SIMD registers
-                    uint cls = (w >> 28) & 3;
-                    Fc mem = _soft ? Fc.Clob : Fc.None;
-                    if (cls == 1) return ((w >> 24) & 1) == 0 ? mem : Fc.Unknown;
-                    if (cls == 2) return (w >> 30) == 3 || ((w >> 30) == 1 && ((w >> 22) & 1) == 0) ? Fc.Unknown : mem;
-                    if (cls == 3)
-                    {
-                        if (((w >> 24) & 1) != 0) return mem;
-                        if (((w >> 21) & 1) != 0) return ((w >> 10) & 3) == 2 && ((w >> 14) & 1) != 0 ? mem : Fc.Unknown;
-                        return mem;
-                    }
-                    return Fc.Unknown;
-                }
+                return ClassifyMemory(w);
             case 5 or 13: // data processing, register
                 if (((w >> 28) & 1) == 0)
                 {
+                    bool extended = ((w >> 24) & 1) != 0 && ((w >> 21) & 1) != 0;
+                    if (extended ? ((w >> 22) & 3) != 0 || ((w >> 10) & 7) > 4 : ((w >> 31) == 0 && ((w >> 15) & 1) != 0) || (((w >> 24) & 1) != 0 && ((w >> 22) & 3) == 3))
+                        return Fc.Unknown; // an extended form with a size, a shift past a W register, a rotate in arithmetic
                     if (((w >> 24) & 1) == 0)
                     {
                         uint opc = (w >> 29) & 3;
@@ -137,7 +137,6 @@ internal unsafe sealed class Translator
                         bool lea = !sub && ((w >> 22) & 3) == 0 && ((w >> 10) & 63) <= 3 && ((w >> 5) & 31) != 31 && ((w >> 16) & 31) != 31;
                         return lea ? Fc.None : Fc.Clob;
                     }
-                    if (((w >> 22) & 3) != 0) return Fc.Unknown;
                     return !sub && ((w >> 10) & 7) <= 3 ? Fc.None : Fc.Clob;
                 }
                 switch ((w >> 21) & 0xF)
@@ -149,7 +148,7 @@ internal unsafe sealed class Translator
                         {
                             if (((w >> 29) & 1) != 0) return Fc.Unknown;
                             uint opcode = (w >> 10) & 63;
-                            if (((w >> 30) & 1) != 0) return ((w >> 16) & 31) == 0 && opcode is 2 or 3 or 4 ? Fc.Clob : Fc.Unknown;
+                            if (((w >> 30) & 1) != 0) return ((w >> 16) & 31) == 0 && opcode <= 5 && (opcode != 3 || (w >> 31) != 0) ? Fc.Clob : Fc.Unknown;
                             return opcode is 2 or 3 or 8 or 9 or 10 or 11 ? Fc.Clob : Fc.Unknown;
                         }
                     case >= 8:
@@ -167,6 +166,8 @@ internal unsafe sealed class Translator
             default: return Fc.Unknown;
         }
     }
+
+    public bool Supported(uint w) => (Classify(w) & Fc.Unknown) == 0;
 
     private static ulong BranchTarget(ulong pc, uint w)
     {
@@ -312,6 +313,7 @@ internal unsafe sealed class Translator
     private readonly List<(nint At, nint Fail, nint Guard, ulong Target, bool Linked)> _links = [];
     private readonly List<(nint Jcc, ulong Target)> _guards = [];
     private readonly List<(nint Jcc, int Info, ulong Pc, nint Resume)> _misses = [];
+    private readonly List<(nint Jcc, int Info, ulong Pc)> _handBacks = [];
 
     /// <summary>
     /// Makes the block that starts at pc from the page's words: its code, or, when its first instruction has no
@@ -321,7 +323,7 @@ internal unsafe sealed class Translator
     {
         _pc0 = pc; _page = page; _source = page.Source;
         _count = 0;
-        _deps.Clear(); _live.Clear(); _links.Clear(); _guards.Clear(); _misses.Clear();
+        _deps.Clear(); _live.Clear(); _links.Clear(); _guards.Clear(); _misses.Clear(); _handBacks.Clear();
         bool ended = false, unsupported = false;
         ulong pageEnd = (pc | 0xFFF) + 1;
         for (ulong p = pc; p < pageEnd && _count < _opt.MaxBlock; p += 4)
@@ -340,9 +342,13 @@ internal unsafe sealed class Translator
             for (ulong p = pc + 4; p < pageEnd && run < _opt.MaxBlock; p += 4, run++)
             {
                 uint w = *(uint*)(_source + (p & 0xFFF));
-                if ((Classify(w) & Fc.Unknown) == 0 || IsIcIvau(w)) break;
+                if ((Classify(w) & Fc.Unknown) == 0 || HostSees(w)) break;
             }
-            return new CpuEngine.Block { InterpCount = run, FirstWord = *(uint*)(_source + (pc & 0xFFF)) };
+            return new CpuEngine.Block
+            {
+                InterpCount = run, FirstWord = *(uint*)(_source + (pc & 0xFFF)),
+                SourceAt = _e.ArenaAdd(new ReadOnlySpan<uint>(_source + (pc & 0xFFF), run)),
+            };
         }
         // The budget is charged by the stretch between two conditional branches, so that a side exit owes nothing.
         for (int i = 0, from = 0; i < _count; i++)
@@ -420,6 +426,14 @@ internal unsafe sealed class Translator
             a.MovRI(RAX, CpuEngine.ExitTlbMiss);
             a.JmpTo(_e.ExitCommon);
         }
+        foreach (var (jcc, info, at) in _handBacks)
+        {
+            Patch32((byte*)jcc, a.P);
+            a.MovMI32(false, R13, CpuEngine.SInfo, info);
+            MovPc(at);
+            a.MovRI(RAX, CpuEngine.ExitHandBack);
+            a.JmpTo(_e.ExitCommon);
+        }
         ToHot(hot);
 
         var block = new CpuEngine.Block { Entry = (nint)_entry, Count = _count, FirstWord = _insn[0] };
@@ -429,7 +443,8 @@ internal unsafe sealed class Translator
         return block;
     }
 
-    internal static bool IsIcIvau(uint w) => (w & 0xFFFFFFE0) == 0xD50B7520;
+    /// <summary>IC IVAU and CLREX: the interpreter's, and the host must see each one (the engine's code and its monitor depend on them).</summary>
+    internal static bool HostSees(uint w) => (w & 0xFFFFFFE0) == 0xD50B7520 || (w & 0xFFFFF0FF) == 0xD503305F;
 
     private byte* ToCold()
     {
@@ -537,7 +552,7 @@ internal unsafe sealed class Translator
                     case 0: AdcSbc(w, pc, i); break;
                     case 2: Ccmp(w, pc, i); break;
                     case 4: Csel(w, pc); break;
-                    case 6: if (((w >> 30) & 1) != 0) Dp1(w); else Dp2(w); break;
+                    case 6: if (((w >> 30) & 1) != 0) return Dp1(w, i); Dp2(w); break;
                     default: Dp3(w); break;
                 }
                 return 1;
@@ -795,7 +810,7 @@ internal unsafe sealed class Translator
             a.MovRI(RAX, CpuEngine.ExitSyscall);
             a.JmpTo(_e.ExitCommon);
         }
-        // else a hint: nothing
+        else SystemOp(w, pc); // or a hint: nothing
     }
 
     /// <summary>Pushes the guest's return address for the host call that follows. Must not use RAX.</summary>
@@ -830,7 +845,7 @@ internal unsafe sealed class Translator
         if (!ownMiss)
         {
             // What the stretch was charged for this instruction and those behind it comes back if the interpreter runs it.
-            int info = (write ? 1 : 0) | BitOperations.Log2((uint)bytes) << 1 | (_segmentEnd + 1 - _index) << 8;
+            int info = (write ? 1 : 0) | bytes << 1 | (_segmentEnd + 1 - _index) << 8;
             _misses.Add(((nint)miss, info, pc, (nint)_insnStart));
         }
         a.AluRMIdx(ADD, true, RAX, R13, RCX, 3, write ? CpuEngine.STlbWAdd : CpuEngine.STlbRAdd);
@@ -841,6 +856,9 @@ internal unsafe sealed class Translator
     {
         uint cls = (w >> 28) & 3;
         int rt = (int)w & 31, rn = (int)(w >> 5) & 31;
+        if (cls == 0) { if (((w >> 26) & 1) != 0) VecStruct(w, pc); else Exclusive(w, pc); return; }
+        if (((w >> 26) & 1) != 0) { VecLoadStore(w, pc); return; }
+        if (cls == 3 && (w & 0x01200C00) == 0x00200000) { AtomicOp(w, pc); return; }
         if (cls == 1)
         {
             int opc = (int)(w >> 30);
@@ -1197,13 +1215,50 @@ internal unsafe sealed class Translator
         Commit(rd, d);
     }
 
-    private void Dp1(uint w)
+    private int Dp1(uint w, int i)
     {
         bool sf = (w >> 31) != 0;
         int opcode = (int)(w >> 10) & 63, rn = (int)(w >> 5) & 31, rd = (int)w & 31;
-        if (rd == 31) return;
+        if (rd == 31) return 1;
+        if (opcode == 0)
+        {
+            // RBIT and a CLZ of its result into the same register count trailing zeros
+            if (i + 1 < _count && _insn[i + 1] == ((w & 0x80000000) | 0x5AC01000 | (uint)rd << 5 | (uint)rd))
+            {
+                int nt = SrcZ(rn, RAX), dt = Dst(rd, RAX);
+                a.Tzcnt(sf, dt, nt);
+                Commit(rd, dt);
+                return 2;
+            }
+            int nr = SrcZ(rn, RAX);
+            if (nr != RAX) a.MovRR(true, RAX, nr);
+            a.Bswap(sf, RAX);
+            Swap(4, 0x0F0F0F0F0F0F0F0F);
+            Swap(2, 0x3333333333333333);
+            Swap(1, 0x5555555555555555);
+            Finish();
+            return 1;
+        }
+        if (opcode == 1)
+        {
+            int nr = SrcZ(rn, RAX);
+            if (nr != RAX) a.MovRR(true, RAX, nr);
+            Swap(8, 0x00FF00FF00FF00FF);
+            Finish();
+            return 1;
+        }
         int n = SrcZ(rn, RAX), d = Dst(rd, RAX);
         if (opcode == 4) a.Lzcnt(sf, d, n);
+        else if (opcode == 5)
+        {
+            // CLS: the leading bits that equal the sign, less the sign itself
+            a.MovRR(true, RCX, n);
+            if (n != RAX) a.MovRR(true, RAX, n);
+            a.Sar1(sf, RCX);
+            a.Alu(XOR, sf, RAX, RCX);
+            a.Lzcnt(sf, RAX, RAX);
+            a.Lea(false, d, RAX, -1);
+        }
         else
         {
             if (d != n) a.MovRR(sf, d, n);
@@ -1211,6 +1266,25 @@ internal unsafe sealed class Translator
             else { a.Bswap(true, d); a.Shift(ROR, true, d, 32); }
         }
         Commit(rd, d);
+        return 1;
+
+        // RAX: the groups of `by` bits change places with their neighbours
+        void Swap(int by, ulong mask)
+        {
+            a.MovRR(sf, RCX, RAX);
+            a.Shift(SHR, sf, RCX, by);
+            if (sf) { a.MovRI(RDX, mask); a.Alu(AND, true, RCX, RDX); a.Alu(AND, true, RAX, RDX); }
+            else { a.AluI(AND, false, RCX, (int)(uint)mask); a.AluI(AND, false, RAX, (int)(uint)mask); }
+            a.Shift(SHL, sf, RAX, by);
+            a.Alu(OR, sf, RAX, RCX);
+        }
+
+        void Finish()
+        {
+            int dd = Dst(rd, RAX);
+            if (dd != RAX) a.MovRR(sf, dd, RAX);
+            Commit(rd, dd);
+        }
     }
 
     private void Dp3(uint w)

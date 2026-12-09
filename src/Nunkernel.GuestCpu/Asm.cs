@@ -187,6 +187,54 @@ internal unsafe sealed class Asm
     public void CallTo(byte* target) { B(0xE8); D(checked((int)(target - (P + 4)))); }
     public void Int3() => B(0xCC);
 
+    // ---- more of the integer set ----
+
+    /// <summary>test al, imm8</summary>
+    public void TestAl(int imm) { B(0xA8); B(imm); FlagsDirty = true; }
+    /// <summary>cmp [bas], reg at 1 &lt;&lt; size bytes: the flags of memory minus register.</summary>
+    public void CmpMR(int size, int bas, int reg)
+    {
+        if (size == 1) B(0x66);
+        Rex(size == 3, reg, 0, bas, force: size == 0 && reg >= 4);
+        B(size == 0 ? 0x38 : 0x39);
+        ModMem(reg, bas, 0);
+        FlagsDirty = true;
+    }
+    public void CmpRM(bool w, int reg, int bas, int disp) { Rex(w, reg, 0, bas); B(0x3B); ModMem(reg, bas, disp); FlagsDirty = true; }
+    public void Tzcnt(bool w, int dst, int src) { B(0xF3); Rex(w, dst, 0, src); B(0x0F); B(0xBC); ModRR(dst, src); FlagsDirty = true; }
+    public void Popcnt(bool w, int dst, int src) { B(0xF3); Rex(w, dst, 0, src); B(0x0F); B(0xB8); ModRR(dst, src); FlagsDirty = true; }
+    public void Sar1(bool w, int r) { Rex(w, 0, 0, r); B(0xD1); ModRR(SAR, r); FlagsDirty = true; }
+    public void Rol16(int r, int imm) { B(0x66); Rex(false, 0, 0, r); B(0xC1); ModRR(ROL, r); B(imm); FlagsDirty = true; }
+    public void MovMI64(int bas, int disp, int imm) => MovMI32(true, bas, disp, imm);
+    public void Ldmxcsr(int bas, int disp) { Rex(false, 0, 0, bas); B(0x0F); B(0xAE); ModMem(2, bas, disp); }
+    public void Stmxcsr(int bas, int disp) { Rex(false, 0, 0, bas); B(0x0F); B(0xAE); ModMem(3, bas, disp); }
+
+    // ---- vectors: VEX-encoded, 128 bits, so three operands and no alignment rule for memory ----
+
+    public const int P0 = 0, P66 = 1, PF3 = 2, PF2 = 3;   // the prefix a legacy encoding would have
+    public const int M0F = 1, M38 = 2, M3A = 3;           // the opcode map
+
+    private void Vex(int pp, int map, bool w, int reg, int vvvv, int rm, int idx)
+    {
+        bool r = reg >= 8, x = idx >= 8, b = rm >= 8;
+        if (map == M0F && !w && !x && !b) { B(0xC5); B((r ? 0 : 0x80) | (~vvvv & 15) << 3 | pp); }
+        else { B(0xC4); B((r ? 0 : 0x80) | (x ? 0 : 0x40) | (b ? 0 : 0x20) | map); B((w ? 0x80 : 0) | (~vvvv & 15) << 3 | pp); }
+    }
+
+    /// <summary>op reg, vvvv, rm (registers); vvvv is 0 where the instruction has two operands.</summary>
+    public void V(int pp, int map, int op, int reg, int vvvv, int rm, bool w = false) { Vex(pp, map, w, reg, vvvv, rm, 0); B(op); ModRR(reg, rm); }
+    /// <summary>op reg, vvvv, [bas + idx + disp] (idx &lt; 0: none).</summary>
+    public void VM(int pp, int map, int op, int reg, int vvvv, int bas, int idx, int disp, bool w = false)
+    {
+        Vex(pp, map, w, reg, vvvv, bas, idx < 0 ? 0 : idx); B(op);
+        if (idx >= 0) ModMemIdx(reg, bas, idx, 0, disp); else ModMem(reg, bas, disp);
+    }
+    public void VI(int pp, int map, int op, int reg, int vvvv, int rm, int imm, bool w = false) { V(pp, map, op, reg, vvvv, rm, w); B(imm); }
+    public void VMI(int pp, int map, int op, int reg, int vvvv, int bas, int idx, int disp, int imm, bool w = false) { VM(pp, map, op, reg, vvvv, bas, idx, disp, w); B(imm); }
+
+    /// <summary>ucomiss/ucomisd and the like set the host's flags.</summary>
+    public void VFlags(int pp, int map, int op, int reg, int rm) { V(pp, map, op, reg, 0, rm); FlagsDirty = true; }
+
     public static void Patch32(byte* at, byte* target) => *(int*)at = checked((int)(target - (at + 4)));
     public void Here8(byte* at) => *at = checked((byte)(sbyte)(P - (at + 1)));
 }

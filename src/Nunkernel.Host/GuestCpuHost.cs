@@ -26,16 +26,19 @@ public sealed record GuestCpuStatistics(
 /// bit the access is kwemu's, which raises the fault), and drops what it knows at the kernel's flushes. Code is
 /// translated the first time it is reached; kwemu's own JIT is off.
 /// <para>
-/// What is weaker than kwemu: a store into translated code takes effect at once when generated code makes it, but
-/// when kwemu's interpreter makes it for the engine (a vector store, say) only at the next IC IVAU of that code or
-/// flush of its mapping, as on hardware. One CPU only.
+/// What is weaker than kwemu: a store into code takes effect at once only where the engine has translated that
+/// code and makes the store itself; otherwise at the next IC IVAU of the code or flush of its mapping, as on
+/// hardware. NZCV in an event's registers is what the guest's code can still read: flags that the code is about to
+/// set again without reading them may be older ones. One CPU only: the atomic and exclusive instructions are
+/// translated as plain accesses, and the monitor of LDXR and STXR is the engine's own (closed at every entry from
+/// the kernel, which is where the kernel clears kwemu's).
 /// </para>
 /// </remarks>
 internal sealed unsafe class GuestCpuHost : IGuestPages, IDisposable
 {
-    private const int EventBudget = 0;
+    private const int EventBudget = 0, EventFault = 2, AccessWrite = 1;
     // struct kw_cpu's public fields
-    private const int CpuPhysBase = 0, CpuPgd = 8, CpuIrqPending = 16, CpuBudget = 24, CpuIcount = 32;
+    private const int CpuPhysBase = 0, CpuPgd = 8, CpuIrqPending = 16, CpuBudget = 24, CpuIcount = 32, CpuEvKind = 40, CpuEvAccess = 44, CpuEvAddr = 48, CpuEvInsn = 56;
     private const int RegsNzcv = 264;
     private const ulong PteV = 1, PteR = 2, PteW = 4, PteX = 8, PteU = 16, PteA = 64, PteD = 128, PpnMask = (1UL << 44) - 1;
 
@@ -113,6 +116,9 @@ internal sealed unsafe class GuestCpuHost : IGuestPages, IDisposable
 
         uint* nzcv = (uint*)((byte*)regs + RegsNzcv);
         _engine.Flags = CpuEngine.FlagsFromNzcv(*nzcv);
+        // The kernel clears the exclusive monitor on its way back to the guest; the engine's is closed here, where
+        // every such way arrives
+        _engine.Monitor = null;
         while (true)
         {
             long before = budget;
@@ -148,12 +154,32 @@ internal sealed unsafe class GuestCpuHost : IGuestPages, IDisposable
                         uint word = _engine.ExitWord;
                         // IC IVAU: the guest announces new code at the address in Xt
                         if ((word & 0xFFFFFFE0) == 0xD50B7520 && (word & 31) != 31) codeChangedAt = regs[word & 31];
+                        if ((word & 0xFFFFF0FF) == 0xD503305F) _engine.Monitor = null; // CLREX
                         ref long n = ref CollectionsMarshal.GetValueRefOrAddDefault(_untranslated, word, out _);
                         n++;
                         break;
                     }
                 case CpuExit.HandBack:
                     storedInto = _engine.HandBackStore;
+                    if (StoreExclusive(regs) is int outcome)
+                    {
+                        if (outcome == EventFault)
+                        {
+                            *nzcv = CpuEngine.NzcvFromFlags(_engine.Flags);
+                            *(long*)(cpu + CpuBudget) = budget;
+                            *(uint*)(cpu + CpuEvKind) = EventFault;
+                            *(uint*)(cpu + CpuEvAccess) = AccessWrite;
+                            *(ulong*)(cpu + CpuEvInsn) = 0;
+                            return EventFault;
+                        }
+                        budget--;
+                        _native++;
+                        *(long*)(cpu + CpuIcount) += 1;
+                        if (budget > 0) continue;
+                        *nzcv = CpuEngine.NzcvFromFlags(_engine.Flags);
+                        *(long*)(cpu + CpuBudget) = budget;
+                        return _interpret(cpuAddress, regsAddress);
+                    }
                     break;
                 default:
                     throw new InvalidOperationException($"the engine came back with {exit}");
@@ -176,6 +202,50 @@ internal sealed unsafe class GuestCpuHost : IGuestPages, IDisposable
             }
             _engine.Flags = CpuEngine.FlagsFromNzcv(*nzcv);
         }
+    }
+
+    /// <summary>
+    /// A store-exclusive (STXR and its kin, one register) that generated code handed back: the monitor it must pass is
+    /// the engine's, which kwemu's interpreter does not know, so the host makes the store, or says which fault it is.
+    /// Null: not that instruction (or one that raises an alignment event), kwemu runs it; EventBudget: done, it has
+    /// retired; EventFault: the store faults, the event's address is set.
+    /// </summary>
+    private int? StoreExclusive(ulong* regs)
+    {
+        ulong pc = regs[32];
+        byte* code = (pc & 3) == 0 && pc >> 48 == 0 ? ResolveExec(pc >> 12) : null;
+        if (code == null) return null;
+        uint w = *(uint*)(code + (pc & 0xFFF));
+        if ((w & 0x3FE07C00) != 0x08007C00) return null;
+        int size = (int)(w >> 30), bytes = 1 << size, rs = (int)(w >> 16) & 31, rn = (int)(w >> 5) & 31, rt = (int)w & 31;
+        ulong va = regs[rn]; // 31: SP, which is where x[31] would be
+        if ((va & (ulong)(bytes - 1)) != 0) return null;
+        bool holds = _engine.Monitor is var (address, n) && address == va && n == bytes;
+        _engine.Monitor = null;
+        ulong status = 1;
+        if (holds)
+        {
+            byte* page = va >> 48 == 0 ? ResolveData(va >> 12, write: true) : null;
+            if (page == null)
+            {
+                *(ulong*)(_mem + _cpu + CpuEvAddr) = va;
+                return EventFault;
+            }
+            ulong value = rt == 31 ? 0 : regs[rt];
+            byte* at = page + (va & 0xFFF);
+            switch (size)
+            {
+                case 0: *at = (byte)value; break;
+                case 1: *(ushort*)at = (ushort)value; break;
+                case 2: *(uint*)at = (uint)value; break;
+                default: *(ulong*)at = value; break;
+            }
+            _engine.Revalidate(page);
+            status = 0;
+        }
+        if (rs != 31) regs[rs] = status;
+        regs[32] = pc + 4;
+        return EventBudget;
     }
 
     // ---- the guest's page tables ----

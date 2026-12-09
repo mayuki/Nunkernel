@@ -19,11 +19,17 @@ using Nunkernel.GuestCpu;
 //     --lockstep          run Unicorn beside it (libunicorn.so.2 on the library path) and compare all registers after
 //                         every block, and the memory at every system call
 //     --repeat N          run the program N times in one process (the translations stay)
+//     --fuzz N            no program: N tests of one to four instructions against Unicorn, with random registers and
+//                         memory; --seed N, --words FILE (instruction words in hex, one a line, to draw from instead
+//                         of random ones), --lazy-flags (NZCV stored only where needed), --fpsr (compare FPSR too)
 //     --translate-all FILE [ROUNDS]
 //                         translate every instruction of an ELF's executable segments and report the time
 unsafe
 {
-    bool fixedOffset = false, lockstep = false, alwaysSave = false, abiFlags = false, callRet = true;
+    bool fixedOffset = false, lockstep = false, alwaysSave = false, abiFlags = false, callRet = true, lazyFlags = false, fpsr = false;
+    long fuzz = 0;
+    int seed = 1;
+    uint[]? words = null;
     int maxBlock = 64, repeat = 1, ai = 0;
     int[]? mapped = [31, 0, 1, 8, 9, 19, 20, 2, 10];
     for (; ai < args.Length && args[ai].StartsWith("--"); ai++)
@@ -37,10 +43,20 @@ unsafe
             case "--no-call-ret": callRet = false; break;
             case "--lockstep": lockstep = true; alwaysSave = true; break;
             case "--repeat": repeat = int.Parse(args[++ai]); break;
+            case "--fuzz": fuzz = long.Parse(args[++ai]); break;
+            case "--seed": seed = int.Parse(args[++ai]); break;
+            case "--words": words = [.. File.ReadLines(args[++ai]).Select(l => l.Split(' ', StringSplitOptions.RemoveEmptyEntries)).Where(p => p.Length > 0).Select(p => Convert.ToUInt32(p[0], 16))]; break;
+            case "--lazy-flags": lazyFlags = true; break;
+            case "--fpsr": fpsr = true; break;
             case "--translate-all": return TranslateAll(args[++ai], fixedOffset, args.Length > ai + 1 ? int.Parse(args[ai + 1]) : 3);
             case "--map": mapped = args[++ai] == "auto" ? null : [.. args[ai].Split(',', StringSplitOptions.RemoveEmptyEntries).Select(int.Parse)]; break;
             default: Console.Error.WriteLine($"unknown option {args[ai]}"); return 2;
         }
+    }
+    if (fuzz > 0)
+    {
+        using var f = new Fuzz(seed, words, lazyFlags, fpsr, fixedOffset, mapped ?? [31, 0, 1, 8, 9, 19, 20, 2, 10, 21]);
+        return f.Run(fuzz);
     }
     if (ai >= args.Length) { Console.Error.WriteLine("usage: a64x [options] program [arguments]"); return 2; }
     byte[] elf = File.ReadAllBytes(args[ai]);
