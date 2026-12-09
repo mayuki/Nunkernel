@@ -1,0 +1,1124 @@
+using System.Numerics;
+using static A64x.Asm;
+
+namespace A64x;
+
+/// <summary>
+/// AArch64 to x64 in one pass over a block: no intermediate representation and no register allocation. Nine or ten
+/// guest registers live in host registers for good, the others are operands in the register file; NZCV stays in the
+/// host's flags from the instruction that sets it to the ones that read it, and is stored only where a later reader
+/// could not find it there. A block is the instructions from an entry to the first unconditional transfer, within one
+/// page; conditional branches leave it by side exits, which are jumps straight to their targets' blocks.
+/// The integer instructions of A64 are translated (all that a compiler emits with -mgeneral-regs-only, except RBIT,
+/// REV16 and CLS); a block ends before anything else, and the prototype stops there.
+/// </summary>
+internal unsafe sealed class Translator
+{
+    [Flags]
+    private enum Fc
+    {
+        None = 0,
+        Reads = 1,        // reads NZCV
+        Sets = 2,         // writes all of NZCV
+        Clob = 4,         // its translation changes the host's flags
+        CondBr = 8,       // a conditional branch: a side exit
+        Jump = 16,        // B or BL: ends the block, target known
+        End = 32,         // BR, BLR, RET, SVC: ends the block, target unknown here
+        Unknown = 64,     // not translated
+    }
+
+    private readonly Engine _e;
+    private readonly Asm a;
+    private readonly int[] _map;
+    private readonly Options _opt;
+    private readonly bool _soft;
+    private readonly Dictionary<ulong, bool> _live = [];
+
+    // The block being translated.
+    private readonly uint[] _insn = new uint[128];
+    private readonly Fc[] _fc = new Fc[128];
+    private int _count;
+    private ulong _pc0;
+    private bool _hostFlags, _memFlags;
+    private readonly int[] _segment = new int[128]; // instructions charged where instruction i starts (0: none)
+    private readonly int _rb;                        // the host register that counts the budget down
+
+    public Translator(Engine e)
+    {
+        _e = e; a = e.A; _map = e.Map; _opt = e.Opt; _soft = e.Opt.SoftTlb; _rb = e.BudgetReg;
+    }
+
+    // ---- classification (flags and control flow), shared by the scan and by the look-ahead ----
+
+    private static long Sext(uint v, int bits) => (long)((ulong)v << (64 - bits)) >> (64 - bits);
+
+    private Fc Classify(uint w)
+    {
+        uint op0 = (w >> 25) & 0xF;
+        switch (op0)
+        {
+            case 8 or 9: // data processing, immediate
+                switch ((w >> 23) & 7)
+                {
+                    case 0 or 1: return Fc.None;
+                    case 2: return ((w >> 29) & 1) != 0 ? Fc.Sets : Fc.None;
+                    case 4:
+                        {
+                            uint opc = (w >> 29) & 3;
+                            if (!DecodeBitMask((int)(w >> 22) & 1, (int)(w >> 10) & 63, (int)(w >> 16) & 63, (w >> 31) != 0, out _)) return Fc.Unknown;
+                            if (opc == 3) return Fc.Sets;
+                            return opc == 1 && ((w >> 5) & 31) == 31 ? Fc.None : Fc.Clob;
+                        }
+                    case 5:
+                        {
+                            uint opc = (w >> 29) & 3;
+                            return opc == 1 ? Fc.Unknown : opc == 3 ? Fc.Clob : Fc.None;
+                        }
+                    case 6: return ((w >> 29) & 3) == 3 ? Fc.Unknown : Fc.Clob;
+                    case 7: return (w & 0x60200000) == 0 ? Fc.Clob : Fc.Unknown;
+                    default: return Fc.Unknown;
+                }
+            case 10 or 11: // branches, system
+                if ((w & 0x7C000000) == 0x14000000) return Fc.Jump;
+                if ((w & 0xFF000010) == 0x54000000) return Fc.Reads | Fc.CondBr;
+                if ((w & 0x7E000000) == 0x34000000 || (w & 0x7E000000) == 0x36000000) return Fc.CondBr | Fc.Clob;
+                if ((w & 0xFF9FFC1F) == 0xD61F0000 && ((w >> 21) & 3) != 3) return Fc.End;
+                if ((w & 0xFFE0001F) == 0xD4000001) return Fc.End;
+                if ((w & 0xFFFFF01F) == 0xD503201F) return Fc.None;
+                return Fc.Unknown;
+            case 4 or 6 or 12 or 14: // loads and stores
+                {
+                    if (((w >> 26) & 1) != 0) return Fc.Unknown; // FP and SIMD registers
+                    uint cls = (w >> 28) & 3;
+                    Fc mem = _soft ? Fc.Clob : Fc.None;
+                    if (cls == 1) return ((w >> 24) & 1) == 0 ? mem : Fc.Unknown;
+                    if (cls == 2) return (w >> 30) == 3 || ((w >> 30) == 1 && ((w >> 22) & 1) == 0) ? Fc.Unknown : mem;
+                    if (cls == 3)
+                    {
+                        if (((w >> 24) & 1) != 0) return mem;
+                        if (((w >> 21) & 1) != 0) return ((w >> 10) & 3) == 2 && ((w >> 14) & 1) != 0 ? mem : Fc.Unknown;
+                        return mem;
+                    }
+                    return Fc.Unknown;
+                }
+            case 5 or 13: // data processing, register
+                if (((w >> 28) & 1) == 0)
+                {
+                    if (((w >> 24) & 1) == 0)
+                    {
+                        uint opc = (w >> 29) & 3;
+                        if (opc == 3) return Fc.Sets;
+                        bool mov = opc == 1 && ((w >> 21) & 1) == 0 && ((w >> 22) & 3) == 0 && ((w >> 10) & 63) == 0 && ((w >> 5) & 31) == 31;
+                        return mov ? Fc.None : Fc.Clob;
+                    }
+                    if (((w >> 29) & 1) != 0) return Fc.Sets;
+                    bool sub = ((w >> 30) & 1) != 0;
+                    if (((w >> 21) & 1) == 0)
+                    {
+                        bool lea = !sub && ((w >> 22) & 3) == 0 && ((w >> 10) & 63) <= 3 && ((w >> 5) & 31) != 31 && ((w >> 16) & 31) != 31;
+                        return lea ? Fc.None : Fc.Clob;
+                    }
+                    if (((w >> 22) & 3) != 0) return Fc.Unknown;
+                    return !sub && ((w >> 10) & 7) <= 3 ? Fc.None : Fc.Clob;
+                }
+                switch ((w >> 21) & 0xF)
+                {
+                    case 0: return ((w >> 10) & 63) != 0 ? Fc.Unknown : Fc.Reads | (((w >> 29) & 1) != 0 ? Fc.Sets : Fc.Clob);
+                    case 2: return ((w >> 29) & 1) != 0 && ((w >> 10) & 1) == 0 && ((w >> 4) & 1) == 0 ? Fc.Reads | Fc.Sets : Fc.Unknown;
+                    case 4: return ((w >> 29) & 1) == 0 && ((w >> 11) & 1) == 0 ? Fc.Reads : Fc.Unknown;
+                    case 6:
+                        {
+                            if (((w >> 29) & 1) != 0) return Fc.Unknown;
+                            uint opcode = (w >> 10) & 63;
+                            if (((w >> 30) & 1) != 0) return ((w >> 16) & 31) == 0 && opcode is 2 or 3 or 4 ? Fc.Clob : Fc.Unknown;
+                            return opcode is 2 or 3 or 8 or 9 or 10 or 11 ? Fc.Clob : Fc.Unknown;
+                        }
+                    case >= 8:
+                        {
+                            if (((w >> 29) & 3) != 0) return Fc.Unknown;
+                            uint op31 = (w >> 21) & 7;
+                            bool sf = (w >> 31) != 0;
+                            if (op31 == 0) return Fc.Clob;
+                            if (!sf) return Fc.Unknown;
+                            if (op31 is 1 or 5) return Fc.Clob;
+                            return op31 is 2 or 6 && ((w >> 15) & 1) == 0 ? Fc.Clob : Fc.Unknown;
+                        }
+                    default: return Fc.Unknown;
+                }
+            default: return Fc.Unknown;
+        }
+    }
+
+    private static ulong BranchTarget(ulong pc, uint w)
+    {
+        if ((w & 0x7C000000) == 0x14000000) return pc + (ulong)(Sext(w & 0x3FFFFFF, 26) << 2);
+        if ((w & 0x7E000000) == 0x36000000) return pc + (ulong)(Sext((w >> 5) & 0x3FFF, 14) << 2);
+        return pc + (ulong)(Sext((w >> 5) & 0x7FFFF, 19) << 2); // B.cond, CBZ, CBNZ
+    }
+
+    /// <summary>Whether NZCV as it is on arrival at pc can be read before something sets it.</summary>
+    private bool FlagsLiveAt(ulong pc, int depth = 0)
+    {
+        if (_opt.AlwaysSaveFlags) return true;
+        if (depth == 0 && _live.TryGetValue(pc, out bool known)) return known;
+        bool live = Scan(pc, depth);
+        if (depth == 0) _live[pc] = live;
+        return live;
+
+        bool Scan(ulong p, int d)
+        {
+            for (int k = 0; k < 24; k++, p += 4)
+            {
+                uint w = _e.ReadInsn(p);
+                Fc c = Classify(w);
+                if ((c & Fc.Reads) != 0) return true;
+                if ((c & Fc.Sets) != 0) return false;
+                if ((c & Fc.Unknown) != 0) return true;
+                if ((c & Fc.End) != 0) return !_opt.AbiFlags || (w & 0xFFE0001F) == 0xD4000001;
+                if ((c & Fc.Jump) != 0)
+                {
+                    if (_opt.AbiFlags && (w >> 31) != 0) return false; // BL
+                    p = BranchTarget(p, w) - 4;
+                    continue;
+                }
+                if ((c & Fc.CondBr) != 0)
+                {
+                    if (d >= 3) return true;
+                    if (FlagsLiveAt(BranchTarget(p, w), d + 1)) return true;
+                }
+            }
+            return true;
+        }
+    }
+
+    /// <summary>Whether the flags that instruction i sets must be stored: some reader will not find them in the host's.</summary>
+    private bool NeedSave(int i)
+    {
+        if (_opt.AlwaysSaveFlags) return true;
+        bool valid = true;
+        ulong pc = _pc0 + (ulong)(i + 1) * 4;
+        for (int j = i + 1; j < _count; j++, pc += 4)
+        {
+            Fc c = _fc[j];
+            if ((c & Fc.Reads) != 0 && !valid) return true;
+            if ((c & Fc.CondBr) != 0 && FlagsLiveAt(BranchTarget(pc, _insn[j]))) return true;
+            if ((c & Fc.Sets) != 0) return false;
+            if ((c & Fc.Clob) != 0) valid = false;
+            if ((c & Fc.Jump) != 0)
+            {
+                if (_opt.AbiFlags && (_insn[j] >> 31) != 0) return false;
+                return FlagsLiveAt(BranchTarget(pc, _insn[j]));
+            }
+            if ((c & Fc.End) != 0) return !_opt.AbiFlags || (_insn[j] & 0xFFE0001F) == 0xD4000001;
+        }
+        return FlagsLiveAt(pc); // the block ends by falling through
+    }
+
+    // ---- registers and flags ----
+
+    private int Src(int g, int scratch)
+    {
+        int h = _map[g];
+        if (h >= 0) return h;
+        a.MovRM(true, scratch, R14, Engine.Reg(g));
+        return scratch;
+    }
+
+    private int SrcZ(int g, int scratch)
+    {
+        if (g != 31) return Src(g, scratch);
+        a.MovRI(scratch, 0);
+        return scratch;
+    }
+
+    private int Dst(int g, int scratch) => _map[g] >= 0 ? _map[g] : scratch;
+    private void Commit(int g, int h) { if (_map[g] < 0) a.MovMR(true, R14, Engine.Reg(g), h); }
+    private int DstZ(int g, int scratch) => g == 31 ? scratch : Dst(g, scratch);
+    private void CommitZ(int g, int h) { if (g != 31) Commit(g, h); }
+
+    private void EnsureFlags(ulong pc)
+    {
+        if (_hostFlags && !a.FlagsDirty) return;
+        if (!_memFlags) throw new InvalidOperationException($"NZCV is neither in the host's flags nor stored at {pc:x}");
+        a.Movzx16M(RAX, R14, Engine.OffFlags);
+        a.AddAl(0x7F);
+        a.Sahf();
+        _hostFlags = true;
+        a.FlagsDirty = false;
+    }
+
+    private void SetFlags(int i)
+    {
+        _hostFlags = true;
+        a.FlagsDirty = false;
+        _memFlags = false;
+        if (NeedSave(i))
+        {
+            a.Lahf(); a.SetoAl(); a.MovM16R(R14, Engine.OffFlags, RAX);
+            _memFlags = true;
+        }
+    }
+
+    /// <summary>The x64 condition for an A64 condition when CF is the inverse of C (as after a compare).</summary>
+    private static int Cc(int cond) => cond switch
+    {
+        0 => CcE, 1 => CcNE, 2 => CcAE, 3 => CcB, 4 => CcS, 5 => CcNS, 6 => CcO, 7 => CcNO,
+        8 => CcA, 9 => CcBE, 10 => CcGE, 11 => CcL, 12 => CcG, 13 => CcLE,
+        _ => throw new InvalidOperationException(),
+    };
+
+    private static bool DecodeBitMask(int n, int imms, int immr, bool sf, out ulong mask)
+    {
+        mask = 0;
+        if (!sf && n != 0) return false;
+        int len = 31 - BitOperations.LeadingZeroCount((uint)(n << 6 | (~imms & 0x3F)));
+        if (len < 1) return false;
+        int esize = 1 << len, levels = esize - 1, s = imms & levels, r = immr & levels;
+        if (s == levels) return false;
+        ulong elemMask = esize == 64 ? ulong.MaxValue : (1UL << esize) - 1;
+        ulong welem = (1UL << (s + 1)) - 1;
+        ulong elem = r == 0 ? welem : ((welem >> r) | (welem << (esize - r))) & elemMask;
+        mask = elem;
+        for (int size = esize; size < 64; size *= 2) mask |= mask << size;
+        if (!sf) mask &= 0xFFFFFFFF;
+        return true;
+    }
+
+    // ---- the block ----
+
+    public byte* Translate(ulong pc)
+    {
+        // Scan: the instructions of the block and their classes.
+        _pc0 = pc;
+        _count = 0;
+        bool ended = false, unsupported = false;
+        ulong pageEnd = (pc | 0xFFF) + 1;
+        for (ulong p = pc; p < pageEnd && _count < _opt.MaxBlock; p += 4)
+        {
+            uint w = _e.ReadInsn(p);
+            Fc c = Classify(w);
+            if ((c & Fc.Unknown) != 0) { unsupported = true; break; }
+            _insn[_count] = w; _fc[_count] = c; _count++;
+            if ((c & (Fc.Jump | Fc.End)) != 0) { ended = true; break; }
+        }
+        // The budget is charged by the stretch between two conditional branches, so that a side exit owes nothing.
+        for (int i = 0, from = 0; i < _count; i++)
+        {
+            _segment[i] = 0;
+            if ((_fc[i] & Fc.CondBr) != 0 || i == _count - 1) { _segment[from] = i + 1 - from; from = i + 1; }
+        }
+
+        while (((nint)a.P & 15) != 0) a.Int3();
+        byte* entry = a.P;
+        _e.Blocks[pc] = (nint)entry;
+        _e.TranslatedBlocks++;
+        _e.TranslatedInsns += _count;
+        _hostFlags = false; _memFlags = true; a.FlagsDirty = true;
+
+        // Entry: the budget covers the whole block, and no interrupt is pending.
+        if (_count > 0)
+        {
+            a.AluI(CMP, true, _rb, _count);
+            byte* stopA = a.Jcc(CcL);
+            a.AluMI(CMP, false, R14, Engine.OffIrq, 0);
+            byte* stopB = a.Jcc(CcNE);
+            byte* hot = ToCold();
+            Patch32(stopA, a.P); Patch32(stopB, a.P);
+            MovPc(pc);
+            a.MovRI(RAX, Engine.ExitBudget);
+            a.JmpTo(_e.ExitCommon);
+            ToHot(hot);
+        }
+
+        for (int i = 0; i < _count;)
+        {
+            if (_segment[i] != 0) a.Lea(true, _rb, _rb, -_segment[i]);
+            i += Emit(_insn[i], pc + (ulong)i * 4, i);
+        }
+
+        if (!ended)
+        {
+            ulong next = pc + (ulong)_count * 4;
+            if (unsupported)
+            {
+                MovPc(next);
+                a.MovRI(RAX, Engine.ExitUnsupported);
+                a.JmpTo(_e.ExitCommon);
+            }
+            else DirectJump(next);
+        }
+        return entry;
+    }
+
+    // Code that rarely runs goes to its own part of the cache, away from the blocks.
+    private byte* ToCold() { byte* hot = a.P; a.P = _e.ColdP; _coldDirty = a.FlagsDirty; return hot; }
+    private void ToHot(byte* hot) { _e.ColdP = a.P; a.P = hot; a.FlagsDirty = _coldDirty; }
+    private bool _coldDirty;
+
+    private void MovPc(ulong pc)
+    {
+        if (pc <= int.MaxValue) a.MovMI32(true, R14, Engine.OffPc, (int)pc);
+        else { a.MovRI(RAX, pc); a.MovMR(true, R14, Engine.OffPc, RAX); }
+    }
+
+    /// <summary>A jump to the block at a guest pc: to its code if it exists, else to a stub that has it made and patches the jump.</summary>
+    private void DirectJump(ulong target, int cc = -1)
+    {
+        if (!_opt.NoChain && _e.Blocks.TryGetValue(target, out nint host))
+        {
+            if (cc < 0) a.JmpTo((byte*)host); else a.JccTo(cc, (byte*)host);
+            return;
+        }
+        byte* at = cc < 0 ? a.Jmp() : a.Jcc(cc);
+        LinkStub(at, target);
+    }
+
+    private void LinkStub(byte* at, ulong target)
+    {
+        byte* hot = ToCold();
+        Patch32(at, a.P);
+        a.MovRI(RAX, (ulong)_e.Sites.Count);
+        _e.Sites.Add(((nint)at, target));
+        a.JmpTo(_e.ExitLinkCommon);
+        ToHot(hot);
+    }
+
+    /// <summary>RAX = the guest pc to go to.</summary>
+    private void IndirectJump()
+    {
+        if (_opt.NoChain) { a.JmpTo(_e.IndirectMiss); return; }
+        a.MovRR(true, RCX, RAX);
+        a.Shift(SHR, true, RCX, 2);
+        a.AluI(AND, false, RCX, Engine.JcSize - 1);
+        a.AluRMIdx(CMP, true, RAX, R14, RCX, 3, Engine.OffJcPc);
+        a.JccTo(CcNE, _e.IndirectMiss);
+        a.JmpMemIdx(R14, RCX, 3, Engine.OffJcHost);
+    }
+
+    /// <summary>Translates the instruction at index i; returns how many instructions it covered.</summary>
+    private int Emit(uint w, ulong pc, int i)
+    {
+        uint op0 = (w >> 25) & 0xF;
+        switch (op0)
+        {
+            case 8 or 9:
+                switch ((w >> 23) & 7)
+                {
+                    case 0 or 1: Adr(w, pc); return 1;
+                    case 2: AddSubImm(w, i); return 1;
+                    case 4: LogicalImm(w, i); return 1;
+                    case 5: return MoveWide(w, i);
+                    case 6: Bitfield(w); return 1;
+                    default: Extr(w); return 1;
+                }
+            case 10 or 11: Branch(w, pc); return 1;
+            case 4 or 6 or 12 or 14: LoadStore(w, pc); return 1;
+            default:
+                if (((w >> 28) & 1) == 0)
+                {
+                    if (((w >> 24) & 1) == 0) LogicalShifted(w, i);
+                    else if (((w >> 21) & 1) == 0) AddSubShifted(w, i);
+                    else AddSubExtended(w, i);
+                    return 1;
+                }
+                switch ((w >> 21) & 0xF)
+                {
+                    case 0: AdcSbc(w, pc, i); break;
+                    case 2: Ccmp(w, pc, i); break;
+                    case 4: Csel(w, pc); break;
+                    case 6: if (((w >> 30) & 1) != 0) Dp1(w); else Dp2(w); break;
+                    default: Dp3(w); break;
+                }
+                return 1;
+        }
+    }
+
+    // ---- data processing, immediate ----
+
+    private void Adr(uint w, ulong pc)
+    {
+        int rd = (int)w & 31;
+        long imm = Sext(((w >> 5) & 0x7FFFF) << 2 | ((w >> 29) & 3), 21);
+        ulong value = (w >> 31) == 0 ? pc + (ulong)imm : (pc & ~0xFFFUL) + (ulong)(imm << 12);
+        if (rd == 31) return;
+        int d = Dst(rd, RAX);
+        a.MovRI(d, value);
+        Commit(rd, d);
+    }
+
+    private void AddSubImm(uint w, int i)
+    {
+        bool sf = (w >> 31) != 0, sub = ((w >> 30) & 1) != 0, s = ((w >> 29) & 1) != 0;
+        int imm = (int)((w >> 10) & 0xFFF) << (((w >> 22) & 1) != 0 ? 12 : 0);
+        int rn = (int)(w >> 5) & 31, rd = (int)w & 31;
+        int n = Src(rn, RAX);
+        if (!s)
+        {
+            int d = Dst(rd, RAX);
+            a.Lea(sf, d, n, sub ? -imm : imm);
+            Commit(rd, d);
+            return;
+        }
+        if (rd == 31)
+        {
+            if (sub) a.AluI(CMP, sf, n, imm);
+            else { a.MovRR(sf, RAX, n); a.AluI(ADD, sf, RAX, imm); a.Cmc(); }
+        }
+        else
+        {
+            int d = Dst(rd, RAX);
+            if (d != n) a.MovRR(sf, d, n);
+            a.AluI(sub ? SUB : ADD, sf, d, imm);
+            if (!sub) a.Cmc();
+            Commit(rd, d);
+        }
+        SetFlags(i);
+    }
+
+    private void LogicalImm(uint w, int i)
+    {
+        bool sf = (w >> 31) != 0;
+        int opc = (int)(w >> 29) & 3, rn = (int)(w >> 5) & 31, rd = (int)w & 31;
+        DecodeBitMask((int)(w >> 22) & 1, (int)(w >> 10) & 63, (int)(w >> 16) & 63, sf, out ulong imm);
+        if (opc == 1 && rn == 31)
+        {
+            int dm = Dst(rd, RAX);
+            a.MovRI(dm, imm);
+            Commit(rd, dm);
+            return;
+        }
+        int op = opc switch { 1 => OR, 2 => XOR, _ => AND };
+        bool fits = !sf || (long)imm == (int)(long)imm;
+        int imm32 = (int)(uint)imm;
+        if (opc == 3 && rd == 31)
+        {
+            int t = SrcZ(rn, RAX);
+            if (fits) a.TestI(sf, t, imm32);
+            else { a.MovRI(RCX, imm); a.Test(true, t, RCX); }
+            a.Stc();
+            SetFlags(i);
+            return;
+        }
+        int n = SrcZ(rn, RAX), d = Dst(rd, RAX);
+        if (!fits) a.MovRI(RCX, imm);
+        if (d != n) a.MovRR(sf, d, n);
+        if (fits) a.AluI(op, sf, d, imm32); else a.Alu(op, true, d, RCX);
+        if (opc == 3) a.Stc();
+        Commit(rd, d);
+        if (opc == 3) SetFlags(i);
+    }
+
+    private int MoveWide(uint w, int i)
+    {
+        bool sf = (w >> 31) != 0;
+        int opc = (int)(w >> 29) & 3, pos = (int)((w >> 21) & 3) * 16, rd = (int)w & 31;
+        ulong imm16 = (w >> 5) & 0xFFFF;
+        if (opc == 3)
+        {
+            if (rd == 31) return 1;
+            int d = Src(rd, RAX);
+            a.Shift(ROR, sf, d, pos);
+            a.MovR16I(d, (int)imm16);
+            a.Shift(ROL, sf, d, pos);
+            if (!sf && pos == 0) a.MovRR(false, d, d);
+            Commit(rd, d);
+            return 1;
+        }
+        ulong value = imm16 << pos;
+        if (opc == 0) value = ~value;
+        int k = 1;
+        for (; i + k < _count; k++)
+        {
+            uint nx = _insn[i + k];
+            if ((nx & 0xFF80001F) != ((w & 0x80000000) | 0x72800000 | (uint)rd)) break; // MOVK of the same width to rd
+            int p = (int)((nx >> 21) & 3) * 16;
+            value = (value & ~(0xFFFFUL << p)) | (ulong)((nx >> 5) & 0xFFFF) << p;
+        }
+        if (!sf) value &= 0xFFFFFFFF;
+        if (rd != 31)
+        {
+            int d = Dst(rd, RAX);
+            a.MovRI(d, value);
+            Commit(rd, d);
+        }
+        return k;
+    }
+
+    private void Bitfield(uint w)
+    {
+        bool sf = (w >> 31) != 0;
+        int opc = (int)(w >> 29) & 3, immr = (int)(w >> 16) & 63, imms = (int)(w >> 10) & 63, rn = (int)(w >> 5) & 31, rd = (int)w & 31;
+        int size = sf ? 64 : 32;
+        if (rd == 31) return;
+        if (opc == 1)
+        {
+            int nn = SrcZ(rn, RAX);
+            if (nn != RAX) a.MovRR(true, RAX, nn);
+            ulong m;
+            a.Shift(SHL, sf, RAX, size - 1 - imms);
+            if (imms >= immr) { a.Shift(SHR, sf, RAX, size - 1 - imms + immr); m = Ones(imms - immr + 1); }
+            else { a.Shift(SHR, sf, RAX, immr - 1 - imms); m = Ones(imms + 1) << (size - immr); }
+            if (!sf && size - 1 - imms == 0 && (imms >= immr ? immr : immr - 1 - imms) == 0) a.MovRR(false, RAX, RAX);
+            ulong keep = ~m;
+            if (!sf) keep &= 0xFFFFFFFF;
+            int cur = Src(rd, RCX);
+            a.MovRI(RDX, keep);
+            a.Alu(AND, sf, RDX, cur);
+            a.Alu(OR, sf, RDX, RAX);
+            if (_map[rd] >= 0) a.MovRR(sf, _map[rd], RDX); else a.MovMR(true, R14, Engine.Reg(rd), RDX);
+            return;
+        }
+        bool signed = opc == 0;
+        int n = SrcZ(rn, RAX), d = Dst(rd, RAX);
+        if (imms >= immr && immr == 0 && imms == 7) { if (signed) a.Movsx8(sf, d, n); else a.Movzx8(d, n); }
+        else if (imms >= immr && immr == 0 && imms == 15) { if (signed) a.Movsx16(sf, d, n); else a.Movzx16(d, n); }
+        else if (imms >= immr && immr == 0 && imms == 31 && sf) { if (signed) a.Movsxd(d, n); else a.MovRR(false, d, n); }
+        else
+        {
+            int left = size - 1 - imms, right = imms >= immr ? size - 1 - imms + immr : immr - 1 - imms;
+            if (d != n || (!sf && left == 0 && right == 0)) a.MovRR(sf, d, n);
+            a.Shift(SHL, sf, d, left);
+            a.Shift(signed ? SAR : SHR, sf, d, right);
+        }
+        Commit(rd, d);
+
+        static ulong Ones(int n) => n >= 64 ? ulong.MaxValue : (1UL << n) - 1;
+    }
+
+    private void Extr(uint w)
+    {
+        bool sf = (w >> 31) != 0;
+        int rm = (int)(w >> 16) & 31, lsb = (int)(w >> 10) & 63, rn = (int)(w >> 5) & 31, rd = (int)w & 31;
+        if (rd == 31) return;
+        if (lsb == 0)
+        {
+            int m0 = SrcZ(rm, RAX), d0 = Dst(rd, RAX);
+            if (d0 != m0 || !sf) a.MovRR(sf, d0, m0);
+            Commit(rd, d0);
+            return;
+        }
+        if (rn == rm)
+        {
+            int n0 = SrcZ(rn, RAX), d0 = Dst(rd, RAX);
+            if (d0 != n0) a.MovRR(sf, d0, n0);
+            a.Shift(ROR, sf, d0, lsb);
+            Commit(rd, d0);
+            return;
+        }
+        int n = SrcZ(rn, RAX);
+        if (n != RAX) a.MovRR(true, RAX, n);
+        int m = SrcZ(rm, RCX);
+        if (m != RCX) a.MovRR(true, RCX, m);
+        a.Shift(SHL, sf, RAX, (sf ? 64 : 32) - lsb);
+        a.Shift(SHR, sf, RCX, lsb);
+        a.Alu(OR, sf, RAX, RCX);
+        int d = Dst(rd, RAX);
+        if (d != RAX) a.MovRR(sf, d, RAX);
+        Commit(rd, d);
+    }
+
+    // ---- branches ----
+
+    private void Branch(uint w, ulong pc)
+    {
+        bool callRet = _opt.CallRet && !_opt.NoChain;
+        if ((w & 0x7C000000) == 0x14000000)
+        {
+            ulong target = BranchTarget(pc, w);
+            if ((w >> 31) == 0) { DirectJump(target); return; }
+            int d = Dst(30, RAX); a.MovRI(d, pc + 4); Commit(30, d);
+            if (!callRet) { DirectJump(target); return; }
+            PushReturn(pc + 4);
+            if (_e.Blocks.TryGetValue(target, out nint host)) a.CallTo((byte*)host);
+            else LinkStub(a.Call(), target);
+            DirectJump(pc + 4); // where the callee's return lands
+        }
+        else if ((w & 0xFF000010) == 0x54000000)
+        {
+            int cond = (int)w & 15;
+            ulong target = BranchTarget(pc, w);
+            if (cond >= 14) { DirectJump(target); return; } // B.AL: what follows in the block is dead code
+            EnsureFlags(pc);
+            DirectJump(target, Cc(cond));
+        }
+        else if ((w & 0x7E000000) == 0x34000000)
+        {
+            bool sf = (w >> 31) != 0, nz = ((w >> 24) & 1) != 0;
+            int t = SrcZ((int)w & 31, RAX);
+            a.Test(sf, t, t);
+            DirectJump(BranchTarget(pc, w), nz ? CcNE : CcE);
+        }
+        else if ((w & 0x7E000000) == 0x36000000)
+        {
+            int bit = (int)((w >> 31) << 5 | ((w >> 19) & 31));
+            bool nz = ((w >> 24) & 1) != 0;
+            int t = SrcZ((int)w & 31, RAX);
+            if (bit < 31) a.TestI(false, t, 1 << bit); else a.Bt(true, t, bit);
+            DirectJump(BranchTarget(pc, w), bit < 31 ? (nz ? CcNE : CcE) : (nz ? CcB : CcAE));
+        }
+        else if ((w & 0xFF9FFC1F) == 0xD61F0000)
+        {
+            int rn = (int)(w >> 5) & 31, kind = (int)(w >> 21) & 3; // 0 BR, 1 BLR, 2 RET
+            int t = SrcZ(rn, RAX);
+            if (t != RAX) a.MovRR(true, RAX, t);
+            if (kind == 1) { int d = Dst(30, RCX); a.MovRI(d, pc + 4); Commit(30, d); }
+            if (kind == 1 && callRet)
+            {
+                PushReturn(pc + 4);
+                byte* toJump = a.Call();
+                DirectJump(pc + 4);
+                Patch32(toJump, a.P);
+            }
+            else if (kind == 2 && callRet)
+            {
+                // The return address that the matching call pushed: the host's own return goes there.
+                a.AluRM(CMP, true, RAX, RSP, 8);
+                byte* other = a.Jcc8(CcNE);
+                a.RetImm(8);
+                a.Here8(other);
+            }
+            IndirectJump();
+        }
+        else if ((w & 0xFFE0001F) == 0xD4000001)
+        {
+            MovPc(pc + 4);
+            a.MovRI(RAX, Engine.ExitSyscall);
+            a.JmpTo(_e.ExitCommon);
+        }
+        // else a hint: nothing
+    }
+
+    /// <summary>Pushes the guest's return address for the host call that follows. Must not use RAX.</summary>
+    private void PushReturn(ulong ret)
+    {
+        a.AluRM(CMP, true, RSP, R14, Engine.OffSpLimit);
+        byte* deep = a.Jcc(CcB);
+        byte* back = a.P;
+        byte* hot = ToCold();
+        Patch32(deep, a.P); a.MovRM(true, RSP, R14, Engine.OffSpBase); a.JmpTo(back);
+        ToHot(hot);
+        if (ret <= int.MaxValue) a.PushImm((int)ret);
+        else { a.MovRI(RDX, ret); a.Push(RDX); }
+    }
+
+    // ---- loads and stores ----
+
+    /// <summary>RAX = a guest address; leaves the host address there. With ownMiss, a miss jumps to the returned place to patch.</summary>
+    private byte* Probe(int bytes, bool write, bool ownMiss = false)
+    {
+        byte* miss = null;
+        a.MovRR(true, RCX, RAX);
+        a.Shift(SHR, true, RCX, 12);
+        a.AluI(AND, false, RCX, Engine.TlbSize - 1);
+        a.Lea(true, RDX, RAX, bytes - 1);
+        a.AluI(AND, true, RDX, -4096);
+        a.AluRMIdx(CMP, true, RDX, R14, RCX, 3, write ? Engine.OffTlbWTag : Engine.OffTlbRTag);
+        if (ownMiss) miss = a.Jcc(CcNE); else a.JccTo(CcNE, _e.TlbMiss);
+        a.AluRMIdx(ADD, true, RAX, R14, RCX, 3, write ? Engine.OffTlbWAdd : Engine.OffTlbRAdd);
+        return miss;
+    }
+
+    private void LoadStore(uint w, ulong pc)
+    {
+        uint cls = (w >> 28) & 3;
+        int rt = (int)w & 31, rn = (int)(w >> 5) & 31;
+        if (cls == 1)
+        {
+            int opc = (int)(w >> 30);
+            if (opc == 3) return;
+            ulong addr = pc + (ulong)(Sext((w >> 5) & 0x7FFFF, 19) << 2);
+            int size = opc == 1 ? 3 : 2;
+            int d = DstZ(rt, RCX);
+            if (_soft)
+            {
+                a.MovRI(RAX, addr);
+                Probe(1 << size, false);
+                d = DstZ(rt, RCX);
+                a.Load(size, opc == 2, true, d, RAX, -1, 0);
+            }
+            else if (addr <= int.MaxValue) a.Load(size, opc == 2, true, d, R15, -1, (int)addr);
+            else { a.MovRI(RAX, addr); a.Load(size, opc == 2, true, d, R15, RAX, 0); }
+            CommitZ(rt, d);
+            return;
+        }
+        if (cls == 2)
+        {
+            int opc = (int)(w >> 30), mode = (int)(w >> 23) & 3, rt2 = (int)(w >> 10) & 31;
+            bool load = ((w >> 22) & 1) != 0, signed = opc == 1;
+            int size = opc == 2 ? 3 : 2, bytes = 1 << size;
+            int disp = (int)Sext((w >> 15) & 0x7F, 7) << size;
+            int acc = mode == 1 ? 0 : disp;
+            int b = Src(rn, RAX);
+            if (_soft)
+            {
+                if (b != RAX || acc != 0) a.Lea(true, RAX, b, acc);
+                byte* miss = Probe(2 * bytes, !load, ownMiss: true);
+                Pair(0); Pair(bytes);
+                byte* back = a.P;
+                if (mode is 1 or 3) { int bb = Src(rn, RAX); a.Lea(true, bb, bb, disp); Commit(rn, bb); }
+                // A pair on two pages: each half with a lookup of its own (RAX is still the guest address).
+                byte* hot = ToCold();
+                Patch32(miss, a.P);
+                a.MovMR(true, R14, Engine.OffInfo + 8, RAX);
+                Probe(bytes, !load); Pair(0, first: true);
+                a.MovRM(true, RAX, R14, Engine.OffInfo + 8);
+                a.Lea(true, RAX, RAX, bytes);
+                Probe(bytes, !load); Pair(0, second: true);
+                a.JmpTo(back);
+                ToHot(hot);
+                return;
+
+                void Pair(int at, bool first = false, bool second = false)
+                {
+                    bool one = at == 0 && !second;
+                    if (first || second) one = first;
+                    int r = one ? rt : rt2, scratch = one ? RCX : RDX;
+                    if (load) { int d = DstZ(r, scratch); a.Load(size, signed, true, d, RAX, -1, at); CommitZ(r, d); }
+                    else a.Store(size, SrcZ(r, scratch), RAX, -1, at);
+                }
+            }
+            if (load)
+            {
+                int d1 = DstZ(rt, RCX), d2 = DstZ(rt2, RDX);
+                if (rt == rn)
+                {
+                    a.Load(size, signed, true, d2, R15, b, acc + bytes); CommitZ(rt2, d2);
+                    a.Load(size, signed, true, d1, R15, b, acc); CommitZ(rt, d1);
+                }
+                else
+                {
+                    a.Load(size, signed, true, d1, R15, b, acc); CommitZ(rt, d1);
+                    a.Load(size, signed, true, d2, R15, b, acc + bytes); CommitZ(rt2, d2);
+                }
+            }
+            else
+            {
+                a.Store(size, SrcZ(rt, RCX), R15, b, acc);
+                a.Store(size, SrcZ(rt2, RDX), R15, b, acc + bytes);
+            }
+            if (mode is 1 or 3) { a.Lea(true, b, b, disp); Commit(rn, b); }
+            return;
+        }
+
+        // A single register.
+        {
+            int size = (int)(w >> 30), opc = (int)(w >> 22) & 3;
+            if (opc == 2 && size == 3) return; // PRFM
+            bool store = opc == 0, signed = opc >= 2, to64 = opc == 2;
+            int mode = 0, disp; // 0 offset, 1 post-index, 3 pre-index
+            int b = Src(rn, RAX);
+            if (((w >> 24) & 1) != 0) disp = (int)((w >> 10) & 0xFFF) << size;
+            else if (((w >> 21) & 1) != 0)
+            {
+                int rm = (int)(w >> 16) & 31, option = (int)(w >> 13) & 7, shift = ((w >> 12) & 1) != 0 ? size : 0;
+                int m = SrcZ(rm, RCX);
+                if (option == 2) { a.MovRR(false, RCX, m); m = RCX; }
+                else if (option == 6) { a.Movsxd(RCX, m); m = RCX; }
+                a.LeaIdx(true, RAX, b, m, shift, 0);
+                b = RAX; disp = 0;
+            }
+            else
+            {
+                disp = (int)Sext((w >> 12) & 0x1FF, 9);
+                mode = (int)(w >> 10) & 3;
+                if (mode == 2) mode = 0;
+            }
+            int acc = mode == 1 ? 0 : disp;
+            if (_soft)
+            {
+                if (b != RAX || acc != 0) a.Lea(true, RAX, b, acc);
+                Probe(1 << size, store);
+                if (store) a.Store(size, SrcZ(rt, RCX), RAX, -1, 0);
+                else { int d = DstZ(rt, RCX); a.Load(size, signed, to64, d, RAX, -1, 0); CommitZ(rt, d); }
+                if (mode != 0) { int bb = Src(rn, RAX); a.Lea(true, bb, bb, disp); Commit(rn, bb); }
+                return;
+            }
+            if (store) a.Store(size, SrcZ(rt, RCX), R15, b, acc);
+            else { int d = DstZ(rt, RCX); a.Load(size, signed, to64, d, R15, b, acc); CommitZ(rt, d); }
+            if (mode != 0) { a.Lea(true, b, b, disp); Commit(rn, b); }
+        }
+    }
+
+    // ---- data processing, register ----
+
+    private static int ShiftKind(int type) => type switch { 0 => SHL, 1 => SHR, 2 => SAR, _ => ROR };
+
+    private void LogicalShifted(uint w, int i)
+    {
+        bool sf = (w >> 31) != 0, inv = ((w >> 21) & 1) != 0;
+        int opc = (int)(w >> 29) & 3, type = (int)(w >> 22) & 3, rm = (int)(w >> 16) & 31, imm6 = (int)(w >> 10) & 63;
+        int rn = (int)(w >> 5) & 31, rd = (int)w & 31;
+        if (opc == 1 && !inv && type == 0 && imm6 == 0 && rn == 31)
+        {
+            if (rd == 31) return;
+            int m0 = SrcZ(rm, RAX), d0 = Dst(rd, RAX);
+            if (d0 != m0 || !sf) a.MovRR(sf, d0, m0);
+            Commit(rd, d0);
+            return;
+        }
+        if (rd == 31 && opc != 3) return;
+        int op = opc switch { 1 => OR, 2 => XOR, _ => AND };
+        int m2 = SrcZ(rm, RCX);
+        if (imm6 != 0 || inv)
+        {
+            if (m2 != RCX) a.MovRR(true, RCX, m2);
+            a.Shift(ShiftKind(type), sf, RCX, imm6);
+            if (inv) a.Not(sf, RCX);
+            m2 = RCX;
+        }
+        int n = SrcZ(rn, RAX);
+        if (opc == 3 && rd == 31)
+        {
+            a.Test(sf, n, m2);
+            a.Stc();
+            SetFlags(i);
+            return;
+        }
+        int d = Dst(rd, RAX);
+        if (d == n) a.Alu(op, sf, d, m2);
+        else if (d == m2) a.Alu(op, sf, d, n);
+        else { a.MovRR(sf, d, n); a.Alu(op, sf, d, m2); }
+        if (opc == 3) a.Stc();
+        Commit(rd, d);
+        if (opc == 3) SetFlags(i);
+    }
+
+    private void AddSubCore(bool sf, bool sub, bool s, int n, int m2, int rd, int i)
+    {
+        if (s && rd == 31)
+        {
+            if (sub) a.Alu(CMP, sf, n, m2);
+            else { a.MovRR(sf, RAX, n); a.Alu(ADD, sf, RAX, m2); a.Cmc(); }
+            SetFlags(i);
+            return;
+        }
+        int d = Dst(rd, RAX);
+        if (!sub)
+        {
+            if (d == n) a.Alu(ADD, sf, d, m2);
+            else if (d == m2) a.Alu(ADD, sf, d, n);
+            else { a.MovRR(sf, d, n); a.Alu(ADD, sf, d, m2); }
+            if (s) a.Cmc();
+        }
+        else if (d == n) a.Alu(SUB, sf, d, m2);
+        else if (d == m2)
+        {
+            a.MovRR(sf, RAX, n);
+            a.Alu(SUB, sf, RAX, m2);
+            a.MovRR(sf, d, RAX);
+        }
+        else { a.MovRR(sf, d, n); a.Alu(SUB, sf, d, m2); }
+        Commit(rd, d);
+        if (s) SetFlags(i);
+    }
+
+    private void AddSubShifted(uint w, int i)
+    {
+        bool sf = (w >> 31) != 0, sub = ((w >> 30) & 1) != 0, s = ((w >> 29) & 1) != 0;
+        int type = (int)(w >> 22) & 3, rm = (int)(w >> 16) & 31, imm6 = (int)(w >> 10) & 63, rn = (int)(w >> 5) & 31, rd = (int)w & 31;
+        if (!s && rd == 31) return;
+        if (!s && !sub && type == 0 && imm6 <= 3 && rn != 31 && rm != 31)
+        {
+            int n0 = Src(rn, RAX), m0 = Src(rm, RCX), d0 = Dst(rd, RAX);
+            a.LeaIdx(sf, d0, n0, m0, imm6, 0);
+            Commit(rd, d0);
+            return;
+        }
+        int m2 = SrcZ(rm, RCX);
+        if (imm6 != 0)
+        {
+            if (m2 != RCX) a.MovRR(true, RCX, m2);
+            a.Shift(ShiftKind(type), sf, RCX, imm6);
+            m2 = RCX;
+        }
+        int n = SrcZ(rn, RAX);
+        AddSubCore(sf, sub, s, n, m2, rd, i);
+    }
+
+    private void AddSubExtended(uint w, int i)
+    {
+        bool sf = (w >> 31) != 0, sub = ((w >> 30) & 1) != 0, s = ((w >> 29) & 1) != 0;
+        int rm = (int)(w >> 16) & 31, option = (int)(w >> 13) & 7, imm3 = (int)(w >> 10) & 7, rn = (int)(w >> 5) & 31, rd = (int)w & 31;
+        int m = SrcZ(rm, RCX);
+        switch (option)
+        {
+            case 0: a.Movzx8(RCX, m); break;
+            case 1: a.Movzx16(RCX, m); break;
+            case 2: a.MovRR(false, RCX, m); break;
+            case 4: a.Movsx8(true, RCX, m); break;
+            case 5: a.Movsx16(true, RCX, m); break;
+            case 6: a.Movsxd(RCX, m); break;
+            default: if (m != RCX) a.MovRR(true, RCX, m); break;
+        }
+        int n = Src(rn, RAX);
+        if (!s && !sub && imm3 <= 3)
+        {
+            int d = Dst(rd, RAX);
+            a.LeaIdx(sf, d, n, RCX, imm3, 0);
+            Commit(rd, d);
+            return;
+        }
+        a.Shift(SHL, true, RCX, imm3);
+        AddSubCore(sf, sub, s, n, RCX, rd, i);
+    }
+
+    private void AdcSbc(uint w, ulong pc, int i)
+    {
+        bool sf = (w >> 31) != 0, sub = ((w >> 30) & 1) != 0, s = ((w >> 29) & 1) != 0;
+        int rm = (int)(w >> 16) & 31, rn = (int)(w >> 5) & 31, rd = (int)w & 31;
+        EnsureFlags(pc);
+        int n = SrcZ(rn, RAX), m = SrcZ(rm, RCX);
+        if (!sub) a.Cmc();
+        int op = sub ? SBB : ADC, d = DstZ(rd, RAX);
+        if (d == n) a.Alu(op, sf, d, m);
+        else if (d == m) { a.MovRR(sf, RAX, n); a.Alu(op, sf, RAX, m); a.MovRR(sf, d, RAX); }
+        else { a.MovRR(sf, d, n); a.Alu(op, sf, d, m); }
+        if (s && !sub) a.Cmc();
+        CommitZ(rd, d);
+        if (s) SetFlags(i);
+    }
+
+    private void Ccmp(uint w, ulong pc, int i)
+    {
+        bool sf = (w >> 31) != 0, sub = ((w >> 30) & 1) != 0, isImm = ((w >> 11) & 1) != 0;
+        int rm = (int)(w >> 16) & 31, cond = (int)(w >> 12) & 15, rn = (int)(w >> 5) & 31, nzcv = (int)w & 15;
+        EnsureFlags(pc);
+        int n = SrcZ(rn, RDX);
+        int m = isImm ? -1 : SrcZ(rm, RCX);
+        byte* toElse = cond < 14 ? a.Jcc8(Cc(cond ^ 1)) : null;
+        if (sub) { if (isImm) a.AluI(CMP, sf, n, rm); else a.Alu(CMP, sf, n, m); }
+        else
+        {
+            a.MovRR(sf, RAX, n);
+            if (isImm) a.AluI(ADD, sf, RAX, rm); else a.Alu(ADD, sf, RAX, m);
+            a.Cmc();
+        }
+        if (toElse != null)
+        {
+            byte* toEnd = a.Jmp8();
+            a.Here8(toElse);
+            a.MovRI(RAX, Engine.FlagsImage(nzcv));
+            a.AddAl(0x7F);
+            a.Sahf();
+            a.Here8(toEnd);
+        }
+        SetFlags(i);
+    }
+
+    private void Csel(uint w, ulong pc)
+    {
+        bool sf = (w >> 31) != 0;
+        int kind = (int)((w >> 30) & 1) << 1 | (int)((w >> 10) & 1); // 0 sel, 1 inc, 2 inv, 3 neg
+        int rm = (int)(w >> 16) & 31, cond = (int)(w >> 12) & 15, rn = (int)(w >> 5) & 31, rd = (int)w & 31;
+        if (rd == 31) return;
+        EnsureFlags(pc);
+        if (rn == 31 && rm == 31 && kind == 1 && cond < 14)
+        {
+            a.Setcc(Cc(cond ^ 1), RCX);
+            int dc = Dst(rd, RAX);
+            a.Movzx8(dc, RCX);
+            Commit(rd, dc);
+            return;
+        }
+        int t = SrcZ(rm, RCX);
+        switch (kind)
+        {
+            case 1: a.Lea(sf, RCX, t, 1); t = RCX; break;
+            case 2: if (t != RCX) a.MovRR(true, RCX, t); a.Not(sf, RCX); t = RCX; break;
+            case 3: if (t != RCX) a.MovRR(true, RCX, t); a.Not(sf, RCX); a.Lea(sf, RCX, RCX, 1); t = RCX; break;
+        }
+        int n = SrcZ(rn, RAX), d = Dst(rd, RAX);
+        if (cond >= 14) { if (d != n || !sf) a.MovRR(sf, d, n); }
+        else if (d == n) a.Cmov(Cc(cond ^ 1), sf, d, t);
+        else if (d == t) a.Cmov(Cc(cond), sf, d, n);
+        else { a.MovRR(sf, d, n); a.Cmov(Cc(cond ^ 1), sf, d, t); }
+        Commit(rd, d);
+    }
+
+    private void Dp2(uint w)
+    {
+        bool sf = (w >> 31) != 0;
+        int rm = (int)(w >> 16) & 31, opcode = (int)(w >> 10) & 63, rn = (int)(w >> 5) & 31, rd = (int)w & 31;
+        if (rd == 31) return;
+        int m = SrcZ(rm, RCX);
+        if (m != RCX) a.MovRR(true, RCX, m);
+        if (opcode is 2 or 3)
+        {
+            bool signed = opcode == 3;
+            int nn = SrcZ(rn, RAX);
+            if (nn != RAX) a.MovRR(true, RAX, nn);
+            a.Test(sf, RCX, RCX);
+            byte* zero = a.Jcc8(CcE), minus1 = null;
+            if (signed) { a.AluI(CMP, sf, RCX, -1); minus1 = a.Jcc8(CcE); a.Cqo(sf); a.MulDiv(7, sf, RCX); }
+            else { a.MovRI(RDX, 0); a.MulDiv(6, sf, RCX); }
+            byte* end = a.Jmp8();
+            a.Here8(zero);
+            a.MovRI(RAX, 0);
+            if (signed)
+            {
+                byte* end2 = a.Jmp8();
+                a.Here8(minus1);
+                a.Neg(sf, RAX);
+                a.Here8(end2);
+            }
+            a.Here8(end);
+            int dd = Dst(rd, RAX);
+            if (dd != RAX || !sf) a.MovRR(sf, dd, RAX);
+            Commit(rd, dd);
+            return;
+        }
+        int n = SrcZ(rn, RAX), d = Dst(rd, RAX);
+        if (d != n) a.MovRR(sf, d, n);
+        a.ShiftCl(opcode switch { 8 => SHL, 9 => SHR, 10 => SAR, _ => ROR }, sf, d);
+        Commit(rd, d);
+    }
+
+    private void Dp1(uint w)
+    {
+        bool sf = (w >> 31) != 0;
+        int opcode = (int)(w >> 10) & 63, rn = (int)(w >> 5) & 31, rd = (int)w & 31;
+        if (rd == 31) return;
+        int n = SrcZ(rn, RAX), d = Dst(rd, RAX);
+        if (opcode == 4) a.Lzcnt(sf, d, n);
+        else
+        {
+            if (d != n) a.MovRR(sf, d, n);
+            if (opcode == 3 || !sf) a.Bswap(sf, d);
+            else { a.Bswap(true, d); a.Shift(ROR, true, d, 32); }
+        }
+        Commit(rd, d);
+    }
+
+    private void Dp3(uint w)
+    {
+        bool sf = (w >> 31) != 0, neg = ((w >> 15) & 1) != 0;
+        int op31 = (int)(w >> 21) & 7, rm = (int)(w >> 16) & 31, ra = (int)(w >> 10) & 31, rn = (int)(w >> 5) & 31, rd = (int)w & 31;
+        if (rd == 31) return;
+        int n = SrcZ(rn, RAX);
+        if (op31 is 2 or 6)
+        {
+            if (n != RAX) a.MovRR(true, RAX, n);
+            int mh = SrcZ(rm, RCX);
+            a.MulDiv(op31 == 2 ? 5 : 4, true, mh);
+            if (_map[rd] >= 0) a.MovRR(true, _map[rd], RDX); else a.MovMR(true, R14, Engine.Reg(rd), RDX);
+            return;
+        }
+        if (op31 == 0)
+        {
+            if (n != RAX) a.MovRR(true, RAX, n);
+            a.Imul(sf, RAX, SrcZ(rm, RCX));
+        }
+        else
+        {
+            if (op31 == 1) a.Movsxd(RAX, n); else a.MovRR(false, RAX, n);
+            int m = SrcZ(rm, RCX);
+            if (op31 == 1) a.Movsxd(RCX, m); else a.MovRR(false, RCX, m);
+            a.Imul(true, RAX, RCX);
+        }
+        if (neg) a.Neg(sf, RAX);
+        if (ra != 31) a.Alu(ADD, sf, RAX, Src(ra, RCX));
+        int d = Dst(rd, RAX);
+        if (d != RAX || !sf) a.MovRR(sf, d, RAX);
+        Commit(rd, d);
+    }
+}

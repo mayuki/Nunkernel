@@ -11,6 +11,7 @@ downloads, and under which license each is.
 | `kernel/unkernel.wasm` | The upstream unkernel kernel, unmodified | GPL-2.0-only as a whole ([kernel/COPYING](kernel/COPYING)) |
 | `kernel/unkernel.cil.dll` | `kernel/unkernel.wasm` compiled to CIL by Nunkernel's compiler | GPL-2.0-only, as the kernel it is translated from |
 | `upstream/manifest.json` | Version and hashes of the upstream kernel | Facts about upstream; MIT as the rest |
+| `eng/a64x/bench/kb.c` | Micro-benchmarks for the translator prototype; four of its kernels are from upstream unkernel's `test/guest/kbench.c` and one from `test/guest/a64/bench.c` | GPL-2.0-or-later, as the files they come from |
 
 ## Ports of unkernel's JavaScript SDK
 

@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- A prototype, not part of the solution: see docs/guest-cpu-engine.md. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <TieredPGO>false</TieredPGO>
+    <RootNamespace>A64x</RootNamespace>
+  </PropertyGroup>
+</Project>
