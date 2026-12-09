@@ -27,7 +27,8 @@ dotnet bin/Release/net10.0/a64x.dll --fuzz 1000000 --seed 1 --fpsr      # random
 makes them of a frame. Each test has random registers and runs on random memory, in the engine and in Unicorn's `max`
 CPU; afterwards every register, flag and byte must be the same. What the engine hands back to the interpreter is not
 run (the count says how much of a set of words is covered). `--lazy-flags` tests with NZCV stored only where a
-reader needs it, `--fpsr` compares FPSR too; `FUZZ_SIMD=1` draws words of the FP and SIMD class only,
+reader needs it, `--fpsr` compares FPSR too, `--shared` tests the engine as it is for a CPU among several (locked
+atomic instructions, exclusives as a compare-and-swap); `FUZZ_SIMD=1` draws words of the FP and SIMD class only,
 `FUZZ_SINGLE=1` one instruction a test, `FUZZ_BRIEF=1` prints a line per kind of difference, `FUZZ_SHOW=word` a
 test's registers.
 

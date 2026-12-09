@@ -11,9 +11,11 @@ namespace Nunkernel.GuestCpu.Test;
 public class GoldenTests
 {
     [Theory]
-    [InlineData("fuzz.txt")]
-    [InlineData("fuzz-vectors.txt")]
-    public void TranslatedInstructionsComputeWhatUnicornAgreedWith(string file)
+    [InlineData("fuzz.txt", false)]
+    [InlineData("fuzz-vectors.txt", false)]
+    // A CPU among several computes the same when it runs alone: its atomic instructions are other code (locked)
+    [InlineData("fuzz.txt", true)]
+    public void TranslatedInstructionsComputeWhatUnicornAgreedWith(string file, bool shared)
     {
         Assert.SkipUnless(CpuEngine.IsSupported, "the engine makes x64 code (AVX2, BMI) for Linux");
         string[] lines = File.ReadAllLines(Path.Combine(AppContext.BaseDirectory, "Golden", file));
@@ -21,7 +23,7 @@ public class GoldenTests
         Assert.SkipUnless(header["fma"] == (System.Runtime.Intrinsics.X86.Fma.IsSupported ? 1 : 0), "recorded on a host with another instruction set");
 
         using var cases = new FuzzCases((int)header["seed"], vectorsOnly: header["vectors"] != 0);
-        var digests = cases.Digests(header["tests"], (int)header["chunk"], lazyFlags: false);
+        var digests = cases.Digests(header["tests"], (int)header["chunk"], lazyFlags: false, shared);
         Assert.Equal(lines.Length - 1, digests.Count);
         for (int i = 0; i < digests.Count; i++)
             Assert.True(lines[i + 1] == digests[i],

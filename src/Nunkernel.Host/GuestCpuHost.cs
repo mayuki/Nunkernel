@@ -31,13 +31,16 @@ public sealed record GuestCpuStatistics(
 /// What is weaker than kwemu: a store into code takes effect when the code's page is next entered from another
 /// page, at the next IC IVAU of the code or at a flush of its mapping, not at the next instruction: as on hardware,
 /// which asks for the IC IVAU. NZCV in an event's registers is what the guest's code can still read: flags that the code is about to
-/// set again without reading them may be older ones. One CPU only: the atomic and exclusive instructions are
-/// translated as plain accesses, and the monitor of LDXR and STXR is the engine's own (closed at every entry from
-/// the kernel, which is where the kernel clears kwemu's).
+/// set again without reading them may be older ones. The monitor of LDXR and STXR is the engine's own (closed at
+/// every entry from the kernel, which is where the kernel clears kwemu's).
 /// </para>
 /// <para>
-/// A guest CPU is a <c>struct kw_cpu</c> of the kernel's, and has an engine of its own here, with its own code and
-/// TLBs, used by the thread that runs that CPU.
+/// Several CPUs (an SMP kernel): every CPU is an instance of the kernel in threads of its own, with its own
+/// <c>struct kw_cpu</c>, and has an engine of its own here, with its own code and TLBs (<see cref="Seat"/>). The
+/// engines know of each other (<see cref="CpuEnginePeers"/>): atomic instructions are the host's locked ones, an
+/// IC IVAU on one CPU reaches every engine before it runs another block, and generated code reads the CPU's word of
+/// pending interrupts at every block, as kwemu does, so that another CPU's request (a TLB flush, say) does not wait
+/// for the end of a slice. The kernel has every CPU flush its own TLB, which is the hook of that CPU.
 /// </para>
 /// </remarks>
 internal sealed unsafe class GuestCpuHost : IDisposable
@@ -52,13 +55,9 @@ internal sealed unsafe class GuestCpuHost : IDisposable
     private readonly bool _countHandBacks = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_UNTRANSLATED") is not null;
     private readonly Lock _gate = new();
     private volatile Core[] _cores = [];
-    [ThreadStatic] private static Core? t_core;
-    private Func<long, long, int> _interpret = null!;
-    private Action<long> _flushKwemu = null!;
-    private byte* _mem;
-    private ulong _memSize;
 
-    public GuestCpuHost()
+    /// <param name="severalCpus">The kernel may start more CPUs than one: their engines are peers.</param>
+    public GuestCpuHost(bool severalCpus = false)
     {
         // (NUNKERNEL_CPU_CACHE_MB: the size of a CPU's code cache; NUNKERNEL_CPU_MAP, _TLB, _GROUPS: the guest
         // registers held in host registers, as 31,8,9,...; the TLB's entries; 0 for no access groups: to try others)
@@ -71,6 +70,8 @@ internal sealed unsafe class GuestCpuHost : IDisposable
             Mapped = Env("NUNKERNEL_CPU_MAP") is { } map ? [.. map.Split(',').Select(int.Parse)] : defaults.Mapped,
             TlbEntries = Env("NUNKERNEL_CPU_TLB") is { } tlb ? int.Parse(tlb) : defaults.TlbEntries,
             AccessGroups = Env("NUNKERNEL_CPU_GROUPS") != "0",
+            Peers = severalCpus ? new CpuEnginePeers() : null,
+            PollInterrupts = severalCpus,
         };
     }
 
@@ -84,17 +85,10 @@ internal sealed unsafe class GuestCpuHost : IDisposable
             Core[] cores = _cores;
             var untranslated = new Dictionary<uint, long>();
             foreach (Core c in cores)
-                foreach (var (word, n) in c.Untranslated) untranslated[word & ~0x1F03FFu] = untranslated.GetValueOrDefault(word & ~0x1F03FFu) + n;
+                lock (c.Untranslated)
+                    foreach (var (word, n) in c.Untranslated) untranslated[word & ~0x1F03FFu] = untranslated.GetValueOrDefault(word & ~0x1F03FFu) + n;
             CpuEngineStatistics engine = default;
-            foreach (Core c in cores)
-            {
-                CpuEngineStatistics e = c.Engine.Statistics;
-                engine = cores[0] == c ? e : new(engine.Blocks + e.Blocks, engine.Instructions + e.Instructions, engine.CodeBytes + e.CodeBytes,
-                    engine.StubBytes + e.StubBytes, engine.TranslateTime + e.TranslateTime, engine.NativeExits + e.NativeExits,
-                    engine.LinkExits + e.LinkExits, engine.IndirectMisses + e.IndirectMisses, engine.TlbFills + e.TlbFills,
-                    engine.HandBacks + e.HandBacks, engine.Invalidated + e.Invalidated, engine.PageRefills + e.PageRefills,
-                    engine.CacheFlushes + e.CacheFlushes, engine.Flushes + e.Flushes, engine.Faults + e.Faults, engine.StoresIntoCode + e.StoresIntoCode);
-            }
+            foreach (Core c in cores) engine += c.Engine.Statistics;
             return new(engine, cores.Sum(c => c.Runs), cores.Sum(c => c.Native), cores.Sum(c => c.Interpreted), cores.Sum(c => c.InterpreterCalls),
                 [.. untranslated.Select(p => (Word: p.Key, Count: p.Value)).OrderByDescending(p => p.Count).Take(40)]);
         }
@@ -108,7 +102,7 @@ internal sealed unsafe class GuestCpuHost : IDisposable
     {
         Core[] cores = _cores;
         static IEnumerable<string> Lines(IEnumerable<Dictionary<uint, long>> counts)
-            => counts.SelectMany(d => d).GroupBy(p => p.Key, p => p.Value).Select(g => (Word: g.Key, Count: g.Sum()))
+            => counts.SelectMany(d => { lock (d) return d.ToArray(); }).GroupBy(p => p.Key, p => p.Value).Select(g => (Word: g.Key, Count: g.Sum()))
                 .OrderByDescending(p => p.Count).Select(p => $"{p.Word:x8} {p.Count}");
         File.WriteAllLines(path, Lines(cores.Select(c => c.Untranslated)));
         // And the translated instructions that generated code handed back (a fault, a case that is the interpreter's)
@@ -116,51 +110,69 @@ internal sealed unsafe class GuestCpuHost : IDisposable
         if (Environment.GetEnvironmentVariable("NUNKERNEL_CPU_DUMP") is { Length: > 0 } dump && cores.Length > 0) cores[0].Engine.DumpCode(dump);
     }
 
-    /// <summary>The instantiated kernel: its memory, kwemu's own run loop and its flush.</summary>
-    public void Attach(WasmInstance instance)
-    {
-        _mem = instance.Memory.Pointer;
-        _memSize = instance.Memory.Size;
-        _interpret = instance.GetFunction<Func<long, long, int>>(KernelCpuHooks.RunExport);
-        _flushKwemu = instance.GetFunction<Action<long>>(KernelCpuHooks.FlushExport);
-    }
+    /// <summary>A place for one instance of the kernel, which is one CPU of an SMP kernel: made before the instance, for its imports.</summary>
+    public Seat NewSeat() => new(this);
 
-    /// <summary>A call from a rewritten function of the kernel (through kw_host_jit_compile): a is the CPU.</summary>
-    public int Hook(long a, long b, int slot)
+    /// <summary>
+    /// One instance of the kernel: its own exports of kwemu's run loop and flush, and the CPU (<c>struct kw_cpu</c>)
+    /// that its threads run, one of them at a time.
+    /// </summary>
+    public sealed class Seat
     {
-        switch (slot)
+        private readonly GuestCpuHost _host;
+        private Core[] _cores = [];
+        private Core? _last;
+        internal Func<long, long, int> Interpret = null!;
+        internal Action<long> FlushKwemu = null!;
+        internal byte* Mem;
+        internal ulong MemSize;
+
+        internal Seat(GuestCpuHost host) => _host = host;
+
+        /// <summary>The instantiated kernel: its memory, kwemu's own run loop and its flush.</summary>
+        public void Attach(WasmInstance instance)
         {
-            case KernelCpuHooks.SlotRun:
-                return CoreOf(a, make: true)!.Run(b);
-            case KernelCpuHooks.SlotFlushAll:
-                CoreOf(a, make: false)?.FlushAll();
-                return 0;
-            case KernelCpuHooks.SlotFlushFrom:
-                if (CoreOf(a, make: false) is { } from) from.FlushFrom = (ulong)b;
-                return 0;
-            case KernelCpuHooks.SlotFlushTo:
-                if (CoreOf(a, make: false) is { } to) to.Engine.FlushRange(to.FlushFrom, (ulong)b);
-                return 0;
-            default:
-                throw new InvalidOperationException($"kw_host_jit_compile called for slot {slot} while the host runs guest code");
+            Mem = instance.Memory.Pointer;
+            MemSize = instance.Memory.Size;
+            Interpret = instance.GetFunction<Func<long, long, int>>(KernelCpuHooks.RunExport);
+            FlushKwemu = instance.GetFunction<Action<long>>(KernelCpuHooks.FlushExport);
         }
-    }
 
-    /// <summary>The engine of a guest CPU: the one this thread used last, or found, or (for a CPU that runs now) made.</summary>
-    private Core? CoreOf(long cpuAddress, bool make)
-    {
-        Core? core = t_core;
-        if (core is not null && core.Address == cpuAddress && core.Host == this) return core;
-        foreach (Core c in _cores)
-            if (c.Address == cpuAddress) return t_core = c;
-        if (!make) return null; // a CPU that has run no guest code yet has nothing to flush
-        lock (_gate)
+        /// <summary>A call from a rewritten function of the kernel (through kw_host_jit_compile): a is the CPU.</summary>
+        public int Hook(long a, long b, int slot)
         {
-            core = new Core(this, cpuAddress);
+            switch (slot)
+            {
+                case KernelCpuHooks.SlotRun:
+                    return CoreOf(a, make: true)!.Run(b);
+                case KernelCpuHooks.SlotFlushAll:
+                    CoreOf(a, make: false)?.FlushAll();
+                    return 0;
+                case KernelCpuHooks.SlotFlushFrom:
+                    if (CoreOf(a, make: false) is { } from) from.FlushFrom = (ulong)b;
+                    return 0;
+                case KernelCpuHooks.SlotFlushTo:
+                    if (CoreOf(a, make: false) is { } to) to.Engine.FlushRange(to.FlushFrom, (ulong)b);
+                    return 0;
+                default:
+                    throw new InvalidOperationException($"kw_host_jit_compile called for slot {slot} while the host runs guest code");
+            }
+        }
+
+        /// <summary>The engine of a guest CPU: the one used last, or found, or (for a CPU that runs now) made.</summary>
+        private Core? CoreOf(long cpuAddress, bool make)
+        {
+            Core? core = _last;
+            if (core is not null && core.Address == cpuAddress) return core;
+            foreach (Core c in _cores)
+                if (c.Address == cpuAddress) return _last = c;
+            if (!make) return null; // a CPU that has run no guest code yet has nothing to flush
+            core = new Core(_host, this, cpuAddress);
             _cores = [.. _cores, core];
+            lock (_host._gate) _host._cores = [.. _host._cores, core];
+            if (_host._countHandBacks) Console.Error.WriteLine($"[host] cpu: generated code at {core.Engine.CodeRange.Address:x}, {core.Engine.CodeRange.Bytes >> 20} MiB");
+            return _last = core;
         }
-        if (_countHandBacks) Console.Error.WriteLine($"[host] cpu: generated code at {core.Engine.CodeRange.Address:x}, {core.Engine.CodeRange.Bytes >> 20} MiB");
-        return t_core = core;
     }
 
     public void Dispose()
@@ -172,6 +184,7 @@ internal sealed unsafe class GuestCpuHost : IDisposable
     private sealed class Core : IGuestPages
     {
         public readonly GuestCpuHost Host;
+        public readonly Seat Seat;
         public readonly long Address;
         public readonly CpuEngine Engine;
         public readonly Dictionary<uint, long> Untranslated = [], HandedBack = [];
@@ -182,10 +195,10 @@ internal sealed unsafe class GuestCpuHost : IDisposable
         private ulong _physBase, _pgd = ulong.MaxValue;
         private bool _flushingKwemu;
 
-        public Core(GuestCpuHost host, long address)
+        public Core(GuestCpuHost host, Seat seat, long address)
         {
-            Host = host; Address = address;
-            _mem = host._mem; _memSize = host._memSize;
+            Host = host; Seat = seat; Address = address;
+            _mem = seat.Mem; _memSize = seat.MemSize;
             Engine = new CpuEngine(host._options, this);
         }
 
@@ -203,10 +216,10 @@ internal sealed unsafe class GuestCpuHost : IDisposable
             if (Engine.TakeCodeAnnounced())
             {
                 _flushingKwemu = true; // (the flush calls the host like any other, and this one is not the kernel's)
-                Host._flushKwemu(Address);
+                Seat.FlushKwemu(Address);
                 _flushingKwemu = false;
             }
-            return Host._interpret(Address, regsAddress);
+            return Seat.Interpret(Address, regsAddress);
         }
 
         /// <summary>kw_run: runs guest code from regs until an event, which is the result.</summary>
@@ -226,6 +239,9 @@ internal sealed unsafe class GuestCpuHost : IDisposable
             long budget = *(long*)(cpu + CpuBudget);
             ulong irq = *(ulong*)(cpu + CpuIrqPending);
             if (budget <= 0 || (irq != 0 && *(uint*)(_mem + irq) != 0)) return Interpret(regsAddress);
+            // (with several CPUs generated code reads the word at every block, and leaves as for the end of a slice:
+            // kwemu then finds the interrupt on its entry)
+            Engine.InterruptWord = irq != 0 ? (uint*)(_mem + irq) : null;
 
             uint* nzcv = (uint*)((byte*)regs + RegsNzcv);
             Engine.Flags = CpuEngine.FlagsFromNzcv(*nzcv);
@@ -281,15 +297,21 @@ internal sealed unsafe class GuestCpuHost : IDisposable
                             count = Engine.ExitCount;
                             uint word = Engine.ExitWord;
                             if ((word & 0xFFFFF0FF) == 0xD503305F) Engine.Monitor = null; // CLREX
-                            ref long n = ref CollectionsMarshal.GetValueRefOrAddDefault(Untranslated, word, out _);
-                            n++;
+                            lock (Untranslated)
+                            {
+                                ref long n = ref CollectionsMarshal.GetValueRefOrAddDefault(Untranslated, word, out _);
+                                n++;
+                            }
                             break;
                         }
                     case CpuExit.HandBack:
                         if (Host._countHandBacks && (regs[32] & 3) == 0 && regs[32] >> 48 == 0 && ResolveExec(regs[32] >> 12) is var at && at != null)
                         {
-                            ref long times = ref CollectionsMarshal.GetValueRefOrAddDefault(HandedBack, *(uint*)(at + (regs[32] & 0xFFF)), out _);
-                            times++;
+                            lock (HandedBack)
+                            {
+                                ref long times = ref CollectionsMarshal.GetValueRefOrAddDefault(HandedBack, *(uint*)(at + (regs[32] & 0xFFF)), out _);
+                                times++;
+                            }
                         }
                         if (StoreExclusive(regs) is int outcome)
                         {
@@ -361,15 +383,32 @@ internal sealed unsafe class GuestCpuHost : IDisposable
                 }
                 ulong value = rt == 31 ? 0 : regs[rt];
                 byte* at = page + (va & 0xFFF);
-                switch (size)
+                if (Host._options.Peers is not null)
                 {
-                    case 0: *at = (byte)value; break;
-                    case 1: *(ushort*)at = (ushort)value; break;
-                    case 2: *(uint*)at = (uint)value; break;
-                    default: *(ulong*)at = value; break;
+                    // Several CPUs: the store is made only if the bytes are still what the load-exclusive read
+                    // (Interlocked's overloads for the narrow widths are .NET 9's)
+                    ulong read = Engine.MonitorValue;
+                    bool stored = size switch
+                    {
+                        0 => Interlocked.CompareExchange(ref *at, (byte)value, (byte)read) == (byte)read,
+                        1 => Interlocked.CompareExchange(ref *(ushort*)at, (ushort)value, (ushort)read) == (ushort)read,
+                        2 => Interlocked.CompareExchange(ref *(uint*)at, (uint)value, (uint)read) == (uint)read,
+                        _ => Interlocked.CompareExchange(ref *(ulong*)at, value, read) == read,
+                    };
+                    if (stored) status = 0;
                 }
-                Engine.Revalidate(page);
-                status = 0;
+                else
+                {
+                    switch (size)
+                    {
+                        case 0: *at = (byte)value; break;
+                        case 1: *(ushort*)at = (ushort)value; break;
+                        case 2: *(uint*)at = (uint)value; break;
+                        default: *(ulong*)at = value; break;
+                    }
+                    status = 0;
+                }
+                if (status == 0) Engine.Revalidate(page);
             }
             if (rs != 31) regs[rs] = status;
             regs[32] = pc + 4;

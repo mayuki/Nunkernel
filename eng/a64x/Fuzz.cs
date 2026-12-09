@@ -28,8 +28,11 @@ internal sealed unsafe partial class Fuzz : IDisposable
     private readonly Dictionary<uint, long> _notNative = [];
     private long _tests, _native, _skipped, _handedBack, _bad, _instructions;
 
-    public Fuzz(int seed, uint[]? words, bool lazyFlags, bool fpsr, int[] mapped)
+    private readonly bool _shared;
+
+    public Fuzz(int seed, uint[]? words, bool lazyFlags, bool fpsr, int[] mapped, bool shared = false)
     {
+        _shared = shared;
         _cases = new FuzzCases(seed, words, single: Environment.GetEnvironmentVariable("FUZZ_SINGLE") is not null,
             vectorsOnly: Environment.GetEnvironmentVariable("FUZZ_SIMD") is not null);
         _words = words is not null; _lazyFlags = lazyFlags; _fpsr = fpsr; _mapped = mapped;
@@ -48,7 +51,7 @@ internal sealed unsafe partial class Fuzz : IDisposable
     {
         while (_tests < count)
         {
-            using CpuEngine e = _cases.NewEngine(_lazyFlags, _mapped);
+            using CpuEngine e = _cases.NewEngine(_lazyFlags, _mapped, _shared);
             var tests = _cases.NewRound(e, count - _tests);
             Check(uc_open(2, 0, out nint uc));
             Check(uc_ctl(uc, 7 | 1 << 26 | 1 << 30, 3)); // the CPU model with everything

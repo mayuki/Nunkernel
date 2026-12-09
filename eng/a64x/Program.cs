@@ -27,7 +27,7 @@ using Nunkernel.GuestCpu;
 //                         translate every instruction of an ELF's executable segments and report the time
 unsafe
 {
-    bool fixedOffset = false, lockstep = false, alwaysSave = false, abiFlags = false, callRet = true, lazyFlags = false, fpsr = false;
+    bool fixedOffset = false, lockstep = false, alwaysSave = false, abiFlags = false, callRet = true, lazyFlags = false, fpsr = false, shared = false;
     long fuzz = 0;
     int seed = 1;
     uint[]? words = null;
@@ -50,6 +50,7 @@ unsafe
             case "--words": words = [.. File.ReadLines(args[++ai]).Select(l => l.Split(' ', StringSplitOptions.RemoveEmptyEntries)).Where(p => p.Length > 0).Select(p => Convert.ToUInt32(p[0], 16))]; break;
             case "--lazy-flags": lazyFlags = true; break;
             case "--fpsr": fpsr = true; break;
+            case "--shared": shared = true; break;
             case "--record": record = args[++ai]; break;
             case "--translate-all": return TranslateAll(args[++ai], fixedOffset, args.Length > ai + 1 ? int.Parse(args[ai + 1]) : 3);
             case "--map": mapped = args[++ai] == "auto" ? null : [.. args[ai].Split(',', StringSplitOptions.RemoveEmptyEntries).Select(int.Parse)]; break;
@@ -58,7 +59,7 @@ unsafe
     }
     if (fuzz > 0)
     {
-        using var f = new Fuzz(seed, words, lazyFlags, fpsr, mapped ?? [31, 0, 1, 8, 9, 19, 20, 2, 10, 21]);
+        using var f = new Fuzz(seed, words, lazyFlags, fpsr, mapped ?? [31, 0, 1, 8, 9, 19, 20, 2, 10, 21], shared);
         int differ = f.Run(fuzz);
         if (record is not null)
         {

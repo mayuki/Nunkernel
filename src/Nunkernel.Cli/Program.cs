@@ -309,7 +309,7 @@ static void PrintStatistics(LinuxMachine machine, Stopwatch sw)
         var e = c.Engine;
         long all = c.NativeInstructions + c.Interpreted;
         Console.Error.WriteLine($"[host] cpu: {c.NativeInstructions:N0} instructions as machine code, {c.Interpreted:N0} interpreted ({100.0 * c.Interpreted / Math.Max(1, all):F2}%) in {c.InterpreterCalls:N0} calls; {c.Runs:N0} runs, {e.NativeExits:N0} exits from machine code ({e.LinkExits:N0} to link, {e.IndirectMisses:N0} indirect, {e.TlbFills:N0} TLB fills, {e.Faults:N0} faults, {e.HandBacks:N0} handed back)");
-        Console.Error.WriteLine($"[host] cpu: {e.Blocks:N0} blocks of {e.Instructions:N0} instructions translated in {e.TranslateTime.TotalMilliseconds:F0} ms, {e.CodeBytes / 1024:N0} KiB of code and {e.StubBytes / 1024:N0} KiB of stubs; {e.Invalidated:N0} blocks invalidated, {e.StoresIntoCode:N0} pages of code stored into, {e.PageRefills:N0} page slots filled, {e.Flushes:N0} flushes of the mappings, {e.CacheFlushes} of the code");
+        Console.Error.WriteLine($"[host] cpu: {e.Blocks:N0} blocks of {e.Instructions:N0} instructions translated in {e.TranslateTime.TotalMilliseconds:F0} ms, {e.CodeBytes / 1024:N0} KiB of code and {e.StubBytes / 1024:N0} KiB of stubs; {e.Invalidated:N0} blocks invalidated, {e.StoresIntoCode:N0} pages of code stored into, {e.PageRefills:N0} page slots filled, {e.Flushes:N0} flushes of the mappings, {e.CacheFlushes} of the code{(e.Announced > 0 ? $"; {e.Announced:N0} pages checked for other CPUs' new code" : "")}");
         if (c.Untranslated.Count > 0)
             Console.Error.WriteLine("[host] cpu: untranslated instructions (word with its register fields cleared, times): " + string.Join(", ", c.Untranslated.Select(u => $"{u.Word:x8} {u.Count:N0}")));
     }
@@ -430,7 +430,7 @@ internal sealed record CliOptions
                              CIL in the background (a spike; x64 Linux only)
           --cpu-native       run the guest's code on the host's own engine instead of kwemu's JIT: AArch64
                              translated straight to machine code, kwemu's interpreter for what has no translation
-                             (experimental; x64 Linux and one CPU only)
+                             (experimental; x64 Linux only; with --cpus every CPU has an engine of its own)
           --no-kernel-split  compile every function of the kernel in one method: the JIT then leaves the largest
                              unoptimized, kwemu's interpreter among them (by default they are split; a precompiled
                              kernel has them whole either way, crossgen2 optimizes them whatever their size)

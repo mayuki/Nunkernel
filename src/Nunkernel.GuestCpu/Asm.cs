@@ -213,6 +213,34 @@ internal unsafe sealed class Asm
     /// <summary>jrcxz rel8: a jump that reads no flags.</summary>
     public byte* Jrcxz() { B(0xE3); byte* at = P; B(0); return at; }
     public void CmovRM(int cc, bool w, int dst, int bas, int disp) { Rex(w, dst, 0, bas); B(0x0F); B(0x40 | cc); ModMem(dst, bas, disp); }
+    /// <summary>cmp a, b at 1 &lt;&lt; size bytes.</summary>
+    public void CmpRR(int size, int a, int b)
+    {
+        if (size == 1) B(0x66);
+        Rex(size == 3, b, 0, a, force: size == 0 && (a >= 4 || b >= 4));
+        B(size == 0 ? 0x38 : 0x39);
+        ModRR(b, a);
+        FlagsDirty = true;
+    }
+
+    // ---- what several CPUs need: one instruction is the whole read and write ----
+
+    private void Locked(int size, int op, int bas, int disp, int reg)
+    {
+        if (size == 1) B(0x66);
+        Rex(size == 3, reg, 0, bas, force: size == 0 && reg >= 4);
+        if (op >= 0x100) B(0x0F);
+        B((op & 0xFF) | (size == 0 ? 0 : 1));
+        ModMem(reg, bas, disp);
+    }
+
+    /// <summary>lock cmpxchg [bas], src at 1 &lt;&lt; size bytes: if what is there is A's (AL, AX, EAX, RAX), src is stored and ZF set; else A gets what is there.</summary>
+    public void LockCmpxchg(int size, int bas, int src) { B(0xF0); Locked(size, 0x1B0, bas, 0, src); FlagsDirty = true; }
+    /// <summary>lock xadd [bas], reg: reg gets what was there, which reg is added to.</summary>
+    public void LockXadd(int size, int bas, int reg) { B(0xF0); Locked(size, 0x1C0, bas, 0, reg); FlagsDirty = true; }
+    /// <summary>xchg [bas + disp], reg: locked by itself, a full barrier, and no flags.</summary>
+    public void Xchg(int size, int bas, int disp, int reg) => Locked(size, 0x86, bas, disp, reg);
+
     public void Ldmxcsr(int bas, int disp) { Rex(false, 0, 0, bas); B(0x0F); B(0xAE); ModMem(2, bas, disp); }
     public void Stmxcsr(int bas, int disp) { Rex(false, 0, 0, bas); B(0x0F); B(0xAE); ModMem(3, bas, disp); }
 

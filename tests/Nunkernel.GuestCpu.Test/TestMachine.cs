@@ -11,13 +11,26 @@ internal sealed unsafe class TestMachine : IGuestPages, IDisposable
     public const ulong CodeAt = 0x40_0000, DataAt = 0x80_0000, StackTop = 0x90_0000;
     public const int CodePage = 0, DataPage = 4, StackPage = 5, StackPages = 4, SparePage = 10, Pages = 16;
 
-    private readonly byte* _memory = (byte*)NativeMemory.AlignedAlloc(Pages * 4096, 4096);
-    private readonly Dictionary<ulong, (int Page, bool Write, bool Execute)> _map = [];
+    private readonly byte* _memory;
+    private readonly Dictionary<ulong, (int Page, bool Write, bool Execute)> _map;
+    private readonly bool _another;
     public readonly byte* Regs = (byte*)NativeMemory.AlignedAlloc(800, 16); // struct kw_regs
     public readonly CpuEngine Engine;
 
+    /// <summary>One more CPU of a machine: its memory and mappings, registers and an engine of its own.</summary>
+    public TestMachine(TestMachine first, CpuEngineOptions options)
+    {
+        _memory = first._memory; _map = first._map; _another = true;
+        new Span<byte>(Regs, 800).Clear();
+        Engine = new CpuEngine(options, this);
+        Engine.Flags = CpuEngine.FlagsFromNzcv(0);
+        X(31) = StackTop - 2 * 4096;
+    }
+
     public TestMachine(CpuEngineOptions? options = null)
     {
+        _memory = (byte*)NativeMemory.AlignedAlloc(Pages * 4096, 4096);
+        _map = [];
         new Span<byte>(_memory, Pages * 4096).Clear();
         new Span<byte>(Regs, 800).Clear();
         Engine = new CpuEngine(options ?? new CpuEngineOptions(), this);
@@ -86,7 +99,7 @@ internal sealed unsafe class TestMachine : IGuestPages, IDisposable
     public void Dispose()
     {
         Engine.Dispose();
-        NativeMemory.AlignedFree(_memory);
+        if (!_another) NativeMemory.AlignedFree(_memory);
         NativeMemory.AlignedFree(Regs);
     }
 }

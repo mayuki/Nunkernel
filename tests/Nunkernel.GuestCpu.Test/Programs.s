@@ -117,6 +117,54 @@ Two:    // x0 = 2
         mov     x0, #2
         udf     #0
 
+Counting: // x0 times: one more in [x2] (LDADD), in [x2, #8] (a load- and store-exclusive loop) and in [x2, #16] (CAS); bit x12 set in [x2, #24] (LDSET), which x13 counts when it was not set
+10:     mov     x3, #1
+        ldadd   x3, x4, [x2]
+        add     x5, x2, #8
+11:     ldxr    x6, [x5]
+        add     x6, x6, #1
+        stxr    w7, x6, [x5]
+        cbnz    w7, 11b
+        add     x5, x2, #16
+        ldr     x8, [x5]
+12:     mov     x9, x8
+        add     x10, x8, #1
+        cas     x8, x10, [x5]
+        cmp     x8, x9
+        b.ne    12b
+        add     x5, x2, #24
+        ldset   x12, x11, [x5]
+        tst     x11, x12
+        cinc    x13, x13, eq
+        subs    x0, x0, #1
+        b.ne    10b
+        udf     #0
+
+Watch:  // calls the function at x10 until it gives something other than 1, which is x0; x1 = the calls
+        mov     x1, #0
+13:     blr     x10
+        add     x1, x1, #1
+        cmp     x0, #1
+        b.eq    13b
+        udf     #0
+
+GiveOne: // a function: x0 = 1
+        mov     x0, #1
+        ret
+
+Announce: // stores w4 at x5 and announces it as code
+        str     w4, [x5]
+        ic      ivau, x5
+        udf     #0
+
+Barriers: // x0 = [x2] after a store-release, between full barriers
+        dmb     ish
+        stlr    x1, [x2]
+        dsb     sy
+        dmb     ishld
+        ldar    x0, [x2]
+        udf     #0
+
 CallFar: // x0 = what the function at x10's page start + 0x100 leaves there, called by a branch across pages
         bl      Far
         add     x0, x0, #1000

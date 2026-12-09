@@ -67,6 +67,12 @@ public sealed class CpuEngineOptions
     public bool SvcExits { get; init; }
     /// <summary>Read the interrupt word at every block (several CPUs); false: only the budget ends a slice.</summary>
     public bool PollInterrupts { get; init; }
+    /// <summary>
+    /// The engines of the other CPUs on this memory, and this one's place among them; null: one CPU. With it an
+    /// atomic instruction is one locked instruction of the host, a store-exclusive is a compare-and-swap against
+    /// what its load-exclusive read, STLR, DSB and DMB (but for the kinds x64 keeps anyway) are full barriers, and an IC IVAU reaches every engine.
+    /// </summary>
+    public CpuEnginePeers? Peers { get; init; }
     /// <summary>Guest instructions per block at most.</summary>
     public int MaxBlock { get; init; } = 64;
     /// <summary>Guest registers held in host registers, the most wanted first (31 = SP).</summary>
@@ -82,10 +88,47 @@ public sealed class CpuEngineOptions
     public int CodeCacheBytes { get; init; } = 1 << 30;
 }
 
+/// <summary>
+/// The engines of the CPUs that share one memory (<see cref="CpuEngineOptions.Peers"/>). What one CPU's guest
+/// announces as new code (IC IVAU), every other engine checks its code of that page against before it runs another
+/// block: as on hardware, where the instruction reaches every CPU's cache.
+/// </summary>
+public sealed class CpuEnginePeers
+{
+    private readonly Lock _gate = new();
+    private volatile CpuEngine[] _engines = [];
+
+    internal void Add(CpuEngine engine)
+    {
+        lock (_gate) _engines = [.. _engines, engine];
+    }
+
+    internal void Remove(CpuEngine engine)
+    {
+        lock (_gate) _engines = [.. _engines.Where(e => e != engine)];
+    }
+
+    /// <summary>New code in a page of guest memory (its host address), announced on one engine's CPU.</summary>
+    internal void Announce(CpuEngine from, nint page)
+    {
+        foreach (CpuEngine engine in _engines)
+            if (engine != from) engine.Announced(page);
+    }
+}
+
 /// <summary>Counters of an engine.</summary>
 public readonly record struct CpuEngineStatistics(
     long Blocks, long Instructions, long CodeBytes, long StubBytes, TimeSpan TranslateTime, long NativeExits, long LinkExits,
-    long IndirectMisses, long TlbFills, long HandBacks, long Invalidated, long PageRefills, long CacheFlushes, long Flushes, long Faults, long StoresIntoCode);
+    long IndirectMisses, long TlbFills, long HandBacks, long Invalidated, long PageRefills, long CacheFlushes, long Flushes, long Faults, long StoresIntoCode,
+    long Announced = 0)
+{
+    /// <summary>The counters of two engines together.</summary>
+    public static CpuEngineStatistics operator +(CpuEngineStatistics a, CpuEngineStatistics b) => new(
+        a.Blocks + b.Blocks, a.Instructions + b.Instructions, a.CodeBytes + b.CodeBytes, a.StubBytes + b.StubBytes, a.TranslateTime + b.TranslateTime,
+        a.NativeExits + b.NativeExits, a.LinkExits + b.LinkExits, a.IndirectMisses + b.IndirectMisses, a.TlbFills + b.TlbFills, a.HandBacks + b.HandBacks,
+        a.Invalidated + b.Invalidated, a.PageRefills + b.PageRefills, a.CacheFlushes + b.CacheFlushes, a.Flushes + b.Flushes, a.Faults + b.Faults,
+        a.StoresIntoCode + b.StoresIntoCode, a.Announced + b.Announced);
+}
 
 /// <summary>
 /// AArch64 user code as x64 machine code: the code cache, the guest's pages as the engine knows them (a software TLB
@@ -121,6 +164,9 @@ public sealed unsafe partial class CpuEngine : IDisposable
     internal const int SFlags = 0, SBudget = 8, SIrq = 16, SInfo = 24, SInfo2 = 32, SResume = 40, SSpBase = 48, SSpLimit = 56, SScratch = 64;
     internal const int SExclAddr = 80, SExclSize = 88;   // the exclusive monitor: the address (all ones: closed) and the bytes
     internal const int SMxcsr = 92, SMxcsrClean = 96;    // MXCSR as generated code left it, and as it starts with
+    // Several CPUs: a word another CPU's engine sets to have this one leave generated code at its next block; what
+    // the load-exclusive read; a word to exchange with, for a barrier; a word that stays zero
+    internal const int SPoll = 100, SExclValue = 104, SBarrier = 112, SZero = 120;
     internal const int SConst = 128, ConstCount = 120;    // 16-byte constants of generated code
     // The jump cache: an entry is a guest pc (all ones: none), the code for it, and the id of the page the code is of
     internal const int SGroup = SConst + ConstCount * 16, GroupSlots = 16; // what to add to an address, by group of accesses of the block that runs
@@ -192,7 +238,10 @@ public sealed unsafe partial class CpuEngine : IDisposable
     private readonly IGuestPages _pages;
     private readonly byte* _state, _code, _hotEnd, _codeEnd;
     private byte* _hotStart, _coldStart;
-    private readonly delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, int> _enter;
+    // A call with the runtime's transition out of managed code: generated code runs for as long as a slice lasts and
+    // touches no managed memory, so a garbage collection must not wait for it (which SuppressGCTransition would have
+    // it do: that is for calls of under a microsecond)
+    private readonly delegate* unmanaged<byte*, byte*, byte*, byte*, int> _enter;
     private readonly Translator _translator;
     private readonly PageCode?[] _slotPage = new PageCode?[SlotCount];
     private readonly Dictionary<(ulong Vpage, nint Source), PageCode> _pageCodes = [];
@@ -235,7 +284,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         Array.Fill(Map, -1);
         int mapped = Math.Min(options.Mapped.Length, options.FixedOffset ? s_hostRegs.Length - 1 : s_hostRegs.Length);
         for (int i = 0; i < mapped; i++) Map[options.Mapped[i]] = s_hostRegs[i];
-        _enter = (delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, int>)EmitStubs();
+        _enter = (delegate* unmanaged<byte*, byte*, byte*, byte*, int>)EmitStubs();
         _hotStart = A.P;
         _coldStart = ColdP;
         _translator = new Translator(this);
@@ -243,6 +292,8 @@ public sealed unsafe partial class CpuEngine : IDisposable
         new Span<byte>(_state + SJc, JcSize * JcEntry).Fill(0xFF);
         new Span<byte>(_state + STlbR, TlbSize * 32).Fill(0xFF);
         Monitor = null;
+        InterruptWord = null;
+        options.Peers?.Add(this);
     }
 
     /// <summary>Where generated code is, for a profiler's samples: the address and the bytes.</summary>
@@ -265,7 +316,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     internal int BudgetReg => Opt.FixedOffset ? Asm.R12 : Asm.R15;
 
     public CpuEngineStatistics Statistics => new(_translatedBlocks, _translatedInsns, A.P - _hotStart, ColdP - _coldStart,
-        Stopwatch.GetElapsedTime(0, _translateTicks), _nativeExits, _linkExits, _indirectMisses, _tlbFills, _handBacks, _invalidated, _refills, _cacheFlushes, _flushes, _faults, _unprotected);
+        Stopwatch.GetElapsedTime(0, _translateTicks), _nativeExits, _linkExits, _indirectMisses, _tlbFills, _handBacks, _invalidated, _refills, _cacheFlushes, _flushes, _faults, _unprotected, _announcedPages);
 
     // ---- NZCV, as generated code keeps it when it is not in the host's flags ----
 
@@ -316,10 +367,66 @@ public sealed unsafe partial class CpuEngine : IDisposable
         return announced;
     }
 
-    /// <summary>The word generated code reads for a pending interrupt (<see cref="CpuEngineOptions.PollInterrupts"/>).</summary>
+    /// <summary>With several CPUs: what the load-exclusive that opened the <see cref="Monitor"/> read, which its store-exclusive compares with.</summary>
+    public ulong MonitorValue => *(ulong*)(_state + SExclValue);
+
+    /// <summary>The word generated code reads for a pending interrupt (<see cref="CpuEngineOptions.PollInterrupts"/>); null: none.</summary>
     public uint* InterruptWord
     {
-        set => *(uint**)(_state + SIrq) = value;
+        set => *(uint**)(_state + SIrq) = value != null ? value : (uint*)(_state + SZero);
+    }
+
+    // ---- several CPUs ----
+
+    private const int AnnouncedMost = 4096;
+    private readonly System.Collections.Concurrent.ConcurrentQueue<nint> _announced = new();
+    private readonly HashSet<nint> _announcedNow = [];
+    private int _announcedCount;
+    private bool _announcedAll;
+    private long _announcedPages;
+
+    /// <summary>
+    /// From another CPU's thread: its guest announced new code in this page of guest memory. This engine checks its
+    /// own code of the page before it runs another block (generated code reads the word at every block's start).
+    /// A CPU that runs no guest code for long is told "every page" once its list is long.
+    /// </summary>
+    internal void Announced(nint page)
+    {
+        if (Interlocked.Increment(ref _announcedCount) <= AnnouncedMost) _announced.Enqueue(page);
+        else
+        {
+            Interlocked.Decrement(ref _announcedCount);
+            Volatile.Write(ref _announcedAll, true);
+        }
+        Volatile.Write(ref *(int*)(_state + SPoll), 1);
+    }
+
+    /// <summary>
+    /// What other CPUs announced. The word is cleared first, and the list is taken whole before a page is checked: an
+    /// announcement that comes meanwhile sets the word again, and what was stored before an announcement that is
+    /// taken here is in the page when it is checked.
+    /// </summary>
+    private void TakeAnnounced()
+    {
+        Volatile.Write(ref *(int*)(_state + SPoll), 0);
+        bool all = Interlocked.Exchange(ref _announcedAll, false);
+        while (_announced.TryDequeue(out nint page))
+        {
+            Interlocked.Decrement(ref _announcedCount);
+            _announcedNow.Add(page);
+        }
+        if (all)
+        {
+            foreach (PageCode p in _pageCodes.Values) Check(p);
+            _announcedPages += _pageCodes.Count;
+        }
+        else
+        {
+            foreach (nint page in _announcedNow) Revalidate((byte*)page);
+            _announcedPages += _announcedNow.Count;
+        }
+        _announcedNow.Clear();
+        _codeAnnounced = true;
     }
 
     // ---- stubs ----
@@ -390,6 +497,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     {
         ulong* x = (ulong*)regs;
         ref ulong pc = ref x[32];
+        if (*(int*)(_state + SPoll) != 0) TakeAnnounced();
         while (true)
         {
             Block? block = Lookup(pc);
@@ -490,6 +598,12 @@ public sealed unsafe partial class CpuEngine : IDisposable
                 case ExitSyscall:
                     return CpuExit.Syscall;
                 case ExitBudget:
+                    // (Or another CPU has something for this one: then on, unless the block still finds a reason to stop)
+                    if (*(int*)(_state + SPoll) != 0)
+                    {
+                        TakeAnnounced();
+                        continue;
+                    }
                     return CpuExit.Stop;
                 case ExitUnsupported or ExitGone:
                     if (Opt.NoChain && reason == ExitUnsupported) return CpuExit.Block;
@@ -845,18 +959,23 @@ public sealed unsafe partial class CpuEngine : IDisposable
             foreach (PageCode p in list) Check(p);
     }
 
-    /// <summary>IC IVAU: the guest announces new code at this address.</summary>
+    /// <summary>IC IVAU: the guest announces new code at this address, to every CPU.</summary>
     public void CodeChanged(ulong address)
     {
         ulong vpage = address >> 12;
         byte* page = vpage >> 36 == 0 ? _pages.ResolveExec(vpage) : null;
-        if (page != null) Revalidate(page);
+        if (page != null)
+        {
+            Revalidate(page);
+            Opt.Peers?.Announce(this, (nint)page);
+        }
         int index = (int)(vpage & (SlotCount - 1));
         if (_slotPage[index] is { } p && p.Vpage == vpage && p.Source != page) Slot(index) = 0;
     }
 
     public void Dispose()
     {
+        Opt.Peers?.Remove(this);
         munmap((nint)_state, StateSize);
         munmap((nint)_code, (nuint)Opt.CodeCacheBytes);
     }

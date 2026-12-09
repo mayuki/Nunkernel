@@ -45,9 +45,11 @@ internal sealed unsafe class FuzzCases : IGuestPages, IDisposable
         return !write && a is >= CodeBase and < CodeBase + CodeSize ? Memory + a : null;
     }
 
-    public CpuEngine NewEngine(bool lazyFlags, int[]? mapped = null) => new(new CpuEngineOptions
+    /// <summary>An engine for the tests; shared: as for a CPU among several, whose atomic instructions are the host's locked ones.</summary>
+    public CpuEngine NewEngine(bool lazyFlags, int[]? mapped = null, bool shared = false) => new(new CpuEngineOptions
     {
         NoChain = true, AlwaysSaveFlags = !lazyFlags, Mapped = mapped ?? [31, 0, 1, 8, 9, 19, 20, 2, 10, 21],
+        Peers = shared ? new CpuEnginePeers() : null,
     }, this);
 
     // ---- what to run ----
@@ -309,7 +311,7 @@ internal sealed unsafe class FuzzCases : IGuestPages, IDisposable
     /// Runs count tests and gives a digest of every <paramref name="chunk"/> of them: of how each came back, of its
     /// registers afterwards, and of the data at the chunk's end.
     /// </summary>
-    public List<string> Digests(long count, int chunk, bool lazyFlags)
+    public List<string> Digests(long count, int chunk, bool lazyFlags, bool shared = false)
     {
         var digests = new List<string>();
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -317,7 +319,7 @@ internal sealed unsafe class FuzzCases : IGuestPages, IDisposable
         Span<int> how = stackalloc int[2];
         while (done < count)
         {
-            using CpuEngine e = NewEngine(lazyFlags);
+            using CpuEngine e = NewEngine(lazyFlags, shared: shared);
             foreach (var (pc, _) in NewRound(e, count - done))
             {
                 var result = Run(e, pc);

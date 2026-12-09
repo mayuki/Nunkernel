@@ -1494,10 +1494,10 @@ of varying size compiled first made no measurable difference).
 Performance:
 
 - The guest CPU engine (`--cpu-native`, `Nunkernel.GuestCpu`): AArch64 translated straight to the host's machine
-  code, in place of kwemu's Wasm modules and of nearly all its interpreter runs. It is there for x64 Linux and one
-  guest CPU, 3.5 to 4 times as fast as the default on the .NET SDK workload and on the shell workloads above;
-  [guest-cpu-engine.md](guest-cpu-engine.md) has its design, its measurements and what is left (two CPUs, other
-  hosts, the TLB look-up, an optimizing tier).
+  code, in place of kwemu's Wasm modules and of nearly all its interpreter runs. It is there for x64 Linux, with
+  an engine for every guest CPU, 3.5 to 4.4 times as fast as the default on the .NET SDK workload and on the shell
+  workloads above; [guest-cpu-engine.md](guest-cpu-engine.md) has its design, its measurements and what is left
+  (the size of its code, an optimizing tier, code shared by the CPUs, other hosts).
 - The registers that the modules' long-lived values hold (see the profile): kwemu's temporaries would fit in
   machine registers if the parameters, their address bases and the memory's base did not hold eight of them for a
   whole method. The cheap ways around the JIT's choice were tried and cost elsewhere, and so was not having two of

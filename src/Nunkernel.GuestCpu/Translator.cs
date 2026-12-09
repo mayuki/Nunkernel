@@ -37,6 +37,7 @@ internal unsafe sealed partial class Translator
     private readonly int[] _map;
     private readonly CpuEngineOptions _opt;
     private readonly bool _soft;
+    private readonly bool _shared; // other CPUs run on this memory
     private readonly Dictionary<ulong, bool> _live = [];
     private readonly List<uint> _deps = [];
 
@@ -55,7 +56,7 @@ internal unsafe sealed partial class Translator
 
     public Translator(CpuEngine e)
     {
-        _e = e; a = e.A; _map = e.Map; _opt = e.Opt; _soft = !e.Opt.FixedOffset; _rb = e.BudgetReg;
+        _e = e; a = e.A; _map = e.Map; _opt = e.Opt; _soft = !e.Opt.FixedOffset; _shared = e.Opt.Peers is not null; _rb = e.BudgetReg;
     }
 
     /// <summary>An instruction of the block's page; elsewhere 0, which no reader takes for more than "unknown".</summary>
@@ -372,8 +373,19 @@ internal unsafe sealed partial class Translator
         byte* stopA = a.Jcc(CcL), stopB = null;
         if (_opt.PollInterrupts)
         {
+            // (and, with several CPUs, nothing from another CPU's engine waits: one test for both)
             a.MovRM(true, RAX, R13, CpuEngine.SIrq);
-            a.AluMI(CMP, false, RAX, 0, 0);
+            if (_shared)
+            {
+                a.MovRM(false, RAX, RAX, 0);
+                a.AluRM(OR, false, RAX, R13, CpuEngine.SPoll);
+            }
+            else a.AluMI(CMP, false, RAX, 0, 0);
+            stopB = a.Jcc(CcNE);
+        }
+        else if (_shared)
+        {
+            a.AluMI(CMP, false, R13, CpuEngine.SPoll, 0);
             stopB = a.Jcc(CcNE);
         }
 

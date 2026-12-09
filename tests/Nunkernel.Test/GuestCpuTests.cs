@@ -43,8 +43,47 @@ public class GuestCpuTests
         Assert.Equal(interpreted.Output, translated.Output);
     }
 
+    // The same in four processes at once, and what they wrote together
+    private static readonly string Together = BootedMachine.Script("""
+        nproc
+        for n in 1 2 3 4; do
+          ( i=0; t=$n; while [ $i -lt 4000 ]; do i=$((i+1)); t=$(( (t * 31 + i) % 1000003 )); done; echo $n $t > /tmp/t$n ) &
+        done
+        wait
+        cat /tmp/t1 /tmp/t2 /tmp/t3 /tmp/t4
+        seq 1 40000 | awk '{ s += sqrt($1) } END { printf "%.6f\n", s }'
+        """);
+
     [Fact]
-    public async Task CoreClrPassesTheRuntimeChecksOnTheEngine()
+    public async Task SeveralCpusRunMachineCodeAndComputeWhatOneComputes()
+    {
+        async Task<(string Output, Host.GuestCpuStatistics? Cpu, int Cpus)> RunAsync(int cpus)
+        {
+            await using var m = BootedMachine.CreateOrSkip(o => o with { EnableJit = false, EnableGuestCpu = true, Cpus = cpus });
+            await m.StartAsync(Token);
+            var options = new GuestProcessOptions { Timeout = TimeSpan.FromMinutes(3), ConnectTimeout = TimeSpan.FromMinutes(3) };
+            var r = await m.ExecuteAsync("sh", ["-c", Together], options, Token);
+            Assert.Equal(0, r.ExitCode);
+            return (r.StandardOutput, m.GuestCpuStatistics, m.CpusStarted);
+        }
+
+        var two = await RunAsync(2);
+        Assert.SkipWhen(two.Cpu is null, "no guest CPU engine on this host");
+        Assert.SkipWhen(two.Cpus == 1, "the kernel file carries no SMP kernel");
+        Assert.StartsWith("2\n", two.Output);
+        var cpu = two.Cpu!;
+        Assert.True(cpu.NativeInstructions > 100_000_000, $"only {cpu.NativeInstructions:N0} instructions ran as machine code");
+        Assert.True(cpu.Interpreted * 100 < cpu.NativeInstructions, $"{cpu.Interpreted:N0} instructions were the interpreter's, of {cpu.NativeInstructions:N0}");
+
+        var one = await RunAsync(1);
+        Assert.StartsWith("1\n", one.Output);
+        Assert.Equal(one.Output[2..], two.Output[2..]);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)] // every CPU with an engine of its own: the runtime's threads, its atomics and its code patches across CPUs
+    public async Task CoreClrPassesTheRuntimeChecksOnTheEngine(int cpus)
     {
         string? kernel = LinuxMachine.FindKernel();
         string? apps = DebianDotNetMachine.FindGuestApps();
@@ -64,10 +103,11 @@ public class GuestCpuTests
         using var network = new NetStack(new NetStackOptions { HostLoopback = true });
         await using var machine = LinuxMachine.Create(new LinuxMachineOptions
         {
-            KernelPath = kernel!, DistroImage = debian, MemoryMiB = 1024, Network = network, EnableGuestCpu = true,
+            KernelPath = kernel!, DistroImage = debian, MemoryMiB = 1024, Network = network, EnableGuestCpu = true, Cpus = cpus,
         });
         await machine.StartAsync(Token);
         Assert.SkipWhen(machine.GuestCpuStatistics is null, "no guest CPU engine on this host");
+        Assert.SkipWhen(cpus > 1 && machine.Cpus == 1, "the kernel file carries no SMP kernel");
         await machine.MountAsync(apps!, DebianDotNetMachine.GuestApps, readOnly: true, Token);
 
         // A JIT in the guest: its code is made, run, patched and made again under the engine

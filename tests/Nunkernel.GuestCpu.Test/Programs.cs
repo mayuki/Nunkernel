@@ -17,7 +17,12 @@ internal static class Programs
     public const int Load = 0x144;
     public const int One = 0x158;
     public const int Two = 0x160;
-    public const int CallFar = 0x168;
+    public const int Counting = 0x168;
+    public const int Watch = 0x1bc;
+    public const int GiveOne = 0x1d4;
+    public const int Announce = 0x1dc;
+    public const int Barriers = 0x1e8;
+    public const int CallFar = 0x200;
     public const int Far = 0x1100;
 
     public static readonly (int At, uint[] Words)[] Runs =
@@ -126,10 +131,53 @@ internal static class Programs
             // Two
             0xd2800040, //  160: mov x0, #0x2
             0x00000000, //  164: udf #0
+            // Counting
+            0xd2800023, //  168: mov x3, #0x1
+            0xf8230044, //  16c: ldadd x3, x4, [x2]
+            0x91002045, //  170: add x5, x2, #0x8
+            0xc85f7ca6, //  174: ldxr x6, [x5]
+            0x910004c6, //  178: add x6, x6, #0x1
+            0xc8077ca6, //  17c: stxr w7, x6, [x5]
+            0x35ffffa7, //  180: cbnz w7, 174 <Counting+0xc>
+            0x91004045, //  184: add x5, x2, #0x10
+            0xf94000a8, //  188: ldr x8, [x5]
+            0xaa0803e9, //  18c: mov x9, x8
+            0x9100050a, //  190: add x10, x8, #0x1
+            0xc8a87caa, //  194: cas x8, x10, [x5]
+            0xeb09011f, //  198: cmp x8, x9
+            0x54ffff81, //  19c: b.ne 18c <Counting+0x24>
+            0x91006045, //  1a0: add x5, x2, #0x18
+            0xf82c30ab, //  1a4: ldset x12, x11, [x5]
+            0xea0c017f, //  1a8: tst x11, x12
+            0x9a8d15ad, //  1ac: cinc x13, x13, eq
+            0xf1000400, //  1b0: subs x0, x0, #0x1
+            0x54fffda1, //  1b4: b.ne 168 <Counting>
+            0x00000000, //  1b8: udf #0
+            // Watch
+            0xd2800001, //  1bc: mov x1, #0x0
+            0xd63f0140, //  1c0: blr x10
+            0x91000421, //  1c4: add x1, x1, #0x1
+            0xf100041f, //  1c8: cmp x0, #0x1
+            0x54ffffa0, //  1cc: b.eq 1c0 <Watch+0x4>
+            0x00000000, //  1d0: udf #0
+            // GiveOne
+            0xd2800020, //  1d4: mov x0, #0x1
+            0xd65f03c0, //  1d8: ret
+            // Announce
+            0xb90000a4, //  1dc: str w4, [x5]
+            0xd50b7525, //  1e0: ic ivau, x5
+            0x00000000, //  1e4: udf #0
+            // Barriers
+            0xd5033bbf, //  1e8: dmb ish
+            0xc89ffc41, //  1ec: stlr x1, [x2]
+            0xd5033f9f, //  1f0: dsb sy
+            0xd50339bf, //  1f4: dmb ishld
+            0xc8dffc40, //  1f8: ldar x0, [x2]
+            0x00000000, //  1fc: udf #0
             // CallFar
-            0x940003e6, //  168: bl 1100 <Far>
-            0x910fa000, //  16c: add x0, x0, #0x3e8
-            0x00000000, //  170: udf #0
+            0x940003c0, //  200: bl 1100 <Far>
+            0x910fa000, //  204: add x0, x0, #0x3e8
+            0x00000000, //  208: udf #0
         ]),
         (0x1100,
         [

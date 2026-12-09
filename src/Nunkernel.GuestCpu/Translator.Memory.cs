@@ -160,10 +160,21 @@ internal unsafe sealed partial class Translator
             a.MovRI(d, (w & 0xFFFFFFE0) == 0xD53B00E0 ? 4UL : 0x8444C004UL);
             Commit(rt, d);
         }
+        else if (_shared && (w & 0xFFFFF01F) == 0xD503301F && (((w >> 5) & 7) == 4 || (((w >> 5) & 7) == 5 && ((w >> 8) & 3) is not (1 or 2))))
+        {
+            // DSB, and DMB but for the kinds that order loads before what follows, or stores before stores, which x64
+            // does by itself: a store may not pass a later load. An exchange with memory is that barrier, and
+            // leaves the flags.
+            a.Xchg(3, R13, CpuEngine.SBarrier, RAX);
+        }
         // else a hint or a barrier: nothing (one CPU)
     }
 
-    // ---- atomics, for one CPU: an instruction is atomic because nothing runs between its parts ----
+    // ---- atomics. For one CPU an instruction is atomic because nothing runs between its parts; with several
+    // (_shared) it is one locked instruction of the host, or a loop around a compare-and-swap. A store-exclusive
+    // then is a compare-and-swap against what its load-exclusive read: it fails when another CPU changed the bytes,
+    // but not when they changed and changed back, as in kwemu and QEMU. Loads need nothing more than x64 gives,
+    // and the store of STLR is an exchange, so that no later load passes it. ----
 
     private void Exclusive(uint w, ulong pc)
     {
@@ -175,6 +186,14 @@ internal unsafe sealed partial class Translator
             // LDAR, STLR
             BaseToRax(rn);
             RequireAligned(bytes, pc);
+            if (!load && _shared)
+            {
+                AccessToRax(bytes, true, pc);
+                int t = SrcZ(rt, RCX);
+                if (t != RCX) a.MovRR(true, RCX, t);
+                a.Xchg(size, RAX, 0, RCX);
+                return;
+            }
             var (bas, idx) = Access(bytes, !load, pc);
             if (load) { int d = DstZ(rt, RCX); a.Load(size, false, false, d, bas, idx, 0); CommitZ(rt, d); }
             else a.Store(size, SrcZ(rt, RCX), bas, idx, 0);
@@ -191,21 +210,32 @@ internal unsafe sealed partial class Translator
             var (bas, idx) = Access(bytes, false, pc);
             int d = DstZ(rt, RCX);
             a.Load(size, false, false, d, bas, idx, 0);
+            if (_shared) a.MovMR(true, R13, CpuEngine.SExclValue, d); // what the store-exclusive must still find
             CommitZ(rt, d);
             return;
         }
         // STXR stores if the monitor is open on exactly these bytes, and closes it either way
         a.CmpRM(true, RAX, R13, CpuEngine.SExclAddr);
-        byte* other = a.Jcc8(CcNE);
+        byte* other = a.Jcc(CcNE);
         a.AluMI(CMP, false, R13, CpuEngine.SExclSize, bytes);
-        byte* otherSize = a.Jcc8(CcNE);
+        byte* otherSize = a.Jcc(CcNE);
+        if (_shared)
+        {
+            AccessToRax(bytes, true, pc);
+            a.MovRR(true, RDX, RAX);
+            a.MovRM(true, RAX, R13, CpuEngine.SExclValue);
+            a.LockCmpxchg(size, RDX, SrcZ(rt, RCX));
+            a.Setcc(CcNE, RCX);
+            a.Movzx8(RCX, RCX);
+        }
+        else
         {
             var (bas, idx) = Access(bytes, true, pc);
             a.Store(size, SrcZ(rt, RCX), bas, idx, 0);
+            a.MovRI(RCX, 0);
         }
-        a.MovRI(RCX, 0);
         byte* done = a.Jmp8();
-        a.Here8(other); a.Here8(otherSize);
+        Patch32(other, a.P); Patch32(otherSize, a.P);
         a.MovRI(RCX, 1);
         a.Here8(done);
         a.MovMI64(R13, CpuEngine.SExclAddr, -1);
@@ -218,6 +248,17 @@ internal unsafe sealed partial class Translator
         BaseToRax(rn);
         RequireAligned(1 << size, pc);
         AccessToRax(1 << size, true, pc);
+        if (_shared)
+        {
+            a.MovRR(true, RDX, RAX);
+            int expected = SrcZ(rs, RAX);
+            if (expected != RAX) a.MovRR(true, RAX, expected);
+            a.LockCmpxchg(size, RDX, SrcZ(rt, RCX));
+            // What was there, as the access's width of it, also when the compare passed
+            if (size == 0) a.Movzx8(RAX, RAX); else if (size == 1) a.Movzx16(RAX, RAX); else if (size == 2) a.MovRR(false, RAX, RAX);
+            SetReg(rs, RAX);
+            return;
+        }
         a.Load(size, false, false, RDX, RAX, -1, 0);
         int s = SrcZ(rs, RCX);
         if (size >= 2) a.Alu(CMP, size == 3, RDX, s);
@@ -251,6 +292,11 @@ internal unsafe sealed partial class Translator
         BaseToRax(rn);
         RequireAligned(1 << size, pc);
         AccessToRax(1 << size, true, pc);
+        if (_shared)
+        {
+            SharedAtomicOp(op, size, rs, rt);
+            return;
+        }
         a.Load(size, false, false, RDX, RAX, -1, 0);
         int s = SrcZ(rs, RCX);
         if (s != RCX) a.MovRR(true, RCX, s);
@@ -269,6 +315,50 @@ internal unsafe sealed partial class Translator
         }
         a.Store(size, RCX, RAX, -1, 0);
         SetReg(rt, RDX);
+    }
+
+    /// <summary>RAX = the host address of an atomic memory operation's bytes, which other CPUs may access too.</summary>
+    private void SharedAtomicOp(int op, int size, int rs, int rt)
+    {
+        void Operand()
+        {
+            int s = SrcZ(rs, RCX);
+            if (s != RCX) a.MovRR(true, RCX, s);
+        }
+        void Narrow(int r)
+        {
+            if (size == 0) a.Movzx8(r, r); else if (size == 1) a.Movzx16(r, r);
+        }
+
+        if (op is 0 or 8)
+        {
+            // LDADD, SWP: the host has the instruction
+            Operand();
+            if (op == 0) a.LockXadd(size, RAX, RCX); else a.Xchg(size, RAX, 0, RCX);
+            Narrow(RCX);
+            SetReg(rt, RCX, size == 3);
+            return;
+        }
+        // The others: what is there (RAX), what to store for it (RCX), and again if it is no longer there
+        a.MovRR(true, RDX, RAX);
+        a.Load(size, false, false, RAX, RDX, -1, 0);
+        byte* again = a.P;
+        Operand();
+        switch (op)
+        {
+            case 1: a.Not(true, RCX); a.Alu(AND, true, RCX, RAX); break;
+            case 2: a.Alu(XOR, true, RCX, RAX); break;
+            case 3: a.Alu(OR, true, RCX, RAX); break;
+            default:
+                // The larger or the smaller of the two at the access's width: what is there, unless the register wins
+                a.CmpRR(size, RAX, RCX);
+                a.Cmov(op switch { 4 => CcG, 5 => CcL, 6 => CcA, _ => CcB }, true, RCX, RAX);
+                break;
+        }
+        a.LockCmpxchg(size, RDX, RCX);
+        byte* retry = a.Jcc8(CcNE);
+        *retry = unchecked((byte)checked((sbyte)(again - (retry + 1))));
+        SetReg(rt, RAX); // (never more than the access's width: the load and the failed exchanges leave the rest zero)
     }
 
     // ---- FP and SIMD registers: they live in the register file, and XMM0 carries what moves ----
