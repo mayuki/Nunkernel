@@ -63,10 +63,24 @@ internal sealed unsafe partial class IlTranslator
     private readonly List<(nint Cell, CpuEngine.Block Target)> _linked = [];
     private LocalBuilder? _t0, _t1, _t2, _ea, _h, _te, _ti;
     private bool _fused;  // the instruction's code is that of the next one too (RBIT and CLZ)
-    // A block that jumps to its own start is a loop of the method: the registers it reads are loaded ahead of it
-    private bool _loop;
+    // A region: the block and others of its page that it leads to by direct branches, in one method whose branches
+    // between them are branches of the method (a block that jumps to its own start is the smallest). The registers
+    // that any of them reads are loaded once, ahead of them all, and are locals throughout.
+    private bool _region;
     private uint _preload;
-    private Label _loopHead, _loopStop;
+    private int _headCount;
+    private readonly List<Body> _bodies = [];
+
+    /// <summary>A block of a region: its words, as far as the scan went, and its labels in the method.</summary>
+    private sealed class Body
+    {
+        public ulong Start;
+        public uint[] Words = [];
+        public int Count;
+        public bool Ended, Unsupported;
+        public Label Label, Stop, Reload;
+        public bool HasStop, HasReload;
+    }
 
     public long IlBytes, JitTicks, EmitTicks;
 
@@ -124,9 +138,9 @@ internal sealed unsafe partial class IlTranslator
     {
         if (_st[g] != 0) return;
         _x[g] ??= U8();
-        if (_loop)
+        if (_region)
         {
-            // Loaded ahead of the loop, once (see Translate)
+            // Loaded ahead of the region, once (see Translate)
             _preload |= 1u << g;
             _st[g] = 1;
             return;
@@ -421,7 +435,7 @@ internal sealed unsafe partial class IlTranslator
     {
         if (pc >> 12 != _pc0 >> 12) return 0;
         uint w = *(uint*)(_source + (pc & 0xFFF));
-        if (pc < _pc0 || pc >= _pc0 + (ulong)_count * 4) { _deps.Add((uint)(pc & 0xFFF)); _deps.Add(w); }
+        if (pc < _pc0 || pc >= _pc0 + (ulong)_headCount * 4) { _deps.Add((uint)(pc & 0xFFF)); _deps.Add(w); }
         return w;
     }
 
@@ -493,24 +507,15 @@ internal sealed unsafe partial class IlTranslator
     {
         long t0 = Stopwatch.GetTimestamp();
         _pc0 = pc; _page = page; _source = page.Source; _bounce = form == CpuEngine.Form.Bounced;
-        int most = _bounce ? 1 : Math.Min(_opt.MaxBlock, _insn.Length);
-        _count = 0;
         _deps.Clear(); _live.Clear();
         _calls = !s_writeBack && !s_noCalls && !_opt.NoChain && !_bounce;
         _retiredBase = 0;
-        bool ended = false, unsupported = false;
-        ulong pageEnd = (pc | 0xFFF) + 1;
-        for (ulong p = pc; p < pageEnd && _count < most; p += 4)
+        Body head = Scan(pc);
+        _headCount = head.Count;
+        if (head.Count == 0)
         {
-            uint w = *(uint*)(_source + (p & 0xFFF));
-            Fc c = Classify(w);
-            if ((c & Fc.Unknown) != 0) { unsupported = true; break; }
-            _insn[_count++] = w;
-            if ((c & (Fc.Jump | Fc.End)) != 0) { ended = true; break; }
-        }
-        if (_count == 0)
-        {
-            int run = 1;
+            ulong pageEnd = (pc | 0xFFF) + 1;
+            int most = _bounce ? 1 : Math.Min(_opt.MaxBlock, _insn.Length), run = 1;
             for (ulong p = pc + 4; p < pageEnd && run < most; p += 4, run++)
             {
                 uint w = *(uint*)(_source + (p & 0xFFF));
@@ -522,43 +527,56 @@ internal sealed unsafe partial class IlTranslator
                 SourceAt = _e.ArenaAdd(new ReadOnlySpan<uint>(_source + (pc & 0xFFF), run)),
             };
         }
+        _bodies.Clear();
+        _bodies.Add(head);
+        bool preloads = !s_writeBack && !_opt.NoChain && !_bounce;
+        if (preloads && RegionMost > 0) Grow();
+        _region = preloads && (_bodies.Count > 1 || (!s_noLoop && Leads(head, pc)));
+        if (!_region && _bodies.Count > 1) _bodies.RemoveRange(1, _bodies.Count - 1);
+        // (what the region rests on beyond the head's words: the others')
+        for (int b = 1; b < _bodies.Count; b++)
+            for (int i = 0; i < _bodies[b].Count; i++) { _deps.Add((uint)((_bodies[b].Start + (ulong)i * 4) & 0xFFF)); _deps.Add(_bodies[b].Words[i]); }
 
+        int instructions = 0;
+        foreach (Body b in _bodies) instructions += b.Count;
         var dm = new DynamicMethod($"b_{pc:x}", typeof(int), s_sig, typeof(IlTranslator).Module, skipVisibility: true);
-        il = dm.GetILGenerator(256 + _count * 64);
+        il = dm.GetILGenerator(256 + instructions * 64);
         Array.Clear(_x); Array.Clear(_st);
         _fa = _fb = _fr = _fv = null; _t0 = _t1 = _t2 = _ea = _h = _te = _ti = _h2 = _ea2 = null;
-        _fk = FK.Stored; _f64 = true;
         _cold.Clear(); _selfCells.Clear(); _linked.Clear();
+        _preload = 0;
+        foreach (Body b in _bodies) { b.Label = il.DefineLabel(); b.HasStop = b.HasReload = false; }
 
         // Entry: the budget covers the whole block (and no interrupt is pending, nor anything from another CPU)
         Label stop = Cold(() => Exit(CpuEngine.ExitBudget, pc, new Snap(0, FK.Stored, true, 0)));
-        StopUnless(stop);
-        _loop = !s_writeBack && !s_noLoop && !_opt.NoChain && !_bounce && JumpsTo(pc) && !HasCalls();
-        _preload = 0;
-        Label preload = default;
-        if (_loop)
+        StopUnless(stop, head.Count);
+        Label preload = il.DefineLabel();
+        // A region: entry, the registers loaded (at the method's end, where its code has said which), its blocks
+        if (_region) E(OpCodes.Br, preload);
+        foreach (Body b in _bodies)
         {
-            // Entry, the registers loaded (at the method's end, where the loop's body has said which), the loop
-            preload = il.DefineLabel();
-            _loopHead = il.DefineLabel();
-            _loopStop = stop;
-            E(OpCodes.Br, preload);
-            il.MarkLabel(_loopHead);
-        }
-
-        for (int i = 0; i < _count; i++)
-        {
-            _index = i;
-            _pc = pc + (ulong)i * 4;
-            if (!Insn(_insn[i], emit: true)) throw new InvalidOperationException($"the IL translator took {_insn[i]:x8} and has no code for it");
-            if (_fused) { _fused = false; i++; }
-        }
-        if (!ended)
-        {
-            ulong next = pc + (ulong)_count * 4;
-            if (unsupported) Exit(CpuEngine.ExitUnsupported, next, Now(_count));
-            else if (_bounce) Exit(CpuEngine.ExitBounce, next, Now(_count));
-            else Jump(next, Now(_count));
+            il.MarkLabel(b.Label);
+            _fk = FK.Stored; _f64 = true;
+            _retiredBase = 0;
+            // (a block of a region is reached by more than one way: what an earlier block wrote is not on all of
+            // them, so a register it reads is one loaded at the entry, which every write keeps the local of)
+            Array.Clear(_st);
+            b.Words.AsSpan(0, b.Count).CopyTo(_insn);
+            _count = b.Count;
+            for (int i = 0; i < _count; i++)
+            {
+                _index = i;
+                _pc = b.Start + (ulong)i * 4;
+                if (!Insn(_insn[i], emit: true)) throw new InvalidOperationException($"the IL translator took {_insn[i]:x8} and has no code for it");
+                if (_fused) { _fused = false; i++; }
+            }
+            if (!b.Ended)
+            {
+                ulong next = b.Start + (ulong)_count * 4;
+                if (b.Unsupported) Exit(CpuEngine.ExitUnsupported, next, Now(_count));
+                else if (_bounce) Exit(CpuEngine.ExitBounce, next, Now(_count));
+                else Jump(next, Now(_count));
+            }
         }
         for (int k = 0; k < _cold.Count; k++)
         {
@@ -566,18 +584,21 @@ internal sealed unsafe partial class IlTranslator
             _cold[k].Loaded.CopyTo(_st, 0);
             _cold[k].Body();
         }
-        if (_loop)
+        if (_region)
         {
             il.MarkLabel(preload);
-            for (int g = 0; g < 32; g++)
-                if ((_preload >> g & 1) != 0) { RAddr(g * 8); E(OpCodes.Ldind_I8); St(_x[g]!); }
-            E(OpCodes.Br, _loopHead);
-            _loop = false;
+            LoadPreloaded();
+            E(OpCodes.Br, head.Label);
+            // (after a call, which may have changed any register, its successor in the region reads them anew)
+            foreach (Body b in _bodies)
+                if (b.HasReload) { il.MarkLabel(b.Reload); LoadPreloaded(); E(OpCodes.Br, b.Label); }
+            _region = false;
         }
         IlBytes += il.ILOffset;
         EmitTicks += Stopwatch.GetTimestamp() - t0;
+        RegionBodies += _bodies.Count;
 
-        var block = new CpuEngine.Block { Count = _count, FirstWord = _insn[0], Method = dm };
+        var block = new CpuEngine.Block { Count = head.Count, FirstWord = head.Words[0], Method = dm };
         if (compile)
         {
             nint entry = block.Entry = Compile(dm);
@@ -586,14 +607,84 @@ internal sealed unsafe partial class IlTranslator
         else
         {
             block.Pending = true;
-            block.InterpCount = _count; // (what the interpreter runs from its start meanwhile)
+            block.InterpCount = head.Count; // (what the interpreter runs from its start meanwhile)
             if (_selfCells.Count != 0) block.SelfCells = [.. _selfCells];
         }
         foreach (var (cell, target) in _linked) (target.Incoming ??= []).Add(cell);
-        block.SourceAt = _e.ArenaAdd(_insn.AsSpan(0, _count));
+        block.SourceAt = _e.ArenaAdd(head.Words.AsSpan(0, head.Count));
         block.DepsCount = _deps.Count / 2;
         block.DepsAt = _e.ArenaAdd(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_deps));
         return block;
+    }
+
+    /// <summary>Diagnostics: the blocks of the methods made, which regions make more than one each.</summary>
+    public long RegionBodies;
+
+    // A region of 256 instructions at most, where blocks are made when they are hot (CpuEngineOptions.IlHot): made
+    // the first time, a region would be all the code a block leads to, much of it never run, at a JIT's price.
+    // (diagnostics: IL_REGION=n has regions of n instructions at most either way; 0: none, a block a method)
+    private static readonly int? s_regionForced = int.TryParse(Environment.GetEnvironmentVariable("IL_REGION"), out int most) ? most : null;
+    private int RegionMost => s_regionForced ?? (_opt.IlHot > 0 ? 256 : 0);
+
+    private void LoadPreloaded()
+    {
+        for (int g = 0; g < 32; g++)
+            if ((_preload >> g & 1) != 0) { RAddr(g * 8); E(OpCodes.Ldind_I8); St(_x[g]!); }
+    }
+
+    /// <summary>The instructions of a block from pc: to the first jump, an instruction without a translation, the page's end or the most a block has.</summary>
+    private Body Scan(ulong pc)
+    {
+        int most = _bounce ? 1 : Math.Min(_opt.MaxBlock, _insn.Length);
+        var b = new Body { Start = pc, Words = new uint[most] };
+        for (ulong p = pc, pageEnd = (pc | 0xFFF) + 1; p < pageEnd && b.Count < most; p += 4)
+        {
+            uint w = *(uint*)(_source + (p & 0xFFF));
+            Fc c = Classify(w);
+            if ((c & Fc.Unknown) != 0) { b.Unsupported = true; break; }
+            b.Words[b.Count++] = w;
+            if ((c & (Fc.Jump | Fc.End)) != 0) { b.Ended = true; break; }
+        }
+        return b;
+    }
+
+    /// <summary>Whether a direct branch of the block leads to target (a call does not).</summary>
+    private bool Leads(Body b, ulong target)
+    {
+        foreach (ulong t in Successors(b)) if (t == target) return true;
+        return false;
+    }
+
+    /// <summary>Where a block goes on by direct branches, and behind it (behind a call: where the call returns to).</summary>
+    private IEnumerable<ulong> Successors(Body b)
+    {
+        for (int i = 0; i < b.Count; i++)
+        {
+            uint w = b.Words[i];
+            ulong at = b.Start + (ulong)i * 4;
+            bool branch = (w & 0xFC000000) == 0x14000000 || (w & 0xFF000010) == 0x54000000 || (w & 0x7E000000) is 0x34000000 or 0x36000000;
+            if (branch) yield return Translator.TargetOf(at, w);
+            if (_calls && IsCall(w)) yield return at + 4;
+        }
+        if (!b.Ended && !b.Unsupported) yield return b.Start + (ulong)b.Count * 4;
+    }
+
+    /// <summary>
+    /// The region of the head (the first body): the blocks of its page that it leads to, and they to, by direct
+    /// branches, as far as the engine says each is worth it (<see cref="CpuEngine.Warm"/>) and the region's most.
+    /// </summary>
+    private void Grow()
+    {
+        int instructions = _bodies[0].Count;
+        for (int k = 0; k < _bodies.Count && _bodies.Count < 32; k++)
+            foreach (ulong t in Successors(_bodies[k]))
+            {
+                if (t >> 12 != _pc0 >> 12 || _bodies.Exists(b => b.Start == t) || !_e.Warm(_page, t)) continue;
+                Body next = Scan(t);
+                if (next.Count == 0 || instructions + next.Count > RegionMost) continue;
+                instructions += next.Count;
+                _bodies.Add(next);
+            }
     }
 
     // ---- transfers ----
@@ -602,9 +693,9 @@ internal sealed unsafe partial class IlTranslator
     /// To the block at a guest pc: through a cell that the engine fills when it links the jump (and, into another
     /// page, only while that page's slot holds the page it was linked for). Emitted where it is called.
     /// </summary>
-    private void Jump(ulong target, Snap snap)
+    private void Jump(ulong target, Snap snap, bool afterCall = false)
     {
-        if (_loop && target == _pc0) { BackEdge(snap); return; }
+        if (_region && _bodies.Find(b => b.Start == target) is { } there) { BranchIn(there, snap, afterCall); return; }
         WriteBack(snap.Dirty);
         if (snap.Flags != FK.Stored && FlagsLiveAt(target)) StoreFlags(snap.Flags, snap.F64);
         bool across = target >> 12 != _pc0 >> 12;
@@ -710,7 +801,7 @@ internal sealed unsafe partial class IlTranslator
         Array.Clear(_st);
         _fk = FK.Stored;
         _f64 = true;
-        Jump(_pc + 4, Now(_index + 1));
+        Jump(_pc + 4, Now(_index + 1), afterCall: true);
     }
 
     /// <summary>BLR: the block at the pc in the local called, through the jump cache.</summary>
@@ -771,43 +862,36 @@ internal sealed unsafe partial class IlTranslator
     }
 
     /// <summary>A way out unless the budget covers the block (and no interrupt is pending, nor anything from another CPU).</summary>
-    private void StopUnless(Label stop)
+    private void StopUnless(Label stop, int count)
     {
-        E(OpCodes.Ldarg_2); I8(_count); E(OpCodes.Blt, stop);
+        E(OpCodes.Ldarg_2); I8(count); E(OpCodes.Blt, stop);
         if (_opt.PollInterrupts) { SAddr(CpuEngine.SIrq); E(OpCodes.Ldind_I); E(OpCodes.Ldind_U4); E(OpCodes.Brtrue, stop); }
         if (_shared) { SAddr(CpuEngine.SPoll); E(OpCodes.Ldind_I4); E(OpCodes.Brtrue, stop); }
     }
 
-    private bool HasCalls()
-    {
-        if (!_calls) return false;
-        for (int i = 0; i < _count; i++) if (IsCall(_insn[i])) return true;
-        return false;
-    }
-
-    /// <summary>Whether a direct branch of the block leads to pc.</summary>
-    private bool JumpsTo(ulong pc)
-    {
-        for (int i = 0; i < _count; i++)
-        {
-            uint w = _insn[i];
-            bool direct = (w & 0x7C000000) == 0x14000000 || (w & 0xFF000010) == 0x54000000 || (w & 0x7E000000) is 0x34000000 or 0x36000000;
-            if (direct && Translator.TargetOf(_pc0 + (ulong)i * 4, w) == pc) return true;
-        }
-        return false;
-    }
-
     /// <summary>
-    /// The jump of a loop block to its start: the budget charged with what ran, NZCV stored if what follows may read
-    /// it (the loop starts with it stored), and on, as the block's entry does.
+    /// A branch to a block of the region: the budget charged with what ran, NZCV stored if what follows may read it
+    /// (every block of the region starts with it stored), and on, as the method's entry does. After a call the
+    /// registers are read anew first.
     /// </summary>
-    private void BackEdge(Snap snap)
+    private void BranchIn(Body b, Snap snap, bool afterCall)
     {
         WriteBack(snap.Dirty);
-        if (snap.Flags != FK.Stored && FlagsLiveAt(_pc0)) StoreFlags(snap.Flags, snap.F64);
-        E(OpCodes.Ldarg_2); I8(snap.Retired); E(OpCodes.Sub); il.Emit(OpCodes.Starg_S, (byte)2);
-        StopUnless(_loopStop);
-        E(OpCodes.Br, _loopHead);
+        if (snap.Flags != FK.Stored && FlagsLiveAt(b.Start)) StoreFlags(snap.Flags, snap.F64);
+        if (snap.Retired != 0) { E(OpCodes.Ldarg_2); I8(snap.Retired); E(OpCodes.Sub); il.Emit(OpCodes.Starg_S, (byte)2); }
+        if (!b.HasStop)
+        {
+            ulong start = b.Start;
+            b.Stop = Cold(() => Exit(CpuEngine.ExitBudget, start, new Snap(0, FK.Stored, true, 0)));
+            b.HasStop = true;
+        }
+        StopUnless(b.Stop, b.Count);
+        if (afterCall)
+        {
+            if (!b.HasReload) { b.Reload = il.DefineLabel(); b.HasReload = true; }
+            E(OpCodes.Br, b.Reload);
+        }
+        else E(OpCodes.Br, b.Label);
     }
 
     /// <summary>To the guest pc in the local: through the jump cache, if it has the pc and the pc's page is still the one it had.</summary>

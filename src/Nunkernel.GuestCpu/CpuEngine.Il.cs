@@ -73,6 +73,17 @@ public sealed unsafe partial class CpuEngine
         return _notMade;
     }
 
+    /// <summary>
+    /// Whether a block of the page at pc is worth a place in another's region: always where blocks are made the first
+    /// time; else where it is made already, or its code has been reached a quarter as often as makes a block.
+    /// </summary>
+    internal bool Warm(PageCode page, ulong pc)
+    {
+        if (Opt.IlHot <= 0) return true;
+        int key = Key(pc);
+        return page.ByPc.ContainsKey(key) || page.Heat is { } heat && heat.TryGetValue(key, out int n) && n >= Opt.IlHot / 4;
+    }
+
     /// <summary>A pending block's method to the JIT, on a thread of its own (<see cref="IlCompiler"/>).</summary>
     private void CompileLater(Block b)
     {
