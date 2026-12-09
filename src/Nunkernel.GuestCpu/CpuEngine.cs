@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace Nunkernel.GuestCpu;
@@ -94,7 +95,7 @@ public readonly record struct CpuEngineStatistics(
 /// </remarks>
 public sealed unsafe partial class CpuEngine : IDisposable
 {
-    internal const int JcSize = 16384, TlbSize = 16384, SlotCount = 65536;
+    internal const int JcSize = 65536, TlbSize = 16384, SlotCount = 65536;
 
     // The guest's register file (struct kw_regs), from R14, which points 128 bytes into it.
     internal const int RegsBias = 128;
@@ -108,9 +109,10 @@ public sealed unsafe partial class CpuEngine : IDisposable
     internal const int SExclAddr = 80, SExclSize = 88;   // the exclusive monitor: the address (all ones: closed) and the bytes
     internal const int SMxcsr = 92, SMxcsrClean = 96;    // MXCSR as generated code left it, and as it starts with
     internal const int SConst = 128, ConstCount = 120;    // 16-byte constants of generated code
-    internal const int SSlots = SConst + ConstCount * 16, SJcPc = SSlots + SlotCount * 4, SJcHost = SJcPc + JcSize * 8, SJcPair = SJcHost + JcSize * 8;
+    // The jump cache: an entry is a guest pc (all ones: none), the code for it, and the id of the page the code is of
+    internal const int SSlots = SConst + ConstCount * 16, SJc = SSlots + SlotCount * 4, JcEntry = 32;
     // The data TLBs: an entry is the page's guest address (all ones: none) and what to add to an address in it
-    internal const int STlbR = SJcPair + JcSize * 4, STlbW = STlbR + TlbSize * 16;
+    internal const int STlbR = SJc + JcSize * JcEntry, STlbW = STlbR + TlbSize * 16;
     internal const int StateSize = STlbW + TlbSize * 16;
 
     internal const int ExitLink = 1, ExitIndirect = 2, ExitSyscall = 3, ExitBudget = 4, ExitUnsupported = 5, ExitTlbMiss = 6, ExitGone = 7, ExitHandBack = 8;
@@ -210,8 +212,25 @@ public sealed unsafe partial class CpuEngine : IDisposable
         _coldStart = ColdP;
         _translator = new Translator(this);
         *(uint*)(_state + SMxcsrClean) = 0x1F80; // every exception masked, round to nearest, no flags
+        new Span<byte>(_state + SJc, JcSize * JcEntry).Fill(0xFF);
         new Span<byte>(_state + STlbR, TlbSize * 32).Fill(0xFF);
         Monitor = null;
+    }
+
+    /// <summary>Where generated code is, for a profiler's samples: the address and the bytes.</summary>
+    public (nint Address, long Bytes) CodeRange => ((nint)_code, Opt.CodeCacheBytes);
+
+    /// <summary>
+    /// Diagnostics: the generated code as it is now (path.hot, path.cold: raw bytes from <see cref="CodeRange"/>'s
+    /// start and from its middle) and the blocks (path.blocks: host address, guest pc, instructions), for a
+    /// profiler's samples to be laid on.
+    /// </summary>
+    public void DumpCode(string path)
+    {
+        File.WriteAllBytes(path + ".hot", new ReadOnlySpan<byte>(_code, (int)(A.P - _code)));
+        File.WriteAllBytes(path + ".cold", new ReadOnlySpan<byte>(_hotEnd, (int)(ColdP - _hotEnd)));
+        File.WriteAllLines(path + ".blocks", _blocks.Values.Where(b => b.Entry != 0).OrderBy(b => b.Entry)
+            .Select(b => $"{b.Entry:x} {b.Pc:x} {b.Count} {string.Join(",", _arena.AsSpan(b.SourceAt, b.Count).ToArray().Select(w => w.ToString("x8")))}"));
     }
 
     /// <summary>The host register that counts the instruction budget down.</summary>
@@ -365,10 +384,10 @@ public sealed unsafe partial class CpuEngine : IDisposable
                         if (Opt.NoChain) return CpuExit.Block;
                         if (Lookup(pc) is { Entry: not 0 } target)
                         {
-                            long slot = (long)((pc >> 2) & (JcSize - 1));
-                            *(ulong*)(_state + SJcPc + slot * 8) = pc;
-                            *(nint*)(_state + SJcHost + slot * 8) = target.Entry;
-                            *(uint*)(_state + SJcPair + slot * 4) = target.Page.Id;
+                            byte* entry = _state + SJc + (long)((pc >> 2) & (JcSize - 1)) * JcEntry;
+                            *(ulong*)entry = pc;
+                            *(nint*)(entry + 8) = target.Entry;
+                            *(uint*)(entry + 16) = target.Page.Id;
                         }
                         continue;
                     }
@@ -465,7 +484,11 @@ public sealed unsafe partial class CpuEngine : IDisposable
         {
             Block b = page.Blocks[i];
             int words = b.Entry != 0 ? b.Count : b.InterpCount;
-            bool same = new ReadOnlySpan<uint>(page.Source + (b.Pc & 0xFFF), words).SequenceEqual(_arena.AsSpan(b.SourceAt, words));
+            uint* now = (uint*)(page.Source + (b.Pc & 0xFFF));
+            ref uint then = ref _arena[b.SourceAt];
+            bool same = true;
+            for (int k = 0; k < words; k++)
+                if (now[k] != Unsafe.Add(ref then, k)) { same = false; break; }
             for (int d = 0; same && d < b.DepsCount; d++)
                 same = *(uint*)(page.Source + _arena[b.DepsAt + 2 * d]) == _arena[b.DepsAt + 2 * d + 1];
             if (!same) Invalidate(b, i);
@@ -627,7 +650,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         Array.Clear(_slotPage);
         new Span<byte>(_state + SSlots, SlotCount * 4).Clear();
         _filledSlots.Clear();
-        new Span<byte>(_state + SJcPc, JcSize * 8).Fill(0xFF);
+        new Span<byte>(_state + SJc, JcSize * JcEntry).Fill(0xFF);
         ClearTlb();
     }
 
@@ -736,9 +759,14 @@ public sealed unsafe partial class CpuEngine : IDisposable
     private static nint MapMemory(nuint size, bool exec)
     {
         const int PROT_READ = 1, PROT_WRITE = 2, PROT_EXEC = 4, MAP_PRIVATE = 2, MAP_ANONYMOUS = 0x20, MAP_NORESERVE = 0x4000;
-        nint p = mmap(0, size, PROT_READ | PROT_WRITE | (exec ? PROT_EXEC : 0), MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        const int MADV_HUGEPAGE = 14;
+        // Two more MiB, to start at a multiple of 2 MiB: the code and the tables are worth large pages
+        nint p = mmap(0, size + (2 << 20), PROT_READ | PROT_WRITE | (exec ? PROT_EXEC : 0), MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (p == -1) throw new OutOfMemoryException($"mmap of {size} bytes failed ({Marshal.GetLastPInvokeError()})");
-        return p;
+        nint aligned = (p + (2 << 20) - 1) & ~(nint)((2 << 20) - 1);
+        if (aligned != p) munmap(p, (nuint)(aligned - p));
+        if (Environment.GetEnvironmentVariable("NUNKERNEL_HUGEPAGES") != "0") madvise(aligned, size, MADV_HUGEPAGE);
+        return aligned;
     }
 
     [LibraryImport("libc", SetLastError = true)]
@@ -746,4 +774,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
 
     [LibraryImport("libc")]
     private static partial int munmap(nint addr, nuint length);
+
+    [LibraryImport("libc")]
+    private static partial int madvise(nint addr, nuint length, int advice);
 }

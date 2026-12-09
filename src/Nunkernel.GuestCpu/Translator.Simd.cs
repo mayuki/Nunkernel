@@ -50,6 +50,7 @@ internal unsafe sealed partial class Translator
             return ((w >> 23) & 1) != 0 ? Fc.Unknown : ((w >> 19) & 15) == 0 ? ModifiedImmediate(w, emit) : ShiftImmediate(w, emit);
         if ((w & 0x1F000000) != 0x0E000000) return Fc.Unknown;
         if ((w & 0x00200400) == 0x00200400) return ThreeSame(w, pc, emit);
+        if ((w & 0x00200C00) == 0x00200000) return ThreeDifferent(w, emit);
         if ((w & 0x003E0C00) == 0x00200800) return TwoRegister(w, emit);
         if ((w & 0x003E0C00) == 0x00300800) return AcrossLanes(w, emit);
         if ((w & 0x00E08400) == 0x00000400) return Copy(w, emit);
@@ -58,7 +59,7 @@ internal unsafe sealed partial class Translator
         {
             // UZP1, TRN1, ZIP1, UZP2, TRN2, ZIP2
             uint opcode = (w >> 12) & 7;
-            if (size == 3 && !q) return Fc.Unknown;
+            if ((size == 3 && !q) || (opcode & 3) == 0) return Fc.Unknown;
             switch (opcode)
             {
                 case 3 or 7:
@@ -90,7 +91,20 @@ internal unsafe sealed partial class Translator
                         St(rd, X0);
                         return Fc.None;
                     }
-                default: return Fc.Unknown;
+                default:
+                    {
+                        // TRN1, TRN2: the even (odd) elements of both, those of the second above those of the first
+                        if (!emit) return Fc.None;
+                        bool odd = opcode == 6;
+                        Ld(X0, rn); Ld(X1, rm);
+                        if (size == 3) { a.V(P66, M0F, odd ? 0x6D : 0x6C, X0, X0, X1); St(rd, X0); return Fc.None; }
+                        if (odd) ShiftImm(2, size + 1, X0, X0, 8 << size); else LowHalves(size, X0);
+                        if (odd) ShiftImm(2, size + 1, X1, X1, 8 << size);
+                        ShiftImm(6, size + 1, X1, X1, 8 << size);
+                        a.V(P66, M0F, 0xEB, X0, X0, X1);
+                        StQ(rd, X0, q);
+                        return Fc.None;
+                    }
             }
         }
         if ((w & 0x00208400) == 0x00000000 && u)
@@ -314,6 +328,49 @@ internal unsafe sealed partial class Translator
                     StQ(rd, X0, q);
                     return Fc.None;
                 }
+            case 0x08:
+                {
+                    // SSHL, USHL: left by the signed byte at the bottom of the other operand's element, right
+                    // when that is negative. The host shifts 32 and 64-bit elements by variable counts and gives
+                    // zero (or the sign) for a count past the width, as A64 does.
+                    if (size == 3 && (!q || !u)) return Fc.Unknown;
+                    if (!emit) return Fc.None;
+                    if (size >= 2)
+                    {
+                        Ld(X1, rm);
+                        if (size == 2) { ShiftImm(6, 2, X1, X1, 24); ShiftImm(4, 2, X1, X1, 24); }
+                        else
+                        {
+                            ShiftImm(6, 3, X1, X1, 56); ShiftImm(2, 3, X1, X1, 56);
+                            OpC(P66, M0F, 0xEF, X1, X1, 0x80, 0x80); OpC(P66, M0F, 0xFB, X1, X1, 0x80, 0x80);
+                        }
+                        Ld(X0, rn);
+                        VariableShift(size == 3, u);
+                        StQ(rd, X0, q);
+                        return Fc.None;
+                    }
+                    // Bytes and words: as 32-bit elements, four at a time
+                    int per = size == 0 ? 4 : 8, groups = (q ? 16 : 8) / per, extend = size == 0 ? 0x21 : 0x23;
+                    for (int g = 0; g < groups; g++)
+                    {
+                        a.VM(P66, M38, u ? extend + 0x10 : extend, X0, 0, R14, -1, Vr(rn) + g * per);
+                        a.VM(P66, M38, extend, X1, 0, R14, -1, Vr(rm) + g * per);
+                        if (size == 1) { ShiftImm(6, 2, X1, X1, 24); ShiftImm(4, 2, X1, X1, 24); }
+                        VariableShift(false, u);
+                        ulong keep = size == 0 ? 0x000000FF000000FFUL : 0x0000FFFF0000FFFFUL;
+                        OpC(P66, M0F, 0xDB, 4 + g, X0, keep, keep);
+                    }
+                    // XMM4.. hold the groups: to words, to bytes
+                    Zero(X1);
+                    a.V(P66, M38, 0x2B, X0, 4, groups > 1 ? 5 : X1);
+                    if (size == 0)
+                    {
+                        if (groups == 4) a.V(P66, M38, 0x2B, X2, 6, 7); else Zero(X2);
+                        a.V(P66, M0F, 0x67, X0, X0, X2);
+                    }
+                    St(rd, X0);
+                    return Fc.None;
+                }
             case 0x13:
                 // MUL of words and of doublewords
                 if (u || size is 0 or 3) return Fc.Unknown;
@@ -382,6 +439,71 @@ internal unsafe sealed partial class Translator
                     a.Here8(exact);
                     StQ(rd, X1, q);
                     return Fc.Clob;
+                }
+            default: return Fc.Unknown;
+        }
+    }
+
+    /// <summary>
+    /// XMM0 = XMM0 shifted by the signed counts in XMM1, element by element (32 or 64 bits): left, or right for a
+    /// negative count, where unsigned says which right.
+    /// </summary>
+    private void VariableShift(bool wide, bool unsigned)
+    {
+        Zero(X2);
+        a.V(P66, M0F, wide ? 0xFB : 0xFA, X2, X2, X1);                 // the counts negated
+        a.V(P66, M38, 0x47, X3, X0, X1, w: wide);                      // left
+        a.V(P66, M38, unsigned ? 0x45 : 0x46, X0, X0, X2, w: wide);    // right
+        // The right one where the count is negative
+        if (wide) { Zero(X2); a.V(P66, M38, 0x37, X2, X2, X1); } else ShiftImm(4, 2, X2, X1, 31);
+        a.VI(P66, M3A, 0x4C, X0, X3, X0, X2 << 4);
+    }
+
+    /// <summary>The instructions whose result's elements are twice (or half) as wide as their operands'.</summary>
+    private Fc ThreeDifferent(uint w, bool emit)
+    {
+        bool q = ((w >> 30) & 1) != 0, u = ((w >> 29) & 1) != 0;
+        int size = (int)(w >> 22) & 3, rm = (int)(w >> 16) & 31, opcode = (int)(w >> 12) & 15, rn = (int)(w >> 5) & 31, rd = (int)w & 31;
+        if (size == 3) return Fc.Unknown;
+        int half = q ? 8 : 0, bits = 8 << size;
+        int extend = (u ? 0x30 : 0x20) + (size == 0 ? 0 : size == 1 ? 3 : 5);
+        switch (opcode)
+        {
+            case 0 or 2 or 12:
+                // ADDL, SUBL, MULL: both operands widened
+                if (!emit) return Fc.None;
+                a.VM(P66, M38, extend, X0, 0, R14, -1, Vr(rn) + half);
+                a.VM(P66, M38, extend, X1, 0, R14, -1, Vr(rm) + half);
+                TabR(opcode == 0 ? s_add[size + 1] : opcode == 2 ? s_sub[size + 1] : size == 0 ? 0xD5 : size == 1 ? 0x240 : u ? 0xF4 : 0x228, X0, X0, X1);
+                St(rd, X0);
+                return Fc.None;
+            case 1 or 3:
+                // ADDW, SUBW: the second operand widened
+                if (!emit) return Fc.None;
+                a.VM(P66, M38, extend, X1, 0, R14, -1, Vr(rm) + half);
+                Ld(X0, rn);
+                TabR((opcode == 1 ? s_add : s_sub)[size + 1], X0, X0, X1);
+                St(rd, X0);
+                return Fc.None;
+            case 4 or 6:
+                {
+                    // ADDHN, SUBHN, and with rounding: the upper halves of the sums or differences
+                    if (!emit) return Fc.None;
+                    Ld(X0, rn);
+                    Tab((opcode == 4 ? s_add : s_sub)[size + 1], X0, X0, rm);
+                    if (u)
+                    {
+                        ulong round = Rep(1UL << (bits - 1), 2 * bits);
+                        int add = s_add[size + 1];
+                        OpC(P66, M0F, add, X0, X0, round, round);
+                    }
+                    ShiftImm(2, size + 1, X0, X0, bits);
+                    if (size == 2) a.VI(P66, M0F, 0x70, X0, 0, X0, 0x08);
+                    else { Zero(X1); TabR(size == 0 ? 0x67 : 0x22B, X0, X0, X1); }
+                    Low64(X0);
+                    if (q) { LdLow(X1, rd, true); a.V(P66, M0F, 0x6C, X0, X1, X0); }
+                    St(rd, X0);
+                    return Fc.None;
                 }
             default: return Fc.Unknown;
         }
@@ -463,6 +585,34 @@ internal unsafe sealed partial class Translator
                     StQ(rd, X0, q);
                     return Fc.None;
                 }
+            case 0x12 or 0x14 when u || opcode == 0x14:
+                {
+                    // SQXTUN; SQXTN, UQXTN: narrowed with saturation, which the host's packing does, to the signed
+                    // range or, of signed values, to the unsigned one. Unsigned values are capped first. Where
+                    // the narrow value widened again is not what it was, it saturated (FPSR.QC).
+                    if (size >= 2) return Fc.Unknown;
+                    if (!emit) return Fc.Clob;
+                    bool signedResult = opcode == 0x14 && !u, unsignedSource = opcode == 0x14 && u;
+                    Ld(X0, rn);
+                    if (unsignedSource)
+                    {
+                        ulong cap = Rep((1UL << (8 << size)) - 1, 16 << size);
+                        OpC(P66, M38, size == 0 ? 0x3A : 0x3B, X1, X0, cap, cap);
+                        TabR(size == 0 ? 0x67 : 0x22B, X1, X1, X1);
+                    }
+                    else TabR(size == 0 ? (signedResult ? 0x63 : 0x67) : signedResult ? 0x6B : 0x22B, X1, X0, X0);
+                    a.V(P66, M38, (signedResult ? 0x20 : 0x30) + (size == 0 ? 0 : 3), X2, 0, X1);
+                    TabR(s_cmpeq[size + 1], X2, X2, X0);
+                    a.V(P66, M0F, 0xD7, RAX, 0, X2);
+                    a.AluI(CMP, false, RAX, 0xFFFF);
+                    byte* exact = a.Jcc8(CcE);
+                    a.AluMI(OR, false, R14, CpuEngine.OffFpsr, CpuEngine.FpsrQc);
+                    a.Here8(exact);
+                    Low64(X1);
+                    if (q) { LdLow(X2, rd, true); a.V(P66, M0F, 0x6C, X1, X2, X1); }
+                    St(rd, X1);
+                    return Fc.Clob;
+                }
             case 0x12:
                 {
                     // XTN, XTN2: the lower half of every element
@@ -496,12 +646,12 @@ internal unsafe sealed partial class Translator
                 if (opcode == 0x1B) OpC(P66, M0F, 0xDB, X0, X0, 0xFF, 0); else Low64(X0);
                 St(rd, X0);
                 return Fc.None;
-            case 0x0A or 0x1A:
+            case 0x0A or 0x1A or 0x1B:
                 {
-                    // SMAXV, UMAXV, SMINV, UMINV: halves against halves until one element is left
-                    if (size == 3 || (size == 2 && !q)) return Fc.Unknown;
+                    // SMAXV, UMAXV, SMINV, UMINV, ADDV: halves against halves until one element is left
+                    if (size == 3 || (size == 2 && !q) || (opcode == 0x1B && u)) return Fc.Unknown;
                     if (!emit) return Fc.None;
-                    int op = (opcode == 0x0A ? (u ? s_umax : s_smax) : u ? s_umin : s_smin)[size];
+                    int op = opcode == 0x1B ? s_add[size] : (opcode == 0x0A ? (u ? s_umax : s_smax) : u ? s_umin : s_smin)[size];
                     Ld(X0, rn);
                     for (int bytes = q ? 8 : 4; bytes >= 1 << size; bytes >>= 1)
                     {
@@ -652,6 +802,19 @@ internal unsafe sealed partial class Translator
                         a.Neg(true, RAX);
                         break;
                     }
+                case 0x1A when u && size >= 2:
+                    {
+                        // FABD: the difference without its sign
+                        if (!emit) return Fc.Clob;
+                        bool dbl = size == 3;
+                        GuardFpcr(pc);
+                        LdLow(X0, rn, dbl);
+                        Op(dbl ? PF2 : PF3, M0F, 0x5C, X0, X0, rm);
+                        NanCheck(dbl, pc);
+                        OpC(P66, M0F, 0xDB, X0, X0, dbl ? 0x7FFFFFFFFFFFFFFFUL : 0x7FFFFFFFUL, 0);
+                        St(rd, X0);
+                        return Fc.Clob;
+                    }
                 case 0x01 or 0x05 when u:
                     {
                         // UQADD, UQSUB: past the range the result is the range's end, and FPSR.QC is set
@@ -671,6 +834,60 @@ internal unsafe sealed partial class Translator
                         a.MovRI(RAX, limit);
                         a.AluMI(OR, false, R14, CpuEngine.OffFpsr, CpuEngine.FpsrQc);
                         a.Here8(inRange);
+                        break;
+                    }
+                default: return Fc.Unknown;
+            }
+            FromGpr(X0, RAX, true);
+            St(rd, X0);
+            return Fc.Clob;
+        }
+        if ((w & 0xDF3E0C00) == 0x5E200800)
+        {
+            int opcode = (int)(w >> 12) & 31;
+            switch (opcode)
+            {
+                case 0x08 or 0x09 or 0x0A when size == 3 && !(opcode == 0x0A && u):
+                    // Compares of 64 bits with zero: CMGT, CMGE; CMEQ, CMLE; CMLT
+                    if (!emit) return Fc.Clob;
+                    a.MovRM(true, RCX, R14, Vr(rn));
+                    a.MovRI(RAX, 0);
+                    a.AluI(CMP, true, RCX, 0);
+                    a.Setcc(opcode == 0x08 ? (u ? CcGE : CcG) : opcode == 0x09 ? (u ? CcLE : CcE) : CcL, RAX);
+                    a.Neg(true, RAX);
+                    break;
+                case 0x0B when size == 3:
+                    // ABS, NEG of 64 bits
+                    if (!emit) return Fc.Clob;
+                    a.MovRM(true, RAX, R14, Vr(rn));
+                    if (u) a.Neg(true, RAX);
+                    else
+                    {
+                        a.MovRR(true, RCX, RAX);
+                        a.Shift(SAR, true, RCX, 63);
+                        a.Alu(XOR, true, RAX, RCX);
+                        a.Alu(SUB, true, RAX, RCX);
+                    }
+                    break;
+                case 0x1D when size < 2:
+                    {
+                        // SCVTF, UCVTF of the integer in the register
+                        if (!emit) return Fc.Clob;
+                        bool dbl = size == 1;
+                        GuardFpcr(pc);
+                        a.MovRM(dbl, RAX, R14, Vr(rn));
+                        IntegerToFp(RAX, dbl, u, dbl, pc);
+                        St(rd, X0);
+                        return Fc.Clob;
+                    }
+                case 0x1A or 0x1B:
+                    {
+                        // FCVT{N,P,M,Z}{S,U} to an integer in the register
+                        if (!emit) return Fc.Clob;
+                        bool dbl = (size & 1) != 0;
+                        GuardFpcr(pc);
+                        LdLow(X0, rn, dbl);
+                        FpToInteger((opcode == 0x1B ? 2 : 0) + (size >> 1), u, dbl, dbl, pc);
                         break;
                     }
                 default: return Fc.Unknown;

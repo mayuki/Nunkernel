@@ -512,18 +512,17 @@ internal unsafe sealed partial class Translator
     private void IndirectJump()
     {
         if (_opt.NoChain) { a.JmpTo(_e.IndirectMiss); return; }
-        a.MovRR(true, RCX, RAX);
-        a.Shift(SHR, true, RCX, 2);
-        a.AluI(AND, false, RCX, CpuEngine.JcSize - 1);
-        a.AluRMIdx(CMP, true, RAX, R13, RCX, 3, CpuEngine.SJcPc);
+        a.LeaScaled(true, RCX, RAX, 3, 0);
+        a.AluI(AND, false, RCX, (CpuEngine.JcSize - 1) * CpuEngine.JcEntry);
+        a.AluRMIdx(CMP, true, RAX, R13, RCX, 0, CpuEngine.SJc);
         a.JccTo(CcNE, _e.IndirectMiss);
         a.MovRR(true, RDX, RAX);
         a.Shift(SHR, true, RDX, 12);
         a.Movzx16(RDX, RDX);
         a.MovRMIdx32(RDX, R13, RDX, 2, CpuEngine.SSlots);
-        a.AluRMIdx(CMP, false, RDX, R13, RCX, 2, CpuEngine.SJcPair);
+        a.AluRMIdx(CMP, false, RDX, R13, RCX, 0, CpuEngine.SJc + 16);
         a.JccTo(CcNE, _e.IndirectMiss);
-        a.JmpMemIdx(R13, RCX, 3, CpuEngine.SJcHost);
+        a.JmpMemIdx(R13, RCX, 0, CpuEngine.SJc + 8);
     }
 
     /// <summary>Translates the instruction at index i; returns how many instructions it covered.</summary>

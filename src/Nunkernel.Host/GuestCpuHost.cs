@@ -53,7 +53,10 @@ internal sealed unsafe class GuestCpuHost : IGuestPages, IDisposable
 
     public GuestCpuHost()
     {
-        _engine = new CpuEngine(new CpuEngineOptions { SvcExits = true }, this);
+        // (NUNKERNEL_CPU_CACHE_MB: the size of the code cache, for diagnostics)
+        int megabytes = int.TryParse(Environment.GetEnvironmentVariable("NUNKERNEL_CPU_CACHE_MB"), out int mb) ? mb : 512;
+        _engine = new CpuEngine(new CpuEngineOptions { SvcExits = true, CodeCacheBytes = megabytes << 20 }, this);
+        if (_countHandBacks) Console.Error.WriteLine($"[host] cpu: generated code at {_engine.CodeRange.Address:x}, {_engine.CodeRange.Bytes >> 20} MiB");
     }
 
     /// <summary>Whether this process can have the engine: it makes x64 code for Linux.</summary>
@@ -72,6 +75,7 @@ internal sealed unsafe class GuestCpuHost : IGuestPages, IDisposable
         File.WriteAllLines(path, _untranslated.OrderByDescending(p => p.Value).Select(p => $"{p.Key:x8} {p.Value}"));
         // And the translated instructions that generated code handed back (a fault, a case that is the interpreter's)
         File.WriteAllLines(path + ".handback", _handedBack.OrderByDescending(p => p.Value).Select(p => $"{p.Key:x8} {p.Value}"));
+        if (Environment.GetEnvironmentVariable("NUNKERNEL_CPU_DUMP") is { Length: > 0 } dump) _engine.DumpCode(dump);
     }
 
     /// <summary>The instantiated kernel: its memory, and kwemu's own run loop.</summary>

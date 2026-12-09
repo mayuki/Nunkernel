@@ -79,6 +79,9 @@ internal unsafe sealed class Asm
     public void Lea(bool w, int dst, int bas, int disp) { Rex(w, dst, 0, bas); B(0x8D); ModMem(dst, bas, disp); }
     public void LeaIdx(bool w, int dst, int bas, int idx, int scale, int disp) { Rex(w, dst, idx, bas); B(0x8D); ModMemIdx(dst, bas, idx, scale, disp); }
 
+    /// <summary>lea dst, [idx * 2^scale + disp]</summary>
+    public void LeaScaled(bool w, int dst, int idx, int scale, int disp) { Rex(w, dst, idx, 0); B(0x8D); B((dst & 7) << 3 | 4); B(scale << 6 | (idx & 7) << 3 | 5); D(disp); }
+
     /// <summary>A load of 1 &lt;&lt; size bytes from [bas + idx + disp] (idx &lt; 0: no index), extended as asked.</summary>
     public void Load(int size, bool signed, bool to64, int dst, int bas, int idx, int disp)
     {

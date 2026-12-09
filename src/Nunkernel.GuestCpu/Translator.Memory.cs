@@ -416,10 +416,50 @@ internal unsafe sealed partial class Translator
         return regs == 0 ? Fc.Unknown : Fc.Clob;
     }
 
-    private Fc ClassifyStruct(uint w) => StructKind(w, out _);
+    private Fc ClassifyStruct(uint w) => (w & 0xBF000000) == 0x0D000000 ? SingleStruct(w, 0, emit: false) : StructKind(w, out _);
+
+    /// <summary>LD1 and ST1 of one element of a register, and LD1R, which fills the register with what it loads.</summary>
+    private Fc SingleStruct(uint w, ulong pc, bool emit)
+    {
+        bool q = ((w >> 30) & 1) != 0, post = ((w >> 23) & 1) != 0, load = ((w >> 22) & 1) != 0;
+        int rm = (int)(w >> 16) & 31, opcode = (int)(w >> 13) & 7, s = (int)(w >> 12) & 1, size = (int)(w >> 10) & 3;
+        int rn = (int)(w >> 5) & 31, rt = (int)w & 31;
+        if (((w >> 21) & 1) != 0 || (!post && rm != 0)) return Fc.Unknown; // (two and four registers)
+        int scale, index = 0;
+        bool replicate = false;
+        switch (opcode)
+        {
+            case 0: scale = 0; index = (q ? 8 : 0) | s << 2 | size; break;
+            case 2 when (size & 1) == 0: scale = 1; index = (q ? 4 : 0) | s << 1 | size >> 1; break;
+            case 4 when size == 0: scale = 2; index = (q ? 2 : 0) | s; break;
+            case 4 when size == 1 && s == 0: scale = 3; index = q ? 1 : 0; break;
+            case 6 when load && s == 0: scale = size; replicate = true; break;
+            default: return Fc.Unknown;
+        }
+        if (!emit) return Fc.Clob;
+        BaseToRax(rn);
+        var (bas, idx) = Access(1 << scale, !load, pc);
+        int element = CpuEngine.Vreg(rt) + (index << scale);
+        if (replicate)
+        {
+            a.VM(P66, M38, scale switch { 0 => 0x78, 1 => 0x79, 2 => 0x58, _ => 0x59 }, X0, 0, bas, idx, 0);
+            StQ(rt, X0, q);
+        }
+        else if (load) { a.Load(scale, false, false, RCX, bas, idx, 0); a.Store(scale, RCX, R14, -1, element); }
+        else { a.Load(scale, false, false, RCX, R14, -1, element); a.Store(scale, RCX, bas, idx, 0); }
+        if (post)
+        {
+            int b = Src(rn, RAX);
+            if (rm == 31) a.Lea(true, b, b, 1 << scale);
+            else a.LeaIdx(true, b, b, Src(rm, RCX), 0, 0);
+            Commit(rn, b);
+        }
+        return Fc.Clob;
+    }
 
     private void VecStruct(uint w, ulong pc)
     {
+        if ((w & 0xBF000000) == 0x0D000000) { SingleStruct(w, pc, emit: true); return; }
         StructKind(w, out int regs);
         bool q = ((w >> 30) & 1) != 0, load = ((w >> 22) & 1) != 0, post = ((w >> 23) & 1) != 0;
         int rm = (int)(w >> 16) & 31, rn = (int)(w >> 5) & 31, rt = (int)w & 31;

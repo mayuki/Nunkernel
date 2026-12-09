@@ -284,66 +284,81 @@ internal unsafe sealed partial class Translator
         }
         if (opcode is 2 or 3)
         {
-            // SCVTF, UCVTF: exact for 32 bits through 64; an unsigned 64 with its top bit set is the interpreter's
+            // SCVTF, UCVTF
             if (rmode != 0) return Fc.Unknown;
             bool unsigned = opcode == 3;
             if (!emit) return unsigned && sf ? Fc.Clob : Fc.None;
             GuardFpcr(pc);
-            int s = SrcZ(rn, RAX);
-            if (!sf) { if (unsigned) a.MovRR(false, RAX, s); else a.Movsxd(RAX, s); s = RAX; }
-            else if (unsigned) { a.Test(true, s, s); HandBackIf(CcS, pc); }
-            Zero(X0);
-            a.V(pp, M0F, 0x2A, X0, X0, s, w: true);
+            IntegerToFp(SrcZ(rn, RAX), sf, unsigned, dbl, pc);
             St(rd, X0);
             return unsigned && sf ? Fc.Clob : Fc.None;
         }
         {
-            // FCVT{N,P,M,Z}{S,U}. A value that may not fit (or a NaN) is the interpreter's, and it is found by
-            // comparing first, which raises nothing: the host's conversion would call such a value invalid, and the
-            // rounding before it inexact, where A64 has its own rules. Inside the range: round as asked (raising
-            // inexact), then convert.
+            // FCVT{N,P,M,Z}{S,U}
             if (opcode > 1) return Fc.Unknown;
-            bool unsigned = opcode == 1;
             if (!emit) return Fc.Clob;
             GuardFpcr(pc);
             LdLow(X0, rn, dbl);
-            int cmp = dbl ? P66 : P0;
-            if (unsigned) { Zero(X1); a.VFlags(cmp, M0F, 0x2E, X0, X1); HandBackIf(CcB, pc); }
-            else
-            {
-                // above -2^31 or -2^63
-                a.VMFlags(cmp, M0F, 0x2E, X0, R13, _e.Constant(dbl ? (sf ? 0xC3E0000000000000UL : 0xC1E0000000000000UL) : sf ? 0xDF000000UL : 0xCF000000UL, 0));
-                HandBackIf(CcBE, pc);
-            }
-            // below the largest value of the integer (the nearest FP number below it that leaves room to round up)
-            ulong high = (unsigned, sf, dbl) switch
-            {
-                (false, false, true) => 0x41DFFFFFFFC00000, (false, false, false) => 0x4EFFFFFF,
-                (false, true, true) => 0x43E0000000000000, (false, true, false) => 0x5F000000,
-                (true, false, true) => 0x41EFFFFFFFE00000, (true, false, false) => 0x4F7FFFFF,
-                (true, true, true) => 0x43F0000000000000, _ => 0x5F800000,
-            };
-            a.VMFlags(cmp, M0F, 0x2E, X0, R13, _e.Constant(high, 0));
-            HandBackIf(CcAE, pc);
-            if (rmode != 3) a.VI(P66, M3A, dbl ? 0x0B : 0x0A, X0, X0, X0, rmode switch { 0 => 0, 1 => 2, _ => 1 });
-            if (unsigned && sf)
-            {
-                // From 2^63 up: converted less 2^63, which is exact, and given the top bit
-                int half = _e.Constant(dbl ? 0x43E0000000000000UL : 0x5F000000UL, 0);
-                a.VMFlags(cmp, M0F, 0x2E, X0, R13, half);
-                byte* small = a.Jcc8(CcB);
-                a.VM(pp, M0F, 0x5C, X0, X0, R13, -1, half);
-                a.V(pp, M0F, 0x2C, RAX, 0, X0, w: true);
-                a.MovRI(RCX, 1UL << 63);
-                a.Alu(XOR, true, RAX, RCX);
-                byte* done = a.Jmp8();
-                a.Here8(small);
-                a.V(pp, M0F, 0x2C, RAX, 0, X0, w: true);
-                a.Here8(done);
-            }
-            else a.V(pp, M0F, 0x2C, RAX, 0, X0, w: sf || unsigned);
+            FpToInteger((int)rmode, opcode == 1, sf, dbl, pc);
             SetReg(rd, RAX);
             return Fc.Clob;
         }
+    }
+
+    /// <summary>
+    /// XMM0 = the integer in a general register as FP, the rest of XMM0 zero. Exact for 32 bits through 64; an
+    /// unsigned 64 with its top bit set is the interpreter's.
+    /// </summary>
+    private void IntegerToFp(int s, bool sf, bool unsigned, bool dbl, ulong pc)
+    {
+        if (!sf) { if (unsigned) a.MovRR(false, RAX, s); else a.Movsxd(RAX, s); s = RAX; }
+        else if (unsigned) { a.Test(true, s, s); HandBackIf(CcS, pc); }
+        Zero(X0);
+        a.V(dbl ? PF2 : PF3, M0F, 0x2A, X0, X0, s, w: true);
+    }
+
+    /// <summary>
+    /// RAX = the FP value in XMM0 as an integer, rounded as rmode says (0 nearest, 1 up, 2 down, 3 toward zero). A
+    /// value that may not fit (or a NaN) is the interpreter's, and it is found by comparing first, which raises
+    /// nothing: the host's conversion would call such a value invalid, and the rounding before it inexact, where
+    /// A64 has its own rules. Inside the range: round as asked (raising inexact), then convert.
+    /// </summary>
+    private void FpToInteger(int rmode, bool unsigned, bool sf, bool dbl, ulong pc)
+    {
+        int pp = dbl ? PF2 : PF3, cmp = dbl ? P66 : P0;
+        if (unsigned) { Zero(X1); a.VFlags(cmp, M0F, 0x2E, X0, X1); HandBackIf(CcB, pc); }
+        else
+        {
+            // above -2^31 or -2^63
+            a.VMFlags(cmp, M0F, 0x2E, X0, R13, _e.Constant(dbl ? (sf ? 0xC3E0000000000000UL : 0xC1E0000000000000UL) : sf ? 0xDF000000UL : 0xCF000000UL, 0));
+            HandBackIf(CcBE, pc);
+        }
+        // below the largest value of the integer (the nearest FP number below it that leaves room to round up)
+        ulong high = (unsigned, sf, dbl) switch
+        {
+            (false, false, true) => 0x41DFFFFFFFC00000, (false, false, false) => 0x4EFFFFFF,
+            (false, true, true) => 0x43E0000000000000, (false, true, false) => 0x5F000000,
+            (true, false, true) => 0x41EFFFFFFFE00000, (true, false, false) => 0x4F7FFFFF,
+            (true, true, true) => 0x43F0000000000000, _ => 0x5F800000,
+        };
+        a.VMFlags(cmp, M0F, 0x2E, X0, R13, _e.Constant(high, 0));
+        HandBackIf(CcAE, pc);
+        if (rmode != 3) a.VI(P66, M3A, dbl ? 0x0B : 0x0A, X0, X0, X0, rmode switch { 0 => 0, 1 => 2, _ => 1 });
+        if (unsigned && sf)
+        {
+            // From 2^63 up: converted less 2^63, which is exact, and given the top bit
+            int half = _e.Constant(dbl ? 0x43E0000000000000UL : 0x5F000000UL, 0);
+            a.VMFlags(cmp, M0F, 0x2E, X0, R13, half);
+            byte* small = a.Jcc8(CcB);
+            a.VM(pp, M0F, 0x5C, X0, X0, R13, -1, half);
+            a.V(pp, M0F, 0x2C, RAX, 0, X0, w: true);
+            a.MovRI(RCX, 1UL << 63);
+            a.Alu(XOR, true, RAX, RCX);
+            byte* done = a.Jmp8();
+            a.Here8(small);
+            a.V(pp, M0F, 0x2C, RAX, 0, X0, w: true);
+            a.Here8(done);
+        }
+        else a.V(pp, M0F, 0x2C, RAX, 0, X0, w: sf || unsigned);
     }
 }
