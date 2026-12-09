@@ -76,6 +76,7 @@ internal sealed unsafe class GuestCpuHost : IDisposable
             Mapped = Env("NUNKERNEL_CPU_MAP") is { } map ? [.. map.Split(',').Select(int.Parse)] : defaults.Mapped,
             TlbEntries = Env("NUNKERNEL_CPU_TLB") is { } tlb ? int.Parse(tlb) : defaults.TlbEntries,
             AccessGroups = Env("NUNKERNEL_CPU_GROUPS") != "0",
+            Spaces = Env("NUNKERNEL_CPU_SPACES") is { } spaces ? int.Parse(spaces) : defaults.Spaces,
             Peers = severalCpus ? new CpuEnginePeers() : null,
             PollInterrupts = severalCpus,
         };
@@ -158,7 +159,7 @@ internal sealed unsafe class GuestCpuHost : IDisposable
                     if (CoreOf(a, make: false) is { } from) from.FlushFrom = (ulong)b;
                     return 0;
                 case KernelCpuHooks.SlotFlushTo:
-                    if (CoreOf(a, make: false) is { } to) to.Engine.FlushRange(to.FlushFrom, (ulong)b);
+                    CoreOf(a, make: false)?.FlushRange((ulong)b);
                     return 0;
                 default:
                     throw new InvalidOperationException($"kw_host_jit_compile called for slot {slot} while the host runs guest code");
@@ -208,9 +209,35 @@ internal sealed unsafe class GuestCpuHost : IDisposable
             Engine = new CpuEngine(host._options, this);
         }
 
+        /// <summary>
+        /// The kernel flushes everything of this CPU. Where that is for another address space (kw_set_pgd, which has
+        /// stored the new one by then), the engine keeps what it knew of the one that leaves; otherwise, or where a
+        /// kernel flushes before it stores, everything goes.
+        /// </summary>
         public void FlushAll()
         {
-            if (!_flushingKwemu) Engine.FlushAll();
+            if (_flushingKwemu) return;
+            ForgetWalks();
+            if (!TakeSpace()) Engine.FlushAll();
+        }
+
+        public void FlushRange(ulong end)
+        {
+            ForgetWalks();
+            Engine.FlushRange(FlushFrom, end);
+        }
+
+        /// <summary>Follows the CPU to another address space, if it is in one; false: it is where it was.</summary>
+        private bool TakeSpace()
+        {
+            byte* cpu = _mem + Address;
+            ulong pgd = *(ulong*)(cpu + CpuPgd);
+            if (pgd == _pgd) return false;
+            ForgetWalks();
+            _pgd = pgd;
+            _physBase = *(ulong*)(cpu + CpuPhysBase);
+            Engine.SwitchSpace(pgd);
+            return true;
         }
 
         /// <summary>
@@ -234,14 +261,10 @@ internal sealed unsafe class GuestCpuHost : IDisposable
             Runs++;
             byte* cpu = _mem + Address;
             ulong* regs = (ulong*)(_mem + regsAddress);
-            ulong pgd = *(ulong*)(cpu + CpuPgd);
-            if (pgd != _pgd)
-            {
-                // Another address space than the last time, or the first call: nothing the engine knows holds
-                _pgd = pgd;
-                _physBase = *(ulong*)(cpu + CpuPhysBase);
-                Engine.FlushAll();
-            }
+            ForgetWalks(); // (the kernel has run)
+            // Another address space than the last time (if the kernel's flush for it came before it was the CPU's),
+            // or the first call
+            TakeSpace();
             long budget = *(long*)(cpu + CpuBudget), slice = budget;
             ulong irq = *(ulong*)(cpu + CpuIrqPending);
             if (budget <= 0 || (irq != 0 && *(uint*)(_mem + irq) != 0)) return Interpret(regsAddress);
@@ -435,6 +458,16 @@ internal sealed unsafe class GuestCpuHost : IDisposable
 
         // ---- the guest's page tables ----
 
+        // The last table of the walks made since the kernel ran last, by the 2 MiB it is for. The tables above it do
+        // not change while the kernel does not run; what another CPU's kernel changes in them is flushed on this CPU
+        // before a table is given up, and every flush (and every return from the kernel) empties this. The pages an
+        // address space had in use are looked up again at every change of the address space, thousands at a time
+        // and many of them neighbours: three of a walk's four steps are the same for them.
+        private const int WalkRegions = 64;
+        private readonly ulong[] _walkRegion = new ulong[WalkRegions], _walkTable = new ulong[WalkRegions];
+
+        private void ForgetWalks() => Array.Clear(_walkRegion);
+
         public byte* ResolveExec(ulong vpage) => Walk(vpage, PteX | PteU | PteA);
 
         public byte* ResolveData(ulong vpage, bool write) => Walk(vpage, write ? PteW | PteU | PteA | PteD : PteR | PteU | PteA);
@@ -445,20 +478,34 @@ internal sealed unsafe class GuestCpuHost : IDisposable
         /// </summary>
         private byte* Walk(ulong vpage, ulong need)
         {
-            ulong va = vpage << 12, table = _pgd, pte;
-            for (int level = 3; ; level--)
+            ulong va = vpage << 12, table = _pgd, pte, region = vpage >> 9;
+            int known = (int)(region & (WalkRegions - 1));
+            if (_walkRegion[known] == region + 1)
             {
-                ulong at = _physBase + table + ((va >> (12 + 9 * level)) & 511) * 8;
-                if (at + 8 > _memSize) return null;
-                pte = *(ulong*)(_mem + at);
-                if ((pte & PteV) == 0) return null;
-                if ((pte & (PteR | PteW | PteX)) != 0)
+                pte = *(ulong*)(_mem + _physBase + _walkTable[known] + (vpage & 511) * 8);
+                if ((pte & PteV) == 0 || (pte & (PteR | PteW | PteX)) == 0) return null;
+            }
+            else
+            {
+                for (int level = 3; ; level--)
                 {
-                    if (level != 0) return null;
-                    break;
+                    ulong at = _physBase + table + ((va >> (12 + 9 * level)) & 511) * 8;
+                    if (at + 8 > _memSize) return null;
+                    pte = *(ulong*)(_mem + at);
+                    if ((pte & PteV) == 0) return null;
+                    if ((pte & (PteR | PteW | PteX)) != 0)
+                    {
+                        if (level != 0) return null;
+                        break;
+                    }
+                    if (level == 0) return null;
+                    table = ((pte >> 10) & PpnMask) << 12;
+                    if (level == 1 && _physBase + table + 4096 <= _memSize)
+                    {
+                        _walkRegion[known] = region + 1;
+                        _walkTable[known] = table;
+                    }
                 }
-                if (level == 0) return null;
-                table = ((pte >> 10) & PpnMask) << 12;
             }
             if ((pte & need) != need || (pte & (PteW | PteR)) == PteW) return null;
             ulong page = _physBase + (((pte >> 10) & PpnMask) << 12);
