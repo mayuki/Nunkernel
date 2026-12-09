@@ -4,11 +4,17 @@ namespace Nunkernel.Test;
 
 /// <summary>
 /// The guest CPU engine (docs/guest-cpu-engine.md): the guest's code as the host's machine code instead of kwemu's
-/// interpreter and JIT. Skipped where there is no engine (it makes x64 code, for Linux and Windows).
+/// interpreter and JIT. Skipped where there is no engine (it makes x64 code and arm64 code, for Linux and Windows).
 /// </summary>
 public class GuestCpuTests
 {
     private static CancellationToken Token => TestContext.Current.CancellationToken;
+
+    // With NUNKERNEL_CPU_HOST=arm64 on another host the engine's code runs on an emulated CPU, at a hundredth of
+    // the speed: the tests are the same, and are given the time
+    private static readonly int Slow = Nunkernel.GuestCpu.CpuEngine.DefaultHost != System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture ? 10 : 1;
+
+    private static TimeSpan Minutes(int minutes) => TimeSpan.FromMinutes(minutes * Slow);
 
     // Floating point, integer arithmetic, string processing and pipes (the workload of JitTests)
     private static readonly string Workload = BootedMachine.Script("""
@@ -21,7 +27,7 @@ public class GuestCpuTests
     {
         await using var m = BootedMachine.CreateOrSkip(o => o with { EnableJit = false, EnableGuestCpu = engine });
         await m.StartAsync(Token);
-        var r = await m.ExecuteAsync("sh", ["-c", Workload], new GuestProcessOptions { Timeout = TimeSpan.FromMinutes(3) }, Token);
+        var r = await m.ExecuteAsync("sh", ["-c", Workload], new GuestProcessOptions { Timeout = Minutes(3) }, Token);
         Assert.Equal(0, r.ExitCode);
         return (r.StandardOutput, m.GuestCpuStatistics);
     }
@@ -61,7 +67,7 @@ public class GuestCpuTests
         {
             await using var m = BootedMachine.CreateOrSkip(o => o with { EnableJit = false, EnableGuestCpu = true, Cpus = cpus });
             await m.StartAsync(Token);
-            var options = new GuestProcessOptions { Timeout = TimeSpan.FromMinutes(3), ConnectTimeout = TimeSpan.FromMinutes(3) };
+            var options = new GuestProcessOptions { Timeout = Minutes(3), ConnectTimeout = Minutes(3) };
             var r = await m.ExecuteAsync("sh", ["-c", Together], options, Token);
             Assert.Equal(0, r.ExitCode);
             return (r.StandardOutput, m.GuestCpuStatistics, m.CpusStarted);
@@ -112,7 +118,7 @@ public class GuestCpuTests
 
         // A JIT in the guest: its code is made, run, patched and made again under the engine
         var r = await machine.ExecuteAsync($"{DebianDotNetMachine.GuestApps}/Nunkernel.GuestApp/Nunkernel.GuestApp",
-            options: new GuestProcessOptions { Timeout = TimeSpan.FromMinutes(5), ConnectTimeout = TimeSpan.FromMinutes(3) }, cancellationToken: Token);
+            options: new GuestProcessOptions { Timeout = Minutes(5), ConnectTimeout = Minutes(3) }, cancellationToken: Token);
 
         Assert.True(r.ExitCode == 0, $"exit code {r.ExitCode}:\n{r.StandardOutput}{r.StandardError}");
         foreach (string check in new[] { "runtime", "threads", "tasks", "gc", "pinvoke", "exceptions", "codegen", "simd", "crypto", "files", "process", "sockets" })

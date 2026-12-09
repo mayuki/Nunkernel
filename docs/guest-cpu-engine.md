@@ -1132,7 +1132,7 @@ vector's element; in every other FP and vector instruction all registers are V r
 
 | Host | Holds |
 |---|---|
-| X0.. X15, X19.. X23, X29 | Twenty-two of the guest's X0.. X30 and SP: each in the host register of its own number where that one is among these, so that most words are copied unchanged. The default set is SP, X0.. X12, X16, X17, X19.. X22, X29 and X30, and each address space's is chosen again by what it runs, as on x64 |
+| X0.. X15, X19.. X23, X29 | Twenty-two of the guest's X0.. X30 and SP: each in the host register of its own number where that one is among these, so that most words are copied unchanged. The default set is SP, X0.. X11, X19.. X23, X26, X27, X29 and X30: by the blocks that run, 89% of a Node.js script's references to registers and 86% of the .NET SDK script's. Each address space's set is chosen again by what it runs, as on x64 |
 | X16, X17, X24, X30 | The engine's, free between two guest instructions: the look into the TLB uses all four. A guest register that no host register holds is in the engine's state, loaded into one of these before the instruction that names it and stored after. X30 is also what the host's BL sets |
 | X25, X26, X27, X28 | The budget, the TLB of stores, the TLB of loads, the engine's state |
 | X18 | Never written: Windows on Arm keeps the thread's block there, and macOS reserves it |
@@ -1190,14 +1190,14 @@ the kernels of `eng/a64x/bench/kb.c`, with the x64 back end beside it:
 |---|---|---|---|---|
 | mem (copies and fills) | 4.14 | 4.18 | 2.07 | 1.87 |
 | fib (calls) | 4.50 | 4.05 | 3.82 | 2.63 |
-| sha | 3.05 | 2.20 | 2.52 | 1.39 |
+| sha | 3.05 | 2.33 | 2.52 | 1.52 |
 | interp (a bytecode loop) | 5.24 | 4.14 | 3.49 | 2.44 |
-| hash (lists) | 4.73 | 3.86 | 3.33 | 2.40 |
+| hash (lists) | 4.73 | 3.73 | 3.33 | 2.28 |
 | sieve | 4.04 | 3.37 | 2.19 | 1.84 |
-| sort | 3.65 | 2.95 | 2.33 | 1.66 |
+| sort | 3.65 | 2.92 | 2.33 | 1.64 |
 
 The fixed offset (guest memory at one distance from its addresses, which only the harness has) is the back end
-without the look into the TLB: 1.4 to 2.7, where one would be the guest's code itself. With the TLB the first
+without the look into the TLB: 1.5 to 2.6, where one would be the guest's code itself. With the TLB the first
 stage is a fifth below x64 on most kernels and level with it on the one that is all loads and stores: the x64
 back end checks the accesses through one base register together, keeps what a look found, and knows the
 addresses that code gives itself; this one does none of these yet.

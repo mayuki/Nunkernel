@@ -65,9 +65,11 @@ public sealed unsafe partial class CpuEngine
 
     // The host registers that hold guest registers: all but the engine's own (Arm64Asm), X18 and SP
     private static readonly int[] s_hostRegsArm64 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 19, 20, 21, 22, 23, 29];
-    // Twenty-two of these are held: SP, the registers of arguments and results, the first that a compiler keeps
-    // across calls, the frame pointer, the link register, and the two that every veneer uses
-    private static readonly int[] s_mappedArm64 = [31, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 19, 20, 21, 22, 29, 30, 16, 17, 12, 13, 14, 15, 23, 24, 25, 26, 27, 28];
+    // Twenty-two of these are held: SP, X0 to X11, X19 to X23, the frame pointer, the link register, X26 and X27.
+    // By what the blocks that run refer to (as the register maps are chosen: CpuEngineOptions.AdaptRegisters),
+    // those hold 89% of a Node.js script's references to registers and 86% of the .NET SDK script's; the next
+    // ones (X16, X12, X24, X25) are 1 to 2% each, of one of the two.
+    private static readonly int[] s_mappedArm64 = [31, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 19, 20, 21, 22, 29, 30, 26, 27, 23, 16, 12, 24, 25, 13, 14, 28, 15, 17];
 
     /// <summary>Where the next block's code goes.</summary>
     internal byte* HotP

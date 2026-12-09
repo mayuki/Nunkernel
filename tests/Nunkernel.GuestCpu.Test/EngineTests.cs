@@ -132,7 +132,10 @@ public unsafe class EngineTests
         // loop's code is made again for the registers it uses, computes the same, and takes fewer host instructions.
         static (ulong Sum, CpuEngineStatistics Statistics) Loop(bool adapt)
         {
-            using var m = NewMachine(new CpuEngineOptions { AdaptRegisters = adapt, AdaptInstructions = 2000, CountHostInstructions = true });
+            // (an arm64 host has host registers for twenty-two: there the first choice is one that leaves the
+            // loop's seven out)
+            int[]? first = CpuEngine.DefaultHost == Architecture.Arm64 ? [31, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 30] : null;
+            using var m = NewMachine(new CpuEngineOptions { AdaptRegisters = adapt, AdaptInstructions = 2000, CountHostInstructions = true, Mapped = first });
             m.X(0) = 20_000;
             m.Pc = Code + Programs.Others;
             CpuExit exit;
