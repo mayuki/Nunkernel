@@ -53,8 +53,141 @@ public sealed unsafe partial class CpuEngine
     /// <summary>Where the window of an access in two pages is (<see cref="Bounce"/>).</summary>
     internal byte* BounceWindow => _state + SBounce;
 
-    /// <summary>B reaches 128 MiB either way: with a cache of no more, any block reaches any other and every way out.</summary>
-    private const int Arm64CodeBytesMost = 1 << 27;
+    /// <summary>The ways out of generated code for one register map, in one region of the cache.</summary>
+    internal struct Arm64Exits
+    {
+        public byte* ExitCommon, ExitWithPc, ExitLinkCommon, ExitPlainCommon, IndirectMiss, TlbMiss;
+    }
+
+    // B reaches 128 MiB either way, and the cache is larger. So the cache is regions of 64 MiB, each beginning with
+    // what its blocks must reach whatever else is far: the ways out, once for every register map, and veneers, the
+    // few instructions that carry a jump on to a block which a B does not reach (a load of the address from
+    // behind them, and a BR). A block's own branches never leave the block's region by more than a B's reach.
+    private const int IslandBytes = 1024; // of one map's ways out
+    private int _regionBytes, _reach, _poolBytes, _blockRoom;
+    private byte*[] _poolNext = [];
+    private readonly Dictionary<(int Region, nint Target), nint> _veneers = [];
+    private bool _poolFull;
+    private long _skipped, _veneersMade;
+
+    private int Regions => (int)((_codeBytes + (long)_regionBytes - 1) / _regionBytes);
+    private int RegionOf(byte* p) => (int)((p - _code) / _regionBytes);
+    /// <summary>Where a region's own part begins: its ways out, then its veneers, then blocks. (The first region's is behind the ways in.)</summary>
+    private byte* RegionStart(int r) => r == 0 ? _stubEnd : _code + (long)r * _regionBytes;
+    private byte* RegionEnd(int r) => _code + (long)(r + 1) * _regionBytes is var end && end < _hotEnd ? end : _hotEnd;
+    private int PrefixBytes => MapsMost * IslandBytes + _poolBytes;
+    private byte* PoolStart(int r) => RegionStart(r) + MapsMost * IslandBytes;
+
+    private void InitRegionsArm64()
+    {
+        _regionBytes = Opt.Arm64RegionBytes;
+        _reach = Opt.Arm64Reach;
+        _poolBytes = Math.Max(_regionBytes / 64, 1024) & ~15;
+        _blockRoom = Math.Min(1 << 16, _regionBytes / 4);
+        if (_regionBytes < PrefixBytes + 2 * _blockRoom || _regionBytes < _stubEnd - _code || _reach < _regionBytes || _reach > (1 << 27) - (1 << 21))
+            throw new ArgumentException("the regions of the arm64 code cache: one must hold its ways out, its veneers and blocks, and a B must cross it");
+        _poolNext = new byte*[Regions];
+        ResetRegionsArm64();
+        // (the code's memory is the emulated CPU's region by region; the first blocks are in the region behind
+        // the ways in, which is the first one unless those fill it)
+        int first = RegionOf(_stubEnd + PrefixBytes);
+        Emulated?.Map(RegionStart(first), (nuint)(RegionEnd(first) - RegionStart(first)));
+    }
+
+    /// <summary>The cache is emptied: so are the veneers, which lead to blocks. The ways out stay.</summary>
+    private void ResetRegionsArm64()
+    {
+        for (int r = 0; r < _poolNext.Length; r++) _poolNext[r] = PoolStart(r);
+        _veneers.Clear();
+        _poolFull = false;
+        _skipped = 0;
+    }
+
+    /// <summary>Whether there is room for another block: in the region the blocks are written in, or in the next one.</summary>
+    private bool RoomArm64
+    {
+        get
+        {
+            if (_poolFull) return false; // (a jump found no veneer: it leaves for the engine every time until the cache is emptied)
+            int r = RegionOf(HotP);
+            if (RegionEnd(r) - HotP >= _blockRoom) return true;
+            return r + 1 < Regions && RegionEnd(r + 1) - RegionStart(r + 1) >= PrefixBytes + _blockRoom;
+        }
+    }
+
+    /// <summary>Before a block is made: on to the next region where this one has no room for a block.</summary>
+    private void StepRegionArm64()
+    {
+        int r = RegionOf(HotP);
+        if (RegionEnd(r) - HotP >= _blockRoom) return;
+        byte* next = RegionStart(r + 1);
+        _skipped += next + PrefixBytes - HotP;
+        HotP = next + PrefixBytes;
+        Emulated?.Map(next, (nuint)(RegionEnd(r + 1) - next));
+    }
+
+    /// <summary>The ways out for a register map that code at an address reaches: those of the address's region, made when first asked for.</summary>
+    internal Arm64Exits ExitsNear(RegisterMap map, byte* at)
+    {
+        int r = RegionOf(at);
+        if (!map.HasExits[r])
+        {
+            var a = A64;
+            byte* hot = a.P;
+            long written = a.Written;
+            (int calls, int returns) = (a.Calls, a.Returns);
+            byte* from = a.P = RegionStart(r) + map.Id * IslandBytes;
+            map.Exits[r] = EmitExitsArm64(map);
+            if (a.P - from > IslandBytes) throw new InvalidOperationException("the ways out of a register map take more room than a region has for them");
+            CodeWritten(from, a.P);
+            _stubCalls += a.Calls - calls; _stubReturns += a.Returns - returns;
+            a.P = hot;
+            a.Written = written;
+            map.HasExits[r] = true;
+        }
+        return map.Exits[r];
+    }
+
+    /// <summary>
+    /// Where a B at an address goes to arrive at a target: the target itself where the B reaches it, else a veneer
+    /// in the address's region (one for a target, whoever jumps there). Null where the region has no room for
+    /// another: the cache is then emptied before the next block is made.
+    /// </summary>
+    internal byte* Near(byte* at, byte* target)
+    {
+        long distance = target - at;
+        if (distance > -_reach && distance < _reach) return target;
+        int r = RegionOf(at);
+        if (_veneers.TryGetValue((r, (nint)target), out nint known)) return (byte*)known;
+        byte* veneer = _poolNext[r];
+        if (veneer + 16 > PoolStart(r) + _poolBytes)
+        {
+            _poolFull = true;
+            return null;
+        }
+        _poolNext[r] = veneer + 16;
+        *(uint*)veneer = 0x58000050;        // ldr x16, the word behind the BR
+        *(uint*)(veneer + 4) = 0xD61F0200;  // br x16 (X16 is free between two guest instructions, and a jump to a block is between two)
+        *(ulong*)(veneer + 8) = (ulong)target;
+        CodeWritten(veneer, veneer + 8);
+        _veneers.Add((r, (nint)target), (nint)veneer);
+        _veneersMade++;
+        return veneer;
+    }
+
+    /// <summary>
+    /// The instruction at an address becomes a branch to a target, through a veneer where the target is out of
+    /// reach: a B or a BL stays what it is (a guest call's is the host's call), anything else becomes a B. False
+    /// where there is no veneer to be had, and nothing is changed.
+    /// </summary>
+    private bool BranchArm64(byte* at, byte* target)
+    {
+        byte* to = Near(at, target);
+        if (to == null) return false;
+        if ((*(uint*)at & 0x7C000000) == 0x14000000) Arm64Asm.Patch(at, to); else Arm64Asm.WriteB(at, to);
+        CodeWritten(at, at + 4);
+        return true;
+    }
 
     /// <summary>The engine makes arm64 code (<see cref="CpuEngineOptions.HostArchitecture"/>).</summary>
     internal readonly bool Arm;
@@ -81,25 +214,27 @@ public sealed unsafe partial class CpuEngine
     /// <summary>The features of the CPU that runs generated code.</summary>
     internal Arm64Features HostFeatures => Emulated is not null ? Arm64Features.All : Arm64Features.OfProcess();
 
+    private const int Frame = 176; // X19 to X30, and D8 to D15, which the caller has the engine keep
+
     /// <summary>
-    /// The ways into generated code and out of it for one register map. The guest's state is the host's own while
-    /// generated code runs: the mapped registers in host registers, the others in the engine's state, V0 to V31,
-    /// FPCR, FPSR and NZCV in the host's. Everything goes back to the register file at every exit.
+    /// The ways out of generated code for one register map. The guest's state is the host's own while generated
+    /// code runs: the mapped registers in host registers, the others in the engine's state, V0 to V31, FPCR, FPSR
+    /// and NZCV in the host's. Everything goes back to the register file at every exit.
     /// </summary>
-    private byte* EmitStubsArm64(RegisterMap map)
+    private Arm64Exits EmitExitsArm64(RegisterMap map)
     {
         var a = A64;
         const int S0 = Arm64Asm.S0, S1 = Arm64Asm.S1, S3 = Arm64Asm.S3, State = Arm64Asm.State, Sp = Arm64Asm.Sp;
-        const int Frame = 176; // X19 to X30, and D8 to D15, which the caller has the engine keep
         int[] host = map.Host;
+        var exits = new Arm64Exits();
 
         // S0 = the reason, S1 = the guest's pc
-        map.ExitWithPc = a.P;
+        exits.ExitWithPc = a.P;
         a.Ldr(3, S3, State, A64Regs);
         a.Str(3, S1, S3, 256);
 
         // S0 = the reason
-        map.ExitCommon = a.P;
+        exits.ExitCommon = a.P;
         a.Ldr(3, S1, State, A64Regs);
         for (int g = 0; g < 32; g++) if (host[g] >= 0) a.Str(3, host[g], S1, g * 8);
         // (the host registers that held guest registers are free from here on)
@@ -131,27 +266,36 @@ public sealed unsafe partial class CpuEngine
         a.LdpPost(29, 30, Sp, Frame);
         a.Ret();
 
-        map.ExitLinkCommon = a.P; // S0 = the site
+        exits.ExitLinkCommon = a.P; // S0 = the site
         a.Str(2, S0, State, SInfo);
         a.MovI(S0, ExitLink);
-        a.B(map.ExitCommon);
+        a.B(exits.ExitCommon);
 
-        map.ExitPlainCommon = a.P; // S0 = the site
+        exits.ExitPlainCommon = a.P; // S0 = the site
         a.Str(2, S0, State, SInfo);
         a.MovI(S0, ExitPlain);
-        a.B(map.ExitCommon);
+        a.B(exits.ExitCommon);
 
-        map.IndirectMiss = a.P; // S0 = the guest pc
+        exits.IndirectMiss = a.P; // S0 = the guest pc
         a.MovRR(true, S1, S0);
         a.MovI(S0, ExitIndirect);
-        a.B(map.ExitWithPc);
+        a.B(exits.ExitWithPc);
 
         // S0 = the guest address, X30 = which access it is: where what the engine needs to know of it lies
-        map.TlbMiss = a.P;
+        exits.TlbMiss = a.P;
         a.Str(3, S0, State, SInfo2);
         a.Str(3, Arm64Asm.Lr, State, SResume);
         a.MovI(S0, ExitTlbMiss);
-        a.B(map.ExitCommon);
+        a.B(exits.ExitCommon);
+        return exits;
+    }
+
+    /// <summary>The way into generated code for one register map, as a function of the host's.</summary>
+    private byte* EmitEnterArm64(RegisterMap map)
+    {
+        var a = A64;
+        const int S0 = Arm64Asm.S0, S1 = Arm64Asm.S1, S3 = Arm64Asm.S3, State = Arm64Asm.State, Sp = Arm64Asm.Sp;
+        int[] host = map.Host;
 
         // X0 = the register file, X1 = the engine's state, X2 = the code to run, X3 = the memory's base
         byte* enter = a.P;
@@ -188,7 +332,7 @@ public sealed unsafe partial class CpuEngine
         a.Ldr(2, 10, S1, 268);
         a.AndI(false, 10, 10, FpcrMask);
         a.CmpRR(true, 9, 10);
-        same = a.Branch(Arm64Asm.WordBCond(Arm64Asm.Eq));
+        byte* same = a.Branch(Arm64Asm.WordBCond(Arm64Asm.Eq));
         a.Msr(Arm64Asm.Fpcr, 10);
         Arm64Asm.Patch(same, a.P);
         a.Ldr(2, 9, S1, 272);
@@ -223,37 +367,39 @@ public sealed unsafe partial class CpuEngine
     /// <summary>
     /// A jump that left for a block that was not there goes to it from now on. The site's own instruction becomes
     /// a B (it was one, or the first instruction of the way out); a conditional branch that led to it goes to the
-    /// block itself where it reaches that far.
+    /// block itself where it reaches that far. False where the block is out of reach and no veneer is to be had:
+    /// the jump then goes on leaving for the engine.
     /// </summary>
-    private void LinkArm64(Site site, byte* target)
+    private bool LinkArm64(Site site, byte* target)
     {
-        byte* at = (byte*)site.PatchAt;
-        // (a B or a BL keeps being what it is: a guest call's is the host's call)
-        if ((*(uint*)at & 0x7C000000) == 0x14000000) Arm64Asm.Patch(at, target); else Arm64Asm.WriteB(at, target);
-        CodeWritten(at, at + 4);
+        if (!BranchArm64((byte*)site.PatchAt, target)) return false;
         byte* cond = (byte*)site.CondAt;
         if (cond != null && Arm64Asm.Reaches(cond, target))
         {
             Arm64Asm.Patch(cond, target);
             CodeWritten(cond, cond + 4);
         }
+        return true;
     }
 
-    /// <summary>A block that is gone: its entry becomes a jump to a way out that names its pc.</summary>
+    /// <summary>
+    /// A block that is gone: its first instructions become a way out that names its pc. They are written over the
+    /// block's own (six at most, and no block is as short): nothing enters a block that is gone but at its entry,
+    /// since what came back into its middle, a miss or a guest return, came back before anything was checked.
+    /// </summary>
     private void GoneArm64(Block b)
     {
         var a = A64;
-        byte* hot = a.P;
-        a.P = ColdP;
-        byte* gone = a.P;
+        byte* hot = a.P, entry = (byte*)b.Entry;
+        long written = a.Written;
+        Arm64Exits exits = ExitsNear(b.Page.Map, entry);
+        a.P = entry;
         a.MovI(Arm64Asm.S1, b.Pc);
         a.MovI(Arm64Asm.S0, ExitGone);
-        a.B(b.Page.Map.ExitWithPc);
-        ColdP = a.P;
+        a.B(exits.ExitWithPc);
+        CodeWritten(entry, a.P);
         a.P = hot;
-        Arm64Asm.WriteB((byte*)b.Entry, gone);
-        CodeWritten(gone, ColdP);
-        CodeWritten((byte*)b.Entry, (byte*)b.Entry + 4);
+        a.Written = written;
     }
 
     /// <summary>

@@ -771,7 +771,9 @@ interpreter was called for and how often (and `file.handback`: the translated in
 pages; `NUNKERNEL_CPU_COUNT=1` has generated code count its host instructions (Counting host instructions,
 above), `NUNKERNEL_CPU_ADAPT=0` leaves every address space the first register map, and `NUNKERNEL_CPU_ADAPT_AFTER`
 and `NUNKERNEL_CPU_ADAPT_BLOCKS` say after how many instructions a map is looked at and how many blocks a new
-address space waits for; `NUNKERNEL_CPU_CALLRET=0` has generated code make no calls of the host's (as where the host has a shadow
+address space waits for; `NUNKERNEL_CPU_ARM64_REGION_KB` and `NUNKERNEL_CPU_ARM64_REACH_KB` give the arm64 back
+end's cache smaller regions and its jumps a shorter reach, so that veneers are made without gigabytes of code
+(`-v` counts them); `NUNKERNEL_CPU_CALLRET=0` has generated code make no calls of the host's (as where the host has a shadow
 stack) and `NUNKERNEL_CPU_ABI=windows` has the engine entered by Windows' convention on another system (The
 engine on Windows, above); `NUNKERNEL_CPU_SPACES` how many address spaces are remembered (0: none, the engine as it was),
 `NUNKERNEL_CPU_SPACE_FIRST` and `NUNKERNEL_CPU_SPACE_TURNS` for how many turns a page is brought back without
@@ -1171,15 +1173,24 @@ look-ahead that decides on x64 where the flags must be saved has nothing to deci
 runs alone on the engine's window, as on x64.
 
 **Branches reach less far than x64's.** B reaches 128 MiB either way, B.cond, CBZ and CBNZ 1 MiB, TBZ and TBNZ
-32 KiB. So the code cache is 128 MiB at most (x64: 1 GiB), which a B crosses; and what a block's code branches
-to and rarely runs (the way out when the budget is used up, a miss of the TLB, a jump whose block is not made
-yet) lies behind that block's own code, not in a far part of the cache. A conditional branch of the guest's
-goes to its target's block where it reaches it, else to a B behind the block; a link is written as a B over
-the site's instruction, and the conditional branch that led there is then pointed at the block itself if it
-reaches. A jump into another page reads that page's slot and the page it was linked to from two words behind
-the block (the slots are 4 MiB of the engine's state, which no offset reaches), six instructions for x64's
-three. After code is written or patched the instruction cache is told (`__clear_cache`; on Windows
-`FlushInstructionCache`).
+32 KiB. So what a block's code branches to and rarely runs (the way out when the budget is used up, a miss of
+the TLB, a jump whose block is not made yet) lies behind that block's own code, not in a far part of the cache.
+A conditional branch of the guest's goes to its target's block where it reaches it, else to a B behind the
+block; a link is written as a B over the site's instruction, and the conditional branch that led there is then
+pointed at the block itself if it reaches. A jump into another page reads that page's slot and the page it was
+linked to from two words behind the block (the slots are 4 MiB of the engine's state, which no offset reaches),
+six instructions for x64's three. After code is written or patched the instruction cache is told
+(`__clear_cache`; on Windows `FlushInstructionCache`).
+
+**The cache is a gigabyte all the same**, as on x64, in regions of 64 MiB. Each region begins with what its
+blocks must reach whatever else is far: the ways out of generated code, once for every register map, and
+veneers. A veneer carries a jump on to a block that a B does not reach (a load of the block's address from the
+word behind it, and a BR through X16, which is free between two guest instructions); there is one for a target
+in a region, whoever jumps there, and a jump takes one only when its block is more than 126 MiB away. A region
+that has no room for another has the cache emptied before the next block is made. A block that is gone needs no
+room anywhere: the way out that names its pc is written over its own first instructions. (A cache of 128 MiB
+was tried first, and counted on x64 with a cache that holds as many instructions, four million: the SDK script
+empties it six times and translates 19.4 M instructions for 10.1 M, two seconds more of its 48.)
 
 **A guest call is a host call**, so that the host predicts the guest's returns, as on x64. The host's BL only
 sets X30, which is the engine's here (the guest's X30 lives in another register), so the guest's return address
@@ -1255,10 +1266,6 @@ A guest instruction is 17 to 31 bytes of code (x64: 24 to 41 with its stubs).
   is left).
 - **One register for both TLBs**: with an entry for loads and an entry for stores side by side one base
   register would do, and a twenty-third guest register would have a host register (1 to 2% of the references).
-- **A cache beyond 128 MiB**: veneers for the branches that do not reach. A guest instruction is about 33 bytes
-  of code under the kernel, so the cache holds four million translated instructions: the Node.js script's 2.4 M
-  fit, and the SDK script's 10.5 M or a Speedometer run's 13.1 M would empty it two or three times on the way,
-  after which the code that still runs is made again as it is reached.
 - **A host without LSE** (Armv8.0, such as the Cortex-A72): the atomic instructions are the interpreter's there,
   and with several CPUs the exclusives too, whose store needs a compare-and-swap.
 - **More that is the host's own**: CRC32, the pairs of exclusives and CASP, the estimates: copied once kwemu's

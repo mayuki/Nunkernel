@@ -171,7 +171,8 @@ unsafe
         Console.Error.WriteLine($"[a64x] {st.HostInstructions:N0} host instructions in the blocks' own code: {(double)st.HostInstructions / totalInsns:F4} a guest instruction");
     Console.Error.WriteLine($"[a64x] translated {st.Blocks:N0} blocks, {st.Instructions:N0} instructions, {st.CodeBytes:N0} bytes of {(host == Architecture.Arm64 ? "arm64" : "x64")} code " +
         $"({(double)st.CodeBytes / Math.Max(1, st.Instructions):F1} per instruction) and {st.StubBytes:N0} of stubs in {st.TranslateTime.TotalMilliseconds:F2} ms " +
-        $"({st.TranslateTime.TotalMilliseconds * 1e6 / Math.Max(1, st.Instructions):F0} ns per instruction); {st.NativeExits:N0} exits from generated code, {st.TlbFills:N0} TLB fills");
+        $"({st.TranslateTime.TotalMilliseconds * 1e6 / Math.Max(1, st.Instructions):F0} ns per instruction); {st.NativeExits:N0} exits from generated code, {st.TlbFills:N0} TLB fills" +
+        (st.Veneers + st.CacheFlushes != 0 ? $"; {st.Veneers:N0} veneers, the cache emptied {st.CacheFlushes:N0} times" : ""));
     return status;
 }
 

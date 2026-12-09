@@ -123,6 +123,11 @@ public sealed class CpuEngineOptions
     /// is given the process's memory at its own addresses.
     /// </summary>
     public Architecture HostArchitecture { get; init; } = CpuEngine.DefaultHost;
+    // The arm64 back end's code cache is regions that a B crosses, with veneers for the jumps that reach farther
+    // (CpuEngine.Arm64.cs). Smaller ones, and a shorter reach than a B has, are for testing the veneers without
+    // gigabytes of code (NUNKERNEL_CPU_ARM64_REGION_KB, NUNKERNEL_CPU_ARM64_REACH_KB).
+    internal int Arm64RegionBytes { get; init; } = int.TryParse(Environment.GetEnvironmentVariable("NUNKERNEL_CPU_ARM64_REGION_KB"), out int kb) && kb > 0 ? kb << 10 : 1 << 26;
+    internal int Arm64Reach { get; init; } = int.TryParse(Environment.GetEnvironmentVariable("NUNKERNEL_CPU_ARM64_REACH_KB"), out int kb) && kb > 0 ? kb << 10 : (1 << 27) - (1 << 21);
     /// <summary>
     /// Entries of each data TLB, a power of two up to 65536. An entry is found by its page's number alone, so two
     /// pages in use can want the same one: with 16384 entries half of a compiler run's fills were for that.
@@ -172,7 +177,7 @@ public readonly record struct CpuEngineStatistics(
     long Blocks, long Instructions, long CodeBytes, long StubBytes, TimeSpan TranslateTime, long NativeExits, long LinkExits,
     long IndirectMisses, long TlbFills, long HandBacks, long Invalidated, long PageRefills, long CacheFlushes, long Flushes, long Faults, long StoresIntoCode,
     long Announced = 0, long PagesChecked = 0, long TwoPageAccesses = 0, long Switches = 0, long BroughtBack = 0, TimeSpan SwitchTime = default,
-    long HostInstructions = 0, long RegisterMaps = 0, long MapChanges = 0)
+    long HostInstructions = 0, long RegisterMaps = 0, long MapChanges = 0, long Veneers = 0)
 {
     /// <summary>The counters of two engines together.</summary>
     public static CpuEngineStatistics operator +(CpuEngineStatistics a, CpuEngineStatistics b) => new(
@@ -181,7 +186,7 @@ public readonly record struct CpuEngineStatistics(
         a.Invalidated + b.Invalidated, a.PageRefills + b.PageRefills, a.CacheFlushes + b.CacheFlushes, a.Flushes + b.Flushes, a.Faults + b.Faults,
         a.StoresIntoCode + b.StoresIntoCode, a.Announced + b.Announced, a.PagesChecked + b.PagesChecked, a.TwoPageAccesses + b.TwoPageAccesses,
         a.Switches + b.Switches, a.BroughtBack + b.BroughtBack, a.SwitchTime + b.SwitchTime, a.HostInstructions + b.HostInstructions,
-        Math.Max(a.RegisterMaps, b.RegisterMaps), a.MapChanges + b.MapChanges);
+        Math.Max(a.RegisterMaps, b.RegisterMaps), a.MapChanges + b.MapChanges, a.Veneers + b.Veneers);
 }
 
 /// <summary>
@@ -339,7 +344,9 @@ public sealed unsafe partial class CpuEngine : IDisposable
         public uint Guests;                        // the guest registers held, as bits
         public readonly int[] Host = new int[32];  // by guest register: its host register, or -1 (in the register file)
         public byte* ExitCommon, ExitLinkCommon, ExitPlainCommon, IndirectMiss, TlbMiss, TlbMissJumped;
-        public byte* ExitWithPc; // (arm64: as ExitCommon, with the guest pc to store in a register)
+        // (arm64: the ways out are made once for each region of the cache, as a region's blocks come to need them)
+        public Arm64Exits[] Exits = [];
+        public bool[] HasExits = [];
         public delegate* unmanaged<byte*, byte*, byte*, byte*, int> Enter;
     }
 
@@ -459,19 +466,18 @@ public sealed unsafe partial class CpuEngine : IDisposable
         _ageRead = new byte[Opt.TlbEntries]; _ageWrite = new byte[Opt.TlbEntries];
         _lifeRead = new byte[Opt.TlbEntries]; _lifeWrite = new byte[Opt.TlbEntries];
         _state = (byte*)MapMemory(StateSize, exec: false, commit: true);
-        // (arm64: every branch of generated code must reach its target, and B reaches 128 MiB)
-        _codeBytes = Arm ? Math.Min(options.CodeCacheBytes, Arm64CodeBytesMost) : options.CodeCacheBytes;
+        _codeBytes = options.CodeCacheBytes;
         _code = (byte*)MapMemory((nuint)_codeBytes, exec: true, commit: !OperatingSystem.IsWindows());
         _codeEnd = _code + _codeBytes;
         // (x64: a guest instruction is 28 bytes of code and 13 of stubs. arm64: what rarely runs is behind each
-        // block's own code, within the reach of its branches, and the far part holds only what is left of blocks
-        // that are gone)
-        _hotEnd = _code + _codeBytes / 16 * (Arm ? 15 : 11);
+        // block's own code, within the reach of its branches, and there is no far part to speak of)
+        _hotEnd = Arm ? _codeEnd - (1 << 17) : _code + _codeBytes / 16 * 11;
         if (Arm && RuntimeInformation.ProcessArchitecture != Architecture.Arm64)
         {
+            // (the code's memory is given to the emulated CPU region by region, as blocks come to be written there)
             Emulated = new Arm64Emulated();
             Emulated.Map(_state, StateSize);
-            Emulated.Map(_code, (nuint)_codeBytes);
+            Emulated.Map(_code, (nuint)Math.Min(StubBytes, _codeBytes / 64));
         }
         HotP = _code;
         ColdP = _hotEnd;
@@ -482,11 +488,12 @@ public sealed unsafe partial class CpuEngine : IDisposable
         // The ways in and out, one set for each register map: the first now, the others as address spaces ask for them
         _stubP = HotP;
         _stubEnd = _stubP + Math.Min(StubBytes, _codeBytes / 64);
+        if (Arm) InitRegionsArm64();
         int[] mapped = options.Mapped ?? (Arm ? s_mappedArm64 : s_mappedX64);
         uint guests = 0;
         for (int i = 0; i < Math.Min(mapped.Length, HostRegisters); i++) guests |= 1u << mapped[i];
         Map = _lives.Map = MapOf(guests, mapped)!;
-        HotP = _stubEnd;
+        HotP = Arm ? _stubEnd + PrefixBytes : _stubEnd;
         _hotStart = HotP;
         _coldStart = ColdP;
         _translator = Arm ? new Arm64Translator(this) : new Translator(this);
@@ -517,9 +524,9 @@ public sealed unsafe partial class CpuEngine : IDisposable
     /// <summary>The host register that counts the instruction budget down.</summary>
     internal int BudgetReg => Opt.FixedOffset ? Asm.R12 : Asm.R15;
 
-    public CpuEngineStatistics Statistics => new(_translatedBlocks, _translatedInsns, HotP - _hotStart, ColdP - _coldStart,
+    public CpuEngineStatistics Statistics => new(_translatedBlocks, _translatedInsns, HotP - _hotStart - _skipped, ColdP - _coldStart,
         Stopwatch.GetElapsedTime(0, _translateTicks), _nativeExits, _linkExits, _indirectMisses, _tlbFills, _handBacks, _invalidated, _refills, _cacheFlushes, _flushes, _faults, _unprotected, _announcedPages, _checks, _twoPages,
-        _switches, _broughtBack, Stopwatch.GetElapsedTime(0, _switchTicks), *(long*)(_state + (Arm ? A64Host : SHost)), _maps.Count, _mapChanges);
+        _switches, _broughtBack, Stopwatch.GetElapsedTime(0, _switchTicks), *(long*)(_state + (Arm ? A64Host : SHost)), _maps.Count, _mapChanges, _veneersMade);
 
     // ---- NZCV, as generated code keeps it when it is not in the host's flags ----
 
@@ -687,7 +694,12 @@ public sealed unsafe partial class CpuEngine : IDisposable
         byte* hot = HotP;
         HotP = _stubP;
         (int calls, int returns) = Arm ? (A64.Calls, A64.Returns) : (A.Calls, A.Returns);
-        map.Enter = (delegate* unmanaged<byte*, byte*, byte*, byte*, int>)(Arm ? EmitStubsArm64(map) : EmitStubs(map));
+        if (Arm)
+        {
+            map.Exits = new Arm64Exits[Regions];
+            map.HasExits = new bool[Regions];
+        }
+        map.Enter = (delegate* unmanaged<byte*, byte*, byte*, byte*, int>)(Arm ? EmitEnterArm64(map) : EmitStubs(map));
         _stubCalls += (Arm ? A64.Calls : A.Calls) - calls; _stubReturns += (Arm ? A64.Returns : A.Returns) - returns;
         CodeWritten(_stubP, HotP);
         _stubP = HotP;
@@ -895,9 +907,10 @@ public sealed unsafe partial class CpuEngine : IDisposable
                         }
                         if (LookupOrMake(site.Target) is { Entry: not 0 } target)
                         {
-                            if (site.GuardAt != 0) *(uint*)site.GuardAt = target.Page.Id;
-                            if (Arm) LinkArm64(site, (byte*)target.Entry);
-                            else Asm.Patch32((byte*)site.PatchAt, (byte*)target.Entry);
+                            // (arm64: a jump that cannot be linked now, for want of a veneer, is not said to be)
+                            bool linked = !Arm || LinkArm64(site, (byte*)target.Entry);
+                            if (linked && site.GuardAt != 0) *(uint*)site.GuardAt = target.Page.Id;
+                            if (!Arm) Asm.Patch32((byte*)site.PatchAt, (byte*)target.Entry);
                             host = target.Entry;
                             goto enter;
                         }
@@ -990,11 +1003,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
                         pc = site.Pc;
                         host = EnterPlain(pc);
                         if (host == 0) continue;
-                        if (Arm)
-                        {
-                            Arm64Asm.Patch((byte*)site.PatchAt, (byte*)host);
-                            CodeWritten((byte*)site.PatchAt, (byte*)site.PatchAt + 4);
-                        }
+                        if (Arm) BranchArm64((byte*)site.PatchAt, (byte*)host);
                         else Asm.Patch32((byte*)site.PatchAt, (byte*)host);
                         goto enter;
                     }
@@ -1325,7 +1334,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         return TranslateResult.Native;
     }
 
-    private bool CacheFull => _hotEnd - HotP < 1 << 16 || _codeEnd - ColdP < 1 << 16;
+    private bool CacheFull => _hotEnd - HotP < 1 << 16 || _codeEnd - ColdP < 1 << 16 || (Arm && !RoomArm64);
 
     private byte* _hotCommitted, _coldCommitted;
 
@@ -1336,7 +1345,8 @@ public sealed unsafe partial class CpuEngine : IDisposable
     private void CommitCode()
     {
         const int ahead = 1 << 18, step = 4 << 20;
-        if (_hotCommitted - HotP < ahead && _hotCommitted < _hotEnd) Commit(ref _hotCommitted, _hotEnd);
+        // (more than one step where the next block is written far on: the arm64 back end's next region)
+        while (_hotCommitted - HotP < ahead && _hotCommitted < _hotEnd) Commit(ref _hotCommitted, _hotEnd);
         if (_coldCommitted - ColdP < ahead && _coldCommitted < _codeEnd) Commit(ref _coldCommitted, _codeEnd);
 
         static void Commit(ref byte* committed, byte* end)
@@ -1350,6 +1360,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
 
     private Block Make(ulong pc, PageCode page, Form form)
     {
+        if (Arm) StepRegionArm64();
         CommitCode();
         long t0 = Stopwatch.GetTimestamp();
         Translating = page;
@@ -1390,7 +1401,8 @@ public sealed unsafe partial class CpuEngine : IDisposable
             block.Dead = dead;
             for (Block? d = dead; d is not null; d = d.Dead)
             {
-                if (Arm) { Arm64Asm.WriteB((byte*)d.Entry, (byte*)block.Entry); CodeWritten((byte*)d.Entry, (byte*)d.Entry + 4); }
+                // (arm64: out of reach and without a veneer, the old entry stays the way out it is)
+                if (Arm) BranchArm64((byte*)d.Entry, (byte*)block.Entry);
                 else Asm.Patch32((byte*)d.Entry + 1, (byte*)block.Entry);
             }
         }
@@ -1551,6 +1563,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         _cacheFlushes++;
         HotP = _hotStart;
         ColdP = _coldStart;
+        if (Arm) ResetRegionsArm64();
         FreeSnapshots();
         _pageCodes.Clear(); _bySource.Clear(); _codeSources.Clear();
         Array.Clear(_codeHas);

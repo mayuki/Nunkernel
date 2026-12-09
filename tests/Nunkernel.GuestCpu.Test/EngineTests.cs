@@ -153,6 +153,75 @@ public unsafe class EngineTests
         Assert.True(adapted.HostInstructions * 10 < first.HostInstructions * 7, $"{adapted.HostInstructions:N0} host instructions for {first.HostInstructions:N0}");
     }
 
+    // A page of sixteen runs of 63 additions to X0, each run ending in a jump to the next and the last one in a
+    // jump into the page behind: mapped at one address after another it is as much code as a test wants, every
+    // run a block of its own for each address.
+    private const ulong Runs = 0x1000_0000;
+    private const int RunBytes = 256, RunAdds = 63;
+
+    private static TestMachine RunsMachine(int pages, CpuEngineOptions options)
+    {
+        var m = NewMachine(options);
+        uint* code = (uint*)m.Page(TestMachine.SparePage);
+        for (int i = 0; i < 1024; i++) code[i] = (i & 63) == 63 ? 0x14000001u : 0x91000400u; // b .+4; add x0, x0, #1
+        for (int p = -1; p < pages; p++) m.Map(Runs + (ulong)(p * 4096L), TestMachine.SparePage, execute: true);
+        return m;
+    }
+
+    [Fact]
+    public void AJumpToABlockThatABranchDoesNotReachGoesThroughAVeneer()
+    {
+        Assert.SkipUnless(CpuEngine.DefaultHost == Architecture.Arm64, "the arm64 back end's: a jump of x64 reaches all of its cache");
+        // Regions of 128 KiB and a reach of as much, where a B's is 128 MiB: the same code without gigabytes of it
+        const int pages = 41;
+        using var m = RunsMachine(pages, new CpuEngineOptions { Arm64RegionBytes = 128 << 10, Arm64Reach = 128 << 10 });
+        // The first run's block is made first, then 190 KiB of other blocks; what runs then, from the page before,
+        // is made behind those: its jump into the first run, and the first run's jump on, reach too far
+        Assert.Equal(TranslateResult.Native, m.Engine.Translate(Runs));
+        for (int p = 1; p < pages; p++)
+            for (int run = 0; run < 16; run++) Assert.Equal(TranslateResult.Native, m.Engine.Translate(Runs + (ulong)(p * 4096 + run * RunBytes)));
+        Assert.Equal(0, m.Engine.Statistics.Veneers);
+        for (int pass = 0; pass < 2; pass++) // (the second time by the links, and none of them made anew)
+        {
+            m.X(0) = 0;
+            m.Pc = Runs - RunBytes;
+            Assert.Equal(CpuExit.NoBlock, m.Run(out long used, budget: 10_000_000));
+            Assert.Equal(Runs + pages * 4096UL, m.Pc);
+            Assert.Equal((1 + 16UL * pages) * RunAdds, m.X(0));
+            Assert.Equal((1 + 16L * pages) * (RunAdds + 1), used);
+            var made = m.Engine.Statistics;
+            Assert.InRange(made.Veneers, 3, 64);
+            Assert.Equal(0, made.CacheFlushes);
+            if (pass == 1) Assert.Equal(1, made.NativeExits - _exitsBefore);
+            _exitsBefore = made.NativeExits;
+        }
+    }
+
+    private long _exitsBefore;
+
+    [Fact]
+    public void ARegionWithoutRoomForAnotherVeneerHasTheCacheEmptied()
+    {
+        Assert.SkipUnless(CpuEngine.DefaultHost == Architecture.Arm64, "the arm64 back end's: a jump of x64 reaches all of its cache");
+        const int pages = 40;
+        using var m = RunsMachine(pages + 32, new CpuEngineOptions { Arm64RegionBytes = 128 << 10, Arm64Reach = 128 << 10 });
+        // Every second run's block first, then 150 KiB of other blocks: the runs between are made as they are
+        // reached, far from the blocks before and behind them, and every jump between the two kinds wants a veneer.
+        // A region has 128: more are not to be had, the jumps that find none go by the engine, and the next block
+        // that is to be made has the cache emptied, after which all are made in the order they run.
+        for (int p = 0; p < pages; p++)
+            for (int run = 0; run < 16; run += 2) Assert.Equal(TranslateResult.Native, m.Engine.Translate(Runs + (ulong)(p * 4096 + run * RunBytes)));
+        for (int p = pages; p < pages + 32; p++)
+            for (int run = 0; run < 16; run++) Assert.Equal(TranslateResult.Native, m.Engine.Translate(Runs + (ulong)(p * 4096 + run * RunBytes)));
+        m.X(0) = 0;
+        m.Pc = Runs;
+        Assert.Equal(CpuExit.NoBlock, m.Run(out long used, budget: 100_000_000));
+        Assert.Equal(Runs + (pages + 32) * 4096UL, m.Pc);
+        Assert.Equal(16UL * (pages + 32) * RunAdds, m.X(0));
+        Assert.Equal(16L * (pages + 32) * (RunAdds + 1), used);
+        Assert.True(m.Engine.Statistics.CacheFlushes >= 1, "the cache was not emptied");
+    }
+
     [Fact]
     public void CallsNestedDeeperThanTheirStackStartItAnew()
     {

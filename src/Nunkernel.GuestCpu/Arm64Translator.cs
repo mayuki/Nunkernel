@@ -40,6 +40,7 @@ internal unsafe sealed class Arm64Translator : ITranslator
 
     private int[] _map = null!;
     private CpuEngine.RegisterMap _m = null!;
+    private CpuEngine.Arm64Exits _x; // the ways out that the block being made reaches: its region's
     private CpuEngine.PageCode _page = null!;
     private readonly uint[] _insn = new uint[128];
     private readonly int[] _segment = new int[128];
@@ -324,6 +325,7 @@ internal unsafe sealed class Arm64Translator : ITranslator
             if (IsCondBranch(_insn[i]) || i == _count - 1) { _segment[from] = i + 1 - from; from = i + 1; stretches++; }
         }
 
+        _x = _e.ExitsNear(_m, a.P);
         _entry = a.P;
         _counted = null;
         CountStretch();
@@ -427,7 +429,7 @@ internal unsafe sealed class Arm64Translator : ITranslator
             if (reg != S0) a.MovRR(true, S0, reg);
             // (X30 says which access it is. Not by a BL: that would be a call the host never sees return.)
             PatchAdr(a.Adr(Lr), a.P + 4);
-            a.B(_m.TlbMiss);
+            a.B(_x.TlbMiss);
             var site = (CpuEngine.MissSite*)a.P;
             a.P += sizeof(CpuEngine.MissSite);
             site->Info = info;
@@ -446,7 +448,7 @@ internal unsafe sealed class Arm64Translator : ITranslator
             a.EorRR(true, S1, S1, S3);
             byte* straddles = a.Branch(WordCbz(true, S1, nonzero: true));
             PatchAdr(a.Adr(Lr), a.P + 4);
-            a.B(_m.TlbMiss);
+            a.B(_x.TlbMiss);
             var site = (CpuEngine.MissSite*)a.P;
             a.P += sizeof(CpuEngine.MissSite);
             site->Info = info;
@@ -458,7 +460,7 @@ internal unsafe sealed class Arm64Translator : ITranslator
             Patch(patch, a.P);
             a.MovI(S0, (ulong)_e.PlainSites.Count);
             _e.PlainSites.Add(new CpuEngine.PlainSite { PatchAt = (nint)patch, Pc = missPc });
-            a.B(_m.ExitPlainCommon);
+            a.B(_x.ExitPlainCommon);
         }
         foreach (var (at, info, backPc) in _handBacks)
         {
@@ -476,7 +478,7 @@ internal unsafe sealed class Arm64Translator : ITranslator
         {
             Patch((byte*)at, a.P);
             if (reload) a.Ldr(3, S0, S1, JcLow); // (the pc again, from the jump cache's entry, which had it)
-            a.B(_m.IndirectMiss);
+            a.B(_x.IndirectMiss);
         }
         foreach (var (at, back) in _deep)
         {
@@ -494,7 +496,7 @@ internal unsafe sealed class Arm64Translator : ITranslator
     {
         a.MovI(S1, pc);
         a.MovI(S0, (ulong)reason);
-        a.B(_m.ExitWithPc);
+        a.B(_x.ExitWithPc);
     }
 
     /// <summary>
@@ -508,7 +510,7 @@ internal unsafe sealed class Arm64Translator : ITranslator
         int index = _e.Sites.Count;
         _e.Sites.Add(new CpuEngine.Site { PatchAt = patchAt != 0 ? patchAt : (nint)at, GuardAt = guardAt, Target = target, CondAt = condAt });
         a.MovI(S0, (ulong)index);
-        a.B(_m.ExitLinkCommon);
+        a.B(_x.ExitLinkCommon);
         return at;
     }
 
@@ -567,6 +569,7 @@ internal unsafe sealed class Arm64Translator : ITranslator
             return;
         }
         nint host = _opt.NoChain ? 0 : target == _pc0 ? (nint)_entry : _e.EntryInPage(_page, target);
+        if (host != 0) host = (nint)_e.Near(a.P, (byte*)host); // (itself, a veneer where a B does not reach it, or nothing)
         if (conditional == 0)
         {
             if (host == 0) _links.Add(((nint)a.Branch(call ? WordBl : WordB), target));
@@ -583,6 +586,7 @@ internal unsafe sealed class Arm64Translator : ITranslator
     {
         uint pageId = 0;
         nint host = _opt.NoChain ? 0 : _e.EntryAcross(target, out pageId);
+        if (host != 0 && (host = (nint)_e.Near(a.P, (byte*)host)) == 0) pageId = 0;
         var g = new Guard { Target = target, Host = host, PageId = pageId };
         g.LoadSlot = (nint)a.LdrLiteral(true, S0);
         a.Ldr(2, S0, S0, 0);
@@ -602,7 +606,7 @@ internal unsafe sealed class Arm64Translator : ITranslator
     /// <summary>S0 = the guest pc to go to: through the jump cache, if it has the pc and the pc's page is still the one it had.</summary>
     private void IndirectJump()
     {
-        if (_opt.NoChain) { a.B(_m.IndirectMiss); return; }
+        if (_opt.NoChain) { a.B(_x.IndirectMiss); return; }
         a.Ubfx(S1, S0, 2, System.Numerics.BitOperations.Log2(CpuEngine.JcSize));
         a.AddRR(true, S1, State, S1, 5);
         a.AddI12(true, S1, S1, JcHigh, shifted: true);
