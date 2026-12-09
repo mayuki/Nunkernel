@@ -9,7 +9,7 @@ public unsafe class EngineTests
 
     private static TestMachine NewMachine(CpuEngineOptions? options = null)
     {
-        Assert.SkipUnless(CpuEngine.IsSupported, "the engine makes x64 code (AVX2, BMI) for Linux");
+        Assert.SkipUnless(CpuEngine.IsSupported, "the engine makes x64 code (AVX2, BMI), for Linux and Windows");
         return new TestMachine(options);
     }
 
@@ -65,6 +65,35 @@ public unsafe class EngineTests
         while ((exit = m.Run(out _)) == CpuExit.Block) { }
         Assert.Equal(CpuExit.Unsupported, exit);
         Assert.Equal(144UL, m.X(0));
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public void TheCallersRegistersComeBackInEitherConvention(bool windows, bool hostCalls)
+    {
+        // Windows' convention has generated code keep RSI, RDI and the vector registers from XMM6, which it uses.
+        // Off Windows that convention is entered through code that throws when one of them comes back changed.
+        // Without host calls (as where the host checks returns against a shadow stack) a missed access is told to
+        // the engine by a jump.
+        using var m = NewMachine(new CpuEngineOptions { WindowsAbi = windows, CallRet = hostCalls });
+        sbyte[] counts = [0, 1, 7, 8, -1, -7, -8, -9, 3, -3, 127, -128, 2, -2, 5, -5];
+        Span<byte> value = m.VBytes(1), by = m.VBytes(2);
+        for (int i = 0; i < 16; i++) { value[i] = (byte)(0x81 + i * 23); by[i] = (byte)counts[i]; }
+        *(ulong*)m.At(Data) = 1000;
+        m.X(1) = 20; m.X(2) = 3; m.X(5) = Data;
+        m.RunToEnd(Programs.Kept);
+        Assert.Equal(1023UL, m.X(0));
+        for (int i = 0; i < 16; i++)
+        {
+            int n = counts[i];
+            byte signed = n >= 8 ? (byte)0 : n >= 0 ? (byte)(value[i] << n) : (byte)((sbyte)value[i] >> Math.Min(-n, 7));
+            byte unsigned = n is >= 8 or <= -8 ? (byte)0 : n >= 0 ? (byte)(value[i] << n) : (byte)(value[i] >> -n);
+            Assert.Equal(signed, m.VBytes(0)[i]);
+            Assert.Equal(unsigned, m.VBytes(3)[i]);
+        }
     }
 
     [Theory]

@@ -29,7 +29,8 @@ internal static class Programs
     public const int Sha512 = 0x2a0;
     public const int Poly = 0x2c4;
     public const int Floats = 0x2f4;
-    public const int CallFar = 0x324;
+    public const int Kept = 0x324;
+    public const int CallFar = 0x344;
     public const int Far = 0x1100;
 
     public static readonly (int At, uint[] Words)[] Runs =
@@ -261,10 +262,19 @@ internal static class Programs
             0x9e640160, //  318: fcvtas x0, d11
             0x9e42c02c, //  31c: scvtf d12, x1, #16
             0x00000000, //  320: udf #0
+            // Kept
+            0x4e224420, //  324: sshl v0.16b, v1.16b, v2.16b
+            0x6e224423, //  328: ushl v3.16b, v1.16b, v2.16b
+            0xf94000a4, //  32c: ldr x4, [x5]
+            0x94000002, //  330: bl 338 <Kept+0x14>
+            0x00000000, //  334: udf #0
+            0x8b020020, //  338: add x0, x1, x2
+            0x8b040000, //  33c: add x0, x0, x4
+            0xd65f03c0, //  340: ret
             // CallFar
-            0x94000377, //  324: bl 1100 <Far>
-            0x910fa000, //  328: add x0, x0, #0x3e8
-            0x00000000, //  32c: udf #0
+            0x9400036f, //  344: bl 1100 <Far>
+            0x910fa000, //  348: add x0, x0, #0x3e8
+            0x00000000, //  34c: udf #0
         ]),
         (0x1100,
         [

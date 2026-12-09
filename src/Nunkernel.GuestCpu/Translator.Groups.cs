@@ -285,9 +285,7 @@ internal unsafe sealed partial class Translator
             a.AluI(AND, true, RCX, -4096);
             a.Alu(CMP, true, RCX, RDX);
             byte* straddles = a.Jcc8(CcNE);
-            a.CallTo(_e.TlbMiss);
-            var site = (CpuEngine.MissSite*)a.P;
-            a.P += sizeof(CpuEngine.MissSite);
+            CpuEngine.MissSite* site = ToTlbMiss();
             site->Info = info;
             site->Resume = checked((int)((byte*)resume - ((byte*)site + 8)));
             site->Pc = pc;

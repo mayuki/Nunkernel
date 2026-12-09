@@ -460,11 +460,8 @@ internal unsafe sealed partial class Translator
         }
         foreach (var (jcc, info, at, resume) in _misses)
         {
-            // A call, so that its return address finds what the engine needs to know of the access
             Patch32((byte*)jcc, a.P);
-            a.CallTo(_e.TlbMiss);
-            var site = (CpuEngine.MissSite*)a.P;
-            a.P += sizeof(CpuEngine.MissSite);
+            CpuEngine.MissSite* site = ToTlbMiss();
             site->Info = info;
             site->Resume = checked((int)((byte*)resume - ((byte*)site + 8)));
             site->Pc = at;
@@ -811,7 +808,7 @@ internal unsafe sealed partial class Translator
 
     private void Branch(uint w, ulong pc)
     {
-        bool callRet = _opt.CallRet && !_opt.NoChain;
+        bool callRet = _e.CallRet && !_opt.NoChain;
         if ((w & 0x7C000000) == 0x14000000)
         {
             ulong target = BranchTarget(pc, w);
@@ -883,6 +880,24 @@ internal unsafe sealed partial class Translator
             a.JmpTo(_e.ExitCommon);
         }
         else SystemOp(w, pc); // or a hint: nothing
+    }
+
+    /// <summary>
+    /// To the engine for an access that missed, with what the engine needs to know of the access right behind: it
+    /// finds that by the return address of a call, or, where generated code makes no calls, by RCX. The jump is
+    /// the five bytes before the site either way (the engine may make it a jump over the site).
+    /// </summary>
+    private CpuEngine.MissSite* ToTlbMiss()
+    {
+        if (_e.CallRet) a.CallTo(_e.TlbMiss);
+        else
+        {
+            a.LeaRip(RCX, 5);
+            a.JmpTo(_e.TlbMissJumped);
+        }
+        var site = (CpuEngine.MissSite*)a.P;
+        a.P += sizeof(CpuEngine.MissSite);
+        return site;
     }
 
     /// <summary>Pushes the guest's return address for the host call that follows. Must not use RAX.</summary>

@@ -77,6 +77,8 @@ internal unsafe sealed class Asm
     public void MovMR(bool w, int bas, int disp, int src) { Rex(w, src, 0, bas); B(0x89); ModMem(src, bas, disp); }
     public void MovMI32(bool w, int bas, int disp, int imm) { Rex(w, 0, 0, bas); B(0xC7); ModMem(0, bas, disp); D(imm); }
 
+    /// <summary>lea dst, [rip + disp]: the address that many bytes behind this instruction.</summary>
+    public void LeaRip(int dst, int disp) { Rex(true, dst, 0, 0); B(0x8D); B((dst & 7) << 3 | 5); D(disp); }
     public void Lea(bool w, int dst, int bas, int disp) { Rex(w, dst, 0, bas); B(0x8D); ModMem(dst, bas, disp); }
     public void LeaIdx(bool w, int dst, int bas, int idx, int scale, int disp) { Rex(w, dst, idx, bas); B(0x8D); ModMemIdx(dst, bas, idx, scale, disp); }
 

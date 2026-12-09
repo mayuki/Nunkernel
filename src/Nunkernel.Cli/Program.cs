@@ -430,7 +430,8 @@ internal sealed record CliOptions
                              CIL in the background (a spike; x64 Linux only)
           --cpu-native       run the guest's code on the host's own engine instead of kwemu's JIT: AArch64
                              translated straight to machine code, kwemu's interpreter for what has no translation
-                             (experimental; x64 Linux only; with --cpus every CPU has an engine of its own)
+                             (experimental; x64 only, Linux and Windows; with --cpus every CPU has an engine of
+                             its own)
           --no-kernel-split  compile every function of the kernel in one method: the JIT then leaves the largest
                              unoptimized, kwemu's interpreter among them (by default they are split; a precompiled
                              kernel has them whole either way, crossgen2 optimizes them whatever their size)

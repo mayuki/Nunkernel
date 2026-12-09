@@ -257,6 +257,17 @@ Floats: // vectors of four singles: v2 = v0 + v1, v3 = v0 * v1, v4 += v0 * v1 (f
         scvtf   d12, x1, #16
         udf     #0
 
+Kept:   // what generated code uses of the host's and a caller on Windows expects back as it was: v0 and v3 = v1's bytes
+        // shifted by v2's signed counts (the host's XMM4 to XMM7), x0 = x1 + x2 + what is at x5, by a call
+        sshl    v0.16b, v1.16b, v2.16b
+        ushl    v3.16b, v1.16b, v2.16b
+        ldr     x4, [x5]
+        bl      14f
+        udf     #0
+14:     add     x0, x1, x2
+        add     x0, x0, x4
+        ret
+
 CallFar: // x0 = what the function at x10's page start + 0x100 leaves there, called by a branch across pages
         bl      Far
         add     x0, x0, #1000

@@ -11,7 +11,7 @@ public unsafe class SeveralCpusTests
     /// <summary>Two CPUs of one machine.</summary>
     private static (TestMachine A, TestMachine B) NewMachines(int maxBlock = 64)
     {
-        Assert.SkipUnless(CpuEngine.IsSupported, "the engine makes x64 code (AVX2, BMI) for Linux");
+        Assert.SkipUnless(CpuEngine.IsSupported, "the engine makes x64 code (AVX2, BMI), for Linux and Windows");
         var peers = new CpuEnginePeers();
         var a = new TestMachine(new CpuEngineOptions { Peers = peers, MaxBlock = maxBlock });
         return (a, new TestMachine(a, new CpuEngineOptions { Peers = peers, MaxBlock = maxBlock }));

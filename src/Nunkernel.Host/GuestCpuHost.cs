@@ -82,8 +82,14 @@ internal sealed unsafe class GuestCpuHost : IDisposable
         };
     }
 
-    /// <summary>Whether this process can have the engine: it makes x64 code for Linux.</summary>
+    /// <summary>Whether this process can have the engine: it makes x64 code, for Linux and for Windows.</summary>
     public static bool IsSupported => CpuEngine.IsSupported;
+
+    /// <summary>
+    /// Whether the host checks returns against a shadow stack (Windows, on CPUs that have one): the engine then
+    /// does without the host's calls and returns for the guest's (<see cref="CpuEngine.ReturnsAreChecked"/>).
+    /// </summary>
+    public static bool ReturnsAreChecked => CpuEngine.ReturnsAreChecked;
 
     public GuestCpuStatistics Statistics
     {

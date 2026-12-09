@@ -61,8 +61,20 @@ public sealed class CpuEngineOptions
     public bool AlwaysSaveFlags { get; init; }
     /// <summary>Assume NZCV is dead across calls and returns.</summary>
     public bool AbiFlags { get; init; }
-    /// <summary>A guest call is a host call, so that the host predicts the guest's returns.</summary>
-    public bool CallRet { get; init; } = true;
+    /// <summary>
+    /// A guest call is a host call, so that the host predicts the guest's returns. Off, generated code has no call
+    /// of the host's at all. Where the host checks its returns against a shadow stack
+    /// (<see cref="CpuEngine.ReturnsAreChecked"/>) it is off whatever this says.
+    /// </summary>
+    public bool CallRet { get; init; } = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_CALLRET") != "0";
+    /// <summary>
+    /// The engine's own entry and exit follow the Windows x64 calling convention (arguments in RCX, RDX, R8 and R9;
+    /// RSI, RDI, XMM6 and XMM7, which generated code uses, kept for the caller). On Windows they do whatever this
+    /// says: it is what the caller speaks. Elsewhere it is for testing: the entry is then reached through a few
+    /// instructions that speak the caller's convention on one side and Windows' on the other, and that look at what
+    /// must be kept when generated code comes back.
+    /// </summary>
+    public bool WindowsAbi { get; init; } = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_ABI") == "windows";
     /// <summary>An SVC ends the run with <see cref="CpuExit.Syscall"/>; false: it is an instruction without a translation.</summary>
     public bool SvcExits { get; init; }
     /// <summary>Read the interrupt word at every block (several CPUs); false: only the budget ends a slice.</summary>
@@ -186,9 +198,11 @@ public sealed unsafe partial class CpuEngine : IDisposable
     internal const int STlbR = SJc + JcSize * JcEntry, STlbW = STlbR + TlbSize * 16;
     // A window of guest memory for an access that lies in two pages (Bounce), and what to add to a guest address in it
     internal const int SBounce = STlbW + TlbSize * 16, BounceBytes = 128, BounceBefore = 32, SBounceAddend = SBounce + BounceBytes;
-    internal const int StateSize = SBounceAddend + 8;
+    internal const int SSpFloor = SBounceAddend + 8; // the lowest address of the host's stack that guest calls may push to (0: none known)
+    internal const int StateSize = SSpFloor + 8;
 
-    internal const int ExitLink = 1, ExitIndirect = 2, ExitSyscall = 3, ExitBudget = 4, ExitUnsupported = 5, ExitTlbMiss = 6, ExitGone = 7, ExitHandBack = 8, ExitPlain = 9, ExitCode = 10, ExitBounce = 11;
+    internal const int ExitLink = 1, ExitIndirect = 2, ExitSyscall = 3, ExitBudget = 4, ExitUnsupported = 5, ExitTlbMiss = 6, ExitGone = 7, ExitHandBack = 8, ExitPlain = 9, ExitCode = 10, ExitBounce = 11,
+        ExitNotKept = 12; // (from the entry that tests the Windows convention elsewhere: a register it keeps came back changed)
     internal const int MissOfGroup = 1 << 13;
     // A group's check for stores, made by a load: where the page may not be written, that is no fault of the
     // load's. The block goes on in its plain form then; from bit 24 of the site's word, how often that was so
@@ -270,7 +284,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     internal readonly int[] Map = new int[32];
     internal readonly Asm A = new();
     internal byte* ColdP;
-    internal byte* ExitCommon, ExitLinkCommon, ExitPlainCommon, IndirectMiss, TlbMiss;
+    internal byte* ExitCommon, ExitLinkCommon, ExitPlainCommon, IndirectMiss, TlbMiss, TlbMissJumped;
     internal readonly List<Site> Sites = [];
     internal readonly List<PlainSite> PlainSites = [];
     internal PageCode? Translating;
@@ -301,26 +315,58 @@ public sealed unsafe partial class CpuEngine : IDisposable
     public bool FaultWrite { get; private set; }
 
     /// <summary>
-    /// Whether this process can have an engine: it makes x64 code for Linux (the System V calling convention, mmap),
-    /// and its code uses LZCNT, TZCNT and, for vectors and floating point, AVX2.
+    /// Whether this process can have an engine: it makes x64 code for Linux and for Windows (their two calling
+    /// conventions at its entry, mmap or VirtualAlloc for its memory), and its code uses LZCNT, TZCNT and, for
+    /// vectors and floating point, AVX2.
     /// </summary>
-    public static bool IsSupported => RuntimeInformation.ProcessArchitecture == Architecture.X64 && OperatingSystem.IsLinux()
+    public static bool IsSupported => RuntimeInformation.ProcessArchitecture == Architecture.X64 && (OperatingSystem.IsLinux() || OperatingSystem.IsWindows())
         && System.Runtime.Intrinsics.X86.Lzcnt.X64.IsSupported && System.Runtime.Intrinsics.X86.Bmi1.X64.IsSupported
         && System.Runtime.Intrinsics.X86.Avx2.IsSupported;
 
+    /// <summary>
+    /// Whether the host checks every return against a shadow stack (Windows' hardware-enforced stack protection,
+    /// which .NET asks for on CPUs that have it, since .NET 9). Generated code then makes no calls of its own. A
+    /// guest call as a host call is paired with the guest's return only when the guest returns where it was called
+    /// from, and what is on the stack when generated code is left is dropped: the shadow stack would keep all of
+    /// it, and the return that leaves the engine would not be the one it expects. In the compatibility mode that
+    /// .NET runs in, a return out of code that no module holds is let through, but by a fault each time.
+    /// </summary>
+    public static bool ReturnsAreChecked { get; } = OperatingSystem.IsWindows() && ShadowStackPolicy();
+
+    /// <summary>Guest calls and returns as the host's own: what the options ask for, where the host allows it.</summary>
+    internal bool CallRet => Opt.CallRet && !ReturnsAreChecked;
+
+    private static bool ShadowStackPolicy()
+    {
+        const int ProcessUserShadowStackPolicy = 15;
+        uint flags = 0; // PROCESS_MITIGATION_USER_SHADOW_STACK_POLICY: bit 0 is EnableUserShadowStack
+        try
+        {
+            return GetProcessMitigationPolicy(GetCurrentProcess(), ProcessUserShadowStackPolicy, &flags, sizeof(uint)) != 0 && (flags & 1) != 0;
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return false; // (a Windows before the policy: no shadow stacks either)
+        }
+    }
+
     public CpuEngine(CpuEngineOptions options, IGuestPages pages)
     {
-        if (!IsSupported) throw new PlatformNotSupportedException("the guest CPU engine makes x64 code (with AVX2, LZCNT, BMI1) for Linux only so far");
+        if (!IsSupported) throw new PlatformNotSupportedException("the guest CPU engine makes x64 code (with AVX2, LZCNT, BMI1), for Linux and Windows");
         if (options.TlbEntries is < 16 or > TlbSize || (options.TlbEntries & (options.TlbEntries - 1)) != 0) throw new ArgumentException("the TLB's entries: a power of two from 16 to 65536");
         Opt = options;
         _pages = pages;
         _ageRead = new byte[Opt.TlbEntries]; _ageWrite = new byte[Opt.TlbEntries];
-        _state = (byte*)MapMemory(StateSize, exec: false);
-        _code = (byte*)MapMemory((nuint)options.CodeCacheBytes, exec: true);
+        _state = (byte*)MapMemory(StateSize, exec: false, commit: true);
+        _code = (byte*)MapMemory((nuint)options.CodeCacheBytes, exec: true, commit: !OperatingSystem.IsWindows());
         _codeEnd = _code + options.CodeCacheBytes;
         _hotEnd = _code + options.CodeCacheBytes / 16 * 11; // (a guest instruction is 28 bytes of code and 13 of stubs)
         A.P = _code;
         ColdP = _hotEnd;
+        // Windows charges memory when it is committed, used or not: there the cache is committed as it fills
+        _hotCommitted = OperatingSystem.IsWindows() ? _code : _hotEnd;
+        _coldCommitted = OperatingSystem.IsWindows() ? _hotEnd : _codeEnd;
+        CommitCode();
         Array.Fill(Map, -1);
         int mapped = Math.Min(options.Mapped.Length, options.FixedOffset ? s_hostRegs.Length - 1 : s_hostRegs.Length);
         for (int i = 0; i < mapped; i++) Map[options.Mapped[i]] = s_hostRegs[i];
@@ -472,18 +518,34 @@ public sealed unsafe partial class CpuEngine : IDisposable
 
     // ---- stubs ----
 
+    /// <summary>How much of the host's stack guest calls may take, at most.</summary>
+    private const int CallStackBytes = 1 << 20;
+
     private byte* EmitStubs()
     {
         var a = A;
         int rb = BudgetReg;
+        bool win = Opt.WindowsAbi || OperatingSystem.IsWindows();
+        // What the caller has the engine keep, of what generated code uses: in Windows' convention RSI, RDI and the
+        // vector registers from XMM6 as well (generated code uses XMM0 to XMM7)
+        ReadOnlySpan<int> kept = win
+            ? [Asm.RBX, Asm.RBP, Asm.RSI, Asm.RDI, Asm.R12, Asm.R13, Asm.R14, Asm.R15]
+            : [Asm.RBX, Asm.RBP, Asm.R12, Asm.R13, Asm.R14, Asm.R15];
+        int room = win ? 32 + 8 : 8; // (RSP a multiple of 16 while generated code runs; XMM6 and XMM7)
+
         // exit_common: EAX = the reason. The guest's registers go back to the register file.
         ExitCommon = a.P;
         for (int g = 0; g < 32; g++) if (Map[g] >= 0) a.MovMR(true, Asm.R14, Reg(g), Map[g]);
         a.MovMR(true, Asm.R13, SBudget, rb);
         a.Stmxcsr(Asm.R13, SMxcsr);               // the FP exceptions that generated code raised
         a.MovRM(true, Asm.RSP, Asm.R13, SSpBase); // whatever guest calls had pushed goes
-        a.AluI(Asm.ADD, true, Asm.RSP, 16 + 8);
-        a.Pop(Asm.R15); a.Pop(Asm.R14); a.Pop(Asm.R13); a.Pop(Asm.R12); a.Pop(Asm.RBP); a.Pop(Asm.RBX);
+        if (win)
+        {
+            a.VM(Asm.PF3, Asm.M0F, 0x6F, 6, 0, Asm.RSP, -1, 16);
+            a.VM(Asm.PF3, Asm.M0F, 0x6F, 7, 0, Asm.RSP, -1, 32);
+        }
+        a.AluI(Asm.ADD, true, Asm.RSP, 16 + room);
+        for (int i = kept.Length - 1; i >= 0; i--) a.Pop(kept[i]);
         a.Ret();
 
         ExitLinkCommon = a.P; // EAX = the site
@@ -501,24 +563,44 @@ public sealed unsafe partial class CpuEngine : IDisposable
         a.MovRI(Asm.RAX, ExitIndirect);
         a.JmpTo(ExitCommon);
 
-        TlbMiss = a.P; // RAX = the guest address; called, so that the return address says which access it is
+        // RAX = the guest address. Called, so that the return address says which access it is; where generated
+        // code makes no calls (CallRet), jumped to with that address in RCX.
+        TlbMiss = a.P;
         a.Pop(Asm.RCX);
+        TlbMissJumped = a.P;
         a.MovMR(true, Asm.R13, SInfo2, Asm.RAX);
         a.MovMR(true, Asm.R13, SResume, Asm.RCX);
         a.MovRI(Asm.RAX, ExitTlbMiss);
         a.JmpTo(ExitCommon);
 
-        byte* enter = a.P; // (RDI = the register file + bias, RSI = the engine's state, RDX = code, RCX = the memory's base)
-        a.Push(Asm.RBX); a.Push(Asm.RBP); a.Push(Asm.R12); a.Push(Asm.R13); a.Push(Asm.R14); a.Push(Asm.R15);
-        a.AluI(Asm.SUB, true, Asm.RSP, 8);
-        a.MovRR(true, Asm.R14, Asm.RDI);
-        a.MovRR(true, Asm.R13, Asm.RSI);
-        a.MovRR(true, Asm.RAX, Asm.RDX);
-        if (Opt.FixedOffset) a.MovRR(true, Asm.R15, Asm.RCX);
+        // The register file + bias, the engine's state, the code to run, the memory's base: in RDI, RSI, RDX and RCX,
+        // or, in Windows' convention, in RCX, RDX, R8 and R9
+        byte* enter = a.P;
+        foreach (int r in kept) a.Push(r);
+        a.AluI(Asm.SUB, true, Asm.RSP, room);
+        if (win)
+        {
+            a.VM(Asm.PF3, Asm.M0F, 0x7F, 6, 0, Asm.RSP, -1, 0);
+            a.VM(Asm.PF3, Asm.M0F, 0x7F, 7, 0, Asm.RSP, -1, 16);
+            a.MovRR(true, Asm.R14, Asm.RCX);
+            a.MovRR(true, Asm.R13, Asm.RDX);
+            a.MovRR(true, Asm.RAX, Asm.R8);
+            if (Opt.FixedOffset) a.MovRR(true, Asm.R15, Asm.R9);
+        }
+        else
+        {
+            a.MovRR(true, Asm.R14, Asm.RDI);
+            a.MovRR(true, Asm.R13, Asm.RSI);
+            a.MovRR(true, Asm.RAX, Asm.RDX);
+            if (Opt.FixedOffset) a.MovRR(true, Asm.R15, Asm.RCX);
+        }
         // The bottom of the stack of guest calls: an entry that no return address matches.
         a.PushImm(-1); a.PushImm(0);
         a.MovMR(true, Asm.R13, SSpBase, Asm.RSP);
-        a.Lea(true, Asm.RCX, Asm.RSP, -(1 << 20));
+        // How far down guest calls may push: so much from here, and no further than the floor of the thread's stack
+        a.Lea(true, Asm.RCX, Asm.RSP, -CallStackBytes);
+        a.AluRM(Asm.CMP, true, Asm.RCX, Asm.R13, SSpFloor);
+        a.CmovRM(Asm.CcB, true, Asm.RCX, Asm.R13, SSpFloor);
         a.MovMR(true, Asm.R13, SSpLimit, Asm.RCX);
         for (int g = 0; g < 32; g++) if (Map[g] >= 0) a.MovRM(true, Map[g], Asm.R14, Reg(g));
         a.MovRM(true, rb, Asm.R13, SBudget);
@@ -530,8 +612,52 @@ public sealed unsafe partial class CpuEngine : IDisposable
         // runs again.
         a.Vzeroupper();
         a.JmpReg(Asm.RAX);
+        while (((nint)a.P & 15) != 0) a.Int3();
+
+        if (win && !OperatingSystem.IsWindows()) enter = EmitForeignEntry(enter);
         while (((nint)a.P & 63) != 0) a.Int3();
         return enter;
+    }
+
+    /// <summary>
+    /// Windows' convention where the caller speaks another (a test of it, <see cref="CpuEngineOptions.WindowsAbi"/>):
+    /// the caller's arguments go where the entry expects them, and what Windows' convention has the entry keep and
+    /// the caller's own does not (RSI, RDI, XMM6, XMM7) is given values that are looked for afterwards.
+    /// </summary>
+    private byte* EmitForeignEntry(byte* entry)
+    {
+        var a = A;
+        int k6 = Constant(0x6A6A6A6A_6A6A6A6A, 0x66666666_A6A6A6A6), k7 = Constant(0x7B7B7B7B_7B7B7B7B, 0x77777777_B7B7B7B7);
+        byte* foreign = a.P;
+        a.Push(Asm.RBX);
+        a.MovRR(true, Asm.RBX, Asm.RSI); // the engine's state, in a register that both conventions keep
+        a.MovRR(true, Asm.R9, Asm.RCX);
+        a.MovRR(true, Asm.R8, Asm.RDX);
+        a.MovRR(true, Asm.RDX, Asm.RSI);
+        a.MovRR(true, Asm.RCX, Asm.RDI);
+        a.VM(Asm.PF3, Asm.M0F, 0x6F, 6, 0, Asm.RBX, -1, k6);
+        a.VM(Asm.PF3, Asm.M0F, 0x6F, 7, 0, Asm.RBX, -1, k7);
+        a.MovRM(true, Asm.RSI, Asm.RBX, k6);
+        a.MovRM(true, Asm.RDI, Asm.RBX, k7);
+        a.AluI(Asm.SUB, true, Asm.RSP, 32); // the room that Windows' callers leave above the return address
+        a.CallTo(entry);
+        a.AluI(Asm.ADD, true, Asm.RSP, 32);
+        List<nint> changed = [];
+        a.AluRM(Asm.CMP, true, Asm.RSI, Asm.RBX, k6); changed.Add((nint)a.Jcc8(Asm.CcNE));
+        a.AluRM(Asm.CMP, true, Asm.RDI, Asm.RBX, k7); changed.Add((nint)a.Jcc8(Asm.CcNE));
+        foreach (var (x, k) in new[] { (6, k6), (7, k7) })
+        {
+            a.VM(Asm.P66, Asm.M0F, 0xEF, 0, x, Asm.RBX, -1, k); // vpxor xmm0, x, the constant
+            a.V(Asm.P66, Asm.M38, 0x17, 0, 0, 0);               // vptest xmm0, xmm0
+            changed.Add((nint)a.Jcc8(Asm.CcNE));
+        }
+        a.Pop(Asm.RBX);
+        a.Ret();
+        foreach (nint at in changed) a.Here8((byte*)at);
+        a.MovRI(Asm.RAX, ExitNotKept);
+        a.Pop(Asm.RBX);
+        a.Ret();
+        return foreign;
     }
 
     // ---- running ----
@@ -545,6 +671,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         ulong* x = (ulong*)regs;
         ref ulong pc = ref x[32];
         if (*(int*)(_state + SPoll) != 0) TakeAnnounced();
+        if (OperatingSystem.IsWindows()) *(nuint*)(_state + SSpFloor) = StackFloor();
         while (true)
         {
             Block? block = Lookup(pc);
@@ -684,6 +811,8 @@ public sealed unsafe partial class CpuEngine : IDisposable
                 case ExitUnsupported or ExitGone:
                     if (Opt.NoChain && reason == ExitUnsupported) return CpuExit.Block;
                     continue;
+                case ExitNotKept:
+                    throw new InvalidOperationException("generated code came back with RSI, RDI, XMM6 or XMM7 changed, which Windows' calling convention has it keep");
                 default:
                     throw new InvalidOperationException($"generated code left for reason {reason}");
             }
@@ -846,6 +975,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         if (b.Entry != 0)
         {
             // Its entry becomes a jump out; a block made for this pc later takes the jump over.
+            CommitCode();
             byte* hot = A.P;
             A.P = ColdP;
             byte* gone = A.P;
@@ -933,8 +1063,30 @@ public sealed unsafe partial class CpuEngine : IDisposable
 
     private bool CacheFull => _hotEnd - A.P < 1 << 16 || _codeEnd - ColdP < 1 << 16;
 
+    private byte* _hotCommitted, _coldCommitted;
+
+    /// <summary>
+    /// Room for the code of the next block in both parts of the cache (Windows: the cache is reserved, and
+    /// committed some MiB ahead of what is written; elsewhere it is all there from the start).
+    /// </summary>
+    private void CommitCode()
+    {
+        const int ahead = 1 << 18, step = 4 << 20;
+        if (_hotCommitted - A.P < ahead && _hotCommitted < _hotEnd) Commit(ref _hotCommitted, _hotEnd);
+        if (_coldCommitted - ColdP < ahead && _coldCommitted < _codeEnd) Commit(ref _coldCommitted, _codeEnd);
+
+        static void Commit(ref byte* committed, byte* end)
+        {
+            nuint size = (nuint)Math.Min(step, end - committed);
+            if (VirtualAlloc((nint)committed, size, MemCommit, PageExecuteReadWrite) == 0)
+                throw new OutOfMemoryException($"VirtualAlloc could not commit {size} bytes for generated code ({Marshal.GetLastPInvokeError()})");
+            committed += size;
+        }
+    }
+
     private Block Make(ulong pc, PageCode page, Form form)
     {
+        CommitCode();
         long t0 = Stopwatch.GetTimestamp();
         Translating = page;
         Block block = _translator.Translate(pc, page, form);
@@ -1337,12 +1489,27 @@ public sealed unsafe partial class CpuEngine : IDisposable
     {
         Opt.Peers?.Remove(this);
         FreeSnapshots();
-        munmap((nint)_state, StateSize);
-        munmap((nint)_code, (nuint)Opt.CodeCacheBytes);
+        UnmapMemory((nint)_state, StateSize);
+        UnmapMemory((nint)_code, (nuint)Opt.CodeCacheBytes);
     }
 
-    private static nint MapMemory(nuint size, bool exec)
+    // ---- the host's memory and stack ----
+
+    private const uint MemCommit = 0x1000, MemReserve = 0x2000, MemRelease = 0x8000, PageReadWrite = 0x04, PageExecuteReadWrite = 0x40;
+
+    /// <summary>
+    /// Memory of the host's that reads as zero. Without commit it is address space only, to be committed in parts
+    /// (Windows; elsewhere memory is there once it is touched, and nothing is to be done).
+    /// </summary>
+    private static nint MapMemory(nuint size, bool exec, bool commit)
     {
+        if (OperatingSystem.IsWindows())
+        {
+            // (No large pages here: Windows gives them to those who hold the privilege to lock memory, all at once)
+            nint q = VirtualAlloc(0, size, MemReserve | (commit ? MemCommit : 0), exec ? PageExecuteReadWrite : PageReadWrite);
+            if (q == 0) throw new OutOfMemoryException($"VirtualAlloc of {size} bytes failed ({Marshal.GetLastPInvokeError()})");
+            return q;
+        }
         const int PROT_READ = 1, PROT_WRITE = 2, PROT_EXEC = 4, MAP_PRIVATE = 2, MAP_ANONYMOUS = 0x20, MAP_NORESERVE = 0x4000;
         const int MADV_HUGEPAGE = 14;
         // Two more MiB, to start at a multiple of 2 MiB: the code and the tables are worth large pages
@@ -1354,6 +1521,31 @@ public sealed unsafe partial class CpuEngine : IDisposable
         return aligned;
     }
 
+    private static void UnmapMemory(nint address, nuint size)
+    {
+        if (OperatingSystem.IsWindows()) VirtualFree(address, 0, MemRelease);
+        else munmap(address, size);
+    }
+
+    [ThreadStatic]
+    private static nuint t_stackFloor;
+
+    /// <summary>
+    /// Windows: the lowest address of this thread's stack that guest calls may push to. The stack ends where it was
+    /// reserved to, however much of it the thread has used so far, and past its end is an exception that nothing
+    /// in generated code can take. (Elsewhere the engine is run on stacks that have the megabyte to spare.)
+    /// </summary>
+    private static nuint StackFloor()
+    {
+        const int kept = 128 << 10; // (what is left below the floor: for whatever else comes to run on this stack)
+        if (t_stackFloor == 0)
+        {
+            GetCurrentThreadStackLimits(out nuint low, out _);
+            t_stackFloor = low + kept;
+        }
+        return t_stackFloor;
+    }
+
     [LibraryImport("libc", SetLastError = true)]
     private static partial nint mmap(nint addr, nuint length, int prot, int flags, int fd, nint offset);
 
@@ -1362,4 +1554,19 @@ public sealed unsafe partial class CpuEngine : IDisposable
 
     [LibraryImport("libc")]
     private static partial int madvise(nint addr, nuint length, int advice);
+
+    [LibraryImport("kernel32", SetLastError = true)]
+    private static partial nint VirtualAlloc(nint address, nuint size, uint allocationType, uint protect);
+
+    [LibraryImport("kernel32", SetLastError = true)]
+    private static partial int VirtualFree(nint address, nuint size, uint freeType);
+
+    [LibraryImport("kernel32")]
+    private static partial nint GetCurrentProcess();
+
+    [LibraryImport("kernel32", SetLastError = true)]
+    private static partial int GetProcessMitigationPolicy(nint process, int policy, void* buffer, nuint length);
+
+    [LibraryImport("kernel32")]
+    private static partial void GetCurrentThreadStackLimits(out nuint lowLimit, out nuint highLimit);
 }

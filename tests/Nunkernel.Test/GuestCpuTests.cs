@@ -4,7 +4,7 @@ namespace Nunkernel.Test;
 
 /// <summary>
 /// The guest CPU engine (docs/guest-cpu-engine.md): the guest's code as the host's machine code instead of kwemu's
-/// interpreter and JIT. Skipped where there is no engine (it makes x64 code for Linux).
+/// interpreter and JIT. Skipped where there is no engine (it makes x64 code, for Linux and Windows).
 /// </summary>
 public class GuestCpuTests
 {

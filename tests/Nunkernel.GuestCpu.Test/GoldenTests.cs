@@ -17,7 +17,7 @@ public class GoldenTests
     [InlineData("fuzz.txt", true)]
     public void TranslatedInstructionsComputeWhatUnicornAgreedWith(string file, bool shared)
     {
-        Assert.SkipUnless(CpuEngine.IsSupported, "the engine makes x64 code (AVX2, BMI) for Linux");
+        Assert.SkipUnless(CpuEngine.IsSupported, "the engine makes x64 code (AVX2, BMI), for Linux and Windows");
         string[] lines = File.ReadAllLines(Path.Combine(AppContext.BaseDirectory, "Golden", file));
         var header = lines[0].Split(' ').Select(p => p.Split('=')).ToDictionary(p => p[0], p => long.Parse(p[1]));
         Assert.SkipUnless(header["fma"] == (System.Runtime.Intrinsics.X86.Fma.IsSupported ? 1 : 0), "recorded on a host with another instruction set");
