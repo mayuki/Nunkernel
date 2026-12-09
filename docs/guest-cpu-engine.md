@@ -23,9 +23,9 @@ the host's side that translates the guest's AArch64 code straight to x64 machine
   code runs. What the programs print is the same on both, down to the checksum of the
   canvas after every drawing step and the bytes of the screenshot.
 - **Speedometer** (3.1, one iteration, in Debian's headless Chromium, by the performance branch's scripts) scores
-  1.03 on the engine and 0.18 with kwemu's JIT, and a run takes 56 s for 278 s; on two guest CPUs 1.74 and 0.30:
-  5.8 times on either. A browser's processes take turns on a CPU hundreds of times a second, and a fifth of the
-  engine's score is from bringing back, at each turn, what the address space had in use the turn before.
+  1.03 on the engine and 0.18 with kwemu's JIT, 5.7 times in each round, and a run takes 58 s for 276 s; on two
+  guest CPUs 1.74 and 0.30. A browser's processes take turns on a CPU hundreds of times a second, and a fifth
+  of the engine's score is from bringing back, at each turn, what the address space had in use the turn before.
 - **Not a new interpreter, and not another emulator of the usual kind.** kwemu's interpreter was already good at
   what only an interpreter can do, and QEMU 8.2 ran the workload no faster than kwemu did. What was missing was a
   tier that kwemu cannot have, because kwemu is Wasm inside the kernel and can only make more Wasm, which costs the
@@ -419,8 +419,12 @@ and after, in turns:
 | Two CPUs, after | 3 | 1.741 (1.632–1.801) | 5.8 s | 38 s | 16.7 M | | |
 
 Within the rounds the score is 1.10 to 1.36 times what it was on one CPU (1.21 on average) and 1.03 to 1.18
-times on two (1.09). Against kwemu's JIT's 0.178 and 0.302 of the rounds above, that is 5.8 times on one CPU and
-on two. In a run on one CPU 113 M entries are brought back in 5.1 s.
+times on two (1.09). In a run on one CPU 113 M entries are brought back in 5.1 s.
+
+And the engine as it is now (with the instructions that these runs still left to the interpreter translated, too)
+against kwemu's JIT once more, two rounds in turns on one CPU: 1.035 (1.019 and 1.051) for 0.181 (0.179 and
+0.183), 5.7 times in both rounds, and a run of 58 s for 276 s. By suite it is 4.6 (TodoMVC-JavaScript-ES5) to 7.6
+times (Charts-chartjs, TodoMVC-Svelte-Complex-DOM) as fast. On two CPUs, by the rounds above, 1.74 for 0.30.
 
 ### The hot blocks
 
