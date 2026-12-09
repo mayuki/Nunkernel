@@ -49,7 +49,7 @@ kernel (Wasm → CIL)                               host (C#)
          │                                    · the budget does not cover the next block ─► kwemu ends the slice
          │                                    · an access to a page the guest may not access so ─► the event, by the host
          │                                    · an instruction without a translation, or one that hands itself
-         │                                      back (a NaN, an access across two pages)
+         │                                      back (a NaN, a conversion that may not fit)
          │                                                                     ─► kwemu's interpreter for it, then on
          └── event (KW_EV_SYSCALL, _FAULT, _BUDGET, ...) with regs exact
 ```
@@ -74,21 +74,28 @@ first unconditional transfer, within a page), with no intermediate representatio
   find it there (a look ahead through the page decides).
 - Blocks jump straight to one another. Within a page that needs nothing; a jump to another page compares that
   page's slot first (below). A guest call is a host call and a guest return a host return, so the host predicts
-  returns; other indirect branches go through a jump cache of 65,536 entries.
+  returns; other indirect branches go through a jump cache of 262,144 entries.
 - A load or store looks its page up in a software TLB inline (65,536 entries for reads and as many for writes; an
   entry is the page's address and what to add). Accesses through one base register at small offsets, which is most
-  of them (a frame, an object), are checked once for their whole range, the loads by the first load and the stores
-  by the first store; the others only add (`Translator.Groups.cs`). A miss leaves generated code; the engine fills
+  of them (a frame, an object), are checked once for their whole range by the first of them, for stores if one
+  of them is a store; the others only add (`Translator.Groups.cs`). A miss leaves generated code; the engine fills
   the entry and comes back, or finds that the guest may not make the access and has the host raise the fault.
+- A load or store whose bytes lie in two pages has no host address. Such an instruction runs alone, on a window
+  of the engine's into which the bytes around the page boundary were copied; what it changed there goes to the two
+  pages afterwards, byte by byte (`CpuEngine.Bounce`).
 - Floating point and vectors are the host's (AVX2, FMA): the V registers stay in the register file and XMM
   registers carry what an instruction works on. FPSR's cumulative flags are the host's MXCSR's, collected whenever
   generated code is left.
 
 **When is a block's code right?** A block is made from one page of guest memory, and it may run while its virtual
 page still is that page and the words it was made from are what the page holds. The first is a slot per virtual
-page that the kernel's flushes empty and that generated code compares before it enters a block of another page;
-the second is checked when a slot is filled again, block by block, and when the guest announces new code (IC
-IVAU, which is translated: it ends its block and the engine checks the page). A store into a page that has blocks
+page (2^20 of them, found by the low bits of the page's number) that the kernel's flushes empty and that generated
+code compares before it enters a block of another page; the second is checked when a slot is filled again and
+when the guest announces new code (IC IVAU, which is translated: it ends its block and the engine checks the
+page). The check is one comparison of the page with what it held when its blocks were checked last: the engine
+keeps a copy of a page whose blocks it has checked twice, and looks at the blocks one by one only when the page
+differs from it (a block made from something else than the copy holds ends the copy's say, so that a page that
+changes and changes back cannot keep code made in between). A store into a page that has blocks
 empties the page's slots: the write TLB never holds a page while a slot of it is filled, so the first such store
 leaves generated code, and after it the page is written as any other until its code is entered again, which
 fills a slot and checks every block. The SDK script stores into 104,000 pages of code so, and a store costs what
@@ -99,10 +106,11 @@ does, is covered because both mappings are the same page of memory.
 
 - An instruction without a translation ends its block; kwemu's interpreter runs it (and its neighbours without
   one) and the engine goes on behind it.
-- An instruction can hand itself back before it has changed anything: an access that lies in two pages, an atomic
-  access that is not aligned, floating point when FPCR is not zero (checked once a block), an FP result that is a
-  NaN or the smallest normal number (where A64's rules for NaNs and for the underflow flag are not the host's), a
-  conversion to an integer that may not fit.
+- An instruction can hand itself back before it has changed anything: an atomic access that is not aligned,
+  floating point when FPCR is not zero (checked once a block), an FP result that is a NaN or the smallest normal
+  number (where A64's rules for NaNs and for the underflow flag are not the host's), a conversion to an integer
+  that may not fit, an access in two pages of which the guest may not access one (which of them faults, and what
+  of the access happens before, is the interpreter's to say).
 - An access to a page that the guest may not access so is a fault that the host raises as kwemu does, with nothing
   of the instruction done.
 - Atomics and exclusives for one CPU: an instruction is atomic because nothing runs between its parts, and the
@@ -147,9 +155,10 @@ multiplication, the pairwise forms, saturating add and subtract, shifts by an im
 widening and narrowing instructions, ZIP, UZP, TRN, EXT, TBL of one register, CNT, REV, XTN and the saturating
 narrows, the reductions. With the host's extensions: AES (AES-NI), SHA-1 and SHA-256 (SHA-NI), PMULL
 (PCLMULQDQ). Not yet: the pairs of exclusives and CASP, vector floating point, LD2 to LD4, TBL of several
-registers, MSR of FPCR and FPSR, MRS and MSR of NZCV. On the SDK workload those are 6,000 calls of the
-interpreter; the 370,000 others are instructions handed back, nine in ten of them a load or store of a Q register
-or a pair that lies in two pages (the runtime's copying and clearing of memory).
+registers, MSR of FPCR and FPSR, MRS and MSR of NZCV. On the SDK workload the interpreter is called 18,000 times
+for those and for what is handed back, and runs 7,000 instructions. (Loads and stores in two pages were another
+370,000 calls before the engine ran them: nine in ten a Q register or a pair in the runtime's copying and clearing
+of memory.)
 
 ### Measured
 
@@ -215,8 +224,9 @@ times what it costs in a small hot loop.
   bits compared without the sign) are left out of the tests.
 - **Without Unicorn** (`tests/Nunkernel.GuestCpu.Test`): the same random tests replayed against the digests of
   runs that Unicorn agreed with (also as a CPU among several runs them: `--shared`), and small programs for what
-  the engine does where it stops: the budget, hand-backs, faults, the monitor, code that changes, pages mapped
-  anew.
+  the engine does where it stops: the budget, hand-backs, faults, the monitor, code that changes (also where the
+  page changes and changes back between two looks at it), pages mapped anew, accesses in two pages that are not
+  neighbours in memory.
 - **Several CPUs** (`SeveralCpusTests`): two engines on one memory in two threads count together with LDADD, with
   a loop of LDXR and STXR, with CAS and with LDSET, and lose nothing; code that one announces is made again by the
   other, also while the other runs it in a loop that never leaves generated code.

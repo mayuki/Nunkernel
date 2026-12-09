@@ -159,6 +159,12 @@ internal unsafe sealed class Asm
     }
 
     public void Test(bool w, int a, int b) { Rex(w, b, 0, a); B(0x85); ModRR(b, a); FlagsDirty = true; }
+    /// <summary>test [bas + disp], reg</summary>
+    public void TestMR(bool w, int bas, int disp, int reg) { Rex(w, reg, 0, bas); B(0x85); ModMem(reg, bas, disp); FlagsDirty = true; }
+    /// <summary>test [bas + disp], imm32 (sign-extended to 64 bits with w)</summary>
+    public void TestMI(bool w, int bas, int disp, int imm) { Rex(w, 0, 0, bas); B(0xF7); ModMem(0, bas, disp); D(imm); FlagsDirty = true; }
+    /// <summary>op [bas + disp], reg</summary>
+    public void AluMR(int op, bool w, int bas, int disp, int src) { Rex(w, src, 0, bas); B(0x01 | op << 3); ModMem(src, bas, disp); FlagsDirty = true; }
     public void TestI(bool w, int a, int imm) { Rex(w, 0, 0, a); B(0xF7); ModRR(0, a); D(imm); FlagsDirty = true; }
     public void Bt(bool w, int r, int bit) { Rex(w, 0, 0, r); B(0x0F); B(0xBA); ModRR(4, r); B(bit); FlagsDirty = true; }
     public void Shift(int kind, bool w, int r, int imm) { if (imm == 0) return; Rex(w, 0, 0, r); B(0xC1); ModRR(kind, r); B(imm); FlagsDirty = true; }

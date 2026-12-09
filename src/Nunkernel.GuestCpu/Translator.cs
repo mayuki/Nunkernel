@@ -257,6 +257,13 @@ internal unsafe sealed partial class Translator
     }
 
     private int Dst(int g, int scratch) => _map[g] >= 0 ? _map[g] : scratch;
+
+    /// <summary>
+    /// Whether a guest register (31: none here) lives in the register file only. Such a register can be the memory
+    /// operand of a host instruction instead of being loaded first; <see cref="File"/> is where it is, from R14.
+    /// </summary>
+    private bool InFile(int g) => g != 31 && _map[g] < 0;
+    private static int File(int g) => CpuEngine.Reg(g);
     private void Commit(int g, int h) { if (_map[g] < 0) a.MovMR(true, R14, CpuEngine.Reg(g), h); }
     private int DstZ(int g, int scratch) => g == 31 ? scratch : Dst(g, scratch);
     private void CommitZ(int g, int h) { if (g != 31) Commit(g, h); }
@@ -606,6 +613,14 @@ internal unsafe sealed partial class Translator
         bool sf = (w >> 31) != 0, sub = ((w >> 30) & 1) != 0, s = ((w >> 29) & 1) != 0;
         int imm = (int)((w >> 10) & 0xFFF) << (((w >> 22) & 1) != 0 ? 12 : 0);
         int rn = (int)(w >> 5) & 31, rd = (int)w & 31;
+        if (s && _map[rn] < 0 && (rd == 31 ? sub : sf && rd == rn))
+        {
+            // CMP of a register in the file, or 64-bit ADDS and SUBS of one to itself: on the file
+            a.AluMI(rd == 31 ? CMP : sub ? SUB : ADD, sf, R14, File(rn), imm);
+            if (!sub) a.Cmc();
+            SetFlags(i);
+            return;
+        }
         int n = Src(rn, RAX);
         if (!s)
         {
@@ -647,11 +662,22 @@ internal unsafe sealed partial class Translator
         int imm32 = (int)(uint)imm;
         if (opc == 3 && rd == 31)
         {
-            int t = SrcZ(rn, RAX);
-            if (fits) a.TestI(sf, t, imm32);
-            else { a.MovRI(RCX, imm); a.Test(true, t, RCX); }
+            if (fits && InFile(rn)) a.TestMI(sf, R14, File(rn), imm32);
+            else
+            {
+                int t = SrcZ(rn, RAX);
+                if (fits) a.TestI(sf, t, imm32);
+                else { a.MovRI(RCX, imm); a.Test(true, t, RCX); }
+            }
             a.Stc();
             SetFlags(i);
+            return;
+        }
+        if (sf && fits && rd == rn && InFile(rn))
+        {
+            // A 64-bit register in the file with itself: on the file
+            a.AluMI(op, true, R14, File(rn), imm32);
+            if (opc == 3) { a.Stc(); SetFlags(i); }
             return;
         }
         int n = SrcZ(rn, RAX), d = Dst(rd, RAX);
@@ -798,8 +824,9 @@ internal unsafe sealed partial class Translator
         else if ((w & 0x7E000000) == 0x34000000)
         {
             bool sf = (w >> 31) != 0, nz = ((w >> 24) & 1) != 0;
-            int t = SrcZ((int)w & 31, RAX);
-            a.Test(sf, t, t);
+            int rt = (int)w & 31;
+            if (InFile(rt)) a.AluMI(CMP, sf, R14, File(rt), 0);
+            else { int t = SrcZ(rt, RAX); a.Test(sf, t, t); }
             DirectJump(BranchTarget(pc, w), nz ? CcNE : CcE);
         }
         else if ((w & 0x7E000000) == 0x36000000)
@@ -1043,6 +1070,9 @@ internal unsafe sealed partial class Translator
         if (opc == 1 && !inv && type == 0 && imm6 == 0 && rn == 31)
         {
             if (rd == 31) return;
+            // (between a host register and the file: one move)
+            if (InFile(rm) && _map[rd] >= 0) { a.MovRM(sf, _map[rd], R14, File(rm)); return; }
+            if (sf && rm != 31 && _map[rm] >= 0 && _map[rd] < 0) { a.MovMR(true, R14, File(rd), _map[rm]); return; }
             int m0 = SrcZ(rm, RAX), d0 = Dst(rd, RAX);
             if (d0 != m0 || !sf) a.MovRR(sf, d0, m0);
             Commit(rd, d0);
@@ -1050,7 +1080,9 @@ internal unsafe sealed partial class Translator
         }
         if (rd == 31 && opc != 3) return;
         int op = opc switch { 1 => OR, 2 => XOR, _ => AND };
-        int m2 = SrcZ(rm, RCX);
+        // The second operand as it is in the file, where nothing is done to it first
+        bool file = InFile(rm) && imm6 == 0 && !inv;
+        int m2 = file ? -1 : SrcZ(rm, RCX);
         if (imm6 != 0 || inv)
         {
             if (m2 != RCX) a.MovRR(true, RCX, m2);
@@ -1061,13 +1093,18 @@ internal unsafe sealed partial class Translator
         int n = SrcZ(rn, RAX);
         if (opc == 3 && rd == 31)
         {
-            a.Test(sf, n, m2);
+            if (file) a.TestMR(sf, R14, File(rm), n); else a.Test(sf, n, m2);
             a.Stc();
             SetFlags(i);
             return;
         }
         int d = Dst(rd, RAX);
-        if (d == n) a.Alu(op, sf, d, m2);
+        if (file)
+        {
+            if (d != n) a.MovRR(sf, d, n);
+            a.AluRM(op, sf, d, R14, File(rm));
+        }
+        else if (d == n) a.Alu(op, sf, d, m2);
         else if (d == m2) a.Alu(op, sf, d, n);
         else { a.MovRR(sf, d, n); a.Alu(op, sf, d, m2); }
         if (opc == 3) a.Stc();
@@ -1075,31 +1112,37 @@ internal unsafe sealed partial class Translator
         if (opc == 3) SetFlags(i);
     }
 
-    private void AddSubCore(bool sf, bool sub, bool s, int n, int m2, int rd, int i)
+    /// <summary>n plus or minus the second operand, which is the host register m2 or (m2 &lt; 0) the guest register fileM as the file has it.</summary>
+    private void AddSubCore(bool sf, bool sub, bool s, int n, int m2, int rd, int i, int fileM = -1)
     {
+        void Op(int op, int dst)
+        {
+            if (m2 < 0) a.AluRM(op, sf, dst, R14, File(fileM)); else a.Alu(op, sf, dst, m2);
+        }
+
         if (s && rd == 31)
         {
-            if (sub) a.Alu(CMP, sf, n, m2);
-            else { a.MovRR(sf, RAX, n); a.Alu(ADD, sf, RAX, m2); a.Cmc(); }
+            if (sub) Op(CMP, n);
+            else { a.MovRR(sf, RAX, n); Op(ADD, RAX); a.Cmc(); }
             SetFlags(i);
             return;
         }
         int d = Dst(rd, RAX);
         if (!sub)
         {
-            if (d == n) a.Alu(ADD, sf, d, m2);
+            if (d == n) Op(ADD, d);
             else if (d == m2) a.Alu(ADD, sf, d, n);
-            else { a.MovRR(sf, d, n); a.Alu(ADD, sf, d, m2); }
+            else { a.MovRR(sf, d, n); Op(ADD, d); }
             if (s) a.Cmc();
         }
-        else if (d == n) a.Alu(SUB, sf, d, m2);
+        else if (d == n) Op(SUB, d);
         else if (d == m2)
         {
             a.MovRR(sf, RAX, n);
             a.Alu(SUB, sf, RAX, m2);
             a.MovRR(sf, d, RAX);
         }
-        else { a.MovRR(sf, d, n); a.Alu(SUB, sf, d, m2); }
+        else { a.MovRR(sf, d, n); Op(SUB, d); }
         Commit(rd, d);
         if (s) SetFlags(i);
     }
@@ -1114,6 +1157,12 @@ internal unsafe sealed partial class Translator
             int n0 = Src(rn, RAX), m0 = Src(rm, RCX), d0 = Dst(rd, RAX);
             a.LeaIdx(sf, d0, n0, m0, imm6, 0);
             Commit(rd, d0);
+            return;
+        }
+        if (imm6 == 0 && InFile(rm))
+        {
+            // The second operand as it is in the file
+            AddSubCore(sf, sub, s, SrcZ(rn, RAX), -1, rd, i, rm);
             return;
         }
         int m2 = SrcZ(rm, RCX);
