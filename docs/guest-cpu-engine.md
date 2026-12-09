@@ -1230,9 +1230,9 @@ A guest instruction is 17 to 31 bytes of code (x64: 24 to 41 with its stubs).
   turns of 20,000 instructions, since an emulated atomic instruction is atomic for its own emulator only.
 - **As an arm64 Linux process, under QEMU's user mode**: the harness on the arm64 .NET runtime, where generated
   code is entered as a function, the caller's registers must come back, and the instruction cache is flushed.
-  The harness's programs give x64's checksums, 300,000 random tests agree with Unicorn's arm64 build, run in
-  the same process, and the unit tests pass, the golden files among them: what was recorded on the emulated
-  CPU is what an arm64 process computes. (With tiered
+  The harness's programs give x64's checksums, half a million random tests agree with Unicorn's arm64 build,
+  run in the same process, and the unit tests pass, the golden files among them: what was recorded on the
+  emulated CPU is what an arm64 process computes. (With tiered
   compilation and more than one host CPU the .NET runtime itself falls over under QEMU's user mode, also in a
   run that only translates and enters no generated code: these runs are with `DOTNET_TieredCompilation=0`.)
 - **Not run**: an arm64 machine. A real CPU's instruction cache, its timing and its predictors are the
@@ -1246,11 +1246,12 @@ A guest instruction is 17 to 31 bytes of code (x64: 24 to 41 with its stubs).
 - **One register for both TLBs**: with an entry for loads and an entry for stores side by side one base
   register would do, and a twenty-third guest register would have a host register (1 to 2% of the references).
 - **A cache beyond 128 MiB**: veneers for the branches that do not reach.
-- **Several CPUs on a host without LSE** (Armv8.0, such as the Cortex-A72): the store-exclusive needs a
-  compare-and-swap; there the exclusives and the atomics are the interpreter's.
-- **More that is the host's own**: CRC32, the pairs of exclusives and CASP, the estimates, what x64 hands back
-  for a NaN: copied once kwemu's rules for each are checked against the host's. They are outside the allow-list
-  today because the x64 back end has no translation for them.
+- **A host without LSE** (Armv8.0, such as the Cortex-A72): the atomic instructions are the interpreter's there,
+  and with several CPUs the exclusives too, whose store needs a compare-and-swap.
+- **More that is the host's own**: CRC32, the pairs of exclusives and CASP, the estimates: copied once kwemu's
+  rules for each are checked against the host's. They are outside the allow-list today because the x64 back end
+  has no translation for them. (What x64 hands back to the interpreter, a NaN first of all, is the host's here
+  already: an FP instruction is copied.)
 - **macOS**: `MAP_JIT`, `pthread_jit_write_protect_np` around every write, the allow-jit entitlement, and pages
   of 16 KiB. **Windows on Arm**: the parts are there (`VirtualAlloc`, `FlushInstructionCache`, X18 left alone),
   and none of it has run.
