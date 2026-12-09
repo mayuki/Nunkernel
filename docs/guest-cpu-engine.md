@@ -10,9 +10,9 @@ the host's side that translates the guest's AArch64 code straight to x64 machine
 
 ## In short
 
-- **The .NET SDK workload runs 3.5 to 4 times as fast** as with kwemu's JIT (146–151 s to 39–43 s for the
-  benchmark script; a compiler run 9.5 s to 2.5 s; `dotnet build` 44 s to 11 s), and shell workloads 3.2 to 3.8
-  times (1.5 times where the kernel does most of the work). Against kwemu's interpreter alone it is 10 to 18
+- **The .NET SDK workload runs four times as fast** as with kwemu's JIT (160–165 s to 37–45 s for the
+  benchmark script; a compiler run 10.6 s to 2.4 s; `dotnet build` 48 s to 11 s), and shell workloads 3 to 4
+  times (1.7 times where the kernel does most of the work). Against kwemu's interpreter alone it is 10 to 20
   times. On the study's host QEMU's user mode took 120 s for the script, Nunkernel with kwemu 154 s and the x64
   SDK on the host itself 6.8 s; by the same proportion the engine is at about three times QEMU's speed and six
   times the native time (not measured side by side).
@@ -21,16 +21,16 @@ the host's side that translates the guest's AArch64 code straight to x64 machine
   tier that kwemu cannot have, because kwemu is Wasm inside the kernel and can only make more Wasm, which costs the
   host 12 ms a module to compile: machine code made from the guest's instructions themselves, in one pass, at a
   quarter of a microsecond an instruction, so that code is translated the first time it is reached.
-- **All of the guest's instructions but 7,000 run as machine code** on that workload (28.8 G of them): the
+- **All of the guest's instructions but 600 run as machine code** on that workload (28.8 G of them): the
   integer set, the atomics, exclusives, scalar floating point, the AdvSIMD instructions and the crypto extensions
   that a profile of the interpreter's work showed, each added by that profile.
 - **The engine computes what the architecture says**, checked against Unicorn (QEMU's CPU) instruction by
   instruction: tens of millions of random tests with random registers and memory agree in every register, flag,
   FPSR bit and byte of memory. Where x64 and A64 differ (NaNs, conversions out of range, the underflow flag) the
   translated instruction notices and leaves that case to kwemu's interpreter.
-- **Several guest CPUs** (`--cpus N`, the SMP kernel) have an engine each: the script takes 46 s on two CPUs
-  (kwemu's JIT 154 s there; like kwemu's, it is no faster than on one), and CoreCLR's runtime checks pass with
-  its threads spread over them.
+- **Several guest CPUs** (`--cpus N`, the SMP kernel) have an engine each: the script takes on two CPUs what it
+  takes on one (as it does with kwemu's JIT), and CoreCLR's runtime checks pass with its threads spread over
+  them.
 - **kwemu stays**: as the interpreter for the instructions without a translation and for the cases handed back,
   as the maker of every event the kernel sees but system calls and page faults, and as the whole CPU on hosts
   the engine does not cover (it makes x64 code for Linux with AVX2).
@@ -166,7 +166,7 @@ of memory; the moves of NZCV, FPSR and FPCR, with which the runtime keeps them a
 
 Two hosts beside the study's, both 4 cores of a Xeon in a virtual machine with .NET 11. The engine was first
 measured on one at 2.1 GHz, where kwemu's JIT takes 206 s for the SDK script (154 s on the study's host). The
-numbers below are from another at 2.3 GHz, to which the work moved: kwemu's JIT takes 146–151 s there, and the
+numbers below are from another at 2.3 GHz, to which the work moved: kwemu's JIT takes 145 to 165 s there, and the
 shell workloads two thirds of what they took. The rows of a table are from one session, the runs in turns.
 
 The SDK script of the study (`dotnet --version`, csc on a small program three times, the program twice,
@@ -175,57 +175,58 @@ The SDK script of the study (`dotnet --version`, csc on a small program three ti
 
 | | `--version` | csc (three runs) | The program | `new` | `restore` | `build` | `build --no-incremental` | The app | Whole script |
 |---|---|---|---|---|---|---|---|---|---|
-| kwemu (JIT) | 1.57 | 10.9, 10.1, 9.5 | 0.58, 0.51 | 9.4 | 17.7 | 45.1 | 45.0 | 0.32 | 151 |
-| `--cpu-native` | 0.92 | 2.9, 2.4, 2.5 | 0.21, 0.11 | 2.4 | 4.3 | 11.1 | 12.1 | 0.08 | 39 |
-| kwemu (JIT), `--cpus 2` | 1.83 | 11.6, 10.6, 11.4 | 0.63, 0.56 | 10.0 | 18.0 | 43.7 | 45.7 | 0.32 | 154 |
-| `--cpu-native --cpus 2` | 1.27 | 4.5, 3.2, 2.4 | 0.27, 0.13 | 3.2 | 5.6 | 13.6 | 12.0 | 0.12 | 46 |
-| `--cpu-native --cpus 4` | 1.29 | 4.0, 3.5, 3.0 | 0.28, 0.25 | 3.2 | 6.1 | 11.5 | 11.9 | 0.12 | 45 |
+| kwemu (JIT) | 1.82 | 11.5, 10.9, 10.6 | 0.56, 0.50 | 10.2 | 18.4 | 48.3 | 46.9 | 0.31 | 160 |
+| `--cpu-native` | 1.16 | 3.0, 2.3, 2.5 | 0.21, 0.16 | 2.6 | 4.1 | 10.6 | 11.5 | 0.08 | 38 |
+| `--cpu-native --cpus 2` | 1.08 | 3.7, 2.6, 2.8 | 0.25, 0.17 | 2.6 | 4.2 | 10.7 | 9.9 | 0.09 | 38 |
 
-Three runs of kwemu's JIT took 145, 146 and 151 s, five of the engine 38, 39, 39, 41 and 43 s. A run's time
-varies by a tenth on these hosts, and by more within a day, so what a change gives is measured by alternating
-runs of the commit before and of the change, three of each:
+In turns, kwemu's JIT took 160 and 165 s and the engine 42, 38, 45 and 37 s. A run's time varies by a tenth on
+these hosts, and the host's own speed by as much within a day (hours before, the same builds of kwemu took 145 to
+151 s, and 154 s on two CPUs), so what a change gives is measured by alternating runs of the code before and of
+the change:
 
 | Change | Before, s | After, s |
 |---|---|---|
 | Fewer exits: stores into code pages, faults made by the host, larger TLBs (the host at 2.1 GHz) | 59.1, 53.8, 49.8 | 55.1, 50.4, 48.2 |
 | A page's blocks checked by one comparison; 2^20 slots | 53.0, 42.0, 48.4 | 35.4, 38.2, 40.0 |
 | A group that stores checked once; an exit goes on with the block it looked up | 37.4, 46.5, 39.9 | 37.7, 41.9, 38.7 |
+| A shorter look into the TLB, a group's addend kept; the end of a slice made by the host; the status registers translated | 46.1, 46.3, 46.0, 47.5, 42.3 | 42.7, 38.4, 40.6, 37.5, 42.9 |
 
-(The last is within what the host varies by; so are accesses in two pages run by the engine, the larger jump
-cache and registers of the file as memory operands, which were not measured so.) With more CPUs the script is
-no faster, with either: it is mostly one thread's work, and each CPU's engine translates the code it runs for
-itself (21 M instructions on four CPUs for the 10 M on one). One of four runs on two CPUs took 65 s, with 5 s
-more in the first `dotnet --version` alone; six more starts of that did not show it again.
+(The third is within what the host varies by; so are accesses in two pages run by the engine, the larger jump
+cache, registers of the file as memory operands, a page's own table of its blocks and accesses at addresses
+known when a block is made, which were not measured so.) With more CPUs the script is no faster, with either: it
+is mostly one thread's work, and each CPU's engine translates the code it runs for itself (21 M instructions on
+four CPUs for the 10 M on one; 45 s there). One of five runs on two CPUs took 65 s, with 5 s more in the first
+`dotnet --version` alone; six more starts of that did not show it again.
 
 The five workloads of `docs/architecture.md` in the base shell, each one's third run, seconds:
 
 | | Shell loop | awk | sort | md5sum of 32 MiB | gzip |
 |---|---|---|---|---|---|
-| kwemu's interpreter (`--no-jit`) | 1.96 | 11.8 | 4.31 | 0.90 | 2.74 |
-| kwemu (JIT) | 0.41 | 2.44 | 1.11 | 0.12 | 0.84 |
-| `--cpu-native` | 0.12 | 0.65 | 0.30 | 0.08 | 0.26 |
-| `--cpu-native --cpus 2` | 0.14 | 0.54 | 0.33 | 0.09 | 0.15 |
+| kwemu's interpreter (`--no-jit`) | 1.98 | 11.4 | 4.16 | 0.86 | 2.60 |
+| kwemu (JIT) | 0.41 | 2.36 | 0.94 | 0.15 | 0.84 |
+| `--cpu-native` | 0.11 | 0.57 | 0.31 | 0.09 | 0.21 |
+| `--cpu-native --cpus 2` (an earlier build) | 0.14 | 0.54 | 0.33 | 0.09 | 0.15 |
 
 (On two CPUs the two programs of a pipe run at once.)
 
-What the engine did for the SDK script on one CPU: 28.8 G instructions as machine code and 7,000 by the
-interpreter in 18,000 calls; 1.30 M blocks of 10.4 M instructions translated in 3.6 s (0.35 µs an instruction with
-everything around it), into 365 MiB of code and 162 MiB of stubs (37 and 16 bytes a guest instruction; a third
-less for C programs); 6.4 M exits from generated code, of them 1.9 M to fill a TLB entry, 1.6 M for an indirect
-branch the jump cache did not have, 1.1 M to link a jump, 0.71 M around the 0.35 M accesses in two pages and
-0.14 M page faults; 405,000 page slots filled, for 130,000 of which the page's blocks were looked at one by one.
-(When the engine was first measured: 12.9 M exits, 5.6 M of them TLB fills, 2.0 M calls of the interpreter, and
-1.4 M slot fills that each looked at every block.)
+What the engine did for the SDK script on one CPU: 28.8 G instructions as machine code and 600 by the
+interpreter in 12,000 calls; 1.34 M blocks of 10.5 M instructions translated in 3.7 s (0.35 µs an instruction with
+everything around it), into 347 MiB of code and 180 MiB of stubs (35 and 18 bytes a guest instruction; a third
+less for C programs); 6.7 M exits from generated code, of them 2.0 M to fill a TLB entry, 1.6 M for an indirect
+branch the jump cache did not have, 1.2 M to link a jump, 0.76 M around the 0.38 M accesses in two pages and
+0.14 M page faults; 403,000 page slots filled, for 129,000 of which the page's blocks were looked at one by one;
+547,000 slices, each ended by the host. (When the engine was first measured: 12.9 M exits, 5.6 M of them TLB
+fills, 2.0 M calls of the interpreter, and 1.4 M slot fills that each looked at every block.)
 
-Where the host's time goes then (`perf`, the whole script): 62% in generated code, 20% in the host's managed code
-(the engine's own work between blocks, of which looking blocks up is 2% and translating about 9%; the kernel in
-CIL; kwemu for the ends of slices), 6% the host's kernel, 9% the runtime and its JIT. Within generated code: 23%
-is the TLB look-up (and 5% more what a group adds to an address), 16% arrives at blocks (a branch the host
-mispredicted, code not in its caches: 53 bytes of x64 a guest instruction), 15% is the register file, 12% the
-guest's memory itself, 18% the instructions' own arithmetic. Nine tenths of it is in 8,200 of the 1.3 M blocks,
-half of it in 1,500. A guest instruction costs 1.0 ns on average there (1.1 ns on the host at 2.1 GHz, where
-kwemu and the shell workloads take half as long again: this code waits for memory more than it computes), three times what it costs in a small
-hot loop.
+Where the host's time goes then (`perf`, the whole script): 63% in generated code, 18% in the host's managed code
+(the engine's own work between blocks, of which looking blocks up is 1.5% and translating about 9%; the kernel in
+CIL), 6% the host's kernel, 10% the runtime and its JIT (a quarter of that threads that spin while they wait for
+their turn). Within generated code: a quarter is the TLB look-up with what a group adds to an address, a sixth
+arrives at blocks (a branch the host mispredicted, code not in its caches: 53 bytes of x64 a guest instruction),
+a seventh is the register file, an eighth the guest's memory itself, a sixth the instructions' own arithmetic. Nine
+tenths of it is in 8,200 of the 1.3 M blocks, half of it in 1,500. A guest instruction costs 1.0 ns on average
+there (1.1 ns on the host at 2.1 GHz, where kwemu and the shell workloads take half as long again: this code waits
+for memory more than it computes), three times what it costs in a small hot loop.
 
 ### The hot blocks
 
@@ -236,7 +237,7 @@ tenths of generated code's time is in 8,200 of the 1.3 M blocks, 4.9 MB of code.
 - **are short**: 20 guest instructions on average. Of their instructions 27% are loads, 13% stores, 14%
   conditional branches, 20% arithmetic, 10% moves and 9% compares; one in twenty ends the block (a call, a return,
   a jump). The script's hot code is not loops over arrays: it is calls, and pointers followed.
-- **take 4.9 host instructions for a guest instruction** (5.2 before the first two changes below):
+- **take 4.9 host instructions for a guest instruction** (5.2 before the changes below; the table is of 4.92):
 
   | Host instructions a guest instruction | For |
   |---|---|
@@ -256,16 +257,16 @@ tenths of generated code's time is in 8,200 of the 1.3 M blocks, 4.9 MB of code.
 What followed from it:
 
 - **Kept.** The index of the TLB's entry by RORX (one instruction for a copy and a shift), and a group's addend
-  left in RCX between two accesses of the group that follow each other: 5.2 to 4.9 host instructions.
+  left in RCX between two accesses of the group that follow each other: 5.20 to 4.92 host instructions. Then the
+  accesses at addresses known when a block is made: 16% of the single accesses' looks are through a register
+  whose value the block's own code has just fixed (ADRP and ADD, MOVZ and MOVK: statics, the cells code calls
+  through), and there the entry's place and the page to compare are constants, four instructions for seven: 4.88.
 - **Tried and not kept.** A group through SP is in the page of the group through SP before it 98 times in 100
   (97 for the frame pointer; for single accesses 93 and 95; through any register 82 for groups and 49 for single
   accesses, 16 through X8, which carries one pointer after another). An entry for that page saves three of a
   check's nine instructions. Its first form took an address at the top of the address space for a page while the
   entry was empty (`eng/a64x --fuzz` found it at once); the exact form, with the limits in memory and zero while
   the entry is empty, came to 4.89 from 4.92 and was dropped.
-- **Not built.** 16% of the single accesses' looks are through a register whose value the block's own code fixes
-  (ADRP, MOVZ and MOVK): the entry's place and the page to compare are then known when the block is made, four
-  instructions for seven. About 1.5% of the hot blocks' instructions.
 - **Registers.** The nine guest registers with a host register cover 64% of the hot blocks' references to
   registers, the best nine by that count 66%, eleven 72%. A block's own best nine would cover 91%, but a block
   that borrows a host register stores and loads on its way in and on every way out: about four moves, for a
@@ -562,35 +563,34 @@ so the README's "no native DLLs" holds.
 ## What was estimated, and what came
 
 The study's estimate for the SDK benchmark was 2.5 to 4.5 times, from a boot of 181 s to 40–70 s on the first
-host. Measured: 3.5 to 4 times, 146–151 s to 39–43 s (on a host where kwemu takes what it took on the study's). Its
+host. Measured: four times, 160–165 s to 37–45 s (on a host where kwemu takes what it took on the study's). Its
 parts, estimate and outcome:
 
 | Part | Estimated | Measured |
 |---|---|---|
 | A guest instruction in translated code | 0.6–1.5 ns | 1.0 ns |
-| Translating | 1–5 s, at 0.12–0.19 µs an instruction, up to three times each | 3.6 s, at 0.35 µs with everything around it; 10.4 M instructions for what is perhaps 9 M distinct |
-| Instructions without a translation | 0.1%, at 100 ns a call | 7,000 instructions in 18,000 calls |
+| Translating | 1–5 s, at 0.12–0.19 µs an instruction, up to three times each | 3.7 s, at 0.35 µs with everything around it; 10.5 M instructions for what is perhaps 9 M distinct |
+| Instructions without a translation | 0.1%, at 100 ns a call | 600 instructions in 12,000 calls |
 | The interpreter for first executions | 2 s | none: code is translated when first reached |
 
-For code that stays hot the estimate was twice the speed of kwemu's compiled code; the shell workloads came to 3.2
-to 3.8 times, most of it from floating point and vectors as the host's.
+For code that stays hot the estimate was twice the speed of kwemu's compiled code; the shell workloads came to 3
+to 4 times, most of it from floating point and vectors as the host's.
 
 ## What is left
 
 By what the profile above says, in the order of what each could give:
 
 1. **The look into the TLB**, a third of the hot blocks' host instructions with what is around it (The hot
-   blocks, above). One look is seven instructions and cannot be fewer by much; what can still go are looks that
-   are not needed: through a register whose value the block's code fixes (1.5% of the instructions), and through
-   registers that hold their value from block to block, if two more host registers were had for it (R14, by
-   keeping the register file in the engine's state, and R15, by counting the budget in memory). A second pass
-   over hot blocks, as a tier of its own, would not change this: see there.
-2. **Leaving generated code** (6.6 M times in the script): TLB fills (2.0 M: a walk of the page tables in machine
+   blocks, above). One look is seven instructions and cannot be fewer by much; what could still go are looks
+   through registers that hold their value from block to block (SP, the frame pointer), if host registers were
+   had to keep what was found (R14, by keeping the register file in the engine's state, and R15, by counting the
+   budget in memory). A second pass over hot blocks, as a tier of its own, would not change this: see there.
+2. **Leaving generated code** (6.7 M times in the script): TLB fills (2.0 M: a walk of the page tables in machine
    code would make one a few dozen instructions, for about 1% of the script's time), indirect branches that the
    jump cache does not have (1.6 M), links (1.2 M). Guest returns after any of these go through the jump cache,
    because the stack of host return addresses is given up at every exit; kept across the exits that change no
    mapping, the host would predict them.
-3. **Translating** (3.6 s of the 39): the guest's JIT makes its code anew in every process, and the engine after
+3. **Translating** (3.7 s of the 38): the guest's JIT makes its code anew in every process, and the engine after
    it. A cache by content would need translations that do not depend on where the code lies.
 4. **Code shared by the CPUs**: every CPU translates what it runs. One cache for all would need its links, its
    slots and its invalidation to be safe between threads.
