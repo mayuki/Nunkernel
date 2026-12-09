@@ -1273,13 +1273,14 @@ ran Speedometer at 693a8c6 (its main, version 4.0.0-alpha, with the 20 default s
 Debian image on one guest CPU with `--mem 2048`. Chromium is installed (apt over the guest's network) on a data disk
 attached with `--snapshot`, so every run starts from the same disk; the Speedometer tree is mounted over 9p and served
 on the guest's loopback by a Python script, which adds to `index.html` a script that starts the benchmark once the
-page is ready and posts its metrics back (what Speedometer's own end-to-end test reads through WebDriver). A run is
-one iteration (`iterationCount=1`); the hosts ran in a rotating order, three rounds. The score is 1000 divided by the
-geometric mean of the suites' times in ms; Speedometer's own ten iterations would narrow the spread, and only the
-ratios are compared. The hosts: Nunkernel at 7a2105e (the repository's kernel, 8a09fc1 with the six patches);
-Nunkernel's main at 87d46c3 (the release 0.3.0-261202's kernel, unmodified); upstream's npm CLI 0.3.0-261207-8a09fc1
-on Node.js 24.22 with its own kernel (8a09fc1 as released); and the same CLI with the repository's kernel
-(`--kernel`).
+page is ready and posts its metrics back (what Speedometer's own end-to-end test reads through WebDriver). The scripts
+are in `eng/browser-bench/`: `install.sh` makes the data disk, `run.sh` runs the hosts in turn and `table.py` makes
+the table below. A run is one iteration (`iterationCount=1`); the hosts ran in a rotating order, three rounds. The
+score is 1000 divided by the geometric mean of the suites' times in ms; Speedometer's own ten iterations would narrow
+the spread, and only the ratios are compared. The hosts: Nunkernel at 7a2105e (the repository's kernel, 8a09fc1 with
+the six patches); Nunkernel's main at 87d46c3 (the release 0.3.0-261202's kernel, unmodified); upstream's npm CLI
+0.3.0-261207-8a09fc1 on Node.js 24.22 with its own kernel (8a09fc1 as released); and the same CLI with the
+repository's kernel (`--kernel`).
 
 | Host | Runs | Score | Against the branch | To the page ready | A run, boot included | Host's peak RSS |
 |---|---|---|---|---|---|---|
