@@ -104,9 +104,12 @@ first unconditional transfer, within a page), with no intermediate representatio
 **When is a block's code right?** A block is made from one page of guest memory, and it may run while its virtual
 page still is that page and the words it was made from are what the page holds. The first is a slot per virtual
 page (2^20 of them, found by the low bits of the page's number) that the kernel's flushes empty and that generated
-code compares before it enters a block of another page; the second is checked when a slot is filled again and
-when the guest announces new code (IC IVAU, which is translated: it ends its block and the engine checks the
-page). The check is one comparison of the page with what it held when its blocks were checked last: the engine
+code compares before it enters a block of another page; the second is checked when the guest announces new code
+(IC IVAU, which is translated: it ends its block and the engine checks the page), and when a slot is filled again
+after something may have changed the page: a store that came to it by the engine, or a flush of the kernel's that
+covered its address, which is how the kernel says that it wrote there itself. (A page whose blocks were compared
+and that neither has come to since is what it was, and its slot is filled without the comparison: after a
+change of the address space that is nearly every slot.) The check is one comparison of the page with what it held when its blocks were checked last: the engine
 keeps a copy of a page whose blocks it has checked twice, and looks at the blocks one by one only when the page
 differs from it (a block made from something else than the copy holds ends the copy's say, so that a page that
 changes and changes back cannot keep code made in between). A store into a page that has blocks
@@ -175,17 +178,26 @@ CPU's `pgd`, which `kw_set_pgd` has stored when its flush arrives).
   code and back. The walk keeps the last table of the 2 MiB regions it has walked since the kernel ran last
   (pages in use are neighbours), which every flush and every return from the kernel empties.
 - A page of code comes back without the comparison with its snapshot when the page tables still have the same
-  page of memory there and no store has come to it by the engine since it was compared last. A store into it
-  from another address space comes by the engine, because the page is in no write TLB, and ends that as it
-  always did. A flush of a range reaches the remembered code of every address space, and a flush of everything
+  page of memory there and no store has come to it by the engine since all its blocks were compared last. A
+  store into it from another address space comes by the engine, because the page is in no write TLB, and ends
+  that as it always did; and a block made from the page afterwards, at whatever address, does not vouch for the
+  blocks made before (the engine took the page for vouched for as soon as stores came by it again, which a new
+  block alone brought about: a test has that case now). A flush of a range reaches the remembered code of every address space, and a flush of everything
   forgets them all: the kernel flushes on the CPU at hand when it writes into another address space's pages
   itself (a debugger's write). What is not noticed at the next turn any more is a page of code that the kernel,
   kwemu's interpreter or another CPU wrote while it stayed mapped, which hardware, too, leaves to the IC IVAU.
 - Whether a page that was brought back is used again cannot be seen: that is the point of bringing it back. So
-  each one is counted a turn older, and a page that has not been asked for in 16 turns is not brought back; if
-  it is in use it is asked for once more, and is young again. Without that the lists filled to their limit, and a
-  Speedometer run spent 14 s bringing back 4,700 entries a turn. With it: 3,400 a turn in 5 s (45 ns each, most
-  of it the page tables' memory), for 21 M ways out of generated code that are not taken.
+  each one is counted a turn older, and after as many turns as it is given it is not brought back; if it is in
+  use it is asked for once more, and that says how it is used. Bringing a page back costs a walk of the page
+  tables every turn (50 ns), asking for it a way out of generated code when it is used: four times as much for
+  a page of data, a dozen times for a page of code, where it is a jump that leaves and little of what it needs
+  is in the host's caches. So a page asked for within that many turns after it was let go is worth bringing
+  back, and is given twice as many turns as before (from 2, or 4 for code, to 64); one asked for later, or for
+  the first time, is given the few. With 16 turns for every page, as it was first built, a Speedometer run
+  brought back 3,400 entries a turn in 4.2 to 5.1 s; now it is 1,950 a turn in 2.9 to 4.5 s, for which 1.1 M
+  more TLB entries and 1.0 M more slots are asked for in the run (Leaving generated code, by what it costs,
+  below: the run's score does not show the difference).
+- A page that may be written comes back with one walk for both of its entries.
 
 Generated code is called as any unmanaged function, with the runtime's transition: it runs for as long as a slice
 lasts, and a garbage collection in the host must not wait for every CPU's thread to come back. It is entered
@@ -430,6 +442,70 @@ against kwemu's JIT once more, two rounds in turns on one CPU: 1.035 (1.019 and 
 0.183), 5.7 times in both rounds, and a run of 58 s for 276 s. By suite it is 4.6 (TodoMVC-JavaScript-ES5) to 7.6
 times (Charts-chartjs, TodoMVC-Svelte-Complex-DOM) as fast. On two CPUs, by the rounds above, 1.74 for 0.30.
 
+### Leaving generated code, by what it costs
+
+A build with a clock at the engine's entry (not in the repository) says what a way out of generated code costs:
+the time from when generated code is left to when it is entered again within a run, by the reason it was left
+for. The engine as it was before this section's changes, a Speedometer run, the SDK script and the Node.js
+script:
+
+| Left to | Speedometer | | SDK | | Node.js | |
+|---|---|---|---|---|---|---|
+| link a jump | 2.40 M at 1.9 µs | 4.5 s | 0.54 M at 0.7 µs | 0.37 s | 0.23 M at 0.7 µs | 0.16 s |
+| follow an indirect branch | 1.01 M at 1.4 µs | 1.4 s | 0.97 M at 0.6 µs | 0.54 s | 0.07 M at 0.7 µs | 0.05 s |
+| fill a TLB entry | 6.09 M at 163 ns | 1.0 s | 1.60 M at 236 ns | 0.38 s | 0.37 M at 147 ns | 0.05 s |
+| have a block made again in its plain form (a group's range in two pages) | 80,000 at 8 µs | 0.65 s | 47,000 at 8 µs | 0.37 s | 19,000 at 8 µs | 0.14 s |
+| hear of new code (IC IVAU) | 0.19 M at 250 ns | 0.05 s | 0.53 M at 590 ns | 0.31 s | 0.06 M at 150 ns | 0.01 s |
+| copy an access in two pages | 0.77 M at 160 ns | 0.12 s | 0.37 M at 205 ns | 0.08 s | 0.14 M at 93 ns | 0.01 s |
+| Together | of a run of 56 s | 7.7 s | of 44 s | 2.0 s | of 8.8 s | 0.4 s |
+
+(Ways out that end the run are not in it: a block that had to be made, a fault, a system call.) Beside that a
+Speedometer run spends 5 s on bringing back what its address spaces had in use. What the counts behind the
+table said, and what was done:
+
+- **A jump to code that was not made yet left twice.** The run ended for the block to be made, and the next run
+  entered the block without the jump being linked: the jump left again to be linked. Of the SDK script's 1.06 M
+  ways out for a link, 0.34 M were such second ones, and of its 1.66 M for an indirect branch, 0.87 M found a
+  block that was there and not in the jump cache. Now a block is made inside the run, and the jump that asked
+  for it is linked, or the jump cache filled, in the same way out.
+- **In the browser most jumps that leave were linked.** Of the 3.2 M ways out for a link in a Speedometer run,
+  1.63 M were jumps into another page whose slot was empty after a change of the address space, and 0.46 M
+  indirect branches likewise. Each cost 1.3 µs: a walk of the page tables (90 ns: they are not in the host's
+  caches then), the page looked up by its address and its memory in a table (320 ns), and the page compared
+  with its snapshot (850 ns, 8 KiB of memory that is not there either), then the block looked up and the jump
+  written again as it was. Now the slot's own page of before is tried first; the page is not compared when
+  nothing can have changed it (When is a block's code right?, above); and a jump that was linked for the page
+  that its slot holds again goes on where it leads, with nothing looked up or written. Such a way out takes
+  0.6 µs with the clock's own share, where it took 1.0 µs with the first two alone.
+- **How long a page is brought back for** is learned page by page (Address spaces that take turns, above).
+
+Before and after in turns, as the hosts allow it to be seen (their runs differ by a tenth):
+
+| | Before | After |
+|---|---|---|
+| SDK script: ways out of generated code | 6.04 M, 5.83 M | 5.14 M, 4.97 M |
+| of them for a link, for an indirect branch | 1.13 M, 1.60 M | 0.75 M, 1.26 M |
+| SDK script, s | 37.8, 38.6 | 42.7, 40.4 |
+| Node.js script: ways out | 1.34 M | 1.23 M |
+| Node.js script, s | 9.07, 9.55 | 8.90, 8.87 |
+| Speedometer, score (three rounds) | 1.125 (1.062, 1.213, 1.100) | 1.114 (1.148, 1.115, 1.080) |
+| Speedometer: entries brought back, and the time of the changes of address space | 110 to 114 M, 4.2 to 5.1 s | 63 to 64 M, 2.9 to 4.5 s |
+| Speedometer: TLB fills, slots filled | 5.0 to 5.3 M, 2.1 to 2.2 M | 6.1 to 6.4 M, 3.0 to 3.2 M |
+
+The counts moved; the times and the score did not, beyond what two runs of one build differ by. By the clock's
+account a Speedometer run has a second or two less outside generated code, of fifty. (The SDK script's two runs
+after are slower than its two before, step by step without a pattern, with a sixth fewer ways out: that is the
+host's doing, as far as can be told.)
+
+**TLB entries that push each other out.** One of the Node.js runs above filled 10.5 M TLB entries where the
+others fill 0.26 to 0.9 M: two pages in use by turns whose numbers end in the same 16 bits, so that each took
+the other's entry at every access (the run was 0.5 s slower). That is the usual case writ large: in three more
+runs, 40 to 58% of the fills took the place of another page's entry, and half of those the place of the page
+that had just taken theirs. A TLB of 2^18 entries has a tenth of those conflicts (200,000 fills a run for
+300,000 to 640,000), and without large pages on the host the script is 4% slower with it (three runs in turns:
+9.6, 9.2, 9.8 s for 8.8, 9.3, 9.3), since its entries are spread over four times as much of the host's memory;
+with large pages it is neither faster nor slower. Not changed, then: see What is left.
+
 ### The hot blocks
 
 What a second pass over the code that stays hot could gain was measured before one was built: a profile's samples
@@ -490,13 +566,16 @@ how well a block is translated.
   bits compared without the sign) are left out of the tests.
 - **Without Unicorn** (`tests/Nunkernel.GuestCpu.Test`): the same random tests replayed against the digests of
   runs that Unicorn agreed with (also as a CPU among several runs them: `--shared`), and small programs for what
-  the engine does where it stops: the budget, hand-backs, faults, the monitor, code that changes (also where the
+  the engine does where it stops: the budget, hand-backs, faults, the monitor, jumps to code not made yet (which
+  leave once, for the block and the link together), code that changes (also where the
   page changes and changes back between two looks at it), pages mapped anew, accesses in two pages that are not
   neighbours in memory.
 - **Address spaces** (`AddressSpaceTests`): what one had in use comes back with it, and is not asked for again;
   a mapping the kernel changed while its address space was away is followed, for data and for code, and a page
   that is gone faults; code stored into from another address space, or written by the kernel with a flush of its
-  range, is compared again; a page not asked for in many turns is forgotten.
+  range, is compared again, and code made from a page after a store through another mapping does not vouch for
+  the page's older code; a page not asked for in many turns is forgotten, one asked for again as soon as it was
+  let go is brought back for twice as long each time, and one used now and then is not brought back every turn.
 - **Several CPUs** (`SeveralCpusTests`): two engines on one memory in two threads count together with LDADD, with
   a loop of LDXR and STXR, with CAS and with LDSET, and lose nothing; code that one announces is made again by the
   other, also while the other runs it in a loop that never leaves generated code.
@@ -588,8 +667,8 @@ interpreter was called for and how often (and `file.handback`: the translated in
 pages; `NUNKERNEL_CPU_CALLRET=0` has generated code make no calls of the host's (as where the host has a shadow
 stack) and `NUNKERNEL_CPU_ABI=windows` has the engine entered by Windows' convention on another system (The
 engine on Windows, above); `NUNKERNEL_CPU_SPACES` how many address spaces are remembered (0: none, the engine as it was),
-`NUNKERNEL_CPU_SPACE_TURNS` and `NUNKERNEL_CPU_SPACE_ENTRIES` for how many turns a page is brought back without
-being asked for, and how many pages of a kind at most.
+`NUNKERNEL_CPU_SPACE_FIRST` and `NUNKERNEL_CPU_SPACE_TURNS` for how many turns a page is brought back without
+being asked for, at first and at most, and `NUNKERNEL_CPU_SPACE_ENTRIES` how many pages of a kind at most.
 
 ## Where the time went under kwemu, and why
 
@@ -871,21 +950,32 @@ it):
    through registers that hold their value from block to block (SP, the frame pointer), if host registers were
    had to keep what was found (R14, by keeping the register file in the engine's state, and R15, by counting the
    budget in memory). A second pass over hot blocks, as a tier of its own, would not change this: see there.
-2. **What a change of the address space still costs**, for a browser: in a Speedometer run 14 M ways out of
-   generated code are left, 5 M of them TLB fills for pages that were not in use the turn before, and 5 s go to
-   looking up again what is brought back, 45 ns a page. If the host were told of every call of the kernel's
+2. **What a change of the address space still costs**, for a browser: in a Speedometer run 15 M ways out of
+   generated code are left, 6 M of them TLB fills and 3 M for a slot, and 3 to 4 s go to looking up again what
+   is brought back, 50 to 60 ns a page. If the host were told of every call of the kernel's
    three flush functions (they are functions of its Wasm, as those the host is behind already; in the kernel for
    several CPUs they send the flush to the CPUs of the address space's mask, `kw_flush_cpus`, and a CPU that is
    elsewhere is not among them either), what an address space had could be kept as it was, without the walks. It
    would also be trusted as it was: a path in the kernel that changes a mapping and reaches none of the three
    would be a wrong page read or written, where now it is at worst a page looked up for nothing.
-3. **Leaving generated code** (6.7 M times in the SDK script): TLB fills (2.0 M: a walk of the page tables in
-   machine code would make one a few dozen instructions, for about 1% of the script's time), indirect branches
-   that the jump cache does not have (1.6 M), links (1.2 M). Guest returns after any of these go through the jump
-   cache, because the stack of host return addresses is given up at every exit; kept across the exits that change
-   no mapping, the host would predict them. In a Speedometer run: 5 M TLB fills, 3 M links, 1 M indirect
-   branches, and 0.8 M accesses in two pages, each of which leaves generated code twice (a copy that crosses a
-   page could be made in generated code when both pages are in the TLB).
+3. **Leaving generated code** (Leaving generated code, by what it costs, above: 2 s of the SDK script's 44, 6
+   of a Speedometer run's 50 after what was done there). What is left of it, by size:
+   - *TLB entries that push each other out*, about half of all fills. A second place for a page's entry, by
+     other bits of its number, which generated code would look into where it now leaves (and move the entry
+     to the first place, and the entry that was there to its own second place: a few dozen instructions, no
+     more on the way that finds the entry at once). What that asks of the engine: every flush and every
+     protection of a page of code must find an entry in either place, and no entry may ever lie in a place
+     that is neither of its two, or a flush would miss it.
+   - *The pages of one turn of an address space*: 370 pages of data and 300 of code are used in a turn of a
+     Speedometer run, and 1,950 are brought back for it, since which ones will be used is not known. Brought
+     back by the 2 MiB region when the first of a region's pages is asked for, only the regions of the turn
+     would be walked.
+   - *Blocks made a second time* in their plain form because a group's range lies in two pages (0.4 to 0.65 s
+     a run): the range could be looked up page by page in generated code.
+   - *IC IVAU* (0.3 s of the SDK script): one way out for every 64 bytes of new code, each of which compares
+     the same page.
+   - Guest returns after any way out go through the jump cache, because the stack of host return addresses is
+     given up there; kept across the ways out that change no mapping, the host would predict them.
 4. **Translating** (3.7 s of the 38): the guest's JIT makes its code anew in every process, and the engine after
    it. A cache by content would need translations that do not depend on where the code lies.
 5. **Code shared by the CPUs**: every CPU translates what it runs. One cache for all would need its links, its

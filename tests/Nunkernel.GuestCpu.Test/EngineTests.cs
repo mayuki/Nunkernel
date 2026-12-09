@@ -67,6 +67,24 @@ public unsafe class EngineTests
         Assert.Equal(144UL, m.X(0));
     }
 
+    [Fact]
+    public void AJumpToCodeNotMadeYetLeavesOnceAndIsLinked()
+    {
+        // Jumps to blocks that are made when the jumps first arrive: each leaves generated code once, for the block
+        // and the link at the same time, and never again
+        using var m = NewMachine();
+        m.X(1) = 1; m.X(2) = 2;
+        m.RunToEnd(Programs.Flags);
+        var first = m.Engine.Statistics;
+        Assert.InRange(first.LinkExits, 2, first.Blocks - 1);
+        m.X(1) = 1; m.X(2) = 2;
+        m.RunToEnd(Programs.Flags);
+        Assert.Equal(1UL, m.X(0));
+        var second = m.Engine.Statistics;
+        Assert.Equal(first.LinkExits, second.LinkExits);
+        Assert.Equal(first.Blocks, second.Blocks);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

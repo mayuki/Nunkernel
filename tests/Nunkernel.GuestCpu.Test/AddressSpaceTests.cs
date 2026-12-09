@@ -130,6 +130,40 @@ public unsafe class AddressSpaceTests
     }
 
     [Fact]
+    public void CodeMadeFromAPageAfterAStoreDoesNotVouchForItsOtherCode()
+    {
+        using var m = NewMachine();
+        // The far function's page has more code, further on
+        var run = Programs.Runs[0];
+        new Span<uint>(run.Words, (Programs.One - run.At) / 4, 2).CopyTo(new Span<uint>(m.Page(TestMachine.CodePage + 1) + 0x200, 2));
+        m.Engine.SwitchSpace(1);
+        Assert.Equal(1011UL, CallFar(m));
+
+        // Another address space stores into the page (no IC IVAU), as in the test before, and then runs the page's
+        // other code, at an address of its own: that code is made from the page as it is, and the page is one
+        // that stores come by the engine for again
+        new Span<uint>(run.Words, (Programs.Atomics - run.At) / 4, (Programs.Float - Programs.Atomics) / 4).CopyTo(new Span<uint>(m.Page(TestMachine.SparePage), 64));
+        m.Map(Elsewhere, TestMachine.SparePage, execute: true);
+        m.Map(Data, TestMachine.CodePage + 1, write: true);
+        m.Map(Elsewhere + 0x10_0000, TestMachine.CodePage + 1, execute: true);
+        m.Engine.SwitchSpace(2);
+        m.X(2) = Data + (Programs.Far & 0xFFF);
+        m.Pc = Elsewhere;
+        Assert.Equal(CpuExit.Unsupported, m.Run(out _));
+        m.Pc = Elsewhere + 0x10_0000 + 0x200;
+        Assert.Equal(CpuExit.Unsupported, m.Run(out _));
+        Assert.Equal(1UL, m.X(0));
+
+        // The first again: its code of the page was made before the store, and has not been compared since
+        m.Map(Data, TestMachine.DataPage, write: true);
+        m.Engine.SwitchSpace(1);
+        m.Pc = Code + Programs.CallFar;
+        Assert.Equal(CpuExit.Unsupported, m.Run(out _));
+        Assert.Equal(100u, m.Engine.ExitWord);
+        Assert.Equal(Code + Programs.Far, m.Pc);
+    }
+
+    [Fact]
     public void AFlushOfARangeReachesTheCodeOfSpacesThatAreAway()
     {
         using var m = NewMachine();
@@ -142,6 +176,48 @@ public unsafe class AddressSpaceTests
         m.Engine.FlushRange(Code + 4096, Code + 8192);
         m.Engine.SwitchSpace(1);
         Assert.Equal(1022UL, CallFar(m));
+    }
+
+    [Fact]
+    public void APageAskedForAgainIsBroughtBackForLonger()
+    {
+        // All the engine sees of a page's use is that it is asked for. A page in use every turn is asked for again
+        // when it has been let go, and is then brought back for twice as many turns as before: 2, 4, 8, ... 64
+        using var m = NewMachine();
+        *(ulong*)m.Page(TestMachine.DataPage) = 111;
+        m.Engine.SwitchSpace(1);
+        Assert.Equal(111UL, Load(m));
+        List<int> asked = [];
+        for (int turn = 1; turn <= 100; turn++)
+        {
+            m.Engine.SwitchSpace(2);
+            m.Engine.SwitchSpace(1);
+            long fills = m.Engine.Statistics.TlbFills;
+            Assert.Equal(111UL, Load(m));
+            if (m.Engine.Statistics.TlbFills != fills) asked.Add(turn);
+        }
+        Assert.Equal([3, 8, 17, 34, 67], asked);
+    }
+
+    [Fact]
+    public void APageUsedNowAndThenIsNotBroughtBackEveryTurn()
+    {
+        // Used every eighth turn: bringing it back the seven turns between costs more than asking for it when it
+        // is used, and it is asked for long after it was let go. It keeps the few turns of a page that is new.
+        using var m = NewMachine();
+        *(ulong*)m.Page(TestMachine.DataPage) = 111;
+        m.Engine.SwitchSpace(1);
+        Assert.Equal(111UL, Load(m));
+        long fills = m.Engine.Statistics.TlbFills, broughtBack = m.Engine.Statistics.BroughtBack;
+        for (int turn = 1; turn <= 96; turn++)
+        {
+            m.Engine.SwitchSpace(2);
+            m.Engine.SwitchSpace(1);
+            if (turn % 8 == 0) Assert.Equal(111UL, Load(m));
+        }
+        Assert.Equal(12, m.Engine.Statistics.TlbFills - fills);
+        // (the page's two entries for two turns after each use, and the slot of the code that used it for four)
+        Assert.InRange(m.Engine.Statistics.BroughtBack - broughtBack, 12 * 4, 13 * 8);
     }
 
     [Fact]

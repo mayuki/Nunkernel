@@ -234,6 +234,8 @@ public sealed unsafe partial class CpuEngine : IDisposable
         // engine looks a block up at every exit, and a page's own few are nearer than all of them together
         public readonly Dictionary<int, Block> ByPc = [];
         public Dictionary<int, Block>? Dead;
+        public byte Life;           // for how many turns of its address space its slot comes back unasked (CpuEngine.Asked),
+        public ushort AskedAt;      // and the turn in which it was asked for last
     }
 
     /// <summary>
@@ -247,6 +249,8 @@ public sealed unsafe partial class CpuEngine : IDisposable
         public bool SnapshotValid;  // every block of the page is made from what the snapshot holds
         public int Checks;
         public bool Protected;      // the page is among _codeSources: no write-TLB entry holds it
+        public bool Compared;       // and every block made from it has been compared with it since it is,
+        public uint ComparedAt;     // at this count of the kernel's flushes
     }
 
     /// <summary>
@@ -366,6 +370,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         Opt = options;
         _pages = pages;
         _ageRead = new byte[Opt.TlbEntries]; _ageWrite = new byte[Opt.TlbEntries];
+        _lifeRead = new byte[Opt.TlbEntries]; _lifeWrite = new byte[Opt.TlbEntries];
         _state = (byte*)MapMemory(StateSize, exec: false, commit: true);
         _code = (byte*)MapMemory((nuint)options.CodeCacheBytes, exec: true, commit: !OperatingSystem.IsWindows());
         _codeEnd = _code + options.CodeCacheBytes;
@@ -683,7 +688,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         if (OperatingSystem.IsWindows()) *(nuint*)(_state + SSpFloor) = StackFloor();
         while (true)
         {
-            Block? block = Lookup(pc);
+            Block? block = LookupOrMake(pc);
             if (block is null) return CpuExit.NoBlock;
             if (block.Entry == 0)
             {
@@ -709,7 +714,16 @@ public sealed unsafe partial class CpuEngine : IDisposable
                         Site site = Sites[*(int*)(_state + SInfo)];
                         pc = site.Target;
                         if (Opt.NoChain) return CpuExit.Block;
-                        if (Lookup(site.Target) is { Entry: not 0 } target)
+                        // A jump into another page that was linked leaves again when that page's slot is empty (the
+                        // address space has had its turn again, say), and is right as it is once the slot holds
+                        // the page it was linked for: it goes on where it leads, with nothing looked up or written.
+                        // (A block that is gone meanwhile has a jump out at its entry.)
+                        if (site.GuardAt != 0 && *(uint*)site.GuardAt != 0 && PageAt(site.Target >> 12) is { } there && there.Id == *(uint*)site.GuardAt)
+                        {
+                            host = (nint)Asm.Target((byte*)site.PatchAt);
+                            goto enter;
+                        }
+                        if (LookupOrMake(site.Target) is { Entry: not 0 } target)
                         {
                             if (site.GuardAt != 0) *(uint*)site.GuardAt = target.Page.Id;
                             Asm.Patch32((byte*)site.PatchAt, (byte*)target.Entry);
@@ -722,9 +736,15 @@ public sealed unsafe partial class CpuEngine : IDisposable
                     {
                         _indirectMisses++;
                         if (Opt.NoChain) return CpuExit.Block;
-                        if (Lookup(pc) is { Entry: not 0 } target)
+                        byte* entry = _state + SJc + (long)((pc >> 2) & (JcSize - 1)) * JcEntry;
+                        // (The jump cache has the pc, and only its page's slot was empty: as for a linked jump)
+                        if (*(ulong*)entry == pc && PageAt(pc >> 12) is { } there && there.Id == *(uint*)(entry + 16))
                         {
-                            byte* entry = _state + SJc + (long)((pc >> 2) & (JcSize - 1)) * JcEntry;
+                            host = *(nint*)(entry + 8);
+                            goto enter;
+                        }
+                        if (LookupOrMake(pc) is { Entry: not 0 } target)
+                        {
                             *(ulong*)entry = pc;
                             *(nint*)(entry + 8) = target.Entry;
                             *(uint*)(entry + 16) = target.Page.Id;
@@ -901,6 +921,21 @@ public sealed unsafe partial class CpuEngine : IDisposable
         return page is not null && page.ByPc.TryGetValue(Key(pc), out Block? block) ? block : null;
     }
 
+    /// <summary>
+    /// The block at pc, made now if its page has none there yet: a jump that leaves generated code for a block
+    /// that is not there goes on into it, linked, and does not leave a second time for the link. Null where a block
+    /// cannot be had without the caller: no code is mapped there, or the cache is full (the caller's
+    /// <see cref="Translate"/> empties it, between two runs).
+    /// </summary>
+    private Block? LookupOrMake(ulong pc)
+    {
+        if ((pc & 3) != 0) return null;
+        PageCode? page = PageAt(pc >> 12);
+        if (page is null) return null;
+        if (page.ByPc.TryGetValue(Key(pc), out Block? block)) return block;
+        return CacheFull ? null : Make(pc, page, Form.Grouped);
+    }
+
     private PageCode? PageAt(ulong vpage)
     {
         int index = (int)(vpage & (SlotCount - 1));
@@ -918,7 +953,9 @@ public sealed unsafe partial class CpuEngine : IDisposable
         Slot(index) = 0;
         byte* source = vpage >> 36 == 0 ? _pages.ResolveExec(vpage) : null;
         if (source == null) return null;
-        if (!_pageCodes.TryGetValue((vpage, (nint)source), out PageCode? page))
+        // (the slot's own page of before, nearly every time: an address space that had its turn again)
+        PageCode? page = _slotPage[index];
+        if ((page is null || page.Vpage != vpage || page.Source != source) && !_pageCodes.TryGetValue((vpage, (nint)source), out page))
         {
             if (!_bySource.TryGetValue((nint)source, out SourcePage? of)) _bySource[(nint)source] = of = new SourcePage();
             page = new PageCode { Id = _nextPageId++, Vpage = vpage, Source = source, Of = of };
@@ -927,13 +964,23 @@ public sealed unsafe partial class CpuEngine : IDisposable
         }
         else
         {
-            Validate(page.Of, source);
-            // Its blocks may run again: stores into the page come by the engine again
-            if (page.Blocks.Count != 0 && AddCodeSource(page)) Protect(source);
+            // The page's blocks may run again. They were compared with the page, and no store has come to it by
+            // the engine since (it is in no write TLB), nor a flush of the kernel's to this address, which is how
+            // the kernel says that it wrote there itself: then they are what they were. Else they are compared
+            // now, and stores into the page come by the engine again.
+            SourcePage of = page.Of;
+            if (!of.Compared || of.ComparedAt < _flushedAllAt || of.ComparedAt < _flushedAt[vpage & 0xFFFF])
+            {
+                Validate(of, source);
+                if (page.Blocks.Count != 0 && AddCodeSource(page)) Protect(source);
+                of.Compared = of.Protected;
+            }
         }
         _slotPage[index] = page;
         Slot(index) = page.Id;
         _ageSlot[index] = 0;
+        page.Life = Asked(page.Life, (ushort)(_lives.Turn - page.AskedAt), Math.Max(SpaceTurnsFirst, 4), CodeTurnsWorth);
+        page.AskedAt = (ushort)_lives.Turn;
         _filledSlots.Add(index);
         return page;
     }
@@ -945,7 +992,11 @@ public sealed unsafe partial class CpuEngine : IDisposable
     /// </summary>
     private void Validate(SourcePage of, byte* source)
     {
-        if (of.SnapshotValid && new ReadOnlySpan<byte>(of.Snapshot, 4096).SequenceEqual(new ReadOnlySpan<byte>(source, 4096))) return;
+        if (of.SnapshotValid && new ReadOnlySpan<byte>(of.Snapshot, 4096).SequenceEqual(new ReadOnlySpan<byte>(source, 4096)))
+        {
+            of.ComparedAt = _flushClock;
+            return;
+        }
         _checks++;
         if (of.Snapshot == null && ++of.Checks >= 2) of.Snapshot = (byte*)NativeMemory.Alloc(4096);
         byte* from = source;
@@ -956,6 +1007,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         }
         foreach (PageCode p in of.Codes) Check(p, from);
         of.SnapshotValid = of.Snapshot != null;
+        of.ComparedAt = _flushClock;
     }
 
     /// <summary>Unlinks the blocks of a page whose code, or what they read beside it, is not what the page (as it is at from) holds.</summary>
@@ -1001,8 +1053,15 @@ public sealed unsafe partial class CpuEngine : IDisposable
         if (page.Blocks.Count == 0 && !HasBlocks((nint)page.Source))
         {
             _codeSources.Remove((nint)page.Source);
-            page.Of.Protected = false;
+            page.Of.Protected = page.Of.Compared = false;
         }
+    }
+
+    private static bool HasOtherBlocks(PageCode page)
+    {
+        foreach (PageCode p in page.Of.Codes)
+            if (p.Blocks.Count > (p == page ? 1 : 0)) return true;
+        return false;
     }
 
     private bool HasBlocks(nint source)
@@ -1023,7 +1082,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     {
         if (_bySource.TryGetValue((nint)source, out SourcePage? of))
         {
-            of.Protected = false;
+            of.Protected = of.Compared = false;
             foreach (PageCode p in of.Codes)
             {
                 int index = (int)(p.Vpage & (SlotCount - 1));
@@ -1035,6 +1094,10 @@ public sealed unsafe partial class CpuEngine : IDisposable
     }
 
     private long _checks;
+    // The kernel's flushes, counted: when everything was flushed last, and each address (by the end of its page's
+    // number) in a range. A page of code compared before that is compared again when its slot is filled.
+    private uint _flushClock = 1, _flushedAllAt;
+    private readonly uint[] _flushedAt = new uint[1 << 16];
     private readonly List<int> _filledSlots = [], _filledRead = [], _filledWrite = [];
     private bool _noPage;
     private long _faults, _unprotected;
@@ -1116,7 +1179,15 @@ public sealed unsafe partial class CpuEngine : IDisposable
             for (Block? d = dead; d is not null; d = d.Dead) Asm.Patch32((byte*)d.Entry + 1, (byte*)block.Entry);
         }
         // From now on a store into this page must come by the engine: no write-TLB entry may map it.
-        if (AddCodeSource(page)) Protect(page.Source);
+        if (AddCodeSource(page))
+        {
+            Protect(page.Source);
+            // What else was made from the page, at whatever address, was made before the stores that came while
+            // no one watched: this block does not vouch for it
+            if (HasOtherBlocks(page)) Validate(page.Of, page.Source);
+            page.Of.Compared = true;
+            page.Of.ComparedAt = _flushClock;
+        }
         return block;
     }
 
@@ -1199,16 +1270,20 @@ public sealed unsafe partial class CpuEngine : IDisposable
         byte* page = vpage >> 36 == 0 ? _pages.ResolveData(vpage, write) : null;
         if (page == null) { _noPage = true; return false; }
         if (write && IsCodeSource(page)) Unprotect(page);
-        SetEntry(write, vpage, page);
+        byte life = _lives.Ask(vpage);
+        SetEntry(write, vpage, page, 0, life);
         // The other kind of access to the page is likely to follow
-        if (write) SetEntry(false, vpage, page);
-        else if (_pages.ResolveData(vpage, write: true) == page && !IsCodeSource(page)) SetEntry(true, vpage, page);
+        if (write) SetEntry(false, vpage, page, 0, life);
+        else if (_pages.ResolveData(vpage, write: true) == page && !IsCodeSource(page)) SetEntry(true, vpage, page, 0, life);
         _tlbFills++;
         return true;
     }
 
-    /// <summary>A TLB entry for the page; age: for how many turns of its address space it has not been asked for.</summary>
-    private void SetEntry(bool write, ulong vpage, byte* page, byte age = 0)
+    /// <summary>
+    /// A TLB entry for the page; age: for how many turns of its address space it has not been asked for, of the
+    /// life that it is given (<see cref="Asked"/>).
+    /// </summary>
+    private void SetEntry(bool write, ulong vpage, byte* page, byte age, byte life)
     {
         long i = (long)(vpage & (ulong)(Opt.TlbEntries - 1));
         ulong* entry = (ulong*)(_state + (write ? STlbW : STlbR) + i * 16);
@@ -1216,6 +1291,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         entry[0] = vpage << 12;
         entry[1] = (ulong)page - (vpage << 12);
         (write ? _ageWrite : _ageRead)[i] = age;
+        (write ? _lifeWrite : _lifeRead)[i] = life;
         if (write) _writeHas[Bit(page) >> 6] |= 1UL << (Bit(page) & 63);
     }
 
@@ -1269,6 +1345,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     public void FlushAll()
     {
         _flushes++;
+        _flushedAllAt = ++_flushClock;
         ClearTlb();
         ClearSlots();
         ForgetSpaces();
@@ -1282,28 +1359,84 @@ public sealed unsafe partial class CpuEngine : IDisposable
     /// </summary>
     private sealed class Space
     {
-        public readonly List<ulong> Read = [], Write = []; // page number << 8 | turns
+        public readonly List<ulong> Read = [], Write = []; // page number << 16 | the turns it is given << 8 | turns
         public readonly List<(PageCode Page, byte Turns)> Code = [];
         public long Used;
+        public History Lives = new();
+    }
+
+    /// <summary>
+    /// What an address space's pages of data have shown of themselves: for how many turns each is brought back
+    /// without being asked for, and when it was asked for last (<see cref="Asked"/>). By a hash of the page's
+    /// number, with some bits of it to tell whose the entry is: a hint, which may be another page's now and then.
+    /// </summary>
+    private sealed class History
+    {
+        public const int Size = 1 << 14;
+        public readonly byte[] Life = new byte[Size];
+        public readonly ushort[] Tag = new ushort[Size], AskedAt = new ushort[Size];
+        public int Turn; // how many turns the address space has had
+
+        public void Clear() { Array.Clear(Life); Array.Clear(Tag); Turn = 0; }
+
+        /// <summary>The page is asked for, in this turn: the turns it is given from now on.</summary>
+        public byte Ask(ulong vpage)
+        {
+            ulong mixed = vpage * 0x9E3779B97F4A7C15;
+            int h = (int)(mixed >> 50);
+            ushort tag = (ushort)(mixed >> 32);
+            byte life = Asked(Tag[h] == tag ? Life[h] : (byte)0, (ushort)(Turn - AskedAt[h]), SpaceTurnsFirst, DataTurnsWorth);
+            Life[h] = life;
+            Tag[h] = tag;
+            AskedAt[h] = (ushort)Turn;
+            return life;
+        }
     }
 
     private static int FromEnvironment(string name, int otherwise) => int.TryParse(Environment.GetEnvironmentVariable(name), out int n) ? n : otherwise;
     private static readonly int SpaceEntries = FromEnvironment("NUNKERNEL_CPU_SPACE_ENTRIES", 4096); // of each kind, for one address space
-    private static readonly int SpaceTurns = FromEnvironment("NUNKERNEL_CPU_SPACE_TURNS", 16);       // see Return
+    // For how many turns a page is brought back without being asked for: at first, and at most (see Asked)
+    private static readonly int SpaceTurnsFirst = Math.Clamp(FromEnvironment("NUNKERNEL_CPU_SPACE_FIRST", 2), 1, 255);
+    private static readonly int SpaceTurns = Math.Clamp(FromEnvironment("NUNKERNEL_CPU_SPACE_TURNS", 64), SpaceTurnsFirst, 255);
+    // Bringing a page back costs a walk of the page tables every turn, asking for it a way out of generated code
+    // when it is used: four times as much for a page of data, and a dozen times for a page of code, where it is
+    // a jump that leaves and nothing of what it needs is in the host's caches. A page asked for after fewer turns
+    // than that without it is worth bringing back.
+    private const int DataTurnsWorth = 4, CodeTurnsWorth = 12;
+
+    private History _lives = new();
+
+    /// <summary>
+    /// The guest asked for a page: by an access that the TLB had no entry for, or by a jump into a page whose slot
+    /// was empty. That is all the engine sees of a page's use, and when a page comes back with its address space
+    /// it is not seen at all. So a page is let go after as many turns as it is given, and what happens then says
+    /// how it is used. Asked for within the few turns that asking costs as much as bringing it back all the
+    /// while: it is worth bringing back, and is given twice as many turns, so that it is asked for ever more
+    /// rarely. Asked for later than that, or for the first time: it may be used once, and is given a few. (Asked
+    /// for before it was let go, because a flush took it: that says nothing.)
+    /// </summary>
+    /// <param name="life">The turns it had; 0: it is not known.</param>
+    /// <param name="since">The turns since it was asked for last.</param>
+    private static byte Asked(byte life, int since, int first, int worth)
+    {
+        if (life == 0) return (byte)first;
+        int without = since - life - 1;
+        return without < 0 ? life : without < worth ? (byte)Math.Min(life * 2, SpaceTurns) : (byte)first;
+    }
 
     private readonly Dictionary<ulong, Space> _spaces = [];
     private readonly Stack<Space> _spareSpaces = [];
     private ulong _space = ulong.MaxValue;
-    private readonly byte[] _ageRead, _ageWrite, _ageSlot = new byte[SlotCount];
+    private readonly byte[] _ageRead, _ageWrite, _lifeRead, _lifeWrite, _ageSlot = new byte[SlotCount];
     private long _switches, _broughtBack, _spaceClock, _switchTicks;
     // How many remembered pages of code have a page number that ends so: a flush of a range looks here first
     private readonly ushort[] _rememberedCode = new ushort[1 << 16];
 
+    /// <summary>What the address spaces that are away had in use is forgotten; what their pages have shown of themselves is not.</summary>
     private void ForgetSpaces()
     {
         if (_spaces.Count == 0) return;
-        foreach (Space space in _spaces.Values) Spare(space);
-        _spaces.Clear();
+        foreach (Space space in _spaces.Values) { space.Read.Clear(); space.Write.Clear(); space.Code.Clear(); }
         Array.Clear(_rememberedCode);
     }
 
@@ -1350,9 +1483,12 @@ public sealed unsafe partial class CpuEngine : IDisposable
         _space = key;
         if (_spaces.Remove(key, out Space? space))
         {
+            (_lives, space.Lives) = (space.Lives, _lives);
+            _lives.Turn++;
             Return(space);
             Spare(space);
         }
+        else _lives.Clear(); // (an address space that is not known: nothing has been seen of its pages)
         _switchTicks += Stopwatch.GetTimestamp() - start;
     }
 
@@ -1373,27 +1509,29 @@ public sealed unsafe partial class CpuEngine : IDisposable
             space.Used = ++_spaceClock;
             _spaces[_space] = space;
         }
-        Take(STlbR, _filledRead, _ageRead, space?.Read);
-        Take(STlbW, _filledWrite, _ageWrite, space?.Write);
+        Take(STlbR, _filledRead, _ageRead, _lifeRead, space?.Read);
+        Take(STlbW, _filledWrite, _ageWrite, _lifeWrite, space?.Write);
         Array.Clear(_writeHas);
         foreach (int index in _filledSlots)
         {
             if (Slot(index) == 0) continue; // (emptied since, or listed twice)
             Slot(index) = 0;
             byte turns = _ageSlot[index];
-            if (space is null || turns >= SpaceTurns || space.Code.Count >= SpaceEntries || _slotPage[index] is not { } page) continue;
+            if (space is null || space.Code.Count >= SpaceEntries || _slotPage[index] is not { } page || turns >= page.Life) continue;
             space.Code.Add((page, turns));
             _rememberedCode[page.Vpage & 0xFFFF]++;
         }
         _filledSlots.Clear();
+        // What the pages of this address space have shown of themselves goes with it
+        if (space is not null) (space.Lives, _lives) = (_lives, space.Lives);
 
-        void Take(int tlb, List<int> filled, byte[] age, List<ulong>? list)
+        void Take(int tlb, List<int> filled, byte[] age, byte[] life, List<ulong>? list)
         {
             foreach (int i in filled)
             {
                 ulong* entry = (ulong*)(_state + tlb + (long)i * 16);
                 if (entry[0] == ulong.MaxValue) continue; // (flushed since, or listed twice)
-                if (list is not null && age[i] < SpaceTurns && list.Count < SpaceEntries) list.Add(entry[0] >> 12 << 8 | age[i]);
+                if (list is not null && age[i] < life[i] && list.Count < SpaceEntries) list.Add(entry[0] >> 12 << 16 | (ulong)life[i] << 8 | age[i]);
                 entry[0] = ulong.MaxValue;
             }
             filled.Clear();
@@ -1403,32 +1541,41 @@ public sealed unsafe partial class CpuEngine : IDisposable
     /// <summary>
     /// The pages an address space had in use, as its page tables have them now. Whether a page brought back is
     /// used again cannot be seen (that is the point of bringing it back), so each one is counted a turn older, and
-    /// a page that has not been asked for in <see cref="SpaceTurns"/> turns is not brought back: if it is still
-    /// in use it is asked for once more, and young again; if not, it is gone.
+    /// a page that has not been asked for in as many turns as it is given (<see cref="Asked"/>) is not brought
+    /// back: if it is still in use it is asked for once more, young again and given twice as many; if not, it is
+    /// gone.
     /// </summary>
     private void Return(Space space)
     {
         Forget(space);
-        foreach (ulong entry in space.Read)
-        {
-            ulong vpage = entry >> 8;
-            byte* page = _pages.ResolveData(vpage, write: false);
-            if (page != null) { SetEntry(false, vpage, page, (byte)((byte)entry + 1)); _broughtBack++; }
-        }
         foreach (ulong entry in space.Write)
         {
             // (a store into a page of code must come by the engine, when it comes: not ahead of time)
-            ulong vpage = entry >> 8;
+            ulong vpage = entry >> 16;
             byte* page = _pages.ResolveData(vpage, write: true);
-            if (page != null && !IsCodeSource(page)) { SetEntry(true, vpage, page, (byte)((byte)entry + 1)); _broughtBack++; }
+            if (page == null) continue;
+            byte age = (byte)((byte)entry + 1), life = (byte)(entry >> 8);
+            if (!IsCodeSource(page)) { SetEntry(true, vpage, page, age, life); _broughtBack++; }
+            // A page that may be written may be read: its entry for reads comes with this walk (below it is
+            // found to be there, and keeps the turns that the list has for it)
+            SetEntry(false, vpage, page, age, life);
+        }
+        foreach (ulong entry in space.Read)
+        {
+            ulong vpage = entry >> 16;
+            byte age = (byte)((byte)entry + 1), life = (byte)(entry >> 8);
+            long i = (long)(vpage & (ulong)(Opt.TlbEntries - 1));
+            if (*(ulong*)(_state + STlbR + i * 16) == vpage << 12) { _ageRead[i] = age; _lifeRead[i] = life; _broughtBack++; continue; }
+            byte* page = _pages.ResolveData(vpage, write: false);
+            if (page != null) { SetEntry(false, vpage, page, age, life); _broughtBack++; }
         }
         foreach (var (page, turns) in space.Code)
         {
             int index = (int)(page.Vpage & (SlotCount - 1));
             if (Slot(index) != 0 || _pages.ResolveExec(page.Vpage) != page.Source) continue;
-            // Compared with its blocks when its slot was filled last, and no store by the engine since: or the slot
-            // stays empty, and whoever enters the page fills it as ever
-            if (page.Blocks.Count != 0 && !page.Of.Protected) continue;
+            // Compared with its blocks, and no store by the engine since: or the slot stays empty, and whoever
+            // enters the page fills it as ever
+            if (page.Blocks.Count != 0 && !page.Of.Compared) continue;
             _slotPage[index] = page;
             Slot(index) = page.Id;
             _ageSlot[index] = (byte)(turns + 1);
@@ -1452,9 +1599,12 @@ public sealed unsafe partial class CpuEngine : IDisposable
         if (end <= start) return;
         if (last - first >= 1024) { FlushAll(); return; }
         // The kernel flushes on the CPU at hand also for a write of its own into another address space's pages (a
-        // debugger's): no remembered page of code in the range is brought back without being compared
+        // debugger's): no remembered page of code in the range is brought back without being compared, and none
+        // has its slot filled without
+        uint now = ++_flushClock;
         for (ulong vpage = first; vpage <= last; vpage++)
         {
+            _flushedAt[vpage & 0xFFFF] = now;
             if (_rememberedCode[vpage & 0xFFFF] != 0)
                 foreach (Space space in _spaces.Values)
                     for (int n = space.Code.Count - 1; n >= 0; n--)

@@ -294,5 +294,7 @@ internal unsafe sealed class Asm
     public void Vzeroupper() { B(0xC5); B(0xF8); B(0x77); }
 
     public static void Patch32(byte* at, byte* target) => *(int*)at = checked((int)(target - (at + 4)));
+    /// <summary>Where the jump whose displacement is at this address goes.</summary>
+    public static byte* Target(byte* at) => at + 4 + *(int*)at;
     public void Here8(byte* at) => *at = checked((byte)(sbyte)(P - (at + 1)));
 }
