@@ -355,6 +355,17 @@ to it adds about 1 ns to the average instruction, which is what the translated c
 of the work, and the fallback is what lets it be done one instruction at a time, each tested against kwemu's
 reference in lock-step as the prototype is against Unicorn.
 
+**Guests that compile their own code.** For .NET, Node.js and a browser, three things follow from the measurements.
+Most of what such a guest runs while it starts is not its JIT's output but its JIT: a third to four fifths of the
+SDK's commands is RyuJIT compiling inside the guest (`libclrjit.so`, with `libcoreclr.so` and the precompiled
+framework around it), ordinary code from files, the same pages in every process, which is what the translator runs
+at twice the speed of the modules and what the cache by physical page keeps from one process to the next. The code
+such a JIT writes is new in every run and much of it runs a few times (.NET's first tier, V8's baseline code): for
+that the cheap translation after a dozen executions is the whole point, where today it never reaches the threshold.
+And a JIT's code that does get hot is code like any other, written through one mapping and run through another
+(.NET's W^X) or announced with IC IVAU, which kwemu's rules above already cover exactly; what a guest JIT costs
+this design is that its pages are dropped and translated again, at 0.15 µs an instruction.
+
 **Other hosts.** The translator's back end is the only part that knows the host's instruction set. On an arm64 host
 (Windows on Arm, macOS, Linux) the guest's instructions are the host's: a back end there copies most of them, with
 the registers it needs for itself renamed, and rewrites only branches, pc-relative addresses, loads and stores (when
