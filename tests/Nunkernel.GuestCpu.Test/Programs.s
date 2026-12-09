@@ -1,0 +1,128 @@
+// The programs of EngineTests. Each ends at an undefined word (udf #0), where the engine has nothing to run.
+// Programs.cs is made from this file: see eng/a64x/gen-programs.py.
+        .text
+        .arch armv8.2-a+lse
+
+Sum:    // x0 = 1 + 2 + ... + x1
+        mov     x0, #0
+1:      add     x0, x0, x1
+        subs    x1, x1, #1
+        b.ne    1b
+        udf     #0
+
+Fib:    // x0 = fib(x0), by calls and returns; x9 = the stack pointer it started with
+        mov     x9, sp
+        bl      2f
+        udf     #0
+2:      cmp     x0, #2
+        b.lo    3f
+        stp     x29, x30, [sp, #-32]!
+        str     x19, [sp, #16]
+        mov     x19, x0
+        sub     x0, x0, #1
+        bl      2b
+        str     x0, [sp, #24]
+        sub     x0, x19, #2
+        bl      2b
+        ldr     x1, [sp, #24]
+        add     x0, x0, x1
+        ldr     x19, [sp, #16]
+        ldp     x29, x30, [sp], #32
+3:      ret
+
+Flags:  // NZCV set in one block and read two blocks on: x0 = 1 if x1 < x2 (signed), else 2; x3 = the carry of x1 - x2
+        cmp     x1, x2
+        b       4f
+4:      add     x5, x1, x2
+        b       5f
+5:      cset    x3, cs
+        b.lt    6f
+        mov     x0, #2
+        udf     #0
+6:      mov     x0, #1
+        udf     #0
+
+Exclusive: // x0 = the status of a store-exclusive after its load, x1 = of a second one; [x2] is one more
+        ldxr    x3, [x2]
+        add     x3, x3, #1
+        stxr    w0, x3, [x2]
+        stxr    w1, x3, [x2]
+        udf     #0
+
+Atomics: // on [x2], which holds 10: a CAS that passes, one that fails, LDADD, SWP
+        mov     x3, #10
+        mov     x4, #20
+        cas     x3, x4, [x2]
+        mov     x5, #99
+        mov     x6, #7
+        cas     x5, x6, [x2]
+        mov     x7, #30
+        ldadd   x7, x8, [x2]
+        mov     x9, #100
+        swp     x9, x10, [x2]
+        udf     #0
+
+Float:  // d0 = (d1 + d2) * d3 / d4, x0 = d0 as an integer, x1 = 1 if d1 < d2
+        fadd    d0, d1, d2
+        fmul    d0, d0, d3
+        fdiv    d0, d0, d4
+        fcvtzs  x0, d0
+        fcmp    d1, d2
+        cset    x1, mi
+        udf     #0
+
+FloatNaN: // x0 = 7, then d1 / d1
+        mov     x0, #7
+        fdiv    d0, d1, d1
+        udf     #0
+
+Vectors: // v0 = where the bytes of v1 and v2 are equal, x0 = how many are; v3 = v1 + v2 in 32-bit lanes
+        cmeq    v0.16b, v1.16b, v2.16b
+        ushr    v4.16b, v0.16b, #7
+        addv    b5, v4.16b
+        umov    w0, v5.b[0]
+        add     v3.4s, v1.4s, v2.4s
+        udf     #0
+
+SelfModifying: // the loop at 7 runs twice adding 1, has its add replaced by one adding 16, and runs once more
+        mov     x0, #0
+        mov     x3, #3
+7:      add     x0, x0, #1
+        sub     x3, x3, #1
+        cmp     x3, #1
+        b.hi    7b
+        cbz     x6, 8f
+        ldr     w4, 9f
+        adr     x5, 7b
+        str     w4, [x5]
+        ic      ivau, x5
+        mov     x6, #0
+        mov     x3, #2
+        b       7b
+8:      udf     #0
+9:      add     x0, x0, #16
+
+Load:   // x0 = 7, then a load from x1; x3 = 1 if x4 < x5 (set before the load, read after it)
+        mov     x0, #7
+        cmp     x4, x5
+        ldr     x2, [x1]
+        cset    x3, lt
+        udf     #0
+
+One:    // x0 = 1
+        mov     x0, #1
+        udf     #0
+
+Two:    // x0 = 2
+        mov     x0, #2
+        udf     #0
+
+CallFar: // x0 = what the function at x10's page start + 0x100 leaves there, called by a branch across pages
+        bl      Far
+        add     x0, x0, #1000
+        udf     #0
+
+Pad:    .balign 4096
+        .skip   0x100
+Far:    mov     x0, #11
+        ret

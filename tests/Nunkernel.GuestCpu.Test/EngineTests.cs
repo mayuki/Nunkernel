@@ -1,0 +1,272 @@
+namespace Nunkernel.GuestCpu.Test;
+
+/// <summary>The engine on small programs (Programs.s): what they compute, and what the engine says where it stops.</summary>
+public unsafe class EngineTests
+{
+    private const ulong Code = TestMachine.CodeAt, Data = TestMachine.DataAt;
+
+    private static TestMachine NewMachine(CpuEngineOptions? options = null)
+    {
+        Assert.SkipUnless(CpuEngine.IsSupported, "the engine makes x64 code (AVX2, BMI) for Linux");
+        return new TestMachine(options);
+    }
+
+    [Fact]
+    public void ALoopRunsAndItsInstructionsAreCounted()
+    {
+        using var m = NewMachine();
+        m.X(1) = 1000;
+        long used = m.RunToEnd(Programs.Sum);
+        Assert.Equal(500500UL, m.X(0));
+        Assert.Equal(1 + 3 * 1000, used);
+        Assert.Equal(Code + Programs.Sum + 0x10, m.Pc);
+    }
+
+    [Fact]
+    public void TheBudgetEndsARunBetweenBlocks()
+    {
+        using var m = NewMachine();
+        m.X(1) = 1000;
+        m.Pc = Code + Programs.Sum;
+        Assert.Equal(CpuExit.Stop, m.Run(out long first, budget: 100));
+        Assert.True(first is > 90 and <= 100, $"{first} instructions within a budget of 100");
+        Assert.Equal(CpuExit.Stop, m.Run(out long none, budget: 1)); // the loop's block is three instructions
+        Assert.Equal(0, none);
+        Assert.Equal(CpuExit.Unsupported, m.Run(out long rest));
+        Assert.Equal(500500UL, m.X(0));
+        Assert.Equal(3001, first + rest);
+    }
+
+    [Fact]
+    public void CallsAndReturnsNest()
+    {
+        using var m = NewMachine();
+        m.X(0) = 15;
+        m.X(19) = 0x1234;
+        m.RunToEnd(Programs.Fib);
+        Assert.Equal(610UL, m.X(0));
+        Assert.Equal(TestMachine.StackTop, m.X(31));
+        Assert.Equal(TestMachine.StackTop, m.X(9));
+        Assert.Equal(0x1234UL, m.X(19));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CallsAndReturnsNestWithoutHostCalls(bool noChain)
+    {
+        // Guest returns through the jump cache; or no block entered from another at all
+        using var m = NewMachine(new CpuEngineOptions { CallRet = false, NoChain = noChain });
+        m.X(0) = 12;
+        m.Pc = Code + Programs.Fib;
+        CpuExit exit;
+        while ((exit = m.Run(out _)) == CpuExit.Block) { }
+        Assert.Equal(CpuExit.Unsupported, exit);
+        Assert.Equal(144UL, m.X(0));
+    }
+
+    [Theory]
+    [InlineData(1, 2, 1, 0)]
+    [InlineData(5, 2, 2, 1)]
+    [InlineData(-3, 2, 1, 1)]
+    public void FlagsLastAcrossBlocks(long x1, long x2, ulong result, ulong carry)
+    {
+        using var m = NewMachine();
+        m.X(1) = (ulong)x1; m.X(2) = (ulong)x2;
+        m.RunToEnd(Programs.Flags);
+        Assert.Equal(result, m.X(0));
+        Assert.Equal(carry, m.X(3));
+    }
+
+    [Fact]
+    public void AStoreExclusivePassesOnceAfterItsLoad()
+    {
+        using var m = NewMachine();
+        *(ulong*)m.At(Data) = 4;
+        m.X(2) = Data;
+        m.RunToEnd(Programs.Exclusive);
+        Assert.Equal(0UL, m.X(0));
+        Assert.Equal(1UL, m.X(1));
+        Assert.Equal(5UL, *(ulong*)m.At(Data));
+        Assert.Null(m.Engine.Monitor);
+    }
+
+    [Theory]
+    [InlineData(8, 0)]  // the monitor as the load of these bytes leaves it
+    [InlineData(4, 1)]  // open on other bytes
+    [InlineData(0, 1)]  // closed: what the kernel does on its way back to the guest
+    public void AStoreExclusiveNeedsTheMonitorOnItsBytes(int bytes, ulong status)
+    {
+        using var m = NewMachine();
+        *(ulong*)m.At(Data) = 4;
+        m.X(2) = Data; m.X(3) = 9;
+        m.Engine.Monitor = bytes == 0 ? null : (Data, bytes);
+        m.Pc = Code + Programs.Exclusive + 8; // the two stores
+        Assert.Equal(CpuExit.Unsupported, m.Run(out _));
+        Assert.Equal(status, m.X(0));
+        Assert.Equal(1UL, m.X(1));
+        Assert.Equal(status == 0 ? 9UL : 4UL, *(ulong*)m.At(Data));
+    }
+
+    [Fact]
+    public void AtomicsAreReadModifyWrites()
+    {
+        using var m = NewMachine();
+        *(ulong*)m.At(Data) = 10;
+        m.X(2) = Data;
+        m.RunToEnd(Programs.Atomics);
+        Assert.Equal(10UL, m.X(3));
+        Assert.Equal(20UL, m.X(5));
+        Assert.Equal(20UL, m.X(8));
+        Assert.Equal(50UL, m.X(10));
+        Assert.Equal(100UL, *(ulong*)m.At(Data));
+    }
+
+    [Fact]
+    public void FloatingPointIsTheHostsAndRaisesItsFlags()
+    {
+        using var m = NewMachine();
+        m.D(1) = 1.5; m.D(2) = 2.25; m.D(3) = 4; m.D(4) = 7;
+        m.V(0, 1) = 0x1111; // the upper half of a scalar's register becomes zero
+        m.RunToEnd(Programs.Float);
+        Assert.Equal((1.5 + 2.25) * 4 / 7, m.D(0));
+        Assert.Equal(0UL, m.V(0, 1));
+        Assert.Equal(2UL, m.X(0));
+        Assert.Equal(1UL, m.X(1));
+        Assert.Equal(0x10u, m.Fpsr); // inexact: the division and the conversion
+    }
+
+    [Fact]
+    public void ANaNResultIsTheInterpreters()
+    {
+        using var m = NewMachine();
+        m.D(1) = 0;
+        m.V(0) = 0x5555; m.V(0, 1) = 0x6666;
+        m.Pc = Code + Programs.FloatNaN;
+        Assert.Equal(CpuExit.HandBack, m.Run(out long used));
+        Assert.Equal(1, used);
+        Assert.Equal(7UL, m.X(0));
+        Assert.Equal(Code + Programs.FloatNaN + 4, m.Pc);
+        Assert.Equal(0x5555UL, m.V(0));
+        Assert.Equal(0x6666UL, m.V(0, 1));
+    }
+
+    [Fact]
+    public void VectorsAreTheHosts()
+    {
+        using var m = NewMachine();
+        Span<byte> a = m.VBytes(1), b = m.VBytes(2);
+        for (int i = 0; i < 16; i++) { a[i] = (byte)(i * 17); b[i] = (byte)(i * 17); }
+        b[3] = 1; b[7] = 2; b[12] = 3;
+        uint[] sums = new uint[4];
+        for (int i = 0; i < 4; i++) sums[i] = BitConverter.ToUInt32(a[(4 * i)..]) + BitConverter.ToUInt32(b[(4 * i)..]);
+        m.RunToEnd(Programs.Vectors);
+        for (int i = 0; i < 16; i++) Assert.Equal(i is 3 or 7 or 12 ? 0 : 0xFF, m.VBytes(0)[i]);
+        Assert.Equal(13UL, m.X(0));
+        for (int i = 0; i < 4; i++) Assert.Equal(sums[i], BitConverter.ToUInt32(m.VBytes(3)[(4 * i)..]));
+    }
+
+    [Fact]
+    public void AStoreIntoTranslatedCodeIsHandedBackAndTheCodeMadeAgain()
+    {
+        using var m = NewMachine();
+        m.Map(Code, TestMachine.CodePage, write: true, execute: true);
+        m.X(6) = 1;
+        m.Pc = Code + Programs.SelfModifying;
+        ulong store = Code + Programs.SelfModifying + 0x24;
+        // The loop has run twice; the store into its page is not the engine's to make
+        Assert.Equal(CpuExit.HandBack, m.Run(out _));
+        Assert.Equal(store, m.Pc);
+        Assert.Equal(2UL, m.X(0));
+        Assert.True(m.Engine.HandBackStore == m.Page(TestMachine.CodePage));
+        *(uint*)m.At(m.X(5)) = (uint)m.X(4);
+        m.Engine.Revalidate(m.Engine.HandBackStore);
+        m.Pc += 4;
+        // IC IVAU has no translation: the engine is told what it says
+        Assert.Equal(CpuExit.Unsupported, m.Run(out _));
+        Assert.Equal(0xD50B7525u, m.Engine.ExitWord);
+        m.Engine.CodeChanged(m.X(5));
+        m.Pc += 4;
+        Assert.Equal(CpuExit.Unsupported, m.Run(out _));
+        Assert.Equal(0u, m.Engine.ExitWord);
+        Assert.Equal(18UL, m.X(0));
+        Assert.True(m.Engine.Statistics.Invalidated > 0, "no block was invalidated");
+    }
+
+    [Fact]
+    public void AnAccessThatFaultsIsHandedBackWithNothingOfItDone()
+    {
+        using var m = NewMachine();
+        m.X(1) = 0x7000_0000; m.X(2) = 99; m.X(4) = 1; m.X(5) = 2;
+        m.Pc = Code + Programs.Load;
+        Assert.Equal(CpuExit.HandBack, m.Run(out long used));
+        Assert.Equal(2, used);
+        Assert.Equal(Code + Programs.Load + 8, m.Pc);
+        Assert.Equal(7UL, m.X(0));
+        Assert.Equal(99UL, m.X(2));
+        Assert.Equal(0x8u, m.Nzcv); // what the compare before it set is there for whoever runs the load
+        // The interpreter's part, and on
+        m.X(2) = 42;
+        m.Pc += 4;
+        Assert.Equal(CpuExit.Unsupported, m.Run(out _));
+        Assert.Equal(1UL, m.X(3));
+    }
+
+    [Fact]
+    public void APageMappedAnewRunsItsOwnCode()
+    {
+        using var m = NewMachine();
+        const ulong At = 0x50_0000;
+        // Two pages of memory with different code at the same place
+        var runs = Programs.Runs[0];
+        new Span<uint>(runs.Words, (Programs.One - runs.At) / 4, 2).CopyTo(new Span<uint>(m.Page(TestMachine.SparePage), 2));
+        new Span<uint>(runs.Words, (Programs.Two - runs.At) / 4, 2).CopyTo(new Span<uint>(m.Page(TestMachine.SparePage + 1), 2));
+
+        ulong Run(int page, bool all)
+        {
+            m.Map(At, page, execute: true);
+            if (all) m.Engine.FlushAll(); else m.Engine.FlushRange(At, At + 4096);
+            m.Pc = At;
+            Assert.Equal(CpuExit.Unsupported, m.Run(out _));
+            return m.X(0);
+        }
+
+        Assert.Equal(1UL, Run(TestMachine.SparePage, all: false));
+        Assert.Equal(2UL, Run(TestMachine.SparePage + 1, all: false));
+        long blocks = m.Engine.Statistics.Blocks;
+        Assert.Equal(1UL, Run(TestMachine.SparePage, all: true));
+        Assert.Equal(2UL, Run(TestMachine.SparePage + 1, all: true));
+        Assert.Equal(blocks, m.Engine.Statistics.Blocks); // each page's code was made once
+    }
+
+    [Fact]
+    public void ACallIntoAnotherPageFollowsThatPagesMapping()
+    {
+        using var m = NewMachine();
+        m.RunToEnd(Programs.CallFar);
+        Assert.Equal(1011UL, m.X(0));
+        m.RunToEnd(Programs.CallFar); // (now by the linked call)
+        Assert.Equal(1011UL, m.X(0));
+
+        // The far page becomes another page of memory, whose function gives 22
+        new Span<byte>(m.Page(TestMachine.CodePage + 1), 4096).CopyTo(new Span<byte>(m.Page(TestMachine.SparePage), 4096));
+        *(uint*)(m.Page(TestMachine.SparePage) + (Programs.Far & 0xFFF)) = 0xD28002C0; // mov x0, #22
+        m.Map(Code + 4096, TestMachine.SparePage, execute: true);
+        m.Engine.FlushRange(Code + 4096, Code + 8192);
+        m.RunToEnd(Programs.CallFar);
+        Assert.Equal(1022UL, m.X(0));
+    }
+
+    [Fact]
+    public void CodeThatChangedWhileItsPageWasAwayIsMadeAgain()
+    {
+        using var m = NewMachine();
+        m.RunToEnd(Programs.One);
+        Assert.Equal(1UL, m.X(0));
+        // The kernel writes the page (no store of the guest's), and says so as it must: a flush of the mapping
+        *(uint*)m.At(Code + Programs.One) = 0xD28000A0; // mov x0, #5
+        m.Engine.FlushRange(Code, Code + 4096);
+        m.RunToEnd(Programs.One);
+        Assert.Equal(5UL, m.X(0));
+    }
+}

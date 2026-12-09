@@ -57,7 +57,7 @@ internal sealed unsafe class GuestCpuHost : IGuestPages, IDisposable
     }
 
     /// <summary>Whether this process can have the engine: it makes x64 code for Linux.</summary>
-    public static bool IsSupported => RuntimeInformation.ProcessArchitecture == Architecture.X64 && OperatingSystem.IsLinux();
+    public static bool IsSupported => CpuEngine.IsSupported;
 
     public GuestCpuStatistics Statistics => new(_engine.Statistics, _runs, _native, _interpreted, _interpreterCalls,
         [.. _untranslated.GroupBy(p => p.Key & ~0x1F03FFu, p => p.Value).Select(g => (Word: g.Key, Count: g.Sum()))

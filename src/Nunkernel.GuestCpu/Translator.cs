@@ -421,14 +421,14 @@ internal unsafe sealed partial class Translator
         }
         foreach (var (jcc, info, at, resume) in _misses)
         {
+            // A call, so that its return address finds what the engine needs to know of the access
             Patch32((byte*)jcc, a.P);
-            a.MovMR(true, R13, CpuEngine.SInfo2, RAX);
-            a.MovMI32(false, R13, CpuEngine.SInfo, info);
-            MovPc(at);
-            a.MovRI(RAX, (ulong)resume);
-            a.MovMR(true, R13, CpuEngine.SResume, RAX);
-            a.MovRI(RAX, CpuEngine.ExitTlbMiss);
-            a.JmpTo(_e.ExitCommon);
+            a.CallTo(_e.TlbMiss);
+            var site = (CpuEngine.MissSite*)a.P;
+            a.P += sizeof(CpuEngine.MissSite);
+            site->Info = info;
+            site->Resume = checked((int)((byte*)resume - ((byte*)site + 8)));
+            site->Pc = at;
         }
         foreach (var (jcc, info, at) in _handBacks)
         {
@@ -841,12 +841,13 @@ internal unsafe sealed partial class Translator
     /// </summary>
     private byte* Probe(int bytes, bool write, ulong pc, bool ownMiss = false)
     {
+        int tlb = write ? CpuEngine.STlbW : CpuEngine.STlbR;
         a.MovRR(true, RCX, RAX);
-        a.Shift(SHR, true, RCX, 12);
-        a.AluI(AND, false, RCX, CpuEngine.TlbSize - 1);
-        a.Lea(true, RDX, RAX, bytes - 1);
+        a.Shift(SHR, true, RCX, 8);
+        a.AluI(AND, false, RCX, (CpuEngine.TlbSize - 1) << 4);
+        if (bytes == 1) a.MovRR(true, RDX, RAX); else a.Lea(true, RDX, RAX, bytes - 1);
         a.AluI(AND, true, RDX, -4096);
-        a.AluRMIdx(CMP, true, RDX, R13, RCX, 3, write ? CpuEngine.STlbWTag : CpuEngine.STlbRTag);
+        a.AluRMIdx(CMP, true, RDX, R13, RCX, 0, tlb);
         byte* miss = a.Jcc(CcNE);
         if (!ownMiss)
         {
@@ -854,7 +855,7 @@ internal unsafe sealed partial class Translator
             int info = (write ? 1 : 0) | bytes << 1 | (_segmentEnd + 1 - _index) << 8;
             _misses.Add(((nint)miss, info, pc, (nint)_insnStart));
         }
-        a.AluRMIdx(ADD, true, RAX, R13, RCX, 3, write ? CpuEngine.STlbWAdd : CpuEngine.STlbRAdd);
+        a.AluRMIdx(ADD, true, RAX, R13, RCX, 0, tlb + 8);
         return miss;
     }
 

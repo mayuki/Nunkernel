@@ -21,7 +21,8 @@ using Nunkernel.GuestCpu;
 //     --repeat N          run the program N times in one process (the translations stay)
 //     --fuzz N            no program: N tests of one to four instructions against Unicorn, with random registers and
 //                         memory; --seed N, --words FILE (instruction words in hex, one a line, to draw from instead
-//                         of random ones), --lazy-flags (NZCV stored only where needed), --fpsr (compare FPSR too)
+//                         of random ones), --lazy-flags (NZCV stored only where needed), --fpsr (compare FPSR too),
+//                         --record FILE (when nothing differs: the run's digests, a golden file of the unit tests)
 //     --translate-all FILE [ROUNDS]
 //                         translate every instruction of an ELF's executable segments and report the time
 unsafe
@@ -30,6 +31,7 @@ unsafe
     long fuzz = 0;
     int seed = 1;
     uint[]? words = null;
+    string? record = null;
     int maxBlock = 64, repeat = 1, ai = 0;
     int[]? mapped = [31, 0, 1, 8, 9, 19, 20, 2, 10];
     for (; ai < args.Length && args[ai].StartsWith("--"); ai++)
@@ -48,6 +50,7 @@ unsafe
             case "--words": words = [.. File.ReadLines(args[++ai]).Select(l => l.Split(' ', StringSplitOptions.RemoveEmptyEntries)).Where(p => p.Length > 0).Select(p => Convert.ToUInt32(p[0], 16))]; break;
             case "--lazy-flags": lazyFlags = true; break;
             case "--fpsr": fpsr = true; break;
+            case "--record": record = args[++ai]; break;
             case "--translate-all": return TranslateAll(args[++ai], fixedOffset, args.Length > ai + 1 ? int.Parse(args[ai + 1]) : 3);
             case "--map": mapped = args[++ai] == "auto" ? null : [.. args[ai].Split(',', StringSplitOptions.RemoveEmptyEntries).Select(int.Parse)]; break;
             default: Console.Error.WriteLine($"unknown option {args[ai]}"); return 2;
@@ -55,8 +58,14 @@ unsafe
     }
     if (fuzz > 0)
     {
-        using var f = new Fuzz(seed, words, lazyFlags, fpsr, fixedOffset, mapped ?? [31, 0, 1, 8, 9, 19, 20, 2, 10, 21]);
-        return f.Run(fuzz);
+        using var f = new Fuzz(seed, words, lazyFlags, fpsr, mapped ?? [31, 0, 1, 8, 9, 19, 20, 2, 10, 21]);
+        int differ = f.Run(fuzz);
+        if (record is not null)
+        {
+            if (differ != 0 || words is not null || lazyFlags) { Console.Error.WriteLine("[fuzz] not recorded: a golden file is of random words with NZCV always stored, all of which Unicorn agreed with"); return 1; }
+            Fuzz.Record(record, seed, fuzz, Environment.GetEnvironmentVariable("FUZZ_SIMD") is not null);
+        }
+        return differ;
     }
     if (ai >= args.Length) { Console.Error.WriteLine("usage: a64x [options] program [arguments]"); return 2; }
     byte[] elf = File.ReadAllBytes(args[ai]);

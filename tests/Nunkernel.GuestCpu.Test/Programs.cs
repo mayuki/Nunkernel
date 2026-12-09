@@ -1,0 +1,141 @@
+// Made by eng/a64x/gen-programs.py from Programs.s: do not edit.
+
+namespace Nunkernel.GuestCpu.Test;
+
+/// <summary>The machine code of Programs.s, in runs by their offsets, and where each program starts.</summary>
+internal static class Programs
+{
+    public const int Sum = 0x0;
+    public const int Fib = 0x14;
+    public const int Flags = 0x5c;
+    public const int Exclusive = 0x84;
+    public const int Atomics = 0x98;
+    public const int Float = 0xc4;
+    public const int FloatNaN = 0xe0;
+    public const int Vectors = 0xec;
+    public const int SelfModifying = 0x104;
+    public const int Load = 0x144;
+    public const int One = 0x158;
+    public const int Two = 0x160;
+    public const int CallFar = 0x168;
+    public const int Far = 0x1100;
+
+    public static readonly (int At, uint[] Words)[] Runs =
+    [
+        (0x0,
+        [
+            // Sum
+            0xd2800000, //    0: mov x0, #0x0
+            0x8b010000, //    4: add x0, x0, x1
+            0xf1000421, //    8: subs x1, x1, #0x1
+            0x54ffffc1, //    c: b.ne 4 <Sum+0x4>
+            0x00000000, //   10: udf #0
+            // Fib
+            0x910003e9, //   14: mov x9, sp
+            0x94000002, //   18: bl 20 <Fib+0xc>
+            0x00000000, //   1c: udf #0
+            0xf100081f, //   20: cmp x0, #0x2
+            0x540001a3, //   24: b.cc 58 <Fib+0x44>
+            0xa9be7bfd, //   28: stp x29, x30, [sp, #-32]!
+            0xf9000bf3, //   2c: str x19, [sp, #16]
+            0xaa0003f3, //   30: mov x19, x0
+            0xd1000400, //   34: sub x0, x0, #0x1
+            0x97fffffa, //   38: bl 20 <Fib+0xc>
+            0xf9000fe0, //   3c: str x0, [sp, #24]
+            0xd1000a60, //   40: sub x0, x19, #0x2
+            0x97fffff7, //   44: bl 20 <Fib+0xc>
+            0xf9400fe1, //   48: ldr x1, [sp, #24]
+            0x8b010000, //   4c: add x0, x0, x1
+            0xf9400bf3, //   50: ldr x19, [sp, #16]
+            0xa8c27bfd, //   54: ldp x29, x30, [sp], #32
+            0xd65f03c0, //   58: ret
+            // Flags
+            0xeb02003f, //   5c: cmp x1, x2
+            0x14000001, //   60: b 64 <Flags+0x8>
+            0x8b020025, //   64: add x5, x1, x2
+            0x14000001, //   68: b 6c <Flags+0x10>
+            0x9a9f37e3, //   6c: cset x3, cs
+            0x5400006b, //   70: b.lt 7c <Flags+0x20>
+            0xd2800040, //   74: mov x0, #0x2
+            0x00000000, //   78: udf #0
+            0xd2800020, //   7c: mov x0, #0x1
+            0x00000000, //   80: udf #0
+            // Exclusive
+            0xc85f7c43, //   84: ldxr x3, [x2]
+            0x91000463, //   88: add x3, x3, #0x1
+            0xc8007c43, //   8c: stxr w0, x3, [x2]
+            0xc8017c43, //   90: stxr w1, x3, [x2]
+            0x00000000, //   94: udf #0
+            // Atomics
+            0xd2800143, //   98: mov x3, #0xa
+            0xd2800284, //   9c: mov x4, #0x14
+            0xc8a37c44, //   a0: cas x3, x4, [x2]
+            0xd2800c65, //   a4: mov x5, #0x63
+            0xd28000e6, //   a8: mov x6, #0x7
+            0xc8a57c46, //   ac: cas x5, x6, [x2]
+            0xd28003c7, //   b0: mov x7, #0x1e
+            0xf8270048, //   b4: ldadd x7, x8, [x2]
+            0xd2800c89, //   b8: mov x9, #0x64
+            0xf829804a, //   bc: swp x9, x10, [x2]
+            0x00000000, //   c0: udf #0
+            // Float
+            0x1e622820, //   c4: fadd d0, d1, d2
+            0x1e630800, //   c8: fmul d0, d0, d3
+            0x1e641800, //   cc: fdiv d0, d0, d4
+            0x9e780000, //   d0: fcvtzs x0, d0
+            0x1e622020, //   d4: fcmp d1, d2
+            0x9a9f57e1, //   d8: cset x1, mi
+            0x00000000, //   dc: udf #0
+            // FloatNaN
+            0xd28000e0, //   e0: mov x0, #0x7
+            0x1e611820, //   e4: fdiv d0, d1, d1
+            0x00000000, //   e8: udf #0
+            // Vectors
+            0x6e228c20, //   ec: cmeq v0.16b, v1.16b, v2.16b
+            0x6f090404, //   f0: ushr v4.16b, v0.16b, #7
+            0x4e31b885, //   f4: addv b5, v4.16b
+            0x0e013ca0, //   f8: umov w0, v5.b[0]
+            0x4ea28423, //   fc: add v3.4s, v1.4s, v2.4s
+            0x00000000, //  100: udf #0
+            // SelfModifying
+            0xd2800000, //  104: mov x0, #0x0
+            0xd2800063, //  108: mov x3, #0x3
+            0x91000400, //  10c: add x0, x0, #0x1
+            0xd1000463, //  110: sub x3, x3, #0x1
+            0xf100047f, //  114: cmp x3, #0x1
+            0x54ffffa8, //  118: b.hi 10c <SelfModifying+0x8>
+            0xb4000106, //  11c: cbz x6, 13c <SelfModifying+0x38>
+            0x18000104, //  120: ldr w4, 140 <SelfModifying+0x3c>
+            0x10ffff45, //  124: adr x5, 10c <SelfModifying+0x8>
+            0xb90000a4, //  128: str w4, [x5]
+            0xd50b7525, //  12c: ic ivau, x5
+            0xd2800006, //  130: mov x6, #0x0
+            0xd2800043, //  134: mov x3, #0x2
+            0x17fffff5, //  138: b 10c <SelfModifying+0x8>
+            0x00000000, //  13c: udf #0
+            0x91004000, //  140: add x0, x0, #0x10
+            // Load
+            0xd28000e0, //  144: mov x0, #0x7
+            0xeb05009f, //  148: cmp x4, x5
+            0xf9400022, //  14c: ldr x2, [x1]
+            0x9a9fa7e3, //  150: cset x3, lt
+            0x00000000, //  154: udf #0
+            // One
+            0xd2800020, //  158: mov x0, #0x1
+            0x00000000, //  15c: udf #0
+            // Two
+            0xd2800040, //  160: mov x0, #0x2
+            0x00000000, //  164: udf #0
+            // CallFar
+            0x940003e6, //  168: bl 1100 <Far>
+            0x910fa000, //  16c: add x0, x0, #0x3e8
+            0x00000000, //  170: udf #0
+        ]),
+        (0x1100,
+        [
+            // Far
+            0xd2800160, // 1100: mov x0, #0xb
+            0xd65f03c0, // 1104: ret
+        ]),
+    ];
+}

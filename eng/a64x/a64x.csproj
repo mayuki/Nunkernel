@@ -7,6 +7,10 @@
     <RootNamespace>A64x</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
+    <!-- The random tests, shared with the unit tests that replay them -->
+    <Compile Include="..\..\tests\Nunkernel.GuestCpu.Test\FuzzCases.cs" Link="FuzzCases.cs" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\..\src\Nunkernel.GuestCpu\Nunkernel.GuestCpu.csproj" />
   </ItemGroup>
 </Project>

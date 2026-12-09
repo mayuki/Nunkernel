@@ -1,0 +1,275 @@
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+
+namespace Nunkernel.GuestCpu.Test;
+
+/// <summary>
+/// Random tests for the translator: instruction words that the engine has translations for, in runs of one to four,
+/// each run with random registers, on a memory of random bytes. The same seed gives the same tests, so a run of them
+/// can be compared with another run: with Unicorn's, instruction by instruction (eng/a64x --fuzz, which shares this
+/// file), or with the digests of a run that Unicorn agreed with (<see cref="GoldenTests"/>).
+/// </summary>
+internal sealed unsafe class FuzzCases : IGuestPages, IDisposable
+{
+    public const ulong CodeBase = 0x10000, CodeSize = 0x40000, DataBase = 0x100000, DataSize = 0x20000, MemorySize = 0x200000;
+    public const int RegsSize = 800, OffPc = 256, OffNzcv = 264, OffFpcr = 268, OffFpsr = 272, OffTpidr = 280, OffV = 288; // struct kw_regs
+    public const uint Udf = 0, Clrex = 0xD503305F;
+    /// <summary>Where a CLREX stands in every round, for whoever must close a monitor.</summary>
+    public const ulong ClrexAt = CodeBase + CodeSize - 64;
+
+    public readonly byte* Memory = (byte*)NativeMemory.AlignedAlloc((nuint)MemorySize, 4096);
+    /// <summary>The registers the engine runs on, and what they were when the test began.</summary>
+    public readonly byte* Regs = (byte*)NativeMemory.AlignedAlloc(RegsSize, 16), Start = (byte*)NativeMemory.AlignedAlloc(RegsSize, 16);
+
+    private readonly Random _rng;
+    private readonly uint[]? _words;
+    private readonly bool _single, _vectorsOnly;
+
+    /// <param name="words">Instruction words to draw from; null: random ones.</param>
+    /// <param name="single">One instruction a test.</param>
+    /// <param name="vectorsOnly">Random words of the FP and SIMD class only.</param>
+    public FuzzCases(int seed, uint[]? words = null, bool single = false, bool vectorsOnly = false)
+    {
+        _rng = new Random(seed); _words = words; _single = single; _vectorsOnly = vectorsOnly;
+        new Span<byte>(Memory, (int)MemorySize).Clear();
+        _rng.NextBytes(new Span<byte>(Memory + DataBase, (int)DataSize));
+    }
+
+    // The code may be read and run, the data read and written; everything else is a fault (the engine hands back).
+    public byte* ResolveExec(ulong vpage) => vpage << 12 is >= CodeBase and < CodeBase + CodeSize ? Memory + (vpage << 12) : null;
+
+    public byte* ResolveData(ulong vpage, bool write)
+    {
+        ulong a = vpage << 12;
+        if (a is >= DataBase and < DataBase + DataSize) return Memory + a;
+        return !write && a is >= CodeBase and < CodeBase + CodeSize ? Memory + a : null;
+    }
+
+    public CpuEngine NewEngine(bool lazyFlags, int[]? mapped = null) => new(new CpuEngineOptions
+    {
+        NoChain = true, AlwaysSaveFlags = !lazyFlags, Mapped = mapped ?? [31, 0, 1, 8, 9, 19, 20, 2, 10, 21],
+    }, this);
+
+    // ---- what to run ----
+
+    private static readonly ulong[] s_special =
+    [
+        0, 1, 2, ulong.MaxValue, 0x80000000, 0x7FFFFFFF, 0xFFFFFFFF, 1UL << 63, (1UL << 63) - 1, 0x100000000, 0xFFFF, 0x8000, 63, 64, 31, 32,
+    ];
+
+    private static readonly ulong[] s_double =
+    [
+        0, 1UL << 63, 0x3FF0000000000000, 0xBFF0000000000000, 0x7FF0000000000000, 0xFFF0000000000000, 0x7FF8000000000000, 0xFFF8000000000000,
+        0x7FF0000000000001, 0xFFF4000000000000, 1, 0x000FFFFFFFFFFFFF, 0x0010000000000000, 0x7FEFFFFFFFFFFFFF, 0x4000000000000000,
+        0x3FE0000000000000, 0x4059000000000000, 0xC059000000000000, 0x41DFFFFFFFC00000, 0x41E0000000000000, 0x43E0000000000000,
+        0xC3E0000000000000, 0x43F0000000000000, 0x3FF8000000000000, 0x4004000000000000, 0xC1E0000000000000, 0x3CA0000000000000,
+    ];
+
+    private static readonly uint[] s_single =
+    [
+        0, 0x80000000, 0x3F800000, 0xBF800000, 0x7F800000, 0xFF800000, 0x7FC00000, 0xFFC00000, 0x7F800001, 0xFFA00000, 1, 0x007FFFFF,
+        0x00800000, 0x7F7FFFFF, 0x40000000, 0x3F000000, 0x42C80000, 0xC2C80000, 0x4F000000, 0xCF000000, 0x5F000000, 0xDF000000, 0x4F800000,
+        0x3FC00000, 0x40200000,
+    ];
+
+    private ulong Pointer()
+    {
+        ulong p = DataBase + 0x4000 + (ulong)_rng.NextInt64((long)DataSize - 0x8000);
+        return _rng.Next(10) switch { < 6 => p & ~15UL, < 8 => p & ~7UL, _ => p };
+    }
+
+    /// <summary>Registers for a test: many of them pointers into the data, small numbers, edge values; FP registers with the values FP has rules for.</summary>
+    public void RandomRegisters()
+    {
+        ulong* x = (ulong*)Regs;
+        new Span<byte>(Regs, RegsSize).Clear();
+        int style = _rng.Next(4); // some tests with nearly every register a pointer
+        for (int i = 0; i < 31; i++)
+        {
+            int k = _rng.Next(100);
+            if (style == 0) k = k < 70 ? 0 : k;
+            x[i] = k switch
+            {
+                < 40 => Pointer(),
+                < 55 => (ulong)_rng.Next(256),
+                < 62 => (ulong)_rng.Next(-64, 64),
+                < 72 => s_special[_rng.Next(s_special.Length)],
+                < 80 => (uint)_rng.NextInt64(),
+                _ => (ulong)_rng.NextInt64(long.MinValue, long.MaxValue),
+            };
+        }
+        x[31] = Pointer() & ~15UL;
+        *(uint*)(Regs + OffNzcv) = (uint)_rng.Next(16) << 28;
+        *(ulong*)(Regs + OffTpidr) = (ulong)_rng.NextInt64();
+        int vstyle = _rng.Next(4);
+        for (int i = 0; i < 32; i++)
+        {
+            ulong* v = (ulong*)(Regs + OffV + 16 * i);
+            for (int h = 0; h < 2; h++)
+            {
+                int k = vstyle == 3 ? _rng.Next(2) : _rng.Next(5);
+                v[h] = k switch
+                {
+                    0 => s_double[_rng.Next(s_double.Length)],
+                    1 => s_single[_rng.Next(s_single.Length)] | (ulong)s_single[_rng.Next(s_single.Length)] << 32,
+                    2 => BitConverter.DoubleToUInt64Bits((_rng.NextDouble() - 0.5) * Math.Pow(2, _rng.Next(-40, 70))),
+                    3 => BitConverter.SingleToUInt32Bits((float)((_rng.NextDouble() - 0.5) * Math.Pow(2, _rng.Next(-20, 40))))
+                        | (ulong)BitConverter.SingleToUInt32Bits((float)((_rng.NextDouble() - 0.5) * Math.Pow(2, _rng.Next(-20, 40)))) << 32,
+                    _ => (ulong)_rng.NextInt64(long.MinValue, long.MaxValue),
+                };
+            }
+        }
+    }
+
+    private uint RandomWord(CpuEngine e)
+    {
+        for (int tries = 0; ; tries++)
+        {
+            uint w;
+            if (_words is not null)
+            {
+                w = _words[_rng.Next(_words.Length)];
+                // The same instruction with other registers, now and then
+                int m = _rng.Next(8);
+                if ((m & 4) != 0)
+                {
+                    if ((m & 1) != 0) w ^= (uint)_rng.Next(32);
+                    if ((m & 2) != 0) w ^= (uint)_rng.Next(32) << 5;
+                    if (m == 7) w ^= (uint)_rng.Next(32) << 16;
+                }
+            }
+            else
+            {
+                w = (uint)_rng.NextInt64();
+                if (_vectorsOnly) w |= 0x0E000000;
+            }
+            // Hints other than NOP are instructions to Unicorn's CPU (pointer authentication)
+            if ((w & 0xFFFFF01F) == 0xD503201F && w != 0xD503201F) continue;
+            if (Unpredictable(w)) continue;
+            if (e.CanTranslate(w) || (_words is not null && tries > 4)) return w;
+        }
+    }
+
+    /// <summary>What the architecture leaves open (and Unicorn and kwemu may settle differently), and what Unicorn gets wrong.</summary>
+    public static bool Unpredictable(uint w)
+    {
+        if ((w & 0xFFFFFFE0) == 0xD53B0020) return true; // CTR_EL0 is each CPU's own
+        if (((w >> 25) & 5) != 4) return false;
+        uint cls = (w >> 28) & 3, rn = (w >> 5) & 31, rt = w & 31, rt2 = (w >> 10) & 31;
+        bool vec = ((w >> 26) & 1) != 0, load = ((w >> 22) & 1) != 0;
+        if (cls == 2)
+        {
+            bool writeBack = ((w >> 23) & 1) != 0;
+            if (!vec && writeBack && rn != 31 && (rt == rn || rt2 == rn)) return true;
+            return load && rt == rt2;
+        }
+        if (cls == 3 && ((w >> 24) & 1) == 0 && ((w >> 21) & 1) == 0 && ((w >> 10) & 1) != 0) return !vec && rn != 31 && rt == rn;
+        // LDSMAX and LDSMIN of less than 64 bits: Unicorn 2.1 compares the register without its sign
+        if (cls == 3 && !vec && (w & 0x3F20EC00) == 0x38204000 && w >> 30 != 3) return true;
+        if (cls == 0 && !vec && (w & 0x3F000000) == 0x08000000)
+        {
+            // Exclusive stores with the status in the base or the data register
+            uint rs = (w >> 16) & 31;
+            if (((w >> 23) & 1) == 0 && !load && (rs == rn || rs == rt) && rs != 31) return true;
+        }
+        return false;
+    }
+
+    public static bool Stores(uint w) => ((w >> 25) & 5) == 4 || (w & 0xFFFFFFE0) == 0xD50B7420;
+    public static bool LoadExclusive(uint w) => (w & 0x3FE07C00) == 0x08407C00;
+
+    private int MakeTest(CpuEngine e, uint* at, int room)
+    {
+        int n = _single || _rng.Next(10) < 7 ? 1 : _rng.Next(2, 5);
+        if (!_single && _rng.Next(40) == 0 && room > 8)
+        {
+            // An exclusive pair: load, change, store, sometimes to another place. (Another size passes in Unicorn
+            // and fails in kwemu, whose monitor knows its bytes: not tried.)
+            uint size = (uint)_rng.Next(4), rn = (uint)_rng.Next(32), rt = (uint)_rng.Next(31), rs = (uint)_rng.Next(31), rn2 = _rng.Next(8) == 0 ? (uint)_rng.Next(32) : rn;
+            at[0] = size << 30 | 0x085F7C00 | (uint)_rng.Next(2) << 15 | rn << 5 | rt;
+            at[1] = 0x91000400 | rt << 5 | rt;
+            at[2] = size << 30 | 0x08007C00 | rs << 16 | (uint)_rng.Next(2) << 15 | rn2 << 5 | rt;
+            at[3] = Udf;
+            return 3;
+        }
+        n = Math.Min(n, room - 2);
+        for (int i = 0; i < n; i++) at[i] = RandomWord(e);
+        at[n] = Udf;
+        return n;
+    }
+
+    /// <summary>
+    /// Fills the code region with tests for a fresh engine, at most max of them: each a run of instructions and an
+    /// undefined word, where every translation ends.
+    /// </summary>
+    public List<(ulong Pc, int Count)> NewRound(CpuEngine e, long max)
+    {
+        var tests = new List<(ulong Pc, int Count)>();
+        uint* code = (uint*)(Memory + CodeBase);
+        int slots = (int)(CodeSize / 4) - 16, used = 0;
+        code[slots] = Clrex; code[slots + 1] = Udf;
+        while (used < slots - 8 && tests.Count < max)
+        {
+            int n = MakeTest(e, code + used, slots - used);
+            tests.Add((CodeBase + (ulong)used * 4, n));
+            used += n + 1;
+        }
+        return tests;
+    }
+
+    /// <summary>
+    /// Runs one test on new random registers. Returns how the engine came back and how many of the test's
+    /// instructions ran as machine code (the rest is the interpreter's: nothing of it has happened); null when the
+    /// first instruction has no translation. NZCV is in <see cref="Regs"/> afterwards.
+    /// </summary>
+    public (CpuExit Exit, int Ran)? Run(CpuEngine e, ulong pc)
+    {
+        RandomRegisters();
+        ((ulong*)Regs)[32] = pc;
+        Buffer.MemoryCopy(Regs, Start, RegsSize, RegsSize);
+        e.Flags = CpuEngine.FlagsFromNzcv(*(uint*)(Regs + OffNzcv));
+        e.Monitor = null;
+        if (e.Translate(pc) != TranslateResult.Native) return null;
+        const long Budget = 1000;
+        long budget = Budget;
+        CpuExit exit = e.Run(Regs, ref budget);
+        if (exit is not (CpuExit.Block or CpuExit.HandBack)) throw new InvalidOperationException($"the engine came back with {exit} at {((ulong*)Regs)[32]:x}");
+        *(uint*)(Regs + OffNzcv) = CpuEngine.NzcvFromFlags(e.Flags);
+        return (exit, (int)(Budget - budget));
+    }
+
+    /// <summary>
+    /// Runs count tests and gives a digest of every <paramref name="chunk"/> of them: of how each came back, of its
+    /// registers afterwards, and of the data at the chunk's end.
+    /// </summary>
+    public List<string> Digests(long count, int chunk, bool lazyFlags)
+    {
+        var digests = new List<string>();
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        long done = 0;
+        Span<int> how = stackalloc int[2];
+        while (done < count)
+        {
+            using CpuEngine e = NewEngine(lazyFlags);
+            foreach (var (pc, _) in NewRound(e, count - done))
+            {
+                var result = Run(e, pc);
+                how[0] = result is null ? -1 : (int)result.Value.Exit;
+                how[1] = result?.Ran ?? 0;
+                hash.AppendData(MemoryMarshal.AsBytes(how));
+                if (how[1] > 0) hash.AppendData(new ReadOnlySpan<byte>(Regs, RegsSize));
+                if (++done % chunk == 0 || done == count)
+                {
+                    hash.AppendData(new ReadOnlySpan<byte>(Memory + DataBase, (int)DataSize));
+                    digests.Add(Convert.ToHexStringLower(hash.GetHashAndReset().AsSpan(0, 8)));
+                }
+            }
+        }
+        return digests;
+    }
+
+    public void Dispose()
+    {
+        NativeMemory.AlignedFree(Memory); NativeMemory.AlignedFree(Regs); NativeMemory.AlignedFree(Start);
+    }
+}

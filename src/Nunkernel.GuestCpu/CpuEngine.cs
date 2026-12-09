@@ -66,13 +66,13 @@ public sealed class CpuEngineOptions
     /// <summary>Guest registers held in host registers, the most wanted first (31 = SP).</summary>
     public int[] Mapped { get; init; } = [31, 0, 1, 8, 9, 19, 20, 2, 10, 21];
     /// <summary>Bytes of address space for generated code.</summary>
-    public int CodeCacheBytes { get; init; } = 256 << 20;
+    public int CodeCacheBytes { get; init; } = 512 << 20;
 }
 
 /// <summary>Counters of an engine.</summary>
 public readonly record struct CpuEngineStatistics(
     long Blocks, long Instructions, long CodeBytes, long StubBytes, TimeSpan TranslateTime, long NativeExits, long LinkExits,
-    long IndirectMisses, long TlbFills, long HandBacks, long Invalidated, long PageRefills, long CacheFlushes);
+    long IndirectMisses, long TlbFills, long HandBacks, long Invalidated, long PageRefills, long CacheFlushes, long Flushes);
 
 /// <summary>
 /// AArch64 user code as x64 machine code: the code cache, the guest's pages as the engine knows them (a software TLB
@@ -109,10 +109,23 @@ public sealed unsafe partial class CpuEngine : IDisposable
     internal const int SMxcsr = 92, SMxcsrClean = 96;    // MXCSR as generated code left it, and as it starts with
     internal const int SConst = 128, ConstCount = 120;    // 16-byte constants of generated code
     internal const int SSlots = SConst + ConstCount * 16, SJcPc = SSlots + SlotCount * 4, SJcHost = SJcPc + JcSize * 8, SJcPair = SJcHost + JcSize * 8;
-    internal const int STlbRTag = SJcPair + JcSize * 4, STlbRAdd = STlbRTag + TlbSize * 8, STlbWTag = STlbRAdd + TlbSize * 8, STlbWAdd = STlbWTag + TlbSize * 8;
-    internal const int StateSize = STlbWAdd + TlbSize * 8;
+    // The data TLBs: an entry is the page's guest address (all ones: none) and what to add to an address in it
+    internal const int STlbR = SJcPair + JcSize * 4, STlbW = STlbR + TlbSize * 16;
+    internal const int StateSize = STlbW + TlbSize * 16;
 
     internal const int ExitLink = 1, ExitIndirect = 2, ExitSyscall = 3, ExitBudget = 4, ExitUnsupported = 5, ExitTlbMiss = 6, ExitGone = 7, ExitHandBack = 8;
+
+    /// <summary>
+    /// What follows the call of a miss stub, for the engine to read: the access (bit 0: a store; then its bytes; from
+    /// bit 8 the instructions to give back to the budget if the interpreter runs this one), where the instruction's
+    /// code starts (relative to this field's end), and the instruction's pc.
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    internal struct MissSite
+    {
+        public int Info, Resume;
+        public ulong Pc;
+    }
 
     private static readonly int[] s_hostRegs = [Asm.RBX, Asm.RSI, Asm.RDI, Asm.R8, Asm.R9, Asm.R10, Asm.R11, Asm.RBP, Asm.R12];
 
@@ -145,7 +158,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     internal readonly int[] Map = new int[32];
     internal readonly Asm A = new();
     internal byte* ColdP;
-    internal byte* ExitCommon, ExitLinkCommon, IndirectMiss;
+    internal byte* ExitCommon, ExitLinkCommon, IndirectMiss, TlbMiss;
     internal readonly List<Site> Sites = [];
     internal PageCode? Translating;
 
@@ -161,7 +174,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     private uint[] _arena = new uint[1 << 16];
     private int _arenaUsed;
     private uint _nextPageId = 1;
-    private long _translatedBlocks, _translatedInsns, _translateTicks, _nativeExits, _linkExits, _indirectMisses, _tlbFills, _handBacks, _invalidated, _refills, _cacheFlushes;
+    private long _translatedBlocks, _translatedInsns, _translateTicks, _nativeExits, _linkExits, _indirectMisses, _tlbFills, _handBacks, _invalidated, _refills, _cacheFlushes, _flushes;
 
     /// <summary>After <see cref="CpuExit.Unsupported"/> or <see cref="TranslateResult.Interpreted"/>: how many instructions from pc are the interpreter's.</summary>
     public int ExitCount { get; private set; }
@@ -170,16 +183,23 @@ public sealed unsafe partial class CpuEngine : IDisposable
     /// <summary>After <see cref="CpuExit.HandBack"/>: the page of translated code that the instruction stores into, or null. Once it has run, <see cref="Revalidate"/> that page.</summary>
     public byte* HandBackStore { get; private set; }
 
+    /// <summary>
+    /// Whether this process can have an engine: it makes x64 code for Linux (the System V calling convention, mmap),
+    /// and its code uses LZCNT, TZCNT and, for vectors and floating point, AVX2.
+    /// </summary>
+    public static bool IsSupported => RuntimeInformation.ProcessArchitecture == Architecture.X64 && OperatingSystem.IsLinux()
+        && System.Runtime.Intrinsics.X86.Lzcnt.X64.IsSupported && System.Runtime.Intrinsics.X86.Bmi1.X64.IsSupported
+        && System.Runtime.Intrinsics.X86.Avx2.IsSupported;
+
     public CpuEngine(CpuEngineOptions options, IGuestPages pages)
     {
-        if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || !OperatingSystem.IsLinux())
-            throw new PlatformNotSupportedException("the guest CPU engine makes x64 code for Linux only so far");
+        if (!IsSupported) throw new PlatformNotSupportedException("the guest CPU engine makes x64 code (with AVX2, LZCNT, BMI1) for Linux only so far");
         Opt = options;
         _pages = pages;
         _state = (byte*)MapMemory(StateSize, exec: false);
         _code = (byte*)MapMemory((nuint)options.CodeCacheBytes, exec: true);
         _codeEnd = _code + options.CodeCacheBytes;
-        _hotEnd = _code + options.CodeCacheBytes / 4 * 3;
+        _hotEnd = _code + options.CodeCacheBytes / 2;
         A.P = _code;
         ColdP = _hotEnd;
         Array.Fill(Map, -1);
@@ -190,7 +210,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         _coldStart = ColdP;
         _translator = new Translator(this);
         *(uint*)(_state + SMxcsrClean) = 0x1F80; // every exception masked, round to nearest, no flags
-        ClearTlb();
+        new Span<byte>(_state + STlbR, TlbSize * 32).Fill(0xFF);
         Monitor = null;
     }
 
@@ -198,7 +218,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     internal int BudgetReg => Opt.FixedOffset ? Asm.R12 : Asm.R15;
 
     public CpuEngineStatistics Statistics => new(_translatedBlocks, _translatedInsns, A.P - _hotStart, ColdP - _coldStart,
-        Stopwatch.GetElapsedTime(0, _translateTicks), _nativeExits, _linkExits, _indirectMisses, _tlbFills, _handBacks, _invalidated, _refills, _cacheFlushes);
+        Stopwatch.GetElapsedTime(0, _translateTicks), _nativeExits, _linkExits, _indirectMisses, _tlbFills, _handBacks, _invalidated, _refills, _cacheFlushes, _flushes);
 
     // ---- NZCV, as generated code keeps it when it is not in the host's flags ----
 
@@ -266,6 +286,13 @@ public sealed unsafe partial class CpuEngine : IDisposable
         IndirectMiss = a.P; // RAX = the guest pc
         a.MovMR(true, Asm.R14, OffPc, Asm.RAX);
         a.MovRI(Asm.RAX, ExitIndirect);
+        a.JmpTo(ExitCommon);
+
+        TlbMiss = a.P; // RAX = the guest address; called, so that the return address says which access it is
+        a.Pop(Asm.RCX);
+        a.MovMR(true, Asm.R13, SInfo2, Asm.RAX);
+        a.MovMR(true, Asm.R13, SResume, Asm.RCX);
+        a.MovRI(Asm.RAX, ExitTlbMiss);
         a.JmpTo(ExitCommon);
 
         byte* enter = a.P; // (RDI = the register file + bias, RSI = the engine's state, RDX = code, RCX = the memory's base)
@@ -348,16 +375,18 @@ public sealed unsafe partial class CpuEngine : IDisposable
                 case ExitTlbMiss:
                     {
                         ulong address = *(ulong*)(_state + SInfo2);
-                        int info = *(int*)(_state + SInfo);
+                        MissSite* site = *(MissSite**)(_state + SResume);
+                        int info = site->Info;
                         bool write = (info & 1) != 0;
                         int size = (info >> 1) & 0x7F;
                         HandBackStore = null;
                         if ((address & 0xFFF) + (ulong)size <= 0x1000 && FillTlb(address, write))
                         {
-                            host = *(nint*)(_state + SResume);
+                            host = (nint)((byte*)site + 8 + site->Resume);
                             goto enter;
                         }
                         // The interpreter's: the rest of the stretch that was charged has not run.
+                        pc = site->Pc;
                         budget += info >> 8;
                         _handBacks++;
                         return CpuExit.HandBack;
@@ -417,9 +446,15 @@ public sealed unsafe partial class CpuEngine : IDisposable
             if (!_bySource.TryGetValue((nint)source, out var list)) _bySource[(nint)source] = list = [];
             list.Add(page);
         }
-        else Check(page);
+        else
+        {
+            Check(page);
+            // Its blocks may run again: stores into the page come by the engine again
+            if (page.Blocks.Count != 0 && _codeSources.Add((nint)source)) ClearTlb(read: false);
+        }
         _slotPage[index] = page;
         Slot(index) = page.Id;
+        _filledSlots.Add(index);
         return page;
     }
 
@@ -459,8 +494,36 @@ public sealed unsafe partial class CpuEngine : IDisposable
             A.P = hot;
             _dead[Key(page.Id, b.Pc)] = b;
         }
-        if (page.Blocks.Count == 0) _codeSources.Remove((nint)page.Source);
+        if (page.Blocks.Count == 0 && !HasBlocks((nint)page.Source)) _codeSources.Remove((nint)page.Source);
     }
+
+    private bool HasBlocks(nint source)
+    {
+        if (_bySource.TryGetValue(source, out var list))
+            foreach (PageCode p in list) if (p.Blocks.Count != 0) return true;
+        return false;
+    }
+
+    /// <summary>
+    /// A store into a page that code was translated from. If none of that code can run now (no virtual page that it
+    /// was made for resolves to the page any more: the page has another use), the page is an ordinary one again;
+    /// its blocks are checked against it, as always, should their virtual pages come back.
+    /// </summary>
+    private bool StillCode(byte* source)
+    {
+        if (!_bySource.TryGetValue((nint)source, out var list)) return false;
+        foreach (PageCode p in list)
+            if (p.Blocks.Count != 0 && p.Vpage >> 36 == 0 && _pages.ResolveExec(p.Vpage) == source) return true;
+        foreach (PageCode p in list)
+        {
+            int index = (int)(p.Vpage & (SlotCount - 1));
+            if (_slotPage[index] == p) Slot(index) = 0;
+        }
+        _codeSources.Remove((nint)source);
+        return false;
+    }
+
+    private readonly List<int> _filledSlots = [], _filledRead = [], _filledWrite = [];
 
     private readonly Dictionary<ulong, Block> _dead = [];
     private readonly HashSet<nint> _codeSources = [];
@@ -563,6 +626,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         _arenaUsed = 0;
         Array.Clear(_slotPage);
         new Span<byte>(_state + SSlots, SlotCount * 4).Clear();
+        _filledSlots.Clear();
         new Span<byte>(_state + SJcPc, JcSize * 8).Fill(0xFF);
         ClearTlb();
     }
@@ -575,29 +639,58 @@ public sealed unsafe partial class CpuEngine : IDisposable
         if (vpage >> 36 != 0) return false;
         byte* page = _pages.ResolveData(vpage, write);
         if (page == null) return false;
-        if (write && _codeSources.Contains((nint)page))
+        if (write && _codeSources.Contains((nint)page) && StillCode(page))
         {
             HandBackStore = page;
             return false;
         }
         long i = (long)(vpage & (TlbSize - 1));
-        *(ulong*)(_state + (write ? STlbWTag : STlbRTag) + i * 8) = vpage << 12;
-        *(ulong*)(_state + (write ? STlbWAdd : STlbRAdd) + i * 8) = (ulong)page - (vpage << 12);
+        Set(write ? STlbW : STlbR, write ? _filledWrite : _filledRead);
+        // The other kind of access to the page is likely to follow
+        if (write) Set(STlbR, _filledRead);
+        else if (_pages.ResolveData(vpage, write: true) == page && !_codeSources.Contains((nint)page)) Set(STlbW, _filledWrite);
         _tlbFills++;
         return true;
+
+        void Set(int tlb, List<int> filled)
+        {
+            ulong* entry = (ulong*)(_state + tlb + i * 16);
+            if (entry[0] == ulong.MaxValue) filled.Add((int)i);
+            entry[0] = vpage << 12;
+            entry[1] = (ulong)page - (vpage << 12);
+        }
     }
 
     private void ClearTlb(bool read = true)
     {
-        if (read) new Span<byte>(_state + STlbRTag, TlbSize * 8).Fill(0xFF);
-        new Span<byte>(_state + STlbWTag, TlbSize * 8).Fill(0xFF);
+        if (read) Clear(STlbR, _filledRead);
+        Clear(STlbW, _filledWrite);
+
+        void Clear(int tlb, List<int> filled)
+        {
+            // Entry by entry when few are filled: the kernel flushes often
+            if (filled.Count < TlbSize / 8)
+                foreach (int i in filled) *(ulong*)(_state + tlb + (long)i * 16) = ulong.MaxValue;
+            else
+                for (long i = 0; i < TlbSize; i++) *(ulong*)(_state + tlb + i * 16) = ulong.MaxValue;
+            filled.Clear();
+        }
     }
 
     /// <summary>The address space changed, or any mapping of it may have.</summary>
     public void FlushAll()
     {
+        _flushes++;
         ClearTlb();
-        new Span<byte>(_state + SSlots, SlotCount * 4).Clear();
+        ClearSlots();
+    }
+
+    private void ClearSlots()
+    {
+        if (_filledSlots.Count < SlotCount / 16)
+            foreach (int index in _filledSlots) Slot(index) = 0;
+        else new Span<byte>(_state + SSlots, SlotCount * 4).Clear();
+        _filledSlots.Clear();
     }
 
     /// <summary>The mappings of [start, end) may have changed.</summary>
@@ -609,8 +702,9 @@ public sealed unsafe partial class CpuEngine : IDisposable
         for (ulong vpage = first; vpage <= last; vpage++)
         {
             long i = (long)(vpage & (TlbSize - 1));
-            if (*(ulong*)(_state + STlbRTag + i * 8) == vpage << 12) *(ulong*)(_state + STlbRTag + i * 8) = ulong.MaxValue;
-            if (*(ulong*)(_state + STlbWTag + i * 8) == vpage << 12) *(ulong*)(_state + STlbWTag + i * 8) = ulong.MaxValue;
+            // (they stay in the lists of filled entries, where one more index does no harm)
+            if (*(ulong*)(_state + STlbR + i * 16) == vpage << 12) *(ulong*)(_state + STlbR + i * 16) = ulong.MaxValue;
+            if (*(ulong*)(_state + STlbW + i * 16) == vpage << 12) *(ulong*)(_state + STlbW + i * 16) = ulong.MaxValue;
             int index = (int)(vpage & (SlotCount - 1));
             if (_slotPage[index] is { } page && page.Vpage == vpage) Slot(index) = 0;
         }
