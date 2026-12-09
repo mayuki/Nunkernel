@@ -42,6 +42,11 @@ the host's side that translates the guest's AArch64 code straight to x64 machine
 - **Several guest CPUs** (`--cpus N`, the SMP kernel) have an engine each: the SDK script takes on two CPUs what
   it takes on one (as it does with kwemu's JIT), the browser, with its processes and threads, a sixth less, and
   CoreCLR's runtime checks pass with its threads spread over them.
+- **What a change gives is counted, not timed**: on hosts that others share a time varies by more than most
+  changes give, so generated code can count the host instructions it runs, a number that is the same in every
+  run (Counting host instructions). By it a third of the instructions are the look into the TLB, which is as
+  short as it gets, and the guest registers that host registers hold are now chosen for each address space by
+  what it runs: a long-lived Node.js process takes 3.5% fewer.
 - **Windows on x64** has the same engine, as built: its entry by Windows' calling convention, its memory from
   `VirtualAlloc`, and, in a process with a shadow stack (CET), generated code without calls and returns of its
   own, which costs a tenth on the Node.js script. Those parts were run on Linux, on the Windows build of .NET
@@ -506,6 +511,84 @@ that had just taken theirs. A TLB of 2^18 entries has a tenth of those conflicts
 9.6, 9.2, 9.8 s for 8.8, 9.3, 9.3), since its entries are spread over four times as much of the host's memory;
 with large pages it is neither faster nor slower. Not changed, then: see What is left.
 
+### Counting host instructions
+
+A change to the translator that gives a few percent cannot be seen in a time on these hosts. `kb`, seven integer
+benchmarks without a kernel (`eng/a64x/bench`), takes 1.4 s of nothing but CPU, and in twelve runs each part's
+time in the faster half of the runs was 3 to 28% above its best, the slowest run's 32 to 144%. The hosts have
+no hardware counters either (`perf stat` says `<not supported>`). So generated code counts for itself
+(`NUNKERNEL_CPU_COUNT=1`, `CpuEngineOptions.CountHostInstructions`): the assembler counts the instructions it
+writes, and each stretch of a block adds to a counter how many its own code has, by three instructions that are
+not counted and leave the host's flags alone. What is written aside for what rarely happens (a miss, a
+saturation) is not counted, and an instruction that a taken forward jump skips is. A disassembler's count of
+the generated code agrees with the assembler's (`A64X_DUMP`: 7,113 instructions of `kb`'s blocks and the ways in
+and out, 8,064 with the counting).
+
+The number is a property of the guest's code and its path: `kb` takes 12,356,389,499 host instructions for its
+2,934,488,591, 4.2107 each, in every run. Under the kernel a program's path varies a little with time, and the
+number with it: the Node.js script took 4.612, 4.627, 4.636, 4.636 and 4.640 in five runs, so a change of half
+a percent shows in two runs each way. `-v` prints it, as does `eng/a64x`; `eng/a64x/bench/count.sh` prints `kb`'s
+by part for one checkout or several. By it:
+
+| Host instructions a guest instruction | Software TLB | At a fixed offset (no TLB: `--fixed-offset`) |
+|---|---|---|
+| `kb`, all | 4.21 | 2.81 |
+| mem, fib, sha | 4.18, 4.50, 3.05 | 2.03, 3.82, 2.58 |
+| interp, sieve, sort, hash | 5.24, 4.04, 3.65, 4.65 | 3.49, 2.19, 2.34, 3.23 |
+| The Node.js script | 4.63 | |
+| The SDK script | 5.13 | |
+| Speedometer | 4.86 | |
+
+**The look into the TLB, counted.** A third of `kb`'s host instructions are the TLB's (and 0.32 s of its 1.35:
+that much a fixed offset is faster, where nothing shares the host). In the Node.js script a guest instruction
+makes 0.154 single looks of seven instructions (0.045 for an access with a register offset, 0.071 for one
+through a register that the block uses once, 0.008 through SP or the frame pointer, 0.031 for pairs, vectors and
+exclusives) and 0.043 checks of a group, nine instructions (half of them through SP or the frame pointer):
+1.47 of its 4.63 host instructions. A look is as short as it gets (The hot blocks, below), and the looks that
+are left are for pointers that were just loaded: what the count says could still go is small. A group's
+addend not stored where no access reads it back made no difference that two runs show, and was dropped; an
+entry for the stack's page would save three instructions of 0.02 checks, 1.4%. Without the TLB, by the host's
+own page tables, a third of the instructions would go: that is another engine.
+
+**The registers.** What the count did show is the choice of the nine guest registers that host registers hold.
+How often a guest instruction refers to each register, by counters in generated code for one run:
+
+| | Most referred to |
+|---|---|
+| The Node.js script | x2 0.21, x1 0.19, SP 0.17, x0 0.15, x3 0.10, x5 0.10, x4 0.10, x19 0.06, x6 0.06, x20 0.05, x7 0.05, x30 0.04 |
+| The SDK script | x8 0.30, SP 0.22, x9 0.17, x0 0.15, x10 0.09, x19 0.07, x30 0.07, x29 0.07, x1 0.06, x11 0.06, x20 0.06, x22 0.05 |
+
+V8's code keeps its values in the argument registers, .NET's in x8 to x11, and the engine's nine (SP, x0, x1,
+x8, x9, x19, x20, x2, x10) were chosen on the SDK script. With its own nine the Node.js script takes 4.40 host
+instructions for 4.64 (5.1% fewer), the SDK script 5.09 for 5.13 (0.9%), and the SDK script with Node's nine
+5.55 (8.1% more). So the choice is made **for each address space** (`CpuEngineOptions.AdaptRegisters`, on under
+the kernel; `NUNKERNEL_CPU_ADAPT=0` for one choice as before):
+
+- A register map is a choice of registers with its own ways into generated code and out of it (they load and
+  store just those registers). A page's code is made for a map, and again for every other map it runs under:
+  blocks enter each other within one map only. A change is made between two runs of generated code, when every
+  guest register is in the register file, and empties the slots, so that no block of the map before is entered.
+- What an address space's code refers to is taken from the blocks its slices of time end at: slices end after
+  so many instructions, so those are the blocks that run, as often as they run. (What the code refers to as it
+  is made says something else. A runtime's own code is made once and left, and the code it compiles runs: by
+  that count the SDK script was given maps that cost it more instructions than the first.)
+- A change costs the address space's code, which is made again as it is reached: 20,000 blocks for a Node.js
+  process, 0.1 s, where the better map gives a fortieth of the time after it. So an address space's map is
+  looked at when it has run 8 G instructions, then after four times as many, and changed when another would
+  hold 5% more of the references (and more for every change before). Looked at after 0.2 G, the Node.js script
+  had 3.7% fewer host instructions and twice the blocks to make, 0.9 s for its 9; after 2 G, 1.3% fewer and
+  0.35 s more.
+- A new address space takes the map that others settled on, once 32 of its blocks are of pages that only
+  address spaces with one and the same map have run (a program started again, at other addresses; the pages
+  every program runs, a C library's, say nothing). That costs the few blocks made until then.
+
+With that: a Node.js process that runs the script's JavaScript thirty times over (43 G instructions) takes 4.79
+host instructions for 4.96, 3.5% fewer, for 52,000 blocks made again in 0.07 s, its map changed at 8 G and at
+32 G. The Node.js script itself and the SDK script are as they were: the one's processes are short, and for the
+other's the first choice is within a percent of the best, so no map is changed. Nor does a Speedometer run
+change by it: with the look after 2 G one address space of the browser changed its map, and the run took 4.848
+host instructions for 4.857.
+
 ### The hot blocks
 
 What a second pass over the code that stays hot could gain was measured before one was built: a profile's samples
@@ -564,6 +647,12 @@ how well a block is translated.
   translator took and the architecture does not have, a compare with an immediate taken for a copy of the stack
   pointer, and the conversions' flags; Unicorn's own errors found on the way (LDSMAX and LDSMIN of less than 64
   bits compared without the sign) are left out of the tests.
+- **The count and the register maps**: generated code's count of its host instructions is the same in every
+  run of a program and leaves its results as they are; a loop over registers that the first map leaves in the
+  register file has its map changed by what runs, computes the same and takes fewer host instructions, and a
+  second address space that runs the same page at another address takes that map with its first block. The
+  unit tests and the random tests against Unicorn also pass with the map looked at every few dozen
+  instructions (`NUNKERNEL_CPU_ADAPT=1 NUNKERNEL_CPU_ADAPT_AFTER=20`), and with the count on.
 - **Without Unicorn** (`tests/Nunkernel.GuestCpu.Test`): the same random tests replayed against the digests of
   runs that Unicorn agreed with (also as a CPU among several runs them: `--shared`), and small programs for what
   the engine does where it stops: the budget, hand-backs, faults, the monitor, jumps to code not made yet (which
@@ -668,7 +757,10 @@ interpreter was called for and how often (and `file.handback`: the translated in
 `NUNKERNEL_CPU_DUMP=prefix` the generated code and its blocks, for a profiler's samples;
 `NUNKERNEL_CPU_MAP`, `NUNKERNEL_CPU_TLB`, `NUNKERNEL_CPU_GROUPS=0`, `NUNKERNEL_CPU_CACHE_MB` and
 `NUNKERNEL_CPU_HUGEPAGES=0` try other register maps, TLB sizes, no access groups, another code cache and small
-pages; `NUNKERNEL_CPU_CALLRET=0` has generated code make no calls of the host's (as where the host has a shadow
+pages; `NUNKERNEL_CPU_COUNT=1` has generated code count its host instructions (Counting host instructions,
+above), `NUNKERNEL_CPU_ADAPT=0` leaves every address space the first register map, and `NUNKERNEL_CPU_ADAPT_AFTER`
+and `NUNKERNEL_CPU_ADAPT_BLOCKS` say after how many instructions a map is looked at and how many blocks a new
+address space waits for; `NUNKERNEL_CPU_CALLRET=0` has generated code make no calls of the host's (as where the host has a shadow
 stack) and `NUNKERNEL_CPU_ABI=windows` has the engine entered by Windows' convention on another system (The
 engine on Windows, above); `NUNKERNEL_CPU_SPACES` how many address spaces are remembered (0: none, the engine as it was),
 `NUNKERNEL_CPU_SPACE_FIRST` and `NUNKERNEL_CPU_SPACE_TURNS` for how many turns a page is brought back without
@@ -949,11 +1041,14 @@ Candidates for later work. By what the profiles above say, in the order of what 
 the second and third come first; the second is the one to leave until the kernel's source can be read beside
 it):
 
-1. **The look into the TLB**, a third of the hot blocks' host instructions with what is around it (The hot
-   blocks, above). One look is seven instructions and cannot be fewer by much; what could still go are looks
-   through registers that hold their value from block to block (SP, the frame pointer), if host registers were
-   had to keep what was found (R14, by keeping the register file in the engine's state, and R15, by counting the
-   budget in memory). A second pass over hot blocks, as a tier of its own, would not change this: see there.
+1. **The look into the TLB**, a third of generated code's host instructions (Counting host instructions,
+   above). One look is seven instructions and cannot be fewer by much, and seven in ten looks are single ones,
+   for a pointer that was just loaded. What the count leaves: an entry for the stack's page (1.4% in the
+   Node.js script); two more guest registers in host registers, if R14 and R15 were had for it (the register
+   file in the engine's state, the budget counted in memory: the two next registers are 0.10 to 0.15
+   references a guest instruction, 2 to 3%); and the guest's memory by the host's own page tables, with no TLB
+   in generated code at all, which is the third of the instructions and another engine. A second pass over
+   hot blocks, as a tier of its own, would not change this: see The hot blocks.
 2. **What a change of the address space still costs**, for a browser: in a Speedometer run 15 M ways out of
    generated code are left, 6 M of them TLB fills and 3 M for a slot, and 3 to 4 s go to looking up again what
    is brought back, 50 to 60 ns a page. If the host were told of every call of the kernel's

@@ -149,6 +149,15 @@ unsafe
     var st = e.Statistics;
     Console.Error.WriteLine($"[a64x] {totalInsns:N0} guest instructions in {wall.Elapsed.TotalMilliseconds:F0} ms " +
         $"({totalInsns / wall.Elapsed.TotalSeconds / 1e6:F0} MIPS, {wall.Elapsed.TotalMilliseconds * 1e6 / totalInsns:F2} ns each)");
+    if (Environment.GetEnvironmentVariable("A64X_DUMP") is { Length: > 0 } dump)
+    {
+        // The generated code as it is, and how many instructions the assembler says it wrote where blocks are:
+        // a disassembler's count of the same bytes must agree (eng/a64x/README.md)
+        e.DumpCode(dump);
+        Console.Error.WriteLine($"[a64x] {e.A.Written:N0} instructions written where the blocks' own code is");
+    }
+    if (st.HostInstructions != 0)
+        Console.Error.WriteLine($"[a64x] {st.HostInstructions:N0} host instructions in the blocks' own code: {(double)st.HostInstructions / totalInsns:F4} a guest instruction");
     Console.Error.WriteLine($"[a64x] translated {st.Blocks:N0} blocks, {st.Instructions:N0} instructions, {st.CodeBytes:N0} bytes of x64 " +
         $"({(double)st.CodeBytes / Math.Max(1, st.Instructions):F1} per instruction) and {st.StubBytes:N0} of stubs in {st.TranslateTime.TotalMilliseconds:F2} ms " +
         $"({st.TranslateTime.TotalMilliseconds * 1e6 / Math.Max(1, st.Instructions):F0} ns per instruction); {st.NativeExits:N0} exits from generated code, {st.TlbFills:N0} TLB fills");

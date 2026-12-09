@@ -106,6 +106,51 @@ public unsafe class EngineTests
     }
 
     [Fact]
+    public void GeneratedCodeCountsItsHostInstructionsTheSameEveryTime()
+    {
+        // The measure for a change to the translator: a number that depends on the guest's code and its path
+        // alone. A thousand turns of a loop of three instructions, each a stretch of its own, and what leads there
+        static (long Host, ulong Sum, uint Nzcv) Run(bool count)
+        {
+            using var m = NewMachine(new CpuEngineOptions { CountHostInstructions = count });
+            m.X(1) = 1000;
+            m.RunToEnd(Programs.Sum);
+            return (m.Engine.Statistics.HostInstructions, m.X(0), m.Nzcv);
+        }
+
+        var counted = Run(count: true);
+        Assert.Equal(counted, Run(count: true));
+        Assert.InRange(counted.Host, 3 * 1000, 20 * 1000);
+        Assert.Equal((0L, counted.Sum, counted.Nzcv), Run(count: false));
+    }
+
+    [Fact]
+    public void TheRegistersThatHostRegistersHoldFollowWhatRuns()
+    {
+        // A loop over registers that the engine's first choice leaves in the register file. With the choice left
+        // to what runs, it is looked at after some thousand instructions, by the blocks that slices ended at; the
+        // loop's code is made again for the registers it uses, computes the same, and takes fewer host instructions.
+        static (ulong Sum, CpuEngineStatistics Statistics) Loop(bool adapt)
+        {
+            using var m = NewMachine(new CpuEngineOptions { AdaptRegisters = adapt, AdaptInstructions = 2000, CountHostInstructions = true });
+            m.X(0) = 20_000;
+            m.Pc = Code + Programs.Others;
+            CpuExit exit;
+            while ((exit = m.Run(out _, budget: 500)) == CpuExit.Stop) { }
+            Assert.Equal(CpuExit.Unsupported, exit);
+            return (m.X(1), m.Engine.Statistics);
+        }
+
+        var (sum, first) = Loop(adapt: false);
+        var (same, adapted) = Loop(adapt: true);
+        Assert.Equal(sum, same);
+        Assert.Equal(0, first.MapChanges);
+        Assert.Equal(1, adapted.MapChanges);
+        Assert.Equal(2, adapted.RegisterMaps);
+        Assert.True(adapted.HostInstructions * 10 < first.HostInstructions * 7, $"{adapted.HostInstructions:N0} host instructions for {first.HostInstructions:N0}");
+    }
+
+    [Fact]
     public void CallsNestedDeeperThanTheirStackStartItAnew()
     {
         // A guest call is a host call, with its return address on the host's stack: a megabyte of them at most

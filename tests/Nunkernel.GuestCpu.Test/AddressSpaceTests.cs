@@ -221,6 +221,38 @@ public unsafe class AddressSpaceTests
     }
 
     [Fact]
+    public void ANewAddressSpaceTakesTheRegistersOfThoseThatRanItsPages()
+    {
+        // The first address space runs long enough to have its register map chosen by what it runs. The second
+        // runs the same page of memory at another address (a program started again): it takes that map as soon
+        // as a block of the page is made for it, long before it has run enough to be looked at itself
+        using var m = NewMachine(new CpuEngineOptions { AdaptRegisters = true, AdaptInstructions = 2000, AdaptBlocks = 1 });
+        m.Engine.SwitchSpace(1);
+        Assert.Equal(Others(m, 20_000, Code), Others(m, 20_000, Code));
+        Assert.Equal(1, m.Engine.Statistics.MapChanges);
+
+        m.Map(Elsewhere, TestMachine.CodePage, execute: true);
+        m.Engine.SwitchSpace(2);
+        ulong sum = Others(m, 100, Elsewhere);
+        Assert.Equal(2, m.Engine.Statistics.MapChanges);
+        Assert.Equal(2, m.Engine.Statistics.RegisterMaps);
+        m.Engine.SwitchSpace(1);
+        Assert.Equal(sum, Others(m, 100, Code));
+        Assert.Equal(2, m.Engine.Statistics.MapChanges);
+
+        static ulong Others(TestMachine m, ulong times, ulong at)
+        {
+            for (int r = 21; r <= 27; r++) m.X(r) = 0;
+            m.X(0) = times;
+            m.Pc = at + Programs.Others;
+            CpuExit exit;
+            while ((exit = m.Run(out _, budget: 500)) == CpuExit.Stop) { }
+            Assert.Equal(CpuExit.Unsupported, exit);
+            return m.X(1);
+        }
+    }
+
+    [Fact]
     public void APageNotAskedForInManyTurnsIsForgotten()
     {
         using var m = NewMachine();

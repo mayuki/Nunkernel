@@ -75,6 +75,30 @@ public sealed class CpuEngineOptions
     /// must be kept (RSI, RDI, XMM6 to XMM15) when generated code comes back.
     /// </summary>
     public bool WindowsAbi { get; init; } = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_ABI") == "windows";
+    /// <summary>
+    /// Generated code counts the host instructions it runs (<see cref="CpuEngineStatistics.HostInstructions"/>):
+    /// each stretch of a block adds how many its own code has, the ones written for what rarely happens apart.
+    /// For measuring what a change to the translator gives: the count is the same from run to run of a program,
+    /// which no time is on a host that others share. Off unless asked for (NUNKERNEL_CPU_COUNT=1): the counting is
+    /// three instructions more for every stretch.
+    /// </summary>
+    public bool CountHostInstructions { get; init; } = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_COUNT") == "1";
+    /// <summary>
+    /// The guest registers that host registers hold are chosen again for each address space by what its code
+    /// refers to (<see cref="Mapped"/> is where each starts): the code of a JavaScript engine wants other
+    /// registers than a .NET runtime's, and one choice for both leaves a twentieth of the host instructions to
+    /// moves to and from the register file. A change of the choice costs the address space's code, which is made
+    /// again as it is reached, and pays for that only over billions of instructions: so the choice is looked at
+    /// when an address space has run <see cref="AdaptInstructions"/> (and then after four times as many, and so
+    /// on), by the blocks that the guest's slices of time ended at, which are the blocks that run. A new address
+    /// space takes what those before it settled on, once <see cref="AdaptBlocks"/> of its blocks are of pages
+    /// that only address spaces with one and the same choice have run.
+    /// </summary>
+    public bool AdaptRegisters { get; init; } = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_ADAPT") == "1";
+    /// <summary>How many guest instructions an address space runs before its register map is looked at.</summary>
+    public long AdaptInstructions { get; init; } = long.TryParse(Environment.GetEnvironmentVariable("NUNKERNEL_CPU_ADAPT_AFTER"), out long after) && after > 0 ? after : 8_000_000_000;
+    /// <summary>How many blocks of a new address space must be of pages with a map to their name before it takes that map.</summary>
+    public int AdaptBlocks { get; init; } = int.TryParse(Environment.GetEnvironmentVariable("NUNKERNEL_CPU_ADAPT_BLOCKS"), out int n) && n > 0 ? n : 32;
     /// <summary>An SVC ends the run with <see cref="CpuExit.Syscall"/>; false: it is an instruction without a translation.</summary>
     public bool SvcExits { get; init; }
     /// <summary>Read the interrupt word at every block (several CPUs); false: only the budget ends a slice.</summary>
@@ -137,7 +161,8 @@ public sealed class CpuEnginePeers
 public readonly record struct CpuEngineStatistics(
     long Blocks, long Instructions, long CodeBytes, long StubBytes, TimeSpan TranslateTime, long NativeExits, long LinkExits,
     long IndirectMisses, long TlbFills, long HandBacks, long Invalidated, long PageRefills, long CacheFlushes, long Flushes, long Faults, long StoresIntoCode,
-    long Announced = 0, long PagesChecked = 0, long TwoPageAccesses = 0, long Switches = 0, long BroughtBack = 0, TimeSpan SwitchTime = default)
+    long Announced = 0, long PagesChecked = 0, long TwoPageAccesses = 0, long Switches = 0, long BroughtBack = 0, TimeSpan SwitchTime = default,
+    long HostInstructions = 0, long RegisterMaps = 0, long MapChanges = 0)
 {
     /// <summary>The counters of two engines together.</summary>
     public static CpuEngineStatistics operator +(CpuEngineStatistics a, CpuEngineStatistics b) => new(
@@ -145,7 +170,8 @@ public readonly record struct CpuEngineStatistics(
         a.NativeExits + b.NativeExits, a.LinkExits + b.LinkExits, a.IndirectMisses + b.IndirectMisses, a.TlbFills + b.TlbFills, a.HandBacks + b.HandBacks,
         a.Invalidated + b.Invalidated, a.PageRefills + b.PageRefills, a.CacheFlushes + b.CacheFlushes, a.Flushes + b.Flushes, a.Faults + b.Faults,
         a.StoresIntoCode + b.StoresIntoCode, a.Announced + b.Announced, a.PagesChecked + b.PagesChecked, a.TwoPageAccesses + b.TwoPageAccesses,
-        a.Switches + b.Switches, a.BroughtBack + b.BroughtBack, a.SwitchTime + b.SwitchTime);
+        a.Switches + b.Switches, a.BroughtBack + b.BroughtBack, a.SwitchTime + b.SwitchTime, a.HostInstructions + b.HostInstructions,
+        Math.Max(a.RegisterMaps, b.RegisterMaps), a.MapChanges + b.MapChanges);
 }
 
 /// <summary>
@@ -199,7 +225,8 @@ public sealed unsafe partial class CpuEngine : IDisposable
     // A window of guest memory for an access that lies in two pages (Bounce), and what to add to a guest address in it
     internal const int SBounce = STlbW + TlbSize * 16, BounceBytes = 128, BounceBefore = 32, SBounceAddend = SBounce + BounceBytes;
     internal const int SSpFloor = SBounceAddend + 8; // the lowest address of the host's stack that guest calls may push to (0: none known)
-    internal const int StateSize = SSpFloor + 8;
+    internal const int SHost = SSpFloor + 8;    // the host instructions that generated code has counted itself running
+    internal const int StateSize = SHost + 8;
 
     internal const int ExitLink = 1, ExitIndirect = 2, ExitSyscall = 3, ExitBudget = 4, ExitUnsupported = 5, ExitTlbMiss = 6, ExitGone = 7, ExitHandBack = 8, ExitPlain = 9, ExitCode = 10, ExitBounce = 11,
         ExitNotKept = 12; // (from the entry that tests the Windows convention elsewhere: a register it keeps came back changed)
@@ -228,6 +255,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         public uint Id;
         public ulong Vpage;
         public byte* Source;
+        public RegisterMap Map = null!; // the register map its blocks are made for
         public SourcePage Of = null!;
         public readonly List<Block> Blocks = [];
         // The page's blocks by where they start and their form, and (rarely there) those that were unlinked: the
@@ -251,6 +279,8 @@ public sealed unsafe partial class CpuEngine : IDisposable
         public bool Protected;      // the page is among _codeSources: no write-TLB entry holds it
         public bool Compared;       // and every block made from it has been compared with it since it is,
         public uint ComparedAt;     // at this count of the kernel's flushes
+        public RegisterMap? Liked;  // the register map of the address space that last settled on one while it ran this page's code
+        public bool Contested;      // (address spaces have settled on different ones: every program's pages, a C library's)
     }
 
     /// <summary>
@@ -268,6 +298,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         public uint FirstWord;
         public Form Form;
         public int SourceAt, DepsAt, DepsCount; // in the arena: Count words, then DepsCount pairs of (offset in the page, word)
+        public ulong Refers;          // how often its code refers to each guest register: two bits each, 3 for three and more
         public Block? Dead;           // a block of this pc before, whose entry jumps to this one's
     }
 
@@ -285,10 +316,28 @@ public sealed unsafe partial class CpuEngine : IDisposable
     }
 
     internal readonly CpuEngineOptions Opt;
-    internal readonly int[] Map = new int[32];
+    /// <summary>
+    /// Which guest registers the host's registers hold, with the ways into generated code and out of it that load
+    /// and store just those. Blocks are made for one such choice and enter each other only within it: a page's
+    /// code is made anew for every choice it runs under (<see cref="PageCode.Map"/>).
+    /// </summary>
+    internal sealed class RegisterMap
+    {
+        public int Id;
+        public uint Guests;                        // the guest registers held, as bits
+        public readonly int[] Host = new int[32];  // by guest register: its host register, or -1 (in the register file)
+        public byte* ExitCommon, ExitLinkCommon, ExitPlainCommon, IndirectMiss, TlbMiss, TlbMissJumped;
+        public delegate* unmanaged<byte*, byte*, byte*, byte*, int> Enter;
+    }
+
+    /// <summary>The map of the address space that is the CPU's now.</summary>
+    internal RegisterMap Map = null!;
+    private readonly List<RegisterMap> _maps = [];
+    private RegisterMap? _mapWanted;
+    private byte* _stubP, _stubEnd;
+    private long _mapChanges;
     internal readonly Asm A = new();
     internal byte* ColdP;
-    internal byte* ExitCommon, ExitLinkCommon, ExitPlainCommon, IndirectMiss, TlbMiss, TlbMissJumped;
     internal readonly List<Site> Sites = [];
     internal readonly List<PlainSite> PlainSites = [];
     internal PageCode? Translating;
@@ -299,10 +348,9 @@ public sealed unsafe partial class CpuEngine : IDisposable
     // A call with the runtime's transition out of managed code: generated code runs for as long as a slice lasts and
     // touches no managed memory, so a garbage collection must not wait for it (which SuppressGCTransition would have
     // it do: that is for calls of under a microsecond)
-    private readonly delegate* unmanaged<byte*, byte*, byte*, byte*, int> _enter;
     private readonly Translator _translator;
     private readonly PageCode?[] _slotPage = new PageCode?[SlotCount];
-    private readonly Dictionary<(ulong Vpage, nint Source), PageCode> _pageCodes = [];
+    private readonly Dictionary<(ulong Vpage, nint Source, int Map), PageCode> _pageCodes = [];
     private readonly Dictionary<nint, SourcePage> _bySource = [];
     private uint[] _arena = new uint[1 << 16];
     private int _arenaUsed;
@@ -341,7 +389,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     /// <summary>Guest calls and returns as the host's own: what the options ask for, where the host allows it.</summary>
     internal bool CallRet => Opt.CallRet && !ReturnsAreChecked;
 
-    private readonly int _stubCalls, _stubReturns;
+    private int _stubCalls, _stubReturns;
 
     /// <summary>
     /// The calls and returns of the host's in the code of the blocks made so far. Without <see cref="CallRet"/>
@@ -381,11 +429,13 @@ public sealed unsafe partial class CpuEngine : IDisposable
         _hotCommitted = OperatingSystem.IsWindows() ? _code : _hotEnd;
         _coldCommitted = OperatingSystem.IsWindows() ? _hotEnd : _codeEnd;
         CommitCode();
-        Array.Fill(Map, -1);
-        int mapped = Math.Min(options.Mapped.Length, options.FixedOffset ? s_hostRegs.Length - 1 : s_hostRegs.Length);
-        for (int i = 0; i < mapped; i++) Map[options.Mapped[i]] = s_hostRegs[i];
-        _enter = (delegate* unmanaged<byte*, byte*, byte*, byte*, int>)EmitStubs();
-        (_stubCalls, _stubReturns) = (A.Calls, A.Returns);
+        // The ways in and out, one set for each register map: the first now, the others as address spaces ask for them
+        _stubP = A.P;
+        _stubEnd = _stubP + Math.Min(StubBytes, options.CodeCacheBytes / 64);
+        uint guests = 0;
+        for (int i = 0; i < Math.Min(options.Mapped.Length, HostRegisters); i++) guests |= 1u << options.Mapped[i];
+        Map = _lives.Map = MapOf(guests, options.Mapped)!;
+        A.P = _stubEnd;
         _hotStart = A.P;
         _coldStart = ColdP;
         _translator = new Translator(this);
@@ -418,7 +468,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
 
     public CpuEngineStatistics Statistics => new(_translatedBlocks, _translatedInsns, A.P - _hotStart, ColdP - _coldStart,
         Stopwatch.GetElapsedTime(0, _translateTicks), _nativeExits, _linkExits, _indirectMisses, _tlbFills, _handBacks, _invalidated, _refills, _cacheFlushes, _flushes, _faults, _unprotected, _announcedPages, _checks, _twoPages,
-        _switches, _broughtBack, Stopwatch.GetElapsedTime(0, _switchTicks));
+        _switches, _broughtBack, Stopwatch.GetElapsedTime(0, _switchTicks), *(long*)(_state + SHost), _maps.Count, _mapChanges);
 
     // ---- NZCV, as generated code keeps it when it is not in the host's flags ----
 
@@ -536,10 +586,42 @@ public sealed unsafe partial class CpuEngine : IDisposable
     /// <summary>How much of the host's stack guest calls may take, at most.</summary>
     private const int CallStackBytes = 1 << 20;
 
-    private byte* EmitStubs()
+    /// <summary>The host registers that hold guest registers: one fewer where one of them holds the memory's base.</summary>
+    private int HostRegisters => Opt.FixedOffset ? s_hostRegs.Length - 1 : s_hostRegs.Length;
+
+    /// <summary>The room for the ways in and out of all the register maps, ahead of the blocks' code.</summary>
+    private const int StubBytes = 1 << 16;
+    private const int MapsMost = 8;
+
+    /// <summary>
+    /// The map that holds just these guest registers (the first of them in the host registers that take the
+    /// shortest instructions), made if there is none and room for one more; null: no room.
+    /// </summary>
+    private RegisterMap? MapOf(uint guests, ReadOnlySpan<int> order)
+    {
+        foreach (RegisterMap m in _maps) if (m.Guests == guests) return m;
+        if (_maps.Count >= MapsMost || _stubEnd - _stubP < 2048) return null;
+        var map = new RegisterMap { Id = _maps.Count, Guests = guests };
+        Array.Fill(map.Host, -1);
+        int next = 0;
+        foreach (int g in order)
+            if ((guests >> g & 1) != 0 && map.Host[g] < 0 && next < HostRegisters) map.Host[g] = s_hostRegs[next++];
+        byte* hot = A.P;
+        A.P = _stubP;
+        (int calls, int returns) = (A.Calls, A.Returns);
+        map.Enter = (delegate* unmanaged<byte*, byte*, byte*, byte*, int>)EmitStubs(map);
+        _stubCalls += A.Calls - calls; _stubReturns += A.Returns - returns;
+        _stubP = A.P;
+        if (hot != null) A.P = hot;
+        _maps.Add(map);
+        return map;
+    }
+
+    private byte* EmitStubs(RegisterMap map)
     {
         var a = A;
         int rb = BudgetReg;
+        int[] Map = map.Host;
         bool win = Opt.WindowsAbi || OperatingSystem.IsWindows();
         // What the caller has the engine keep, of what generated code uses: in Windows' convention RSI, RDI and the
         // vector registers from XMM6 as well (generated code uses XMM0 to XMM7)
@@ -549,7 +631,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         int room = win ? 32 + 8 : 8; // (RSP a multiple of 16 while generated code runs; XMM6 and XMM7)
 
         // exit_common: EAX = the reason. The guest's registers go back to the register file.
-        ExitCommon = a.P;
+        byte* ExitCommon = map.ExitCommon = a.P;
         for (int g = 0; g < 32; g++) if (Map[g] >= 0) a.MovMR(true, Asm.R14, Reg(g), Map[g]);
         a.MovMR(true, Asm.R13, SBudget, rb);
         a.Stmxcsr(Asm.R13, SMxcsr);               // the FP exceptions that generated code raised
@@ -563,26 +645,26 @@ public sealed unsafe partial class CpuEngine : IDisposable
         for (int i = kept.Length - 1; i >= 0; i--) a.Pop(kept[i]);
         a.Ret();
 
-        ExitLinkCommon = a.P; // EAX = the site
+        map.ExitLinkCommon = a.P; // EAX = the site
         a.MovMR(false, Asm.R13, SInfo, Asm.RAX);
         a.MovRI(Asm.RAX, ExitLink);
         a.JmpTo(ExitCommon);
 
-        ExitPlainCommon = a.P; // EAX = the site
+        map.ExitPlainCommon = a.P; // EAX = the site
         a.MovMR(false, Asm.R13, SInfo, Asm.RAX);
         a.MovRI(Asm.RAX, ExitPlain);
         a.JmpTo(ExitCommon);
 
-        IndirectMiss = a.P; // RAX = the guest pc
+        map.IndirectMiss = a.P; // RAX = the guest pc
         a.MovMR(true, Asm.R14, OffPc, Asm.RAX);
         a.MovRI(Asm.RAX, ExitIndirect);
         a.JmpTo(ExitCommon);
 
         // RAX = the guest address. Called, so that the return address says which access it is; where generated
         // code makes no calls (CallRet), jumped to with that address in RCX.
-        TlbMiss = a.P;
+        map.TlbMiss = a.P;
         a.Pop(Asm.RCX);
-        TlbMissJumped = a.P;
+        map.TlbMissJumped = a.P;
         a.MovMR(true, Asm.R13, SInfo2, Asm.RAX);
         a.MovMR(true, Asm.R13, SResume, Asm.RCX);
         a.MovRI(Asm.RAX, ExitTlbMiss);
@@ -682,9 +764,18 @@ public sealed unsafe partial class CpuEngine : IDisposable
     /// </summary>
     public CpuExit Run(byte* regs, ref long budget)
     {
+        long before = budget;
+        CpuExit exit = RunBlocks(regs, ref budget);
+        _lives.Ran += before - budget;
+        return exit;
+    }
+
+    private CpuExit RunBlocks(byte* regs, ref long budget)
+    {
         ulong* x = (ulong*)regs;
         ref ulong pc = ref x[32];
         if (*(int*)(_state + SPoll) != 0) TakeAnnounced();
+        if (_mapWanted is not null) ChangeMap();
         if (OperatingSystem.IsWindows()) *(nuint*)(_state + SSpFloor) = StackFloor();
         while (true)
         {
@@ -699,7 +790,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
             nint host = block.Entry;
         enter:
             *(long*)(_state + SBudget) = budget;
-            int reason = _enter(regs + RegsBias, _state, (byte*)host, (byte*)Opt.FixedOffsetBase);
+            int reason = Map.Enter(regs + RegsBias, _state, (byte*)host, (byte*)Opt.FixedOffsetBase);
             budget = *(long*)(_state + SBudget);
             if (_bounced) EndBounce();
             // FPSR's cumulative flags: invalid, divide by zero, overflow, underflow, inexact, as the host's MXCSR has them
@@ -836,6 +927,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
                         TakeAnnounced();
                         continue;
                     }
+                    if (Opt.AdaptRegisters) Sample(pc);
                     return CpuExit.Stop;
                 case ExitUnsupported or ExitGone:
                     if (Opt.NoChain && reason == ExitUnsupported) return CpuExit.Block;
@@ -955,11 +1047,11 @@ public sealed unsafe partial class CpuEngine : IDisposable
         if (source == null) return null;
         // (the slot's own page of before, nearly every time: an address space that had its turn again)
         PageCode? page = _slotPage[index];
-        if ((page is null || page.Vpage != vpage || page.Source != source) && !_pageCodes.TryGetValue((vpage, (nint)source), out page))
+        if ((page is null || page.Vpage != vpage || page.Source != source || page.Map != Map) && !_pageCodes.TryGetValue((vpage, (nint)source, Map.Id), out page))
         {
             if (!_bySource.TryGetValue((nint)source, out SourcePage? of)) _bySource[(nint)source] = of = new SourcePage();
-            page = new PageCode { Id = _nextPageId++, Vpage = vpage, Source = source, Of = of };
-            _pageCodes.Add((vpage, (nint)source), page);
+            page = new PageCode { Id = _nextPageId++, Vpage = vpage, Source = source, Of = of, Map = Map };
+            _pageCodes.Add((vpage, (nint)source, Map.Id), page);
             of.Codes.Add(page);
         }
         else
@@ -1043,7 +1135,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
             A.MovRI(Asm.RAX, b.Pc);
             A.MovMR(true, Asm.R14, OffPc, Asm.RAX);
             A.MovRI(Asm.RAX, ExitGone);
-            A.JmpTo(ExitCommon);
+            A.JmpTo(page.Map.ExitCommon);
             ColdP = A.P;
             A.P = (byte*)b.Entry;
             A.JmpTo(gone);
@@ -1173,6 +1265,24 @@ public sealed unsafe partial class CpuEngine : IDisposable
         if (block.Entry == 0) return block;
         _translatedBlocks++;
         _translatedInsns += block.Count;
+        if (Opt.AdaptRegisters && form == Form.Grouped)
+        {
+            History seen = _lives;
+            seen.Blocks++;
+            if (seen.Made.Count < 4096 && (seen.Made.Count == 0 || seen.Made[^1] != page.Of)) seen.Made.Add(page.Of);
+            if (!seen.Voted)
+            {
+                // A new address space mostly runs what others ran before it (a program started again, a browser's
+                // next process): the map they settled on for its own pages is likely to be right for it, and is
+                // taken while there is little code to make again. Pages that every program runs say nothing.
+                if (page.Of is { Liked: { } liked, Contested: false } && ++seen.Votes[liked.Id] == Opt.AdaptBlocks)
+                {
+                    seen.Voted = true;
+                    if (liked != Map) _mapWanted = liked;
+                }
+                else if (seen.Blocks >= Opt.AdaptBlocks * 256) seen.Voted = true; // (a program of its own)
+            }
+        }
         if (page.Dead is not null && page.Dead.Remove(Key(pc, form), out Block? dead))
         {
             block.Dead = dead;
@@ -1189,6 +1299,92 @@ public sealed unsafe partial class CpuEngine : IDisposable
             page.Of.ComparedAt = _flushClock;
         }
         return block;
+    }
+
+    /// <summary>
+    /// A slice of the guest's time is over, at the block that would have run next: slices end after so many
+    /// instructions, so the blocks they end at are the blocks that run, as often as they run. What those blocks
+    /// refer to is what the address space's register map is chosen by. (What its code refers to as it is made
+    /// says something else: a runtime's own code is made once and left, the code it compiles runs.)
+    /// </summary>
+    private void Sample(ulong pc)
+    {
+        History seen = _lives;
+        if (Lookup(pc) is { Entry: not 0 } block)
+        {
+            ulong refers = block.Refers;
+            for (int g = 0; refers != 0; g++, refers >>= 2) seen.Refers[g] += (long)(refers & 3);
+            seen.Samples++;
+        }
+        if (seen.LookAt == 0) seen.LookAt = Opt.AdaptInstructions;
+        if (seen.Ran >= seen.LookAt && seen.Samples >= 64) ConsiderMap(seen);
+    }
+
+    /// <summary>
+    /// Looks at what the blocks made for the address space refer to: if another choice of registers would hold
+    /// clearly more of the references than the one in use, it is wanted, and taken when the next run begins
+    /// (<see cref="ChangeMap"/>). A map that there is already is taken where it is nearly as good as the best
+    /// one: every map has its own copy of the code that runs under it. A change costs the code made so far, which
+    /// is made again as it is reached: so the next look is after four times as many instructions as the address
+    /// space has run until now, and each change asks for more than the one before.
+    /// </summary>
+    private void ConsiderMap(History seen)
+    {
+        seen.LookAt = seen.Ran * 4;
+        long[] refers = seen.Refers;
+        long all = 0;
+        for (int g = 0; g < 32; g++) all += refers[g];
+        // The registers referred to most, as many as there are host registers for
+        Span<int> best = stackalloc int[HostRegisters];
+        uint bestSet = 0;
+        long bestHeld = 0;
+        for (int n = 0; n < best.Length; n++)
+        {
+            int top = -1;
+            for (int g = 0; g < 32; g++)
+                if ((bestSet >> g & 1) == 0 && (top < 0 || refers[g] > refers[top])) top = g;
+            best[n] = top; bestSet |= 1u << top; bestHeld += refers[top];
+        }
+        RegisterMap now = _mapWanted ?? Map, near = now;
+        long nearHeld = Held(now);
+        foreach (RegisterMap m in _maps)
+            if (Held(m) > nearHeld) { near = m; nearHeld = Held(m); }
+        RegisterMap? wanted = null;
+        if ((bestHeld - nearHeld) * 100 > all * 2) wanted = MapOf(bestSet, best);
+        wanted ??= near;
+        if (wanted != now && (Held(wanted) - Held(now)) * 100 > all * (5 + 2 * seen.Changes))
+        {
+            _mapWanted = wanted;
+            seen.Changes++;
+            now = wanted;
+        }
+        // The pages it ran lately say so to the address spaces that come
+        foreach (SourcePage of in seen.Made)
+        {
+            if (of.Liked is { } was && was != now) of.Contested = true;
+            of.Liked = now;
+        }
+        seen.Made.Clear();
+
+        long Held(RegisterMap m)
+        {
+            long sum = 0;
+            for (int g = 0; g < 32; g++) if ((m.Guests >> g & 1) != 0) sum += refers[g];
+            return sum;
+        }
+    }
+
+    /// <summary>
+    /// Between two runs: the address space goes on under another register map. The guest's registers are all in
+    /// the register file then, and nothing of generated code is in flight. Its slots are emptied, so that no
+    /// block made for the map before is entered: the pages' code for this map is found, or made, as it is reached.
+    /// </summary>
+    private void ChangeMap()
+    {
+        Map = _lives.Map = _mapWanted!;
+        _mapWanted = null;
+        _mapChanges++;
+        ClearSlots();
     }
 
     /// <summary>The code of the plain form of the block at pc, made if there is none; 0 when the cache had to be emptied for it.</summary>
@@ -1253,6 +1449,8 @@ public sealed unsafe partial class CpuEngine : IDisposable
         _pageCodes.Clear(); _bySource.Clear(); _codeSources.Clear();
         Array.Clear(_codeHas);
         ForgetSpaces();
+        _lives.Made.Clear();
+        foreach (Space space in _spaces.Values) space.Lives.Made.Clear();
         Sites.Clear(); PlainSites.Clear();
         _arenaUsed = 0;
         Array.Clear(_slotPage);
@@ -1376,8 +1574,24 @@ public sealed unsafe partial class CpuEngine : IDisposable
         public readonly byte[] Life = new byte[Size];
         public readonly ushort[] Tag = new ushort[Size], AskedAt = new ushort[Size];
         public int Turn; // how many turns the address space has had
+        // The address space's code: how often its blocks refer to each guest register, how many blocks that is of,
+        // and the register map chosen by it (null: the engine's first)
+        public readonly long[] Refers = new long[32];
+        public int Blocks, Changes, Samples;
+        public long Ran, LookAt; // the guest instructions it has run, and when its map is looked at next
+        public RegisterMap? Map;
+        // The pages whose code was made for it since its map was looked at last, and (while it is new) which maps
+        // the address spaces before it settled on for such pages
+        public readonly List<SourcePage> Made = [];
+        public readonly int[] Votes = new int[MapsMost];
+        public bool Voted;
 
-        public void Clear() { Array.Clear(Life); Array.Clear(Tag); Turn = 0; }
+        public void Clear()
+        {
+            Array.Clear(Life); Array.Clear(Tag); Turn = 0;
+            Array.Clear(Refers); Blocks = Changes = Samples = 0; Ran = LookAt = 0; Map = null;
+            Made.Clear(); Array.Clear(Votes); Voted = false;
+        }
 
         /// <summary>The page is asked for, in this turn: the turns it is given from now on.</summary>
         public byte Ask(ulong vpage)
@@ -1485,10 +1699,16 @@ public sealed unsafe partial class CpuEngine : IDisposable
         {
             (_lives, space.Lives) = (space.Lives, _lives);
             _lives.Turn++;
+            Map = _lives.Map ?? _maps[0];
             Return(space);
             Spare(space);
         }
-        else _lives.Clear(); // (an address space that is not known: nothing has been seen of its pages)
+        else
+        {
+            _lives.Clear(); // (an address space that is not known: nothing has been seen of its pages)
+            Map = _maps[0];
+        }
+        _mapWanted = null;
         _switchTicks += Stopwatch.GetTimestamp() - start;
     }
 
@@ -1572,7 +1792,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         foreach (var (page, turns) in space.Code)
         {
             int index = (int)(page.Vpage & (SlotCount - 1));
-            if (Slot(index) != 0 || _pages.ResolveExec(page.Vpage) != page.Source) continue;
+            if (page.Map != Map || Slot(index) != 0 || _pages.ResolveExec(page.Vpage) != page.Source) continue;
             // Compared with its blocks, and no store by the engine since: or the slot stays empty, and whoever
             // enters the page fills it as ever
             if (page.Blocks.Count != 0 && !page.Of.Compared) continue;

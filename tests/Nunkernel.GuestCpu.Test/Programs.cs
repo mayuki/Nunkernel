@@ -31,7 +31,8 @@ internal static class Programs
     public const int Floats = 0x2f4;
     public const int Kept = 0x324;
     public const int Deep = 0x344;
-    public const int CallFar = 0x358;
+    public const int Others = 0x358;
+    public const int CallFar = 0x384;
     public const int Far = 0x1100;
 
     public static readonly (int At, uint[] Words)[] Runs =
@@ -278,10 +279,22 @@ internal static class Programs
             0x54000040, //  34c: b.eq 354 <Deep+0x10>
             0x97fffffd, //  350: bl 344 <Deep>
             0x00000000, //  354: udf #0
+            // Others
+            0x910006b5, //  358: add x21, x21, #0x1
+            0x8b1502d6, //  35c: add x22, x22, x21
+            0x8b1602f7, //  360: add x23, x23, x22
+            0x8b170318, //  364: add x24, x24, x23
+            0x8b180339, //  368: add x25, x25, x24
+            0x8b19035a, //  36c: add x26, x26, x25
+            0x8b1a037b, //  370: add x27, x27, x26
+            0xf1000400, //  374: subs x0, x0, #0x1
+            0x54ffff01, //  378: b.ne 358 <Others>
+            0x8b1a0361, //  37c: add x1, x27, x26
+            0x00000000, //  380: udf #0
             // CallFar
-            0x9400036a, //  358: bl 1100 <Far>
-            0x910fa000, //  35c: add x0, x0, #0x3e8
-            0x00000000, //  360: udf #0
+            0x9400035f, //  384: bl 1100 <Far>
+            0x910fa000, //  388: add x0, x0, #0x3e8
+            0x00000000, //  38c: udf #0
         ]),
         (0x1100,
         [

@@ -21,6 +21,12 @@ internal unsafe sealed class Asm
 
     public byte* P;
     public bool FlagsDirty;
+    /// <summary>
+    /// How many instructions were written (padding apart): the translator takes the difference over a stretch of a
+    /// block's own code, for the count that generated code can keep of the host instructions it runs
+    /// (<see cref="CpuEngineOptions.CountHostInstructions"/>).
+    /// </summary>
+    public long Written;
 
     private void B(int b) => *P++ = (byte)b;
     private void D(int v) { *(int*)P = v; P += 4; }
@@ -28,6 +34,7 @@ internal unsafe sealed class Asm
 
     private void Rex(bool w, int reg, int idx, int rm, bool force = false)
     {
+        Written++;
         int rex = 0x40 | (w ? 8 : 0) | ((reg >> 3) & 1) << 2 | ((idx >> 3) & 1) << 1 | ((rm >> 3) & 1);
         if (rex != 0x40 || force) B(rex);
     }
@@ -123,12 +130,12 @@ internal unsafe sealed class Asm
 
     // ---- flags as a value ----
 
-    public void Lahf() => B(0x9F);
-    public void Sahf() { B(0x9E); FlagsDirty = true; }
-    public void SetoAl() { B(0x0F); B(0x90); B(0xC0); }
-    public void Cmc() => B(0xF5);
-    public void Stc() => B(0xF9);
-    public void AddAl(int imm) { B(0x04); B(imm); FlagsDirty = true; }
+    public void Lahf() { Written++; B(0x9F); }
+    public void Sahf() { Written++; B(0x9E); FlagsDirty = true; }
+    public void SetoAl() { Written++; B(0x0F); B(0x90); B(0xC0); }
+    public void Cmc() { Written++; B(0xF5); }
+    public void Stc() { Written++; B(0xF9); }
+    public void AddAl(int imm) { Written++; B(0x04); B(imm); FlagsDirty = true; }
     public void MovM16R(int bas, int disp, int src) { B(0x66); Rex(false, src, 0, bas); B(0x89); ModMem(src, bas, disp); }
     public void Movzx16M(int dst, int bas, int disp) { Rex(false, dst, 0, bas); B(0x0F); B(0xB7); ModMem(dst, bas, disp); }
 
@@ -176,35 +183,35 @@ internal unsafe sealed class Asm
 
     /// <summary>F7 /kind: 4 mul, 5 imul, 6 div, 7 idiv (RDX:RAX).</summary>
     public void MulDiv(int kind, bool w, int src) { Rex(w, 0, 0, src); B(0xF7); ModRR(kind, src); FlagsDirty = true; }
-    public void Cqo(bool w) { if (w) B(0x48); B(0x99); }
+    public void Cqo(bool w) { Written++; if (w) B(0x48); B(0x99); }
     public void Lzcnt(bool w, int dst, int src) { B(0xF3); Rex(w, dst, 0, src); B(0x0F); B(0xBD); ModRR(dst, src); FlagsDirty = true; }
 
     // ---- control ----
 
     /// <summary>jcc rel32; returns the address of the displacement, to patch.</summary>
-    public byte* Jcc(int cc) { B(0x0F); B(0x80 | cc); byte* at = P; D(0); return at; }
-    public byte* Jmp() { B(0xE9); byte* at = P; D(0); return at; }
-    public byte* Jcc8(int cc) { B(0x70 | cc); byte* at = P; B(0); return at; }
-    public byte* Jmp8() { B(0xEB); byte* at = P; B(0); return at; }
-    public void JmpTo(byte* target) { B(0xE9); D(checked((int)(target - (P + 4)))); }
-    public void JccTo(int cc, byte* target) { B(0x0F); B(0x80 | cc); D(checked((int)(target - (P + 4)))); }
+    public byte* Jcc(int cc) { Written++; B(0x0F); B(0x80 | cc); byte* at = P; D(0); return at; }
+    public byte* Jmp() { Written++; B(0xE9); byte* at = P; D(0); return at; }
+    public byte* Jcc8(int cc) { Written++; B(0x70 | cc); byte* at = P; B(0); return at; }
+    public byte* Jmp8() { Written++; B(0xEB); byte* at = P; B(0); return at; }
+    public void JmpTo(byte* target) { Written++; B(0xE9); D(checked((int)(target - (P + 4)))); }
+    public void JccTo(int cc, byte* target) { Written++; B(0x0F); B(0x80 | cc); D(checked((int)(target - (P + 4)))); }
     public void JmpReg(int r) { Rex(false, 0, 0, r); B(0xFF); ModRR(4, r); }
     public void JmpMemIdx(int bas, int idx, int scale, int disp) { Rex(false, 0, idx, bas); B(0xFF); ModMemIdx(4, bas, idx, scale, disp); }
     public void Push(int r) { Rex(false, 0, 0, r); B(0x50 | (r & 7)); }
     public void Pop(int r) { Rex(false, 0, 0, r); B(0x58 | (r & 7)); }
     /// <summary>How many calls and returns of the host's were written: where the host checks returns, generated code may have none.</summary>
     public int Calls, Returns;
-    public void Ret() { B(0xC3); Returns++; }
-    public void RetImm(int bytes) { B(0xC2); B(bytes); B(bytes >> 8); Returns++; }
-    public void PushImm(int imm) { B(0x68); D(imm); }
-    public byte* Call() { B(0xE8); byte* at = P; D(0); Calls++; return at; }
-    public void CallTo(byte* target) { B(0xE8); D(checked((int)(target - (P + 4)))); Calls++; }
+    public void Ret() { Written++; B(0xC3); Returns++; }
+    public void RetImm(int bytes) { Written++; B(0xC2); B(bytes); B(bytes >> 8); Returns++; }
+    public void PushImm(int imm) { Written++; B(0x68); D(imm); }
+    public byte* Call() { Written++; B(0xE8); byte* at = P; D(0); Calls++; return at; }
+    public void CallTo(byte* target) { Written++; B(0xE8); D(checked((int)(target - (P + 4)))); Calls++; }
     public void Int3() => B(0xCC);
 
     // ---- more of the integer set ----
 
     /// <summary>test al, imm8</summary>
-    public void TestAl(int imm) { B(0xA8); B(imm); FlagsDirty = true; }
+    public void TestAl(int imm) { Written++; B(0xA8); B(imm); FlagsDirty = true; }
     /// <summary>cmp [bas], reg at 1 &lt;&lt; size bytes: the flags of memory minus register.</summary>
     public void CmpMR(int size, int bas, int reg)
     {
@@ -221,7 +228,7 @@ internal unsafe sealed class Asm
     public void Rol16(int r, int imm) { B(0x66); Rex(false, 0, 0, r); B(0xC1); ModRR(ROL, r); B(imm); FlagsDirty = true; }
     public void MovMI64(int bas, int disp, int imm) => MovMI32(true, bas, disp, imm);
     /// <summary>jrcxz rel8: a jump that reads no flags.</summary>
-    public byte* Jrcxz() { B(0xE3); byte* at = P; B(0); return at; }
+    public byte* Jrcxz() { Written++; B(0xE3); byte* at = P; B(0); return at; }
     public void CmovRM(int cc, bool w, int dst, int bas, int disp) { Rex(w, dst, 0, bas); B(0x0F); B(0x40 | cc); ModMem(dst, bas, disp); }
     /// <summary>cmp a, b at 1 &lt;&lt; size bytes.</summary>
     public void CmpRR(int size, int a, int b)
@@ -264,6 +271,7 @@ internal unsafe sealed class Asm
 
     private void Vex(int pp, int map, bool w, int reg, int vvvv, int rm, int idx)
     {
+        Written++;
         bool r = reg >= 8, x = idx >= 8, b = rm >= 8;
         if (map == M0F && !w && !x && !b) { B(0xC5); B((r ? 0 : 0x80) | (~vvvv & 15) << 3 | pp); }
         else { B(0xC4); B((r ? 0 : 0x80) | (x ? 0 : 0x40) | (b ? 0 : 0x20) | map); B((w ? 0x80 : 0) | (~vvvv & 15) << 3 | pp); }
@@ -291,7 +299,7 @@ internal unsafe sealed class Asm
     public void VMFlags(int pp, int map, int op, int reg, int bas, int disp) { VM(pp, map, op, reg, 0, bas, -1, disp); FlagsDirty = true; }
 
     /// <summary>vzeroupper: the upper halves of the YMM registers cleared, and the CPU told that they are.</summary>
-    public void Vzeroupper() { B(0xC5); B(0xF8); B(0x77); }
+    public void Vzeroupper() { Written++; B(0xC5); B(0xF8); B(0x77); }
 
     public static void Patch32(byte* at, byte* target) => *(int*)at = checked((int)(target - (at + 4)));
     /// <summary>Where the jump whose displacement is at this address goes.</summary>

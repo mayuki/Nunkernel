@@ -11,6 +11,8 @@ bench/build.sh                                         # needs gcc-aarch64-linux
 dotnet bin/Release/net10.0/a64x.dll bench/out/kb.a64                    # seven integer kernels, through the software TLB
 dotnet bin/Release/net10.0/a64x.dll --fixed-offset bench/out/kb.a64     # the same with guest memory at a fixed offset
 dotnet bin/Release/net10.0/a64x.dll bench/out/cold.a64 16               # 40,000 functions, sixteen passes
+bench/count.sh                                                          # kb's host instructions a guest instruction, by part
+NUNKERNEL_CPU_COUNT=1 dotnet bin/Release/net10.0/a64x.dll bench/out/kb.a64   # the same count for any run (A64X_DUMP=prefix: the code)
 dotnet bin/Release/net10.0/a64x.dll --translate-all FILE.so             # the translator's own speed on a real binary
 
 export LD_LIBRARY_PATH=...                             # where libunicorn.so.2 is (pip install unicorn: site-packages/unicorn/lib)
@@ -53,6 +55,7 @@ FUZZ_SIMD=1 dotnet bin/Release/net10.0/a64x.dll --fuzz 300000 --seed 2002 --fpsr
 | `gen-programs.py` | The unit tests' programs from their assembly source |
 | `bench/kb.c` | The integer micro-benchmarks (GPL-2.0-or-later: partly unkernel's `kbench.c`) |
 | `bench/gen-cold.py` | Writes the cold-code benchmark |
+| `bench/count.sh` | The count of host instructions in generated code for `kb`, for one checkout or several (a measure that is the same every run) |
 | `bench/sdk-bench.sh`, `bench/qemu-system.py` | The .NET SDK workload, and the script that ran it under QEMU's system mode |
 | `bench/node/` | The Node.js workload (`node-bench.sh` and its scripts; `crypto-parts.js` times the parts of the crypto one) |
 | `bench/browser/` | The browser workload: `fetch.sh` gets Debian's headless Chromium for the guest (with `debclosure.py`), `br.sh` starts it there, `browser-bench.sh` loads the pages |

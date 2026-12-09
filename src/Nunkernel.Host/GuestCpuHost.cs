@@ -77,6 +77,9 @@ internal sealed unsafe class GuestCpuHost : IDisposable
             TlbEntries = Env("NUNKERNEL_CPU_TLB") is { } tlb ? int.Parse(tlb) : defaults.TlbEntries,
             AccessGroups = Env("NUNKERNEL_CPU_GROUPS") != "0",
             Spaces = Env("NUNKERNEL_CPU_SPACES") is { } spaces ? int.Parse(spaces) : defaults.Spaces,
+            // (each address space with the registers its own code refers to most, unless a map is given or
+            // NUNKERNEL_CPU_ADAPT=0 says no)
+            AdaptRegisters = Env("NUNKERNEL_CPU_MAP") is null && Env("NUNKERNEL_CPU_ADAPT") != "0",
             Peers = severalCpus ? new CpuEnginePeers() : null,
             PollInterrupts = severalCpus,
         };

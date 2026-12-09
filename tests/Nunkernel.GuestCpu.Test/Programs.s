@@ -275,6 +275,19 @@ Deep:   // x0 calls, each made inside the one before and none returned from; x1 
         bl      15b
 16:     udf     #0
 
+Others: // x0 times: registers that a C compiler's code keeps values in, each added to the next; x1 = the last two's sum
+18:     add     x21, x21, #1
+        add     x22, x22, x21
+        add     x23, x23, x22
+        add     x24, x24, x23
+        add     x25, x25, x24
+        add     x26, x26, x25
+        add     x27, x27, x26
+        subs    x0, x0, #1
+        b.ne    18b
+        add     x1, x27, x26
+        udf     #0
+
 CallFar: // x0 = what the function at x10's page start + 0x100 leaves there, called by a branch across pages
         bl      Far
         add     x0, x0, #1000

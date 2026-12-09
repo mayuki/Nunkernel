@@ -295,7 +295,7 @@ internal unsafe sealed partial class Translator
             Patch32(patch, a.P);
             a.MovRI(RAX, (ulong)_e.PlainSites.Count);
             _e.PlainSites.Add(new CpuEngine.PlainSite { PatchAt = (nint)patch, Pc = pc });
-            a.JmpTo(_e.ExitPlainCommon);
+            a.JmpTo(_m.ExitPlainCommon);
         }
     }
 }
