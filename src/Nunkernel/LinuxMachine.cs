@@ -105,7 +105,7 @@ public sealed record LinuxMachineOptions
     /// <summary>
     /// Run the guest's code on the host's own engine instead of kwemu's JIT (experimental, off by default): AArch64
     /// translated straight to machine code, kwemu's interpreter for what has no translation. See
-    /// <see cref="KernelOptions.EnableGuestCpu"/>; x64 Linux and one CPU only, ignored elsewhere. The kernel runs
+    /// <see cref="KernelOptions.EnableGuestCpu"/>; x64 Linux with AVX2 and one CPU only, ignored elsewhere. The kernel runs
     /// rewritten for it (<see cref="KernelCpuHooks"/>), so its saved assembly is not used.
     /// </summary>
     public bool EnableGuestCpu { get; init; }

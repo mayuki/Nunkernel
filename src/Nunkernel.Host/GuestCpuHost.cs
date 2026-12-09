@@ -17,8 +17,10 @@ public sealed record GuestCpuStatistics(
 /// <summary>
 /// The guest's CPU on the host's side (docs/guest-cpu-engine.md): where the kernel calls kwemu's run loop, the host
 /// runs the guest's code as machine code (<see cref="CpuEngine"/>) and calls kwemu itself, the body of that loop,
-/// only for what the engine does not have: an instruction without a translation, an access that faults or crosses a
-/// page, a store into translated code, and the end of a slice. Every event the kernel sees is still kwemu's.
+/// only for what the engine does not have: an instruction without a translation, an instruction that hands itself
+/// back (an access that faults or crosses a page, a store into translated code, floating point that the host does
+/// not compute as A64 does), and the end of a slice. The events the kernel sees are kwemu's, but for a system call
+/// and for the fault of a store-exclusive, which the host makes as kwemu does.
 /// </summary>
 /// <remarks>
 /// The kernel's Wasm is rewritten for it (<see cref="KernelCpuHooks"/>). The engine reads the guest's page tables

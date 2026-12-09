@@ -1,47 +1,188 @@
 # A guest CPU engine on the host
 
-Whether rewriting kwemu's interpreter, or replacing kwemu with another emulator, could make guest code (.NET,
-Node.js, a browser: programs that bring a JIT and a virtual machine of their own) much faster, with effort and
-difficulty left out of the question. It follows `dotnet-guest-performance.md` (on the branches
-`claude/stoic-feynman-o5ngnw` and `claude/festive-davinci-6ox5zv`, "the performance branch" below), whose
-measurements it starts from, and adds three of its own: the same workload on QEMU, a prototype that translates
-AArch64 straight to x64 machine code (`eng/a64x`), and a benchmark of code that runs only a few times.
+Guest code (.NET, Node.js, a browser: programs that bring a JIT and a virtual machine of their own) ran slowly
+under kwemu, and tuning kwemu's interpreter, its JIT and the host's compiler for it had not changed that much
+(`dotnet-guest-performance.md` on the branches `claude/stoic-feynman-o5ngnw` and `claude/festive-davinci-6ox5zv`,
+"the performance branch" below). This document is the study of whether a rewritten interpreter or another emulator
+could, with effort and difficulty left out of the question, and the account of what was then built: **an engine on
+the host's side that translates the guest's AArch64 code straight to x64 machine code** (`src/Nunkernel.GuestCpu`,
+`--cpu-native`), with kwemu left in place for what the engine does not run.
 
 ## In short
 
-- **Not a new interpreter.** kwemu's interpreter is already good at what only an interpreter can do, the first
-  execution of code: 25 ns per instruction, decoding included, where QEMU's translator takes 700 ns and the
-  prototype's 200 ns. What it loses is the second to the fifty-thousandth execution, which it also runs, at 3 ns
-  per instruction in a hot loop and 18 ns over a million instructions of code, because a block has to run 2^19
-  instructions before it is compiled. A rewritten interpreter might halve those numbers; translated code divides
-  them by ten.
-- **Not another emulator of the usual kind either.** QEMU 8.2 runs the .NET SDK workload no faster than Nunkernel
-  does: 157 s in system mode and 120 s in user mode against 154 s, on the same host and the same guest files. Under
-  QEMU's user mode a compiler run (csc) spends 60% of its time in QEMU itself (its translator and helpers) and 37% in
-  the code it translated. The workload is cold code on any emulator; what decides is what the first executions cost
-  and how soon the fast code is there.
-- **What is worth building is a tier that kwemu cannot have: guest code translated straight to the host's machine
-  code, on the host's side, at 500 to 800 times less than today's compile cost.** kwemu's JIT can only emit Wasm,
-  and here a Wasm module costs 12 ms to turn into machine code (RyuJIT), 92 µs per guest instruction; hence the
-  threshold of 2^19 instructions, and hence the interpreter's 58% of the time. The prototype translates AArch64 to
-  x64 in one pass at 0.12–0.19 µs per guest instruction (32 MiB of guest code a second, measured on all of
-  `libcoreclr.so`), so that code can be translated after about a dozen executions instead of some 50,000.
-- **The translated code is also better than what the Wasm path arrives at**, for the same reason: it is made from
-  the guest's instructions, not from kwemu's Wasm for them. On integer benchmarks the prototype runs at 1.3–1.7
-  times the native x64 time with the guest's memory at a fixed offset and 1.8–2.0 times with a software TLB like
-  kwemu's inline; kwemu's compiled code takes 3.5–4.0 times, QEMU's 2.7–3.2 (user mode) and 4.2–4.4 (system
-  mode), kwemu's interpreter 14.8. Its blocks are 13–19 bytes of x64 per guest instruction where kwemu's modules
-  come to 110.
-- **Estimated, not measured:** the SDK workload 2.5 to 4.5 times as fast as now (a boot of 181 s in 40–70 s), code
-  that stays hot about twice as fast as kwemu's compiled code, and what is interpreted today 5–15 times as fast.
-  The estimate and what it assumes are under [What it could gain](#what-it-could-gain).
-- kwemu stays: as the interpreter for first executions, as the fallback for every instruction the translator does
-  not have yet, and as the reference to test against. Its contract with the kernel is ten functions
-  (`include/kw_emu.h`), and its JIT already has the protocol the new tier needs (a miss or an untranslated
-  instruction hands the instruction back to the interpreter), so the tier can come in behind one new host import
-  and grow from the integer instructions outwards.
+- **The .NET SDK workload runs 3.8 to 4 times as fast** as with kwemu's JIT (206 s to 51–54 s for the benchmark
+  script; a compiler run 14.9 s to 3.1 s; `dotnet build` 58 s to 15 s), and shell workloads 3.5 to 3.7 times
+  (1.3 times where the kernel does most of the work). Against kwemu's interpreter alone it is 10 to 16 times.
+  On the study's host QEMU's user mode took 120 s for the script, Nunkernel with kwemu 154 s and the x64 SDK on
+  the host itself 6.8 s; by the same proportion the engine is at about three times QEMU's speed and six times the
+  native time (not measured side by side).
+- **Not a new interpreter, and not another emulator of the usual kind.** kwemu's interpreter was already good at
+  what only an interpreter can do, and QEMU 8.2 ran the workload no faster than kwemu did. What was missing was a
+  tier that kwemu cannot have, because kwemu is Wasm inside the kernel and can only make more Wasm, which costs the
+  host 12 ms a module to compile: machine code made from the guest's instructions themselves, in one pass, at a
+  quarter of a microsecond an instruction, so that code is translated the first time it is reached.
+- **99.99% of the guest's instructions run as machine code** on that workload (28.8 G of them; 2.6 M are left to
+  kwemu's interpreter): the integer set, the atomics, exclusives, scalar floating point and the AdvSIMD
+  instructions that a profile of the interpreter's work showed, each added by that profile.
+- **The engine computes what the architecture says**, checked against Unicorn (QEMU's CPU) instruction by
+  instruction: tens of millions of random tests with random registers and memory agree in every register, flag,
+  FPSR bit and byte of memory. Where x64 and A64 differ (NaNs, conversions out of range, the underflow flag) the
+  translated instruction notices and leaves that case to kwemu's interpreter.
+- **kwemu stays**: as the interpreter for the instructions without a translation and for the cases handed back,
+  as the maker of every event the kernel sees but system calls, and as the whole CPU on hosts and configurations
+  the engine does not cover (it makes x64 code for Linux with AVX2, for one guest CPU).
 
-## Where the time goes now, and why
+## The engine as built
+
+```text
+kernel (Wasm → CIL)                               host (C#)
+  user_mode_loop()
+    └─ kw_run(cpu, regs) ──► tier.run, rewritten ─► GuestCpuHost.Run: machine code for regs.pc? made if not
+         ▲                                            │
+         │                                            ▼
+         │                                  blocks of machine code, jumping to one another, until
+         │                                    · a system call ───────────────► the event, made by the host
+         │                                    · the budget does not cover the next block ─► kwemu ends the slice
+         │                                    · an instruction without a translation, or one that hands itself
+         │                                      back (a fault, a NaN, a store into translated code)
+         │                                                                     ─► kwemu's interpreter for it, then on
+         └── event (KW_EV_SYSCALL, _FAULT, _BUDGET, ...) with regs exact
+```
+
+**How it is put in.** The kernel is the repository's `unkernel.wasm` as it is. With `--cpu-native`
+(`LinuxMachineOptions.EnableGuestCpu`) its Wasm is rewritten before it is compiled (`KernelCpuHooks`, by function
+name): kwemu's run loop (`tier.run`) becomes a call to the host, with its own body kept as another function that
+the host calls when it wants kwemu to run something; `kw_set_pgd`, `kw_flush_tlb_all` and `kw_flush_tlb_range`
+tell the host first. kwemu's JIT is off. Nothing of the kernel is patched or rebuilt, and without the option the
+kernel is byte for byte what it was.
+
+**The contract is kwemu's** (`include/kw_emu.h`): the register file where the kernel has it (`struct kw_regs`),
+the instruction budget counted down exactly, events with the registers at an instruction boundary, page tables
+(the Sv48 layout) that the CPU reads and never writes. The host walks them as kwemu does, and where an entry
+lacks a bit the access is kwemu's, which raises the fault.
+
+**The translator** (`Translator*.cs`) makes x64 from AArch64 in one pass over a block (the instructions up to the
+first unconditional transfer, within a page), with no intermediate representation:
+
+- Nine guest registers live in host registers, the others are operands in the register file. NZCV stays in the
+  host's flags from the instruction that sets it to those that read it, and is stored only where a reader may not
+  find it there (a look ahead through the page decides).
+- Blocks jump straight to one another. Within a page that needs nothing; a jump to another page compares that
+  page's slot first (below). A guest call is a host call and a guest return a host return, so the host predicts
+  returns; other indirect branches go through a jump cache of 65,536 entries.
+- A load or store looks its page up in a software TLB inline (16,384 entries for reads and as many for writes; an
+  entry is the page's address and what to add). Accesses through one base register at small offsets, which is most
+  of them (a frame, an object), are checked once for their whole range by the first of them; the others only add
+  (`Translator.Groups.cs`). A miss leaves generated code; the engine fills the entry and comes back, or the
+  access is the interpreter's.
+- Floating point and vectors are the host's (AVX2, FMA): the V registers stay in the register file and XMM
+  registers carry what an instruction works on. FPSR's cumulative flags are the host's MXCSR's, collected whenever
+  generated code is left.
+
+**When is a block's code right?** A block is made from one page of guest memory, and it may run while its virtual
+page still is that page and the words it was made from are what the page holds. The first is a slot per virtual
+page that the kernel's flushes empty and that generated code compares before it enters a block of another page;
+the second is checked when a slot is filled again, block by block, and at once when the guest stores into a page
+that has blocks (the write TLB never holds such a page, so the store leaves generated code) or announces new code
+(IC IVAU). A JIT in the guest that writes its code through one mapping and runs it through another, as .NET does,
+is covered by the first rule, since both mappings are the same page of memory.
+
+**Exactness.** Whatever the engine runs it runs as the architecture says, and what it cannot it leaves to kwemu:
+
+- An instruction without a translation ends its block; kwemu's interpreter runs it (and its neighbours without
+  one) and the engine goes on behind it.
+- An instruction can hand itself back before it has changed anything: an access whose page the TLB may not hold
+  (a fault is due, or the page is translated code), an atomic access that is not aligned, floating point when
+  FPCR is not zero (checked once a block), an FP result that is a NaN or the smallest normal number (where A64's
+  rules for NaNs and for the underflow flag are not the host's), a conversion to an integer that may not fit.
+- Atomics and exclusives are translated for one CPU: an instruction is atomic because nothing runs between its
+  parts, and the monitor of LDXR and STXR is the engine's own, closed wherever the kernel clears kwemu's.
+- Saturating instructions set FPSR.QC themselves.
+
+What is weaker than kwemu, and said in `GuestCpuHost`: a store into code takes effect at once only where the
+engine has translated that code; otherwise at the next IC IVAU or flush, as on hardware. NZCV in an event's
+registers is what the guest's code can still read (flags that the code sets again before it reads them may be
+older ones). An instruction set option that kwemu has switched off is not switched off in the engine.
+
+**What it runs.** All of the integer instructions; LDAR, STLR, LDAPR, CAS, SWP and the LD\<op\> atomics, LDXR
+and STXR; loads and stores of B, H, S, D and Q registers in every addressing form, LD1 and ST1 of registers and
+of single elements, LD1R; DC ZVA, the cache cleaning forms, barriers, MRS and MSR of TPIDR_EL0, MRS of FPCR,
+DCZID_EL0 and CTR_EL0, SVC. Scalar FP: arithmetic, fused multiply-add, compares and conditional compares,
+conditional select, the conversions to and from integers, the rounding instructions, the moves. AdvSIMD:
+immediates, DUP, INS, UMOV, SMOV, the logical instructions, add and subtract, compares, maxima and minima,
+multiplication, the pairwise forms, saturating add and subtract, shifts by an immediate and by a register, the
+widening and narrowing instructions, ZIP, UZP, TRN, EXT, TBL of one register, CNT, REV, XTN and the saturating
+narrows, the reductions. Not yet: IC IVAU (kwemu must see it, for its own decoded code), the pairs of exclusives
+and CASP, SHA-1 and SHA-2, AES and PMULL, vector floating point, LD2 to LD4, TBL of several registers, MSR of
+FPCR and FPSR. On the SDK workload those are 2 M calls of the interpreter, a quarter of them IC IVAU.
+
+### Measured
+
+The host of these measurements is a second one (4 cores of a Xeon at 2.1 GHz in a virtual machine, .NET 11), about
+1.3 times slower than the study's: Nunkernel with kwemu's JIT takes 206 s for the SDK script here and took 154 s
+there. Both columns of a table are from one session.
+
+The SDK script of the study (`dotnet --version`, csc on a small program three times, the program twice,
+`dotnet new console`, `restore`, `build`, `build --no-incremental`, the built app), `--distro debian --mem 2048
+--precompile`, seconds:
+
+| | `--version` | csc (three runs) | The program | `new` | `restore` | `build` | `build --no-incremental` | The app | Whole script |
+|---|---|---|---|---|---|---|---|---|---|
+| kwemu (JIT) | 2.63 | 16.2, 15.1, 14.9 | 0.72, 0.70 | 15.0 | 23.2 | 57.9 | 59.0 | 0.48 | 206 |
+| `--cpu-native` | 1.41 | 4.4, 3.2, 3.1 | 0.34, 0.18 | 4.0 | 6.2 | 15.8 | 15.2 | 0.13 | 54 |
+
+(51 to 54 s over several runs.) The five workloads of `docs/architecture.md` in the base shell, each one's third
+run, seconds:
+
+| | Shell loop | awk | sort | md5sum of 32 MiB | gzip |
+|---|---|---|---|---|---|
+| kwemu's interpreter (`--no-jit`) | 3.05 | 16.9 | 6.40 | 1.28 | 3.97 |
+| kwemu (JIT) | 0.60 | 4.04 | 1.64 | 0.17 | 1.19 |
+| `--cpu-native` | 0.18 | 1.03 | 0.46 | 0.13 | 0.33 |
+
+What the engine did for the SDK script: 28.8 G instructions as machine code and 2.6 M by the interpreter in 2.0 M
+calls; 1.47 M blocks of 12.8 M instructions translated in 5.4 s (0.4 µs an instruction with everything around
+it; the translator alone takes 0.25 µs), into 176 MiB of code and 79 MiB of stubs; 13 M exits from generated code,
+of them 5.6 M to fill a TLB entry, 3.5 M for an indirect branch the jump cache did not have, 1.9 M to link a jump
+and 1.2 M accesses handed back, nearly all of them page faults.
+
+Where the host's time goes then (`perf`, the whole script): 60% in generated code, 23% in the host's managed code
+(about 14% the engine's own: looking blocks up, checking pages, filling TLB entries, translating; the kernel in
+CIL is small), 5% the host's kernel, 7% the runtime. Within generated code a third is the TLB look-ups (before
+they were grouped), a sixth arrives at blocks (the front end: the code is large, 28 bytes of x64 and 14 of stubs
+per guest instruction), an eighth is the register file. A guest instruction costs 1.1 ns on average there, three
+times what it costs in a small hot loop.
+
+### Tested
+
+- **Against Unicorn, instruction by instruction** (`eng/a64x --fuzz`): tests of one to eight instructions, random
+  words of every class or the words that workloads ran, with random registers (pointers, edge values, the FP
+  values that FP has rules for) on random memory, run by the engine and by Unicorn 2.1's `max` CPU; then every
+  general register, SP, pc, NZCV, FPSR, every V register and the memory must be equal. Tens of millions of tests
+  pass in each mode (flags always stored, or stored where needed). The first runs found encodings that the
+  translator took and the architecture does not have, a compare with an immediate taken for a copy of the stack
+  pointer, and the conversions' flags; Unicorn's own errors found on the way (LDSMAX and LDSMIN of less than 64
+  bits compared without the sign) are left out of the tests.
+- **Without Unicorn** (`tests/Nunkernel.GuestCpu.Test`): the same random tests replayed against the digests of
+  runs that Unicorn agreed with, and small programs for what the engine does where it stops: the budget,
+  hand-backs, the monitor, code that changes, pages mapped anew.
+- **Under the kernel** (`tests/Nunkernel.Test/GuestCpuTests.cs`): a shell workload against kwemu's interpreter,
+  and CoreCLR's runtime checks (threads, GC, exceptions, its JIT, SIMD, crypto, files, processes, sockets).
+- Lock-step against Unicorn on whole programs (`eng/a64x --lockstep`), as the prototype had it.
+
+### Diagnostics
+
+`-v` prints the engine's counters at the end. `NUNKERNEL_CPU_UNTRANSLATED=file` writes every instruction word the
+interpreter was called for and how often (and `file.handback`: the translated instructions handed back);
+`NUNKERNEL_CPU_DUMP=prefix` the generated code and its blocks, for a profiler's samples;
+`NUNKERNEL_CPU_MAP`, `NUNKERNEL_CPU_TLB`, `NUNKERNEL_CPU_GROUPS=0`, `NUNKERNEL_CPU_CACHE_MB` and
+`NUNKERNEL_CPU_HUGEPAGES=0` try other register maps, TLB sizes, no access groups, another code cache and small
+pages.
+
+## Where the time went under kwemu, and why
+
+The measurements from here to [The design](#the-design-and-what-became-of-it) are the study's, made before the
+engine existed and on the first host (see the note under the tables above).
 
 From `dotnet-guest-performance.md` (the SDK benchmark's boot, 31.6 G guest instructions in about 181 s of the
 kernel's thread, with the repository's kernel and its patches):
@@ -255,196 +396,93 @@ workload. Nor is there a reason to replace kwemu's part that works (the decoder,
 MMU and its coherence rules, exact faults). What is worth replacing is its second tier and, in time, its run loop:
 by an engine on the host's side that the kernel reaches through kwemu's contract.
 
-## The design
+## The design, and what became of it
 
-```text
-kernel (Wasm → CIL)                               host (C#)
-  user_mode_loop()
-    └─ kw_run(cpu, regs) ──────────────► dispatcher: is there native code for regs.pc?
-         ▲      │                           │ yes                         │ no
-         │      │                           ▼                             ▼
-         │      │                 native code, blocks linked     kwemu's interpreter (CIL) for this block,
-         │      │                 to one another, until           counting; at the threshold:
-         │      │                   · a system call, a fault,       translate (0.15 µs an instruction),
-         │      │                     an interrupt, the budget      link, run
-         │      │                   · an instruction or an
-         │      │                     access it hands back ──────► kwemu's interpreter for that instruction
-         │      ▼
-         └── event (KW_EV_SYSCALL, _FAULT, _INTERRUPT, _BUDGET, ...) with regs exact
-```
+The study proposed the tier in steps, starting inside kwemu. What was built differs where measuring showed a
+shorter way:
 
-**The contract is small.** Everything between the kernel and its CPU is in `include/kw_emu.h`: `kw_cpu_init`,
-`kw_run`, `kw_set_pgd`, `kw_flush_tlb_all`, `kw_flush_tlb_range`, `kw_clear_reservation`, `kw_set_isa`,
-`kw_isa_supported`, `kw_host_reset` and `kw_abi_version`; a register file with a fixed layout (`struct kw_regs`,
-in the task's `pt_regs`); seven events; page tables in the Sv48 layout that the CPU walks and never writes. The
-kernel does not know how `kw_run` runs code. The repository builds its own kernel with patches to kwemu (the
-performance branch), and its compiler knows every kernel function by name, so either a patch or the compiler can
-put host code behind these functions.
+- **The host drives from the start.** The plan was to keep `tier.run` as the loop and have it call the host for
+  hot blocks. But `tier.run` asked for less than a block's instructions falls back to its reference interpreter
+  with a block look-up per instruction, so an interpreter-first tier would have paid that at every first
+  execution. Instead the host takes `kw_run` over and translates a block the first time it is reached: at a
+  quarter of a microsecond an instruction, code that runs once costs less translated than counted.
+- **No patch to kwemu and no kernel build.** The kernel's Wasm is rewritten by function name when it is loaded.
+- **The engine's own TLBs and block table**, not kwemu's: the engine walks the page tables itself and keeps what
+  it knows by the kernel's flush calls, so generated code never reads kwemu's state.
+- **Code is found by virtual page and page of memory together**, checked against the words it was made from. A
+  cache by page content alone, shared by processes that map a file at different addresses (which a guest with
+  ASLR always does) and kept in a file across boots, would need position-independent translations; it is not
+  built. Translating is cheap enough that the script's 12.8 M instructions cost 5 s.
+- **The guest's memory at a fixed offset is not built** and is not planned: a mapping per guest page would need a
+  signal handler beside CoreCLR's and far more mappings than `vm.max_map_count` allows by default. Grouping the
+  accesses takes the look-up off the critical path for most of them instead.
+- **Exclusives are translated**, with the engine's own monitor, not left to kwemu.
 
-**Three tiers, two of them kwemu's.**
-
-1. *kwemu's interpreter* runs every block's first executions, as now. Its countdown becomes short: a block is
-   translated after some hundreds of instructions (about a dozen passes) instead of 2^19.
-2. *The translator* (the prototype's design) makes machine code for the block, on the kernel's thread: at 0.15 µs
-   per instruction a block of ten costs 1.5 µs, so nothing waits behind a stub, there is no compiler thread to keep
-   up with, and the 6.5 G instructions that ran interpreted behind stubs when the threshold was lowered (Calibrating
-   the cache) have no counterpart.
-3. *kwemu's reference interpreter* runs any single instruction the translator has no code for: the block's code
-   stores its registers and calls for it, as kwemu's modules call `jitGeneric` now. The translator therefore starts
-   with the integer instructions and is correct from the first day; what it lacks costs time, not correctness.
-
-An optimizing tier above (regions with their registers allocated, as kwemu's modules are, or kwemu's modules
-themselves through RyuJIT for the few blocks that stay hot for seconds) is possible later and is not where this
-workload's time is.
-
-**Starting inside kwemu, then around it.** Two ways to put the tier in, in this order:
-
-- *kwemu drives.* `tier.run` stays the loop. Where its block reaches the threshold it calls a new host import with
-  the block's pc and host address instead of emitting Wasm, and from then on enters the block's native code as it
-  enters a module's slot now. Native code looks loads and stores up in kwemu's own data TLBs inline, as kwemu's
-  Wasm does (`tlb_r`, `tlb_w`: a tag and an offset per entry), and a miss hands the instruction back to the
-  interpreter, which fills the TLB, raises the fault or sees the store into code. So faults, page-straddling
-  accesses and self-modifying code need no new mechanism: the tier is the translator and a patch to kwemu that is
-  small beside the Wasm emitter it stands in for.
-- *The host drives.* When the translator covers nearly everything that runs, the host's dispatcher takes
-  `kw_run` over and calls kwemu only for first executions and for instructions handed back; then the block table,
-  the page walker and the TLBs can become the host's own, which is what the next three points need.
-
-**Coherence, by kwemu's rules.** kwemu trusts a block only under the generation of the exec-TLB entry it was
-checked against, tracks stores into pages that hold decoded code exactly, and retires generations at flushes,
-`kw_set_pgd` and IC IVAU. Native code keeps to the same rules with less checking than a module's "checked entry":
-
-- A jump between two blocks of one page needs no check: whoever runs in the page reached it through a check, and a
-  page's code changes only through a store that misses the write TLB (handed back, so native code is left) or an
-  IC IVAU (not translated, so also left); either drops the page's blocks.
-- A jump to another page is guarded by a compare of the target block's generation with its exec-TLB set's, as
-  kwemu's chained exit has it: a few instructions at the site, where a transfer between two modules is 190.
-- The jump cache and the stack of guest calls are dropped at every event that retires a generation; all of them
-  pass through kwemu's code or leave native code first.
-
-**Memory.** The software TLB inline costs the prototype 1.2 to 1.7 times against a fixed offset (kb and the cold
-program's later passes), which the guest's address spaces can also have: the kernel's memory is the host's to map, so
-a task's pages can be mapped where `base + guest address` finds them (the guest's RAM as a shared mapping; a view per
-address space, filled like a TLB on the host's page faults and emptied by the kernel's flush calls). It is the largest
-single step after the translator and the one with the most conditions: a signal or vectored exception handler in
-generated code beside CoreCLR's own, `vm.max_map_count` on Linux (65,530 mappings by default, and a 4 KiB mapping each
-for pages that are not neighbours in the guest's RAM), `MapViewOfFile3` placeholders on Windows, and a guest address
-space of 2^48 bytes where an x64 process has 2^47. It stays optional: the software TLB is the default that works
-everywhere.
-
-**A code cache by physical page.** kwemu finds code again by virtual pc and checks it against the page it maps to.
-A cache of the host's, keyed by the page of guest RAM and the offset in it, with pc-relative values formed from the
-block's entry address instead of constants, serves every process that maps the page and every CPU (the code takes
-its CPU's state in a register and holds no address of it). A third of the interpreter's instructions today run in
-code that another process had compiled, and on two CPUs a tenth in code the other CPU had (What a cache of
-translated code would take; What two CPUs could share). Upstream bounded this idea and rejected it for Wasm, where a
-module cannot be shared between threads or kept in a file. Machine code can be both: written to a file by the
-content of the page, it makes the first run of a boot as warm as the last one of the boot before, when 98% of what
-ran interpreted was code the previous boot had seen, and it could be filled ahead of time for the files of a distro
-image.
-
-**The rest of the instruction set.** What the prototype stops at has to come, in the order in which it shows in a
-profile of hand-backs: loads, stores and moves of FP and vector registers (kwemu's interpreter has them as ops for
-a reason: `memcpy`), TPIDR_EL0, LSE atomics and LDAR/STLR (`lock`-prefixed instructions), exclusives (as a
-compare-and-swap, like kwemu and QEMU), scalar FP (SSE2, with kwemu's softfloat for what the host's FP does not
-give exactly), then AdvSIMD and the crypto extensions (the work the Wasm path already did once, in
-`Vector128` terms). Under upstream's interpreter the instructions it has no op for are 0.1–1.6% of what Node, Bun
-and Claude Code run. A call to the reference interpreter from native code would cost on the order of 100 ns (the
-registers stored, native code left and entered again: assumed, not measured), so each percent of instructions left
-to it adds about 1 ns to the average instruction, which is what the translated code itself costs. Coverage is most
-of the work, and the fallback is what lets it be done one instruction at a time, each tested against kwemu's
-reference in lock-step as the prototype is against Unicorn.
-
-**Guests that compile their own code.** For .NET, Node.js and a browser, three things follow from the measurements.
-Most of what such a guest runs while it starts is not its JIT's output but its JIT: a third to four fifths of the
-SDK's commands is RyuJIT compiling inside the guest (`libclrjit.so`, with `libcoreclr.so` and the precompiled
-framework around it), ordinary code from files, the same pages in every process, which is what the translator runs
-at twice the speed of the modules and what the cache by physical page keeps from one process to the next. The code
-such a JIT writes is new in every run and much of it runs a few times (.NET's first tier, V8's baseline code): for
-that the cheap translation after a dozen executions is the whole point, where today it never reaches the threshold.
-And a JIT's code that does get hot is code like any other, written through one mapping and run through another
-(.NET's W^X) or announced with IC IVAU, which kwemu's rules above already cover exactly; what a guest JIT costs
-this design is that its pages are dropped and translated again, at 0.15 µs an instruction.
+The rest of what the study said of the design holds as built: three kinds of execution (machine code, kwemu's
+interpreter for single instructions, kwemu for the end of a slice), coherence by a guard on jumps between pages
+and by stores into code leaving generated code, coverage grown by the profile of what the interpreter still runs.
 
 **Other hosts.** The translator's back end is the only part that knows the host's instruction set. On an arm64 host
 (Windows on Arm, macOS, Linux) the guest's instructions are the host's: a back end there copies most of them, with
-the registers it needs for itself renamed, and rewrites only branches, pc-relative addresses, loads and stores (when
-the guest's memory is not at a fixed offset) and system instructions. Such hosts could go further and run the
-guest's code on the processor itself under the system's hypervisor interface (Windows Hypervisor Platform,
-Hypervisor.framework, KVM), with the kernel still in CIL and each exception a VM exit; that is another project, and
-it works only where the hypervisor is offered (not in most containers and virtual machines).
+the registers it needs for itself renamed, and rewrites only branches, pc-relative addresses, loads and stores and
+system instructions. Windows on x64 needs the other calling convention at the engine's entry and `VirtualAlloc`.
+Neither is built; there the option is ignored and kwemu runs the guest as before.
 
-None of this ships native code: the engine writes machine code at run time from C#, as the runtime's own JIT does
-and as the native spike did, so the README's "no native DLLs" holds. Where a process may not make code at all, and
-for the instructions and hosts without a back end, today's path stays as it is: the kernel does not notice which
-tier ran.
+None of this ships native code: the engine writes machine code at run time from C#, as the runtime's own JIT does,
+so the README's "no native DLLs" holds.
 
-## What it could gain
+## What was estimated, and what came
 
-An estimate for the SDK benchmark's boot of `dotnet-guest-performance.md` (31.6 G guest instructions, 9.1 M of them
-distinct, 181 s of the kernel's thread now). Measured parts are those of the tables above; the rest is assumption
-and said so.
+The study's estimate for the SDK benchmark was 2.5 to 4.5 times, from a boot of 181 s to 40–70 s on the first
+host. Measured on the second host: 3.8 to 4 times, 206 s to 51–54 s (which would be about 40 s on the first). Its
+parts, estimate and outcome:
 
-| Part | Now | With the tier | From |
-|---|---|---|---|
-| Guest instructions in translated code | 47 s for 17.7 G in modules | 19–47 s for all 31.6 G | assumed 0.6–1.5 ns each: between kb's 0.3–0.4 ns and the cold program's 1.3–2.3 ns in its later passes |
-| The interpreter | 104 s for 13.9 G | 2 s | each of 9.1 M instructions run about ten times at kwemu's 18–25 ns |
-| Translating | 60–65 s of compiler threads beside the kernel's | 1–5 s on it | 9.1 M instructions at 0.12–0.19 µs, up to three times each |
-| Instructions without native code yet | | 3 s and up | 0.1% of the instructions at 100 ns: assumes the coverage above is done |
-| Checking and decoding blocks | 16 s | 2–3 s | only for what the interpreter runs |
-| The kernel, the host's runtime and OS | 12 s | 12 s | unchanged |
-| Together | 181 s | 40–70 s | 2.5 to 4.5 times |
+| Part | Estimated | Measured |
+|---|---|---|
+| A guest instruction in translated code | 0.6–1.5 ns | 1.1 ns |
+| Translating | 1–5 s, at 0.12–0.19 µs an instruction, up to three times each | 5 s, at 0.25 µs (0.4 with everything around it); 12.8 M instructions for what is perhaps 9 M distinct |
+| Instructions without a translation | 0.1%, at 100 ns a call | 0.01%, in 2 M calls |
+| The interpreter for first executions | 2 s | none: code is translated when first reached |
 
-What the estimate leans on, most uncertain first: that real code's instructions cost what the two benchmarks
-bracket (indirect branches, system calls and short stays in generated code are in neither); that nearly all
-instructions get native translations (each percent missing is some 30 s); that translations are not thrown away
-much more often than the code changes (kwemu decodes a block 12 M times a boot for 0.65 M distinct ones; translating
-that often would cost 20–30 s, which the cache by physical page is for). It counts neither translations kept across
-boots nor a tier above the translator.
+For code that stays hot the estimate was twice the speed of kwemu's compiled code; the shell workloads came to 3.5
+times, most of it from floating point and vectors as the host's.
 
-For other workloads the same numbers say: code that stays hot (the shell loop, awk, sort, gzip, crypto) about twice
-as fast as kwemu's compiled code, before any SIMD work; a browser somewhere between that and the SDK's factor,
-since a renderer both starts a great deal of code and settles into JIT-compiled loops; start-up of any program much
-closer to its steady state than now.
+## What is left
 
-## Steps
+By what the profile above says, in the order of what each could give:
 
-Each can be measured before the next, and the first decides whether the estimate holds.
-
-1. **The translator as kwemu's compile tier, for integer code, on x64 Linux.** A patch to kwemu (a host import in
-   place of its Wasm emitter, the threshold short, hand-backs by pc), the prototype's translator with kwemu's data
-   TLBs inline, entry and exit from CIL as `Nunkernel.Runtime.Native` enters native code, and kwemu's reference
-   interpreter for everything else. Lock-step against kwemu's interpreter in the tests. Measure the five shell
-   workloads and the SDK benchmark, and count the hand-backs by instruction.
-2. **Coverage by that count**: FP and vector moves, atomics, scalar FP, then AdvSIMD, until hand-backs are below a
-   tenth of a percent on the SDK's commands and on a browser.
-3. **The host's own dispatcher and code cache by physical page**, shared by processes and CPUs; then the cache in a
-   file.
-4. **The guest's memory at a fixed offset**, where the host allows it.
-5. **An arm64 back end**; Windows for both (the calling convention at entry, `VirtualAlloc`, vectored exceptions for
-   step 4).
-6. **An optimizing tier** only if a profile after the others asks for one.
+1. **The TLB look-up**: a third of generated code's time before grouping. A fill is an exit to C# and back (5.6 M
+   of them); a walk of the page tables in machine code would make it a few dozen instructions.
+2. **The size of the code**: 42 bytes of x64 per guest instruction with its stubs, and a front end that waits for
+   it. Smaller sequences for calls, returns and indirect branches; a second, optimizing pass for blocks that stay
+   hot (registers allocated over a loop, flags and checks removed) is the classic answer and would be a tier of
+   its own.
+3. **The engine's own work between blocks** (14%): checking a page's blocks when its slot is filled again,
+   looking blocks up, linking.
+4. **The instructions still interpreted**: IC IVAU without kwemu (kwemu's decoded code flushed by a call instead),
+   SHA and AES by the host's, vector floating point.
+5. **Two CPUs**: the engine is for one. Atomics as `lock`-prefixed instructions, exclusives as a compare-and-swap,
+   an engine per CPU over a shared cache.
+6. **Other hosts**: Windows, arm64.
 
 ## What is not known
 
-- How real code behaves: the prototype has run two kinds of synthetic integer code, nothing with a system call
-  every few thousand instructions, a signal, a fault, or a JIT writing code as it goes. Step 1 is there to find out.
-- The cost of leaving and entering generated code from the kernel's CIL at every `kw_run` (the native spike measured
-  3 ns for an entry; how many a boot makes was not counted here).
-- How much the guest's own JIT (RyuJIT in the guest, V8) defeats a cache by page content: its code is new at every
-  run, at new addresses; it is 2% of the countdown today and translated cheaply, but it also invalidates.
-- Whether a signal handler of the engine's own can live beside CoreCLR's on every host; step 4 depends on it and
-  nothing else does.
+- Node.js and a browser: only .NET (CoreCLR, the SDK, a Kestrel server's start) and C programs have run on the
+  engine. Their JITs make code the same way (new pages, IC IVAU, patches), but nothing here measured them.
+- How much a second, optimizing tier would give on code like the SDK's, where most instructions run in code that
+  is not hot for long.
 - Windows on Arm and macOS: no measurement here is from an arm64 host.
 
 ## Reproducing
 
-- `eng/a64x`: `dotnet build -c Release`, `bench/build.sh` (needs `gcc-aarch64-linux-gnu`), then
-  `dotnet bin/Release/net10.0/a64x.dll [--soft-tlb] bench/out/kb.a64` or `... bench/out/cold.a64 16`;
-  `--translate-all FILE` for the translator's speed; `--lockstep` with `libunicorn.so.2` on `LD_LIBRARY_PATH`
-  (`pip install unicorn` brings one).
-- The SDK workload: `bench/sdk-bench.sh /sdk /tmp/w` in the guest (`--mount artifacts/guest-sdk:/sdk:ro`), in a
-  chroot of the unpacked Debian image under `qemu-aarch64-static` (binfmt_misc, flags `OCF`), and in the same chroot
-  inside `qemu-system-aarch64` (`bench/qemu-system.py`, which expects Debian's `nocloud` arm64 image and ext4 images
-  of the Debian root and of the SDK beside it).
+- The engine in the kernel: `dotnet run --project src/Nunkernel.Cli -c Release -- --cpu-native -v ...` (x64
+  Linux; elsewhere the option does nothing). The SDK workload: `eng/a64x/bench/sdk-bench.sh /sdk /tmp/w` in the
+  guest (`--distro debian --mem 2048 --mount <linux-arm64 SDK>:/sdk:ro`).
+- The tests: `dotnet run --project tests/Nunkernel.GuestCpu.Test`, and `GuestCpuTests` in `tests/Nunkernel.Test`.
+- `eng/a64x` (README.md there): `--fuzz N` against Unicorn (`libunicorn.so.2` on `LD_LIBRARY_PATH`; `pip install
+  unicorn` brings one), `--lockstep`, `--translate-all FILE` for the translator's speed, and the study's
+  benchmarks (`bench/build.sh`, needs `gcc-aarch64-linux-gnu`).
+- The study's comparison: the SDK script in a chroot of the unpacked Debian image under `qemu-aarch64-static`
+  (binfmt_misc, flags `OCF`), and in the same chroot inside `qemu-system-aarch64` (`bench/qemu-system.py`, which
+  expects Debian's `nocloud` arm64 image and ext4 images of the Debian root and of the SDK beside it).
 - The benchmarks' sources are GPL-2.0-or-later where they come from unkernel (`bench/kb.c`; THIRD-PARTY.md).
