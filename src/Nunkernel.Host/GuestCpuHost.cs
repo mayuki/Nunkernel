@@ -36,23 +36,24 @@ public sealed record GuestCpuStatistics(
 /// </remarks>
 internal sealed unsafe class GuestCpuHost : IGuestPages, IDisposable
 {
-    private const int EventBudget = 0, EventFault = 2, AccessWrite = 1;
+    private const int EventBudget = 0, EventSyscall = 1, EventFault = 2, AccessWrite = 1;
     // struct kw_cpu's public fields
     private const int CpuPhysBase = 0, CpuPgd = 8, CpuIrqPending = 16, CpuBudget = 24, CpuIcount = 32, CpuEvKind = 40, CpuEvAccess = 44, CpuEvAddr = 48, CpuEvInsn = 56;
     private const int RegsNzcv = 264;
     private const ulong PteV = 1, PteR = 2, PteW = 4, PteX = 8, PteU = 16, PteA = 64, PteD = 128, PpnMask = (1UL << 44) - 1;
 
     private readonly CpuEngine _engine;
-    private readonly Dictionary<uint, long> _untranslated = [];
+    private readonly Dictionary<uint, long> _untranslated = [], _handedBack = [];
     private Func<long, long, int> _interpret = null!;
     private byte* _mem;
     private ulong _memSize, _physBase, _pgd;
     private long _cpu = -1;
     private long _runs, _native, _interpreted, _interpreterCalls;
+    private readonly bool _countHandBacks = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_UNTRANSLATED") is not null;
 
     public GuestCpuHost()
     {
-        _engine = new CpuEngine(new CpuEngineOptions(), this);
+        _engine = new CpuEngine(new CpuEngineOptions { SvcExits = true }, this);
     }
 
     /// <summary>Whether this process can have the engine: it makes x64 code for Linux.</summary>
@@ -67,7 +68,11 @@ internal sealed unsafe class GuestCpuHost : IGuestPages, IDisposable
     /// instructions and how many times, a line each, for a disassembler to sum by instruction.
     /// </summary>
     public void WriteUntranslated(string path)
-        => File.WriteAllLines(path, _untranslated.OrderByDescending(p => p.Value).Select(p => $"{p.Key:x8} {p.Value}"));
+    {
+        File.WriteAllLines(path, _untranslated.OrderByDescending(p => p.Value).Select(p => $"{p.Key:x8} {p.Value}"));
+        // And the translated instructions that generated code handed back (a fault, a case that is the interpreter's)
+        File.WriteAllLines(path + ".handback", _handedBack.OrderByDescending(p => p.Value).Select(p => $"{p.Key:x8} {p.Value}"));
+    }
 
     /// <summary>The instantiated kernel: its memory, and kwemu's own run loop.</summary>
     public void Attach(WasmInstance instance)
@@ -148,6 +153,14 @@ internal sealed unsafe class GuestCpuHost : IGuestPages, IDisposable
                     return _interpret(cpuAddress, regsAddress);
                 case CpuExit.NoBlock:
                     break; // no code there: kwemu raises the fault
+                case CpuExit.Syscall:
+                    // SVC has retired and pc is past it: the event as kwemu makes it
+                    *nzcv = CpuEngine.NzcvFromFlags(_engine.Flags);
+                    *(long*)(cpu + CpuBudget) = budget;
+                    *(ulong*)(cpu + CpuEvKind) = EventSyscall; // and no access
+                    *(ulong*)(cpu + CpuEvAddr) = 0;
+                    *(ulong*)(cpu + CpuEvInsn) = 0;
+                    return EventSyscall;
                 case CpuExit.Unsupported:
                     {
                         count = _engine.ExitCount;
@@ -161,6 +174,11 @@ internal sealed unsafe class GuestCpuHost : IGuestPages, IDisposable
                     }
                 case CpuExit.HandBack:
                     storedInto = _engine.HandBackStore;
+                    if (_countHandBacks && (regs[32] & 3) == 0 && regs[32] >> 48 == 0 && ResolveExec(regs[32] >> 12) is var at && at != null)
+                    {
+                        ref long times = ref CollectionsMarshal.GetValueRefOrAddDefault(_handedBack, *(uint*)(at + (regs[32] & 0xFFF)), out _);
+                        times++;
+                    }
                     if (StoreExclusive(regs) is int outcome)
                     {
                         if (outcome == EventFault)

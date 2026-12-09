@@ -99,13 +99,16 @@ public sealed unsafe partial class CpuEngine : IDisposable
     // The guest's register file (struct kw_regs), from R14, which points 128 bytes into it.
     internal const int RegsBias = 128;
     internal static int Reg(int g) => g * 8 - RegsBias;
-    internal const int OffPc = 256 - RegsBias, OffNzcv = 264 - RegsBias, OffTpidr = 280 - RegsBias;
+    internal const int OffPc = 256 - RegsBias, OffNzcv = 264 - RegsBias, OffFpcr = 268 - RegsBias, OffFpsr = 272 - RegsBias, OffTpidr = 280 - RegsBias;
     internal static int Vreg(int n) => 288 - RegsBias + 16 * n;
+    internal const int FpsrQc = 1 << 27;
 
     // The engine's state, from R13.
     internal const int SFlags = 0, SBudget = 8, SIrq = 16, SInfo = 24, SInfo2 = 32, SResume = 40, SSpBase = 48, SSpLimit = 56, SScratch = 64;
     internal const int SExclAddr = 80, SExclSize = 88;   // the exclusive monitor: the address (all ones: closed) and the bytes
-    internal const int SSlots = 512, SJcPc = SSlots + SlotCount * 4, SJcHost = SJcPc + JcSize * 8, SJcPair = SJcHost + JcSize * 8;
+    internal const int SMxcsr = 92, SMxcsrClean = 96;    // MXCSR as generated code left it, and as it starts with
+    internal const int SConst = 128, ConstCount = 120;    // 16-byte constants of generated code
+    internal const int SSlots = SConst + ConstCount * 16, SJcPc = SSlots + SlotCount * 4, SJcHost = SJcPc + JcSize * 8, SJcPair = SJcHost + JcSize * 8;
     internal const int STlbRTag = SJcPair + JcSize * 4, STlbRAdd = STlbRTag + TlbSize * 8, STlbWTag = STlbRAdd + TlbSize * 8, STlbWAdd = STlbWTag + TlbSize * 8;
     internal const int StateSize = STlbWAdd + TlbSize * 8;
 
@@ -186,6 +189,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         _hotStart = A.P;
         _coldStart = ColdP;
         _translator = new Translator(this);
+        *(uint*)(_state + SMxcsrClean) = 0x1F80; // every exception masked, round to nearest, no flags
         ClearTlb();
         Monitor = null;
     }
@@ -248,6 +252,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         ExitCommon = a.P;
         for (int g = 0; g < 32; g++) if (Map[g] >= 0) a.MovMR(true, Asm.R14, Reg(g), Map[g]);
         a.MovMR(true, Asm.R13, SBudget, rb);
+        a.Stmxcsr(Asm.R13, SMxcsr);               // the FP exceptions that generated code raised
         a.MovRM(true, Asm.RSP, Asm.R13, SSpBase); // whatever guest calls had pushed goes
         a.AluI(Asm.ADD, true, Asm.RSP, 16 + 8);
         a.Pop(Asm.R15); a.Pop(Asm.R14); a.Pop(Asm.R13); a.Pop(Asm.R12); a.Pop(Asm.RBP); a.Pop(Asm.RBX);
@@ -277,6 +282,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         a.MovMR(true, Asm.R13, SSpLimit, Asm.RCX);
         for (int g = 0; g < 32; g++) if (Map[g] >= 0) a.MovRM(true, Map[g], Asm.R14, Reg(g));
         a.MovRM(true, rb, Asm.R13, SBudget);
+        a.Ldmxcsr(Asm.R13, SMxcsrClean);
         a.JmpReg(Asm.RAX);
         while (((nint)a.P & 63) != 0) a.Int3();
         return enter;
@@ -307,6 +313,9 @@ public sealed unsafe partial class CpuEngine : IDisposable
             *(long*)(_state + SBudget) = budget;
             int reason = _enter(regs + RegsBias, _state, (byte*)host, (byte*)Opt.FixedOffsetBase);
             budget = *(long*)(_state + SBudget);
+            // FPSR's cumulative flags: invalid, divide by zero, overflow, underflow, inexact, as the host's MXCSR has them
+            uint raised = *(uint*)(_state + SMxcsr) & 0x3D;
+            if (raised != 0) *(uint*)(regs + 272) |= (raised & 1) | (raised >> 1 & 0x1E);
             _nativeExits++;
             switch (reason)
             {
@@ -499,6 +508,19 @@ public sealed unsafe partial class CpuEngine : IDisposable
         // From now on a store into this page must come by the engine: no write-TLB entry may map it.
         if (_codeSources.Add((nint)page.Source)) ClearTlb(read: false);
         return TranslateResult.Native;
+    }
+
+    private readonly Dictionary<(ulong, ulong), int> _constants = [];
+
+    /// <summary>Where generated code finds a 16-byte constant, from R13.</summary>
+    internal int Constant(ulong low, ulong high)
+    {
+        if (_constants.TryGetValue((low, high), out int at)) return at;
+        if (_constants.Count == ConstCount) throw new InvalidOperationException("no room for another constant");
+        at = SConst + _constants.Count * 16;
+        *(ulong*)(_state + at) = low; *(ulong*)(_state + at + 8) = high;
+        _constants.Add((low, high), at);
+        return at;
     }
 
     /// <summary>Whether the instruction has a translation (for the harness).</summary>

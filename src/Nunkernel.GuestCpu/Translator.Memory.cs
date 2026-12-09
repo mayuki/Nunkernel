@@ -84,7 +84,17 @@ internal unsafe sealed partial class Translator
     }
 
     /// <summary>The instruction at pc is the interpreter's when the condition holds. Nothing of it may have happened yet.</summary>
-    private void HandBackIf(int cc, ulong pc) => _handBacks.Add(((nint)a.Jcc(cc), (_segmentEnd + 1 - _index) << 8, pc));
+    private void HandBackIf(int cc, ulong pc) => HandBackJump(a.Jcc(cc), pc);
+
+    /// <summary>
+    /// As <see cref="HandBackIf"/>, for a jump made already. The interpreter reads NZCV from the register file, so
+    /// if the flags are in the host's alone here (which the jump then must not have changed), they are stored on the way.
+    /// </summary>
+    private void HandBackJump(byte* jump, ulong pc)
+    {
+        bool store = _hostFlags && !a.FlagsDirty && !_memFlags;
+        _handBacks.Add(((nint)jump, (_segmentEnd + 1 - _index) << 8 | (store ? 1 : 0), pc));
+    }
 
     /// <summary>RAX = a guest address that must be a multiple of bytes: otherwise the instruction raises an event, which is the interpreter's to make.</summary>
     private void RequireAligned(int bytes, ulong pc)
@@ -134,6 +144,21 @@ internal unsafe sealed partial class Translator
             int t = SrcZ(rt, RAX);
             if (t != RAX) a.MovRR(true, RAX, t);
             Probe(1, false, pc);
+        }
+        else if ((w & 0xFFFFFFE0) == 0xD53B4400)
+        {
+            if (rt == 31) return;
+            int d = Dst(rt, RAX);
+            a.MovRM(false, d, R14, CpuEngine.OffFpcr);
+            Commit(rt, d);
+        }
+        else if ((w & 0xFFFFFFE0) is 0xD53B00E0 or 0xD53B0020)
+        {
+            // What kwemu's CPU says of itself: DC ZVA of 64 bytes; cache lines of 64 bytes, IC IVAU needed
+            if (rt == 31) return;
+            int d = Dst(rt, RAX);
+            a.MovRI(d, (w & 0xFFFFFFE0) == 0xD53B00E0 ? 4UL : 0x8444C004UL);
+            Commit(rt, d);
         }
         // else a hint or a barrier: nothing (one CPU)
     }

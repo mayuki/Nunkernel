@@ -24,6 +24,7 @@ internal sealed unsafe partial class Fuzz : IGuestPages, IDisposable
     private readonly bool _lazyFlags, _fpsr, _fixedOffset;
     private readonly bool _single = Environment.GetEnvironmentVariable("FUZZ_SINGLE") is not null;
     private readonly string? _show = Environment.GetEnvironmentVariable("FUZZ_SHOW");
+    private readonly bool _simd = Environment.GetEnvironmentVariable("FUZZ_SIMD") is not null;
     private readonly int[] _mapped;
     private readonly uint[]? _words;
     private readonly Dictionary<uint, (long Count, string First)> _mismatches = [];
@@ -139,7 +140,11 @@ internal sealed unsafe partial class Fuzz : IGuestPages, IDisposable
                     if (m == 7) w ^= (uint)_rng.Next(32) << 16;
                 }
             }
-            else w = (uint)_rng.NextInt64();
+            else
+            {
+                w = (uint)_rng.NextInt64();
+                if (_simd) w |= 0x0E000000; // FP and SIMD only
+            }
             // Hints other than NOP are instructions to Unicorn's CPU (pointer authentication)
             if ((w & 0xFFFFF01F) == 0xD503201F && w != 0xD503201F) continue;
             if (Unpredictable(w)) continue;
@@ -150,6 +155,7 @@ internal sealed unsafe partial class Fuzz : IGuestPages, IDisposable
     /// <summary>What the architecture leaves open (and Unicorn and kwemu may settle differently), and what Unicorn gets wrong.</summary>
     private static bool Unpredictable(uint w)
     {
+        if ((w & 0xFFFFFFE0) == 0xD53B0020) return true; // CTR_EL0 is each CPU's own
         if (((w >> 25) & 5) != 4) return false;
         uint cls = (w >> 28) & 3, rn = (w >> 5) & 31, rt = w & 31, rt2 = (w >> 10) & 31;
         bool vec = ((w >> 26) & 1) != 0, load = ((w >> 22) & 1) != 0;
@@ -275,7 +281,22 @@ internal sealed unsafe partial class Fuzz : IGuestPages, IDisposable
             if (flagsKnown && *(uint*)(_ours + OffNzcv) != *(uint*)(_theirs + OffNzcv))
                 diff += $"  nzcv: {*(uint*)(_ours + OffNzcv) >> 28:x}, Unicorn {*(uint*)(_theirs + OffNzcv) >> 28:x} (was {*(uint*)(_start + OffNzcv) >> 28:x})\n";
             if (*(ulong*)(_ours + OffTpidr) != *(ulong*)(_theirs + OffTpidr)) diff += "  tpidr_el0\n";
-            if (_fpsr && *(uint*)(_ours + OffFpsr) != *(uint*)(_theirs + OffFpsr)) diff += $"  fpsr: {*(uint*)(_ours + OffFpsr):x}, Unicorn {*(uint*)(_theirs + OffFpsr):x}\n";
+            if (_fpsr && *(uint*)(_ours + OffFpsr) != *(uint*)(_theirs + OffFpsr))
+            {
+                // An instruction that handed itself back may have raised exceptions on its way; they must be ones
+                // that the instruction raises when the interpreter (here: Unicorn) runs it
+                uint mine = *(uint*)(_ours + OffFpsr), reference = *(uint*)(_theirs + OffFpsr);
+                bool fine = false;
+                if (exit == CpuExit.HandBack && ran < n && (reference & ~mine) == 0)
+                {
+                    uc_emu_start(uc, x[32], ulong.MaxValue, 0, 1);
+                    uint after;
+                    Check(uc_reg_read(uc, 292, &after));
+                    fine = (mine & ~after) == 0;
+                    Check(uc_mem_write(uc, DataBase, _mem + DataBase, DataSize));
+                }
+                if (!fine) diff += $"  fpsr: {mine:x}, Unicorn {reference:x}\n";
+            }
             for (int v = 0; v < 32; v++)
             {
                 ulong* a = (ulong*)(_ours + OffV + 16 * v), b = (ulong*)(_theirs + OffV + 16 * v), s = (ulong*)(_start + OffV + 16 * v);
@@ -342,6 +363,7 @@ internal sealed unsafe partial class Fuzz : IGuestPages, IDisposable
     [LibraryImport("libunicorn.so.2")] private static partial int uc_mem_map(nint uc, ulong address, ulong size, uint perms);
     [LibraryImport("libunicorn.so.2")] private static partial int uc_mem_write(nint uc, ulong address, byte* bytes, ulong size);
     [LibraryImport("libunicorn.so.2")] private static partial int uc_mem_read(nint uc, ulong address, byte* bytes, ulong size);
+    [LibraryImport("libunicorn.so.2")] private static partial int uc_reg_read(nint uc, int id, void* value);
     [LibraryImport("libunicorn.so.2")] private static partial int uc_reg_write_batch(nint uc, int* ids, void** values, int count);
     [LibraryImport("libunicorn.so.2")] private static partial int uc_reg_read_batch(nint uc, int* ids, void** values, int count);
     [LibraryImport("libunicorn.so.2")] private static partial int uc_emu_start(nint uc, ulong begin, ulong until, ulong timeout, nuint count);

@@ -112,6 +112,7 @@ internal unsafe sealed partial class Translator
                 if ((w & 0xFFFFF01F) == 0xD503201F) return Fc.None;                                     // hints
                 if ((w & 0xFFFFF01F) == 0xD503301F) return ((w >> 5) & 7) is 4 or 5 or 6 ? Fc.None : Fc.Unknown; // DSB, DMB, ISB
                 if ((w & 0xFFDFFFE0) == 0xD51BD040) return Fc.None;                                     // MSR and MRS of TPIDR_EL0
+                if ((w & 0xFFFFFFE0) is 0xD53B4400 or 0xD53B00E0 or 0xD53B0020) return Fc.None;           // MRS of FPCR, DCZID_EL0, CTR_EL0
                 if ((w & 0xFFFFFFE0) == 0xD50B7420) return Fc.Clob;                                     // DC ZVA
                 if ((w & 0xFFFFFFE0) is 0xD50B7A20 or 0xD50B7B20 or 0xD50B7E20) return _soft ? Fc.Clob : Fc.None; // DC CVAC, CVAU, CIVAC
                 return Fc.Unknown;
@@ -163,6 +164,8 @@ internal unsafe sealed partial class Translator
                         }
                     default: return Fc.Unknown;
                 }
+            case 7 or 15: // FP and SIMD
+                return Vector(w, 0, 0, emit: false);
             default: return Fc.Unknown;
         }
     }
@@ -360,6 +363,7 @@ internal unsafe sealed partial class Translator
         while (((nint)a.P & 15) != 0) a.Int3();
         _entry = a.P;
         _hostFlags = false; _memFlags = true; a.FlagsDirty = true;
+        _fpcrChecked = false;
 
         // Entry: the budget covers the whole block (and no interrupt is pending).
         a.AluI(CMP, true, _rb, _count);
@@ -429,6 +433,7 @@ internal unsafe sealed partial class Translator
         foreach (var (jcc, info, at) in _handBacks)
         {
             Patch32((byte*)jcc, a.P);
+            if ((info & 1) != 0) { a.Lahf(); a.SetoAl(); a.MovM16R(R13, CpuEngine.SFlags, RAX); } // NZCV was in the host's flags alone
             a.MovMI32(false, R13, CpuEngine.SInfo, info);
             MovPc(at);
             a.MovRI(RAX, CpuEngine.ExitHandBack);
@@ -539,6 +544,7 @@ internal unsafe sealed partial class Translator
                 }
             case 10 or 11: Branch(w, pc); return 1;
             case 4 or 6 or 12 or 14: LoadStore(w, pc); return 1;
+            case 7 or 15: Vector(w, pc, i, emit: true); return 1;
             default:
                 if (((w >> 28) & 1) == 0)
                 {

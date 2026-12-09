@@ -17,7 +17,7 @@ internal unsafe sealed class Asm
 
     // Condition codes.
     public const int CcO = 0, CcNO = 1, CcB = 2, CcAE = 3, CcE = 4, CcNE = 5, CcBE = 6, CcA = 7,
-        CcS = 8, CcNS = 9, CcL = 12, CcGE = 13, CcLE = 14, CcG = 15;
+        CcS = 8, CcNS = 9, CcP = 10, CcNP = 11, CcL = 12, CcGE = 13, CcLE = 14, CcG = 15;
 
     public byte* P;
     public bool FlagsDirty;
@@ -206,6 +206,9 @@ internal unsafe sealed class Asm
     public void Sar1(bool w, int r) { Rex(w, 0, 0, r); B(0xD1); ModRR(SAR, r); FlagsDirty = true; }
     public void Rol16(int r, int imm) { B(0x66); Rex(false, 0, 0, r); B(0xC1); ModRR(ROL, r); B(imm); FlagsDirty = true; }
     public void MovMI64(int bas, int disp, int imm) => MovMI32(true, bas, disp, imm);
+    /// <summary>jrcxz rel8: a jump that reads no flags.</summary>
+    public byte* Jrcxz() { B(0xE3); byte* at = P; B(0); return at; }
+    public void CmovRM(int cc, bool w, int dst, int bas, int disp) { Rex(w, dst, 0, bas); B(0x0F); B(0x40 | cc); ModMem(dst, bas, disp); }
     public void Ldmxcsr(int bas, int disp) { Rex(false, 0, 0, bas); B(0x0F); B(0xAE); ModMem(2, bas, disp); }
     public void Stmxcsr(int bas, int disp) { Rex(false, 0, 0, bas); B(0x0F); B(0xAE); ModMem(3, bas, disp); }
 
@@ -234,6 +237,8 @@ internal unsafe sealed class Asm
 
     /// <summary>ucomiss/ucomisd and the like set the host's flags.</summary>
     public void VFlags(int pp, int map, int op, int reg, int rm) { V(pp, map, op, reg, 0, rm); FlagsDirty = true; }
+
+    public void VMFlags(int pp, int map, int op, int reg, int bas, int disp) { VM(pp, map, op, reg, 0, bas, -1, disp); FlagsDirty = true; }
 
     public static void Patch32(byte* at, byte* target) => *(int*)at = checked((int)(target - (at + 4)));
     public void Here8(byte* at) => *at = checked((byte)(sbyte)(P - (at + 1)));

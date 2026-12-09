@@ -1,0 +1,708 @@
+using System.Numerics;
+using static Nunkernel.GuestCpu.Asm;
+
+namespace Nunkernel.GuestCpu;
+
+// AdvSIMD, the part that the guests at hand run: integer vectors as the host's (AVX2, 128 bits). An instruction is
+// decoded once, for its class and for its code: with emit false nothing is written.
+internal unsafe sealed partial class Translator
+{
+    private static ulong Rep(ulong v, int bits)
+    {
+        ulong r = 0;
+        for (int at = 0; at < 64; at += bits) r |= (bits == 64 ? v : v & ((1UL << bits) - 1)) << at;
+        return r;
+    }
+
+    // The host's opcodes by element size (b, h, s, d); the high byte is the map (0: 0F), 0: none.
+    private static readonly int[] s_add = [0xFC, 0xFD, 0xFE, 0xD4], s_sub = [0xF8, 0xF9, 0xFA, 0xFB];
+    private static readonly int[] s_cmpeq = [0x74, 0x75, 0x76, 0x229], s_cmpgt = [0x64, 0x65, 0x66, 0x237];
+    private static readonly int[] s_umax = [0xDE, 0x23E, 0x23F, 0], s_umin = [0xDA, 0x23A, 0x23B, 0];
+    private static readonly int[] s_smax = [0x23C, 0xEE, 0x23D, 0], s_smin = [0x238, 0xEA, 0x239, 0];
+    private static readonly int[] s_unpckl = [0x60, 0x61, 0x62, 0x6C], s_unpckh = [0x68, 0x69, 0x6A, 0x6D];
+    private static readonly int[] s_broadcast = [0x278, 0x279, 0x258, 0x259];
+
+    /// <summary>op dst, src, V[n] with an opcode of the tables above.</summary>
+    private void Tab(int code, int dst, int src, int n) => Op(P66, code >> 8 == 0 ? M0F : M38, code & 0xFF, dst, src, n);
+    private void TabR(int code, int dst, int src, int rm) => a.V(P66, code >> 8 == 0 ? M0F : M38, code & 0xFF, dst, src, rm);
+
+    /// <summary>A shift of every element by an immediate: kind 2 logical right, 4 arithmetic right, 6 left; size 1..3.</summary>
+    private void ShiftImm(int kind, int size, int dst, int src, int by) => a.VI(P66, M0F, 0x70 + size, kind, dst, src, by);
+
+    /// <summary>The lower half of each element of twice the width, alone in the element (size: the narrow one, 0..1).</summary>
+    private void LowHalves(int size, int x)
+    {
+        ShiftImm(6, size + 1, x, x, 8 << size);
+        ShiftImm(2, size + 1, x, x, 8 << size);
+    }
+
+    private Fc Vector(uint w, ulong pc, int i, bool emit)
+    {
+        if (!_avx2) return Fc.Unknown;
+        if ((w & 0x5F000000) == 0x1E000000 || (w & 0xFF000000) == 0x1F000000) return ScalarFp(w, pc, i, emit);
+        if ((w & 0xDF000000) is 0x5E000000 or 0x5F000000) return SimdScalar(w, pc, emit);
+        if ((w & 0x80000000) != 0 || ((w >> 28) & 1) != 0) return Fc.Unknown;
+
+        bool q = ((w >> 30) & 1) != 0, u = ((w >> 29) & 1) != 0;
+        int size = (int)(w >> 22) & 3, rm = (int)(w >> 16) & 31, rn = (int)(w >> 5) & 31, rd = (int)w & 31;
+
+        if ((w & 0x9F000400) == 0x0F000400)
+            return ((w >> 23) & 1) != 0 ? Fc.Unknown : ((w >> 19) & 15) == 0 ? ModifiedImmediate(w, emit) : ShiftImmediate(w, emit);
+        if ((w & 0x1F000000) != 0x0E000000) return Fc.Unknown;
+        if ((w & 0x00200400) == 0x00200400) return ThreeSame(w, pc, emit);
+        if ((w & 0x003E0C00) == 0x00200800) return TwoRegister(w, emit);
+        if ((w & 0x003E0C00) == 0x00300800) return AcrossLanes(w, emit);
+        if ((w & 0x00E08400) == 0x00000400) return Copy(w, emit);
+
+        if ((w & 0x00208C00) == 0x00000800 && !u)
+        {
+            // UZP1, TRN1, ZIP1, UZP2, TRN2, ZIP2
+            uint opcode = (w >> 12) & 7;
+            if (size == 3 && !q) return Fc.Unknown;
+            switch (opcode)
+            {
+                case 3 or 7:
+                    if (!emit) return Fc.None;
+                    Ld(X0, rn);
+                    Tab(opcode == 7 && q ? s_unpckh[size] : s_unpckl[size], X0, X0, rm);
+                    if (opcode == 7 && !q) a.VI(P66, M0F, 0x73, 3, X0, X0, 8);
+                    StQ(rd, X0, q);
+                    return Fc.None;
+                case 1 or 5:
+                    {
+                        if (!emit) return Fc.None;
+                        bool odd = opcode == 5;
+                        Ld(X0, rn); Ld(X1, rm);
+                        if (size == 3) { a.V(P66, M0F, odd ? 0x6D : 0x6C, X0, X0, X1); St(rd, X0); return Fc.None; }
+                        if (size == 2)
+                        {
+                            if (q) a.VI(P0, M0F, 0xC6, X0, X0, X1, odd ? 0xDD : 0x88);
+                            else { a.V(P66, M0F, 0x62, X0, X0, X1); if (odd) a.VI(P66, M0F, 0x73, 3, X0, X0, 8); } // n0 m0 n1 m1
+                            StQ(rd, X0, q);
+                            return Fc.None;
+                        }
+                        // Bytes and words: the wanted half of every pair alone in its pair, then packed
+                        foreach (int x in (ReadOnlySpan<int>)[X0, X1])
+                        {
+                            if (odd) ShiftImm(2, size + 1, x, x, 8 << size); else LowHalves(size, x);
+                        }
+                        Pack(size, signed: false, q);
+                        St(rd, X0);
+                        return Fc.None;
+                    }
+                default: return Fc.Unknown;
+            }
+        }
+        if ((w & 0x00208400) == 0x00000000 && u)
+        {
+            // EXT: bytes from the pair of registers
+            int imm = (int)(w >> 11) & 15;
+            if (size != 0 || (!q && imm >= 8)) return Fc.Unknown;
+            if (!emit) return Fc.None;
+            if (q) { Ld(X0, rm); a.VMI(P66, M3A, 0x0F, X0, X0, R14, -1, Vr(rn), imm); St(rd, X0); return Fc.None; }
+            LdLow(X0, rn, true); LdLow(X1, rm, true);
+            a.V(P66, M0F, 0x6C, X0, X0, X1);
+            if (imm != 0) a.VI(P66, M0F, 0x73, 3, X0, X0, imm);
+            StQ(rd, X0, false);
+            return Fc.None;
+        }
+        if ((w & 0x00208C00) == 0x00000000 && !u)
+        {
+            // TBL with one table register: the host's shuffle gives zero for an index with its top bit set, and
+            // a saturating add puts that bit on every index past the table
+            if (size != 0 || ((w >> 12) & 7) != 0) return Fc.Unknown;
+            if (!emit) return Fc.None;
+            Ld(X1, rm);
+            OpC(P66, M0F, 0xDC, X1, X1, Rep(0x70, 8), Rep(0x70, 8));
+            Ld(X0, rn);
+            a.V(P66, M38, 0x00, X0, X0, X1);
+            StQ(rd, X0, q);
+            return Fc.None;
+        }
+        return Fc.Unknown;
+    }
+
+    /// <summary>
+    /// XMM0 and XMM1 hold elements of twice the size's width whose values fit the narrow one: the narrow elements
+    /// of XMM0, then those of XMM1 (q), or the lower four or two of each in the lower half (not q), into XMM0.
+    /// </summary>
+    private void Pack(int size, bool signed, bool q)
+    {
+        int op = size == 0 ? (signed ? 0x63 : 0x67) : signed ? 0x6B : 0x22B;
+        if (q) { TabR(op, X0, X0, X1); return; }
+        a.V(P66, M0F, 0x6C, X0, X0, X1);
+        Zero(X1);
+        TabR(op, X0, X0, X1);
+    }
+
+    private Fc ModifiedImmediate(uint w, bool emit)
+    {
+        bool q = ((w >> 30) & 1) != 0, op = ((w >> 29) & 1) != 0;
+        int cmode = (int)(w >> 12) & 15, rd = (int)w & 31;
+        uint imm8 = ((w >> 16) & 7) << 5 | ((w >> 5) & 31);
+        if (((w >> 11) & 1) != 0) return Fc.Unknown;
+        ulong imm;
+        int kind = 0; // 0 move, 1 ORR, 2 BIC
+        switch (cmode >> 1)
+        {
+            case <= 3: imm = Rep((ulong)imm8 << (8 * (cmode >> 1)), 32); break;
+            case 4 or 5: imm = Rep((ulong)imm8 << (8 * (cmode >> 1 & 1)), 16); break;
+            case 6: imm = Rep((cmode & 1) == 0 ? (ulong)imm8 << 8 | 0xFF : (ulong)imm8 << 16 | 0xFFFF, 32); break;
+            default:
+                if ((cmode & 1) == 0)
+                {
+                    if (!op) imm = Rep(imm8, 8);
+                    else { imm = 0; for (int b = 0; b < 8; b++) if ((imm8 >> b & 1) != 0) imm |= 0xFFUL << (8 * b); }
+                }
+                else if (!op) imm = Rep(FpImm(imm8, false), 32);
+                else { if (!q) return Fc.Unknown; imm = FpImm(imm8, true); }
+                break;
+        }
+        if (cmode < 12)
+        {
+            if ((cmode & 1) != 0) kind = op ? 2 : 1;
+            else if (op) imm = ~imm; // MVNI
+        }
+        else if (cmode < 14 && op) imm = ~imm;
+        if (!emit) return Fc.None;
+
+        if (imm == 0) Zero(X0);
+        else if (imm == ulong.MaxValue && q) Ones(X0);
+        else
+        {
+            a.MovRI(RAX, imm);
+            FromGpr(X0, RAX, true);
+            if (q) a.V(P66, M0F, 0x6C, X0, X0, X0);
+        }
+        if (kind == 1) Op(P66, M0F, 0xEB, X0, X0, rd);
+        else if (kind == 2) Op(P66, M0F, 0xDF, X0, X0, rd);
+        StQ(rd, X0, q || kind == 0);
+        return Fc.None;
+    }
+
+    private Fc Copy(uint w, bool emit)
+    {
+        bool q = ((w >> 30) & 1) != 0, op = ((w >> 29) & 1) != 0;
+        int imm5 = (int)(w >> 16) & 31, imm4 = (int)(w >> 11) & 15, rn = (int)(w >> 5) & 31, rd = (int)w & 31;
+        if ((imm5 & 15) == 0) return Fc.Unknown;
+        int size = BitOperations.TrailingZeroCount(imm5), index = imm5 >> (size + 1), at = index << size;
+        if (op)
+        {
+            // INS from an element
+            if (!q) return Fc.Unknown;
+            if (!emit) return Fc.None;
+            a.Load(size, false, false, RCX, R14, -1, Vr(rn) + ((imm4 >> size) << size));
+            a.Store(size, RCX, R14, -1, Vr(rd) + at);
+            return Fc.None;
+        }
+        switch (imm4)
+        {
+            case 0:
+                // DUP of an element
+                if (size == 3 && !q) return Fc.Unknown;
+                if (!emit) return Fc.None;
+                a.VM(P66, M38, s_broadcast[size] & 0xFF, X0, 0, R14, -1, Vr(rn) + at);
+                StQ(rd, X0, q);
+                return Fc.None;
+            case 1:
+                // DUP of a general register
+                if (size == 3 && !q) return Fc.Unknown;
+                if (!emit) return Fc.None;
+                FromGpr(X0, SrcZ(rn, RAX), size == 3);
+                a.V(P66, M38, s_broadcast[size] & 0xFF, X0, 0, X0);
+                StQ(rd, X0, q);
+                return Fc.None;
+            case 3:
+                // INS from a general register
+                if (!q) return Fc.Unknown;
+                if (!emit) return Fc.None;
+                a.Store(size, SrcZ(rn, RCX), R14, -1, Vr(rd) + at);
+                return Fc.None;
+            case 5 or 7:
+                {
+                    // SMOV, UMOV
+                    bool signed = imm4 == 5;
+                    if (signed ? size > (q ? 2 : 1) : q ? size != 3 : size == 3) return Fc.Unknown;
+                    if (!emit) return Fc.None;
+                    if (rd == 31) return Fc.None;
+                    int d = Dst(rd, RAX);
+                    a.Load(size, signed, q, d, R14, -1, Vr(rn) + at);
+                    Commit(rd, d);
+                    return Fc.None;
+                }
+            default: return Fc.Unknown;
+        }
+    }
+
+    private Fc ThreeSame(uint w, ulong pc, bool emit)
+    {
+        bool q = ((w >> 30) & 1) != 0, u = ((w >> 29) & 1) != 0;
+        int size = (int)(w >> 22) & 3, rm = (int)(w >> 16) & 31, opcode = (int)(w >> 11) & 31, rn = (int)(w >> 5) & 31, rd = (int)w & 31;
+        switch (opcode)
+        {
+            case 0x03:
+                if (!emit) return Fc.None;
+                switch ((u ? 4 : 0) | size)
+                {
+                    case 0: Ld(X0, rn); Op(P66, M0F, 0xDB, X0, X0, rm); break;                            // AND
+                    case 1: Ld(X0, rm); Op(P66, M0F, 0xDF, X0, X0, rn); break;                            // BIC
+                    case 2: Ld(X0, rn); if (rm != rn) Op(P66, M0F, 0xEB, X0, X0, rm); break;              // ORR, MOV
+                    case 3: Ld(X0, rm); Ones(X1); a.V(P66, M0F, 0xEF, X0, X0, X1); Op(P66, M0F, 0xEB, X0, X0, rn); break; // ORN
+                    case 4: Ld(X0, rn); Op(P66, M0F, 0xEF, X0, X0, rm); break;                            // EOR
+                    case 5:                                                                              // BSL
+                        Ld(X0, rn); Op(P66, M0F, 0xEF, X0, X0, rm); Op(P66, M0F, 0xDB, X0, X0, rd); Op(P66, M0F, 0xEF, X0, X0, rm);
+                        break;
+                    case 6:                                                                              // BIT
+                        Ld(X0, rd); Op(P66, M0F, 0xEF, X1, X0, rn); Op(P66, M0F, 0xDB, X1, X1, rm); a.V(P66, M0F, 0xEF, X0, X0, X1);
+                        break;
+                    default:                                                                             // BIF
+                        Ld(X0, rd); Op(P66, M0F, 0xEF, X1, X0, rn); Ld(X2, rm); a.V(P66, M0F, 0xDF, X1, X2, X1); a.V(P66, M0F, 0xEF, X0, X0, X1);
+                        break;
+                }
+                StQ(rd, X0, q);
+                return Fc.None;
+            case 0x10:
+                if (size == 3 && !q) return Fc.Unknown;
+                if (!emit) return Fc.None;
+                Ld(X0, rn);
+                Tab((u ? s_sub : s_add)[size], X0, X0, rm);
+                StQ(rd, X0, q);
+                return Fc.None;
+            case 0x11:
+                if (size == 3 && !q) return Fc.Unknown;
+                if (!emit) return Fc.None;
+                Ld(X0, rn);
+                if (u) Tab(s_cmpeq[size], X0, X0, rm);
+                else
+                {
+                    // CMTST: some bit in both
+                    Op(P66, M0F, 0xDB, X0, X0, rm);
+                    Zero(X1);
+                    TabR(s_cmpeq[size], X0, X0, X1);
+                    Ones(X1);
+                    a.V(P66, M0F, 0xEF, X0, X0, X1);
+                }
+                StQ(rd, X0, q);
+                return Fc.None;
+            case 0x06 or 0x07:
+                {
+                    // CMGT, CMHI; CMGE, CMHS. Unsigned: by the signed compare of both with their top bits turned
+                    if (size == 3 && !q) return Fc.Unknown;
+                    if (!emit) return Fc.None;
+                    bool orEqual = opcode == 7;
+                    int first = orEqual ? rm : rn, second = orEqual ? rn : rm; // n >= m is not m > n
+                    Ld(X0, first);
+                    if (u)
+                    {
+                        ulong top = Rep(1UL << ((8 << size) - 1), 8 << size);
+                        OpC(P66, M0F, 0xEF, X0, X0, top, top);
+                        Ld(X1, second);
+                        OpC(P66, M0F, 0xEF, X1, X1, top, top);
+                        TabR(s_cmpgt[size], X0, X0, X1);
+                    }
+                    else Tab(s_cmpgt[size], X0, X0, second);
+                    if (orEqual) { Ones(X1); a.V(P66, M0F, 0xEF, X0, X0, X1); }
+                    StQ(rd, X0, q);
+                    return Fc.None;
+                }
+            case 0x0C or 0x0D:
+                {
+                    if (size == 3) return Fc.Unknown;
+                    if (!emit) return Fc.None;
+                    Ld(X0, rn);
+                    Tab((opcode == 0x0C ? (u ? s_umax : s_smax) : u ? s_umin : s_smin)[size], X0, X0, rm);
+                    StQ(rd, X0, q);
+                    return Fc.None;
+                }
+            case 0x13:
+                // MUL of words and of doublewords
+                if (u || size is 0 or 3) return Fc.Unknown;
+                if (!emit) return Fc.None;
+                Ld(X0, rn);
+                Tab(size == 1 ? 0xD5 : 0x240, X0, X0, rm);
+                StQ(rd, X0, q);
+                return Fc.None;
+            case 0x17 or 0x14 or 0x15:
+                {
+                    // ADDP, and the pairwise maxima and minima
+                    bool add = opcode == 0x17;
+                    if (add ? u || (size == 3 && !q) : size == 3) return Fc.Unknown;
+                    if (!emit) return Fc.None;
+                    Ld(X0, rn); Ld(X1, rm);
+                    if (size == 3)
+                    {
+                        a.V(P66, M0F, 0x6C, X2, X0, X1);
+                        a.V(P66, M0F, 0x6D, X0, X0, X1);
+                        a.V(P66, M0F, 0xD4, X0, X0, X2);
+                        St(rd, X0);
+                        return Fc.None;
+                    }
+                    if (size == 2)
+                    {
+                        // The even elements of both, and the odd ones
+                        a.VI(P0, M0F, 0xC6, X2, X0, X1, 0x88);
+                        a.VI(P0, M0F, 0xC6, X0, X0, X1, 0xDD);
+                        TabR(add ? s_add[2] : (opcode == 0x14 ? (u ? s_umax : s_smax) : u ? s_umin : s_smin)[2], X0, X0, X2);
+                        if (!q) a.VI(P66, M0F, 0x70, X0, 0, X0, 0x08);
+                        StQ(rd, X0, q);
+                        return Fc.None;
+                    }
+                    // Bytes and words: each pair's two as elements of twice the width, the operation there, packed
+                    bool signed = !add && !u;
+                    foreach (int x in (ReadOnlySpan<int>)[X0, X1])
+                    {
+                        int odd = x + 2;
+                        ShiftImm(signed ? 4 : 2, size + 1, odd, x, 8 << size);
+                        if (signed) { ShiftImm(6, size + 1, x, x, 8 << size); ShiftImm(4, size + 1, x, x, 8 << size); }
+                        else LowHalves(size, x);
+                        // (the host's operations of the wide element: its signed and unsigned ones exist where the narrow ones do not)
+                        int wide = add ? s_add[size + 1] : (opcode == 0x14 ? (u ? s_umax : s_smax) : u ? s_umin : s_smin)[size + 1];
+                        TabR(wide, x, x, odd);
+                        if (add) LowHalves(size, x);
+                    }
+                    Pack(size, signed, q);
+                    St(rd, X0);
+                    return Fc.None;
+                }
+            case 0x01 or 0x05:
+                {
+                    // SQADD, UQADD, SQSUB, UQSUB of bytes and words: the host saturates as A64 does; where the
+                    // result is not the plain sum or difference, it did (FPSR.QC)
+                    if (size > 1) return Fc.Unknown;
+                    if (!emit) return Fc.Clob;
+                    bool sub = opcode == 5;
+                    Ld(X0, rn);
+                    Tab((sub ? (u ? 0xD8 : 0xE8) : u ? 0xDC : 0xEC) + size, X1, X0, rm);
+                    Tab((sub ? s_sub : s_add)[size], X2, X0, rm);
+                    TabR(s_cmpeq[size], X2, X2, X1);
+                    a.V(P66, M0F, 0xD7, RAX, 0, X2);
+                    if (q) a.AluI(CMP, false, RAX, 0xFFFF); else { a.Movzx8(RAX, RAX); a.AluI(CMP, false, RAX, 0xFF); }
+                    byte* exact = a.Jcc8(CcE);
+                    a.AluMI(OR, false, R14, CpuEngine.OffFpsr, CpuEngine.FpsrQc);
+                    a.Here8(exact);
+                    StQ(rd, X1, q);
+                    return Fc.Clob;
+                }
+            default: return Fc.Unknown;
+        }
+    }
+
+    private Fc TwoRegister(uint w, bool emit)
+    {
+        bool q = ((w >> 30) & 1) != 0, u = ((w >> 29) & 1) != 0;
+        int size = (int)(w >> 22) & 3, opcode = (int)(w >> 12) & 31, rn = (int)(w >> 5) & 31, rd = (int)w & 31;
+        switch (opcode)
+        {
+            case 0x05:
+                if (size != 0) return Fc.Unknown; // (RBIT with U)
+                if (!emit) return Fc.None;
+                if (u) { Ones(X0); Op(P66, M0F, 0xEF, X0, X0, rn); } // NOT
+                else
+                {
+                    // CNT: the bits of each byte, by its two halves in a table
+                    ulong nibble = Rep(0x0F, 8);
+                    Ld(X0, rn);
+                    ShiftImm(2, 1, X1, X0, 4);
+                    OpC(P66, M0F, 0xDB, X0, X0, nibble, nibble);
+                    OpC(P66, M0F, 0xDB, X1, X1, nibble, nibble);
+                    a.VM(PF3, M0F, 0x6F, X2, 0, R13, -1, _e.Constant(0x0302020102010100, 0x0403030203020201));
+                    a.V(P66, M38, 0x00, X0, X2, X0);
+                    a.V(P66, M38, 0x00, X1, X2, X1);
+                    a.V(P66, M0F, 0xFC, X0, X0, X1);
+                }
+                StQ(rd, X0, q);
+                return Fc.None;
+            case 0x08 or 0x09 or 0x0A:
+                {
+                    // Compares with zero: CMGT, CMGE; CMEQ, CMLE; CMLT
+                    if ((size == 3 && !q) || (opcode == 0x0A && u)) return Fc.Unknown;
+                    if (!emit) return Fc.None;
+                    bool invert = false;
+                    if (opcode == 0x09 && !u) { Zero(X0); Tab(s_cmpeq[size], X0, X0, rn); }
+                    else if (opcode == 0x0A || (opcode == 0x08 && u))
+                    {
+                        // below zero, or its opposite
+                        Zero(X0);
+                        Tab(s_cmpgt[size], X0, X0, rn);
+                        invert = opcode == 0x08;
+                    }
+                    else
+                    {
+                        // above zero, or its opposite
+                        Ld(X0, rn);
+                        Zero(X1);
+                        TabR(s_cmpgt[size], X0, X0, X1);
+                        invert = opcode == 0x09;
+                    }
+                    if (invert) { Ones(X1); a.V(P66, M0F, 0xEF, X0, X0, X1); }
+                    StQ(rd, X0, q);
+                    return Fc.None;
+                }
+            case 0x0B:
+                if (size == 3 && (!q || !u)) return Fc.Unknown;
+                if (!emit) return Fc.None;
+                if (u) { Zero(X0); Tab(s_sub[size], X0, X0, rn); }                  // NEG
+                else Op(P66, M38, 0x1C + size, X0, 0, rn);                          // ABS
+                StQ(rd, X0, q);
+                return Fc.None;
+            case 0x00 or 0x01:
+                {
+                    // REV64, REV32, REV16: the bytes of each element, the other way round within every group
+                    int group = opcode == 1 ? 1 : u ? 2 : 3; // log2 of the group's bytes
+                    if (opcode == 1 && u || size >= group) return Fc.Unknown;
+                    if (!emit) return Fc.None;
+                    ulong low = 0, high = 0;
+                    for (int b = 0; b < 16; b++)
+                    {
+                        int inGroup = b & ((1 << group) - 1), element = inGroup >> size, within = inGroup & ((1 << size) - 1);
+                        int from = (b & ~((1 << group) - 1)) | (((1 << (group - size)) - 1 - element) << size) | within;
+                        if (b < 8) low |= (ulong)from << (8 * b); else high |= (ulong)from << (8 * (b - 8));
+                    }
+                    Ld(X0, rn);
+                    OpC(P66, M38, 0x00, X0, X0, low, high);
+                    StQ(rd, X0, q);
+                    return Fc.None;
+                }
+            case 0x12:
+                {
+                    // XTN, XTN2: the lower half of every element
+                    if (u || size == 3) return Fc.Unknown;
+                    if (!emit) return Fc.None;
+                    ulong low = 0;
+                    for (int b = 0; b < 8; b++) low |= (ulong)((b >> size << (size + 1)) | (b & ((1 << size) - 1))) << (8 * b);
+                    Ld(X0, rn);
+                    OpC(P66, M38, 0x00, X0, X0, low, Rep(0x80, 8));
+                    if (q) { LdLow(X1, rd, true); a.V(P66, M0F, 0x6C, X0, X1, X0); }
+                    St(rd, X0);
+                    return Fc.None;
+                }
+            default: return Fc.Unknown;
+        }
+    }
+
+    private Fc AcrossLanes(uint w, bool emit)
+    {
+        bool q = ((w >> 30) & 1) != 0, u = ((w >> 29) & 1) != 0;
+        int size = (int)(w >> 22) & 3, opcode = (int)(w >> 12) & 31, rn = (int)(w >> 5) & 31, rd = (int)w & 31;
+        switch (opcode)
+        {
+            case 0x1B or 0x03 when size == 0 && (opcode == 0x1B ? !u : u):
+                // ADDV and UADDLV of bytes: the host sums the bytes of each half
+                if (!emit) return Fc.None;
+                if (q) Ld(X0, rn); else LdLow(X0, rn, true);
+                Zero(X1);
+                a.V(P66, M0F, 0xF6, X0, X0, X1);
+                if (q) { a.VI(P66, M0F, 0x70, X1, 0, X0, 0xEE); a.V(P66, M0F, 0xD4, X0, X0, X1); }
+                if (opcode == 0x1B) OpC(P66, M0F, 0xDB, X0, X0, 0xFF, 0); else Low64(X0);
+                St(rd, X0);
+                return Fc.None;
+            case 0x0A or 0x1A:
+                {
+                    // SMAXV, UMAXV, SMINV, UMINV: halves against halves until one element is left
+                    if (size == 3 || (size == 2 && !q)) return Fc.Unknown;
+                    if (!emit) return Fc.None;
+                    int op = (opcode == 0x0A ? (u ? s_umax : s_smax) : u ? s_umin : s_smin)[size];
+                    Ld(X0, rn);
+                    for (int bytes = q ? 8 : 4; bytes >= 1 << size; bytes >>= 1)
+                    {
+                        a.VI(P66, M0F, 0x73, 3, X1, X0, bytes);
+                        TabR(op, X0, X0, X1);
+                    }
+                    ulong mask = size == 2 ? uint.MaxValue : (1UL << (8 << size)) - 1;
+                    OpC(P66, M0F, 0xDB, X0, X0, mask, 0);
+                    St(rd, X0);
+                    return Fc.None;
+                }
+            default: return Fc.Unknown;
+        }
+    }
+
+    private Fc ShiftImmediate(uint w, bool emit)
+    {
+        bool q = ((w >> 30) & 1) != 0, u = ((w >> 29) & 1) != 0;
+        int immhb = (int)(w >> 16) & 0x7F, opcode = (int)(w >> 11) & 31, rn = (int)(w >> 5) & 31, rd = (int)w & 31;
+        int size = 31 - BitOperations.LeadingZeroCount((uint)immhb >> 3), bits = 8 << size;
+        int right = 2 * bits - immhb, left = immhb - bits;
+        switch (opcode)
+        {
+            case 0x00:
+                {
+                    // SSHR, USHR
+                    if (size == 3 && !q) return Fc.Unknown;
+                    if (!emit) return Fc.None;
+                    Ld(X0, rn);
+                    if (!u)
+                    {
+                        int by = Math.Min(right, bits - 1);
+                        if (size == 0)
+                        {
+                            // (x >> n, unsigned, with the bits that came in cleared; then the sign: (t ^ m) - m, m the sign's place)
+                            ulong keep = Rep(0xFFu >> by, 8), sign = Rep(0x80u >> by, 8);
+                            ShiftImm(2, 1, X0, X0, by);
+                            OpC(P66, M0F, 0xDB, X0, X0, keep, keep);
+                            OpC(P66, M0F, 0xEF, X0, X0, sign, sign);
+                            OpC(P66, M0F, 0xF8, X0, X0, sign, sign);
+                        }
+                        else if (size == 3)
+                        {
+                            Zero(X1);
+                            a.V(P66, M38, 0x37, X1, X1, X0);         // all ones where negative
+                            ShiftImm(2, 3, X0, X0, by);
+                            ShiftImm(6, 3, X1, X1, 64 - by);
+                            a.V(P66, M0F, 0xEB, X0, X0, X1);
+                        }
+                        else ShiftImm(4, size, X0, X0, by);
+                    }
+                    else if (right == bits) Zero(X0);
+                    else if (size == 0)
+                    {
+                        ulong keep = Rep(0xFFu >> right, 8);
+                        ShiftImm(2, 1, X0, X0, right);
+                        OpC(P66, M0F, 0xDB, X0, X0, keep, keep);
+                    }
+                    else ShiftImm(2, size, X0, X0, right);
+                    StQ(rd, X0, q);
+                    return Fc.None;
+                }
+            case 0x0A:
+                {
+                    // SHL
+                    if (u || (size == 3 && !q)) return Fc.Unknown;
+                    if (!emit) return Fc.None;
+                    Ld(X0, rn);
+                    if (size == 0)
+                    {
+                        ulong keep = Rep((0xFFu << left) & 0xFF, 8);
+                        ShiftImm(6, 1, X0, X0, left);
+                        OpC(P66, M0F, 0xDB, X0, X0, keep, keep);
+                    }
+                    else ShiftImm(6, size, X0, X0, left);
+                    StQ(rd, X0, q);
+                    return Fc.None;
+                }
+            case 0x10:
+                {
+                    // SHRN, SHRN2: the elements of twice the size's width, shifted, their lower halves
+                    if (u || size == 3) return Fc.Unknown;
+                    if (!emit) return Fc.None;
+                    Ld(X0, rn);
+                    ShiftImm(2, size + 1, X0, X0, right);
+                    if (size == 2) a.VI(P66, M0F, 0x70, X0, 0, X0, 0x08);
+                    else
+                    {
+                        LowHalves(size, X0);
+                        Zero(X1);
+                        TabR(size == 0 ? 0x67 : 0x22B, X0, X0, X1);
+                    }
+                    Low64(X0);
+                    if (q) { LdLow(X1, rd, true); a.V(P66, M0F, 0x6C, X0, X1, X0); }
+                    St(rd, X0);
+                    return Fc.None;
+                }
+            case 0x14:
+                {
+                    // SSHLL, USHLL (SXTL, UXTL) and the forms of the upper half
+                    if (size == 3) return Fc.Unknown;
+                    if (!emit) return Fc.None;
+                    a.VM(P66, M38, (u ? 0x30 : 0x20) + (size == 0 ? 0 : size == 1 ? 3 : 5), X0, 0, R14, -1, Vr(rn) + (q ? 8 : 0));
+                    if (left != 0) ShiftImm(6, size + 1, X0, X0, left);
+                    St(rd, X0);
+                    return Fc.None;
+                }
+            default: return Fc.Unknown;
+        }
+    }
+
+    /// <summary>AdvSIMD on one element: what compilers make of 64-bit integers in FP registers, and the like.</summary>
+    private Fc SimdScalar(uint w, ulong pc, bool emit)
+    {
+        bool u = ((w >> 29) & 1) != 0;
+        int size = (int)(w >> 22) & 3, rm = (int)(w >> 16) & 31, rn = (int)(w >> 5) & 31, rd = (int)w & 31;
+        if ((w & 0xFFE0FC00) == 0x5E000400)
+        {
+            // MOV of an element to a scalar
+            int imm5 = (int)(w >> 16) & 31;
+            if ((imm5 & 15) == 0) return Fc.Unknown;
+            if (!emit) return Fc.None;
+            int es = BitOperations.TrailingZeroCount(imm5);
+            a.Load(es, false, false, RAX, R14, -1, Vr(rn) + (imm5 >> (es + 1) << es));
+            FromGpr(X0, RAX, true);
+            St(rd, X0);
+            return Fc.None;
+        }
+        if ((w & 0xDF200400) == 0x5E200400)
+        {
+            int opcode = (int)(w >> 11) & 31;
+            switch (opcode)
+            {
+                case 0x10 when size == 3:
+                    if (!emit) return Fc.Clob;
+                    a.MovRM(true, RAX, R14, Vr(rn));
+                    a.AluRM(u ? SUB : ADD, true, RAX, R14, Vr(rm));
+                    break;
+                case 0x11 or 0x06 or 0x07 when size == 3:
+                    {
+                        // CMTST, CMEQ; CMGT, CMHI; CMGE, CMHS of 64 bits: all ones or zero
+                        if (!emit) return Fc.Clob;
+                        a.MovRM(true, RCX, R14, Vr(rn));
+                        a.MovRI(RAX, 0);
+                        if (opcode == 0x11 && !u) { a.MovRM(true, RDX, R14, Vr(rm)); a.Test(true, RCX, RDX); }
+                        else a.AluRM(CMP, true, RCX, R14, Vr(rm));
+                        a.Setcc(opcode == 0x11 ? (u ? CcE : CcNE) : opcode == 0x06 ? (u ? CcA : CcG) : u ? CcAE : CcGE, RAX);
+                        a.Neg(true, RAX);
+                        break;
+                    }
+                case 0x01 or 0x05 when u:
+                    {
+                        // UQADD, UQSUB: past the range the result is the range's end, and FPSR.QC is set
+                        if (!emit) return Fc.Clob;
+                        ulong limit = opcode == 5 ? 0 : size == 3 ? ulong.MaxValue : (1UL << (8 << size)) - 1;
+                        a.Load(size, false, false, RAX, R14, -1, Vr(rn));
+                        a.Load(size, false, false, RCX, R14, -1, Vr(rm));
+                        a.Alu(opcode == 1 ? ADD : SUB, true, RAX, RCX);
+                        byte* inRange;
+                        if (size == 3 || opcode == 5) inRange = a.Jcc8(CcAE);
+                        else
+                        {
+                            a.MovRI(RCX, limit);
+                            a.Alu(CMP, true, RAX, RCX);
+                            inRange = a.Jcc8(CcBE);
+                        }
+                        a.MovRI(RAX, limit);
+                        a.AluMI(OR, false, R14, CpuEngine.OffFpsr, CpuEngine.FpsrQc);
+                        a.Here8(inRange);
+                        break;
+                    }
+                default: return Fc.Unknown;
+            }
+            FromGpr(X0, RAX, true);
+            St(rd, X0);
+            return Fc.Clob;
+        }
+        if ((w & 0xFF3E0C00) == 0x5E300800 && size == 3 && ((w >> 12) & 31) == 0x1B)
+        {
+            // ADDP of the two halves
+            if (!emit) return Fc.Clob;
+            a.MovRM(true, RAX, R14, Vr(rn));
+            a.AluRM(ADD, true, RAX, R14, Vr(rn) + 8);
+            FromGpr(X0, RAX, true);
+            St(rd, X0);
+            return Fc.Clob;
+        }
+        if ((w & 0xDF800400) == 0x5F000400 && ((w >> 22) & 1) != 0)
+        {
+            // Shifts of 64 bits by an immediate: SSHR, USHR, SHL
+            int immhb = (int)(w >> 16) & 0x7F, opcode = (int)(w >> 11) & 31;
+            if (opcode != 0 && (opcode != 0x0A || u)) return Fc.Unknown;
+            if (!emit) return Fc.Clob;
+            a.MovRM(true, RAX, R14, Vr(rn));
+            if (opcode == 0x0A) a.Shift(SHL, true, RAX, immhb - 64);
+            else if (u) { if (immhb == 64) a.MovRI(RAX, 0); else a.Shift(SHR, true, RAX, 128 - immhb); }
+            else a.Shift(SAR, true, RAX, Math.Min(128 - immhb, 63));
+            FromGpr(X0, RAX, true);
+            St(rd, X0);
+            return Fc.Clob;
+        }
+        return Fc.Unknown;
+    }
+}
