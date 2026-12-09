@@ -1283,6 +1283,10 @@ it):
 - `eng/a64x` (README.md there): `--fuzz N` against Unicorn (`libunicorn.so.2` on `LD_LIBRARY_PATH`; `pip install
   unicorn` brings one), `--lockstep`, `--translate-all FILE` for the translator's speed, and the study's
   benchmarks (`bench/build.sh`, needs `gcc-aarch64-linux-gnu`).
+- Blocks made as CIL: `NUNKERNEL_CPU_BACKEND=il` with `--cpu-native` (the kernel), `--il` in `eng/a64x`. On arm64
+  under qemu-user: `dotnet publish -r linux-arm64 --self-contained` of `eng/a64x` or `src/Nunkernel.Cli`, run by
+  `qemu-aarch64 -L /usr/aarch64-linux-gnu` (`libc6-arm64-cross`, `libstdc++6-arm64-cross`; the CLI also needs
+  arm64's `libssl3t64` on `LD_LIBRARY_PATH`) with `DOTNET_TieredCompilation=0 DOTNET_EnableWriteXorExecute=0`.
 - The study's comparison: the SDK script in a chroot of the unpacked Debian image under `qemu-aarch64-static`
   (binfmt_misc, flags `OCF`), and in the same chroot inside `qemu-system-aarch64` (`bench/qemu-system.py`, which
   expects Debian's `nocloud` arm64 image and ext4 images of the Debian root and of the SDK beside it).
