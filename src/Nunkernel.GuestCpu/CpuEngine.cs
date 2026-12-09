@@ -72,7 +72,7 @@ public sealed class CpuEngineOptions
     /// RSI, RDI, XMM6 and XMM7, which generated code uses, kept for the caller). On Windows they do whatever this
     /// says: it is what the caller speaks. Elsewhere it is for testing: the entry is then reached through a few
     /// instructions that speak the caller's convention on one side and Windows' on the other, and that look at what
-    /// must be kept when generated code comes back.
+    /// must be kept (RSI, RDI, XMM6 to XMM15) when generated code comes back.
     /// </summary>
     public bool WindowsAbi { get; init; } = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_ABI") == "windows";
     /// <summary>An SVC ends the run with <see cref="CpuExit.Syscall"/>; false: it is an instruction without a translation.</summary>
@@ -325,11 +325,12 @@ public sealed unsafe partial class CpuEngine : IDisposable
 
     /// <summary>
     /// Whether the host checks every return against a shadow stack (Windows' hardware-enforced stack protection,
-    /// which .NET asks for on CPUs that have it, since .NET 9). Generated code then makes no calls of its own. A
-    /// guest call as a host call is paired with the guest's return only when the guest returns where it was called
-    /// from, and what is on the stack when generated code is left is dropped: the shadow stack would keep all of
-    /// it, and the return that leaves the engine would not be the one it expects. In the compatibility mode that
-    /// .NET runs in, a return out of code that no module holds is let through, but by a fault each time.
+    /// which a .NET executable asks for since .NET 9 and has on CPUs with shadow stacks). Generated code then
+    /// makes no calls of its own. A guest call made as a host call is paired with the guest's return only when the
+    /// guest returns where it was called from, and what is on the stack when generated code is left is dropped:
+    /// the shadow stack would keep all of it, and the return that leaves the engine would not be the one it
+    /// expects. (In the compatibility mode, which is what the policy's first bit says, such a return in code that
+    /// no module holds is not fatal. It is still an exception for Windows to judge, each time.)
     /// </summary>
     public static bool ReturnsAreChecked { get; } = OperatingSystem.IsWindows() && ShadowStackPolicy();
 
@@ -622,7 +623,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     /// <summary>
     /// Windows' convention where the caller speaks another (a test of it, <see cref="CpuEngineOptions.WindowsAbi"/>):
     /// the caller's arguments go where the entry expects them, and what Windows' convention has the entry keep and
-    /// the caller's own does not (RSI, RDI, XMM6, XMM7) is given values that are looked for afterwards.
+    /// the caller's own does not (RSI, RDI, XMM6 to XMM15) is given values that are looked for afterwards.
     /// </summary>
     private byte* EmitForeignEntry(byte* entry)
     {
@@ -635,25 +636,24 @@ public sealed unsafe partial class CpuEngine : IDisposable
         a.MovRR(true, Asm.R8, Asm.RDX);
         a.MovRR(true, Asm.RDX, Asm.RSI);
         a.MovRR(true, Asm.RCX, Asm.RDI);
-        a.VM(Asm.PF3, Asm.M0F, 0x6F, 6, 0, Asm.RBX, -1, k6);
-        a.VM(Asm.PF3, Asm.M0F, 0x6F, 7, 0, Asm.RBX, -1, k7);
+        for (int x = 6; x < 16; x++) a.VM(Asm.PF3, Asm.M0F, 0x6F, x, 0, Asm.RBX, -1, (x & 1) == 0 ? k6 : k7);
         a.MovRM(true, Asm.RSI, Asm.RBX, k6);
         a.MovRM(true, Asm.RDI, Asm.RBX, k7);
         a.AluI(Asm.SUB, true, Asm.RSP, 32); // the room that Windows' callers leave above the return address
         a.CallTo(entry);
         a.AluI(Asm.ADD, true, Asm.RSP, 32);
         List<nint> changed = [];
-        a.AluRM(Asm.CMP, true, Asm.RSI, Asm.RBX, k6); changed.Add((nint)a.Jcc8(Asm.CcNE));
-        a.AluRM(Asm.CMP, true, Asm.RDI, Asm.RBX, k7); changed.Add((nint)a.Jcc8(Asm.CcNE));
-        foreach (var (x, k) in new[] { (6, k6), (7, k7) })
+        a.AluRM(Asm.CMP, true, Asm.RSI, Asm.RBX, k6); changed.Add((nint)a.Jcc(Asm.CcNE));
+        a.AluRM(Asm.CMP, true, Asm.RDI, Asm.RBX, k7); changed.Add((nint)a.Jcc(Asm.CcNE));
+        for (int x = 6; x < 16; x++)
         {
-            a.VM(Asm.P66, Asm.M0F, 0xEF, 0, x, Asm.RBX, -1, k); // vpxor xmm0, x, the constant
-            a.V(Asm.P66, Asm.M38, 0x17, 0, 0, 0);               // vptest xmm0, xmm0
-            changed.Add((nint)a.Jcc8(Asm.CcNE));
+            a.VM(Asm.P66, Asm.M0F, 0xEF, 0, x, Asm.RBX, -1, (x & 1) == 0 ? k6 : k7); // vpxor xmm0, x, what it was given
+            a.V(Asm.P66, Asm.M38, 0x17, 0, 0, 0);                                    // vptest xmm0, xmm0
+            changed.Add((nint)a.Jcc(Asm.CcNE));
         }
         a.Pop(Asm.RBX);
         a.Ret();
-        foreach (nint at in changed) a.Here8((byte*)at);
+        foreach (nint at in changed) Asm.Patch32((byte*)at, a.P);
         a.MovRI(Asm.RAX, ExitNotKept);
         a.Pop(Asm.RBX);
         a.Ret();
@@ -812,7 +812,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
                     if (Opt.NoChain && reason == ExitUnsupported) return CpuExit.Block;
                     continue;
                 case ExitNotKept:
-                    throw new InvalidOperationException("generated code came back with RSI, RDI, XMM6 or XMM7 changed, which Windows' calling convention has it keep");
+                    throw new InvalidOperationException("generated code came back with RSI, RDI or a vector register from XMM6 changed, which Windows' calling convention has it keep");
                 default:
                     throw new InvalidOperationException($"generated code left for reason {reason}");
             }

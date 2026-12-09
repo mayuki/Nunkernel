@@ -42,9 +42,13 @@ the host's side that translates the guest's AArch64 code straight to x64 machine
 - **Several guest CPUs** (`--cpus N`, the SMP kernel) have an engine each: the SDK script takes on two CPUs what
   it takes on one (as it does with kwemu's JIT), the browser, with its processes and threads, a sixth less, and
   CoreCLR's runtime checks pass with its threads spread over them.
+- **Windows on x64** has the same engine, as built: its entry by Windows' calling convention, its memory from
+  `VirtualAlloc`, and, in a process with a shadow stack (CET), generated code without calls and returns of its
+  own, which costs a tenth on the Node.js script. Those parts were run on Linux only, not yet on a Windows
+  machine (The engine on Windows).
 - **kwemu stays**: as the interpreter for the instructions without a translation and for the cases handed back,
   as the maker of every event the kernel sees but system calls and page faults, and as the whole CPU on hosts
-  the engine does not cover (it makes x64 code for Linux with AVX2).
+  the engine does not cover (it makes x64 code, with AVX2, for Linux and for Windows).
 
 ## The engine as built
 
@@ -505,6 +509,57 @@ how well a block is translated.
   rounding, conversions and blending, as a rasterizer strings them together.
 - Lock-step against Unicorn on whole programs (`eng/a64x --lockstep`), as the prototype had it.
 
+### The engine on Windows
+
+The translated code is the same bytes on Windows as on Linux. What differs is around it, all of it in
+`CpuEngine`:
+
+- **The entry.** Managed code calls the engine's entry as an unmanaged function. Windows passes its four
+  arguments in RCX, RDX, R8 and R9, and has the callee keep RSI, RDI and the vector registers from XMM6, where
+  the System V convention passes in RDI, RSI, RDX and RCX and keeps none of those. Generated code holds guest
+  registers in RSI and RDI and uses XMM0 to XMM7, so the Windows entry pushes two registers more and saves XMM6
+  and XMM7, and the exit puts them back. Generated code calls nothing of the host's, so that is all of the
+  convention it meets.
+- **Memory** is `VirtualAlloc`'s. Windows counts committed memory against the system's limit whether it is
+  touched or not, so the code cache (a gigabyte for each guest CPU) is reserved, and committed four megabytes at
+  a time ahead of what is written. Large pages are not asked for: Windows gives them to processes that hold the
+  privilege to lock memory.
+- **The host's stack.** A guest call is a host call, and its return address is on the host's stack, a megabyte
+  deep at most. A Windows thread's stack ends where it was reserved to, so the entry also keeps above a floor
+  taken from the thread's own limits (`GetCurrentThreadStackLimits`); guest calls deeper than that start the
+  stack of return addresses anew, as they do at the megabyte.
+- **Shadow stacks.** Since .NET 9 an app's executable is marked as compatible with CET, and on a CPU that has
+  shadow stacks Windows then checks every return of the process against one. A guest call made as a host call is
+  only paired with a return when the guest returns where it was called from, and what is left on the stack when
+  generated code is left is dropped: each of those would be a return that the shadow stack does not expect. So the
+  engine asks for the process's policy (`GetProcessMitigationPolicy`, `ProcessUserShadowStackPolicy`), and where
+  shadow stacks are on, generated code has no call and no return of its own: a guest call is a jump, a guest return
+  goes through the jump cache as any indirect branch does, and an access that missed the TLB tells the engine which
+  one it is in a register, not by a return address. The kernel's log says so when it starts the engine. What that
+  costs was measured on Linux, where `NUNKERNEL_CPU_CALLRET=0` asks for the same code: the Node.js script takes
+  9.9 s for 8.9 (9.7 to 10.1 in four runs, for 8.4 to 9.3), a tenth more, and its step with the most calls, `npm
+  ls`, a fifth more (3.3 to 3.5 s for 2.5 to 2.9). `<CETCompat>false</CETCompat>` in the project of the executable turns shadow stacks off for the
+  process, and the engine then pairs calls with returns as on Linux; the CLI's project does not set it, since it
+  is the whole process that loses the protection.
+- **No unwind data** is registered for generated code (`RtlAddFunctionTable`): a debugger's or a profiler's walk
+  of the stack ends there. Nothing of the runtime's walks through it: generated code runs inside an unmanaged
+  call, as on Linux, and raises no exception that anything could handle.
+
+**What was run, and where.** Not on Windows: there was no Windows machine to run it on. What a Windows machine
+would run was run on Linux, as far as that goes. With `CpuEngineOptions.WindowsAbi` (`NUNKERNEL_CPU_ABI=windows`)
+the engine has its Windows entry and exit on any system, entered through a few instructions that turn the caller's
+convention into Windows' and that look, when generated code comes back, whether RSI, RDI and XMM6 to XMM15 hold
+what they held (with the instruction that puts XMM7 back taken out, the tests that shift bytes by a register fail
+on it). That way, and without host calls: the unit tests, 300,000 random tests against Unicorn in each of five
+combinations with the modes of the flags and of vectors, the tests under the kernel (the shell workload, two CPUs,
+CoreCLR's runtime checks), and the Node.js script, which prints what it prints otherwise.
+
+Left for a Windows machine: the five functions of kernel32 that the engine calls there (`VirtualAlloc`,
+`VirtualFree`, `GetCurrentProcess`, `GetProcessMitigationPolicy`, `GetCurrentThreadStackLimits`), which nothing
+run here reaches, and a process that has a shadow stack. On one, the same tests say: `dotnet run --project
+tests/Nunkernel.GuestCpu.Test -c Release`, `dotnet run --project tests/Nunkernel.Test -c Release -- -class
+"*GuestCpuTests"`, and then the CLI with `--cpu-native -v`.
+
 ### Diagnostics
 
 `-v` prints the engine's counters at the end. `NUNKERNEL_CPU_UNTRANSLATED=file` writes every instruction word the
@@ -512,7 +567,9 @@ interpreter was called for and how often (and `file.handback`: the translated in
 `NUNKERNEL_CPU_DUMP=prefix` the generated code and its blocks, for a profiler's samples;
 `NUNKERNEL_CPU_MAP`, `NUNKERNEL_CPU_TLB`, `NUNKERNEL_CPU_GROUPS=0`, `NUNKERNEL_CPU_CACHE_MB` and
 `NUNKERNEL_CPU_HUGEPAGES=0` try other register maps, TLB sizes, no access groups, another code cache and small
-pages; `NUNKERNEL_CPU_SPACES` how many address spaces are remembered (0: none, the engine as it was),
+pages; `NUNKERNEL_CPU_CALLRET=0` has generated code make no calls of the host's (as where the host has a shadow
+stack) and `NUNKERNEL_CPU_ABI=windows` has the engine entered by Windows' convention on another system (The
+engine on Windows, above); `NUNKERNEL_CPU_SPACES` how many address spaces are remembered (0: none, the engine as it was),
 `NUNKERNEL_CPU_SPACE_TURNS` and `NUNKERNEL_CPU_SPACE_ENTRIES` for how many turns a page is brought back without
 being asked for, and how many pages of a kind at most.
 
@@ -762,8 +819,9 @@ and by stores into code leaving generated code, coverage grown by the profile of
 **Other hosts.** The translator's back end is the only part that knows the host's instruction set. On an arm64 host
 (Windows on Arm, macOS, Linux) the guest's instructions are the host's: a back end there copies most of them, with
 the registers it needs for itself renamed, and rewrites only branches, pc-relative addresses, loads and stores and
-system instructions. Windows on x64 needs the other calling convention at the engine's entry and `VirtualAlloc`.
-Neither is built; there the option is ignored and kwemu runs the guest as before.
+system instructions. That is not built; there the option is ignored and kwemu runs the guest as before. Windows on
+x64 needed the other calling convention at the engine's entry, `VirtualAlloc`, and an answer to shadow stacks: The
+engine on Windows, below.
 
 None of this ships native code: the engine writes machine code at run time from C#, as the runtime's own JIT does,
 so the README's "no native DLLs" holds.
@@ -817,7 +875,12 @@ it):
 6. **The instructions still interpreted** (What it runs, above): 12,000 calls in a Speedometer run (CRC32
    first among them), a few hundred in the SDK's and Node's scripts. What is handed back is ten times that in
    Speedometer: FP results that are NaNs, which JavaScript has many of.
-7. **Other hosts**: arm64 (Windows x64: below, The engine on Windows).
+7. **Other hosts**: arm64. On Windows x64 (The engine on Windows, above): a run on a Windows machine; and, where
+   the process has a shadow stack, the host's calls and returns for the guest's all the same, with the shadow
+   stack kept in step: wherever the engine drops return addresses from the stack (when generated code is left,
+   and at the megabyte), `INCSSP` would drop as many from the shadow stack, and a guest return that goes
+   elsewhere leaves both stacks as they are. That is the tenth back, and needs a CPU with shadow stacks to be
+   tried on, which the machine of these measurements does not show.
 
 ## What is not known
 
@@ -829,6 +892,7 @@ it):
 - What a second, optimizing tier would give where guest code does stay in loops (numeric code, a JIT's own
   compiled loops): the SDK's hot code has none to speak of, and nothing else was profiled so.
 - Windows on Arm and macOS: no measurement here is from an arm64 host.
+- Windows on x64: the engine's parts for it ran on Linux only (The engine on Windows).
 - Speedometer as the performance branch ran it (its main at 693a8c6): the scores here are of 3.1 as published,
   and one iteration a run; with WebKit's repository at hand the same scripts run that tree. Several iterations
   a run would narrow the spread of a score, which is a tenth here.
@@ -837,8 +901,8 @@ it):
 
 ## Reproducing
 
-- The engine in the kernel: `dotnet run --project src/Nunkernel.Cli -c Release -- --cpu-native -v ...` (x64
-  Linux; elsewhere the option does nothing). The SDK workload: `eng/a64x/bench/sdk-bench.sh /sdk /tmp/w` in the
+- The engine in the kernel: `dotnet run --project src/Nunkernel.Cli -c Release -- --cpu-native -v ...` (x64,
+  Linux or Windows; elsewhere the option does nothing). The SDK workload: `eng/a64x/bench/sdk-bench.sh /sdk /tmp/w` in the
   guest (`--distro debian --mem 2048 --mount <linux-arm64 SDK>:/sdk:ro`).
 - Node.js: `sh /b/node/node-bench.sh /node` in the guest (`--distro debian --mem 2048 --mount <unpacked
   node-v22-linux-arm64>:/node:ro --mount eng/a64x/bench:/b:ro`).
