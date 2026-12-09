@@ -762,8 +762,9 @@ and by stores into code leaving generated code, coverage grown by the profile of
 **Other hosts.** The translator's back end is the only part that knows the host's instruction set. On an arm64 host
 (Windows on Arm, macOS, Linux) the guest's instructions are the host's: a back end there copies most of them, with
 the registers it needs for itself renamed, and rewrites only branches, pc-relative addresses, loads and stores and
-system instructions. Windows on x64 needs the other calling convention at the engine's entry and `VirtualAlloc`.
-Neither is built; there the option is ignored and kwemu runs the guest as before.
+system instructions (worked out in An arm64 host, below: those are three in five of the instructions that run,
+and the look into the TLB stays). Windows on x64 needs the other calling convention at the engine's entry and
+`VirtualAlloc`. Neither is built; there the option is ignored and kwemu runs the guest as before.
 
 None of this ships native code: the engine writes machine code at run time from C#, as the runtime's own JIT does,
 so the README's "no native DLLs" holds.
@@ -817,7 +818,155 @@ it):
 6. **The instructions still interpreted** (What it runs, above): 12,000 calls in a Speedometer run (CRC32
    first among them), a few hundred in the SDK's and Node's scripts. What is handed back is ten times that in
    Speedometer: FP results that are NaNs, which JavaScript has many of.
-7. **Other hosts**: arm64 (Windows x64: below, The engine on Windows).
+7. **Other hosts**: arm64 (below, An arm64 host; Windows x64: below, The engine on Windows).
+
+## An arm64 host
+
+Not built: a plan, worked out against what the x64 engine measured. Its figures are arithmetic on the x64
+engine's measurements (The hot blocks, above), not measurements on an arm64 host, and none of them has been run.
+
+**Copied, rewritten or emulated.** On an arm64 host a guest instruction is a host instruction, and the back end's
+work is to decide, instruction by instruction, which of these it is:
+
+| Kind | Instructions | On an arm64 host |
+|---|---|---|
+| Copied, registers renamed | Integer arithmetic, logical instructions, shifts, bitfields, CSEL, CCMP, MUL, DIV, CLZ, RBIT, CRC32; FP, AdvSIMD and crypto between registers | The word itself, with a register field rewritten where that guest register lives in another host register |
+| Copied, once state is swapped | MRS and MSR of NZCV, FPCR and FPSR | The host's own registers hold the guest's values while generated code runs; entry and exit swap them |
+| Rewritten: memory | Loads and stores in every form, LD1.. LD4 and ST1.. ST4, LDAR, STLR, LDXR, STXR, CAS, SWP, LD\<op\>, DC ZVA | The base becomes the host address that the TLB gives; a write-back is an instruction of its own |
+| Rewritten: pc | ADR, ADRP, LDR (literal) | Constants (what `Follow` knows already) |
+| Rewritten: transfers | B, BL, B.cond, CBZ, CBNZ, TBZ, TBNZ, BR, BLR, RET | Links, the jump cache, host calls and returns, as now |
+| Emulated | MRS and MSR of TPIDR_EL0; MRS of the counter and of the ID registers; DCZID_EL0 and CTR_EL0 where the host's differ from kwemu's; the PAC and BTI hints | From the register file or the engine's state, or no-ops as kwemu has them |
+| Out of generated code | SVC, BRK, UDF, IC IVAU, whatever is not known | As now |
+
+By the hot blocks' mix (27% loads, 13% stores, 14% conditional branches, one in twenty the end of a block),
+about two in five of the instructions that run are copied and three in five are rewritten. "Copies most of them"
+holds for the kinds that are hardest on x64 (flags, floating point, vectors), not for most of what runs. A load,
+with NZCV left alone:
+
+```text
+guest:  add x0, x0, x2, lsl #3      host: the same word (X0 and X2 have host registers)
+
+guest:  ldr x0, [x1, #16]           host:
+        add   s0, X1, #16                 the guest's address
+        ubfx  s1, s0, #12, #16            the entry's index
+        add   s1, tlb, s1, lsl #4
+        ldp   s2, s1, [s1]                the entry's page, and what to add
+        add   s3, s0, #7
+        and   s3, s3, #~0xFFF             the page of the last byte
+        eor   s2, s2, s3
+        cbnz  s2, miss                    CBNZ leaves the flags alone
+        ldr   X0, [s0, s1]                the addend as the index register
+```
+
+**Why the guest's code cannot simply run.**
+
+- **Addresses.** A guest address is a virtual address of the guest, which the TLB turns into the host's. The
+  guest's memory at a fixed offset was not built for x64 (The design, above), and an arm64 host changes none of
+  the reasons; macOS's pages of 16 KiB make a mapping per guest page coarser still.
+- **The copy is the boundary.** Guest code runs in the host's process, so a load copied by mistake reads the
+  host's memory through the guest's pointer. On x64 every host instruction is one the translator wrote; on arm64
+  the classifier is what keeps the guest in. It copies by an allow-list: an encoding it does not know, or one of an
+  extension that kwemu does not show the guest (SVE, SME, MTE, MOPS), is not copied, even where the host has it.
+- **Registers the host keeps.** x18 (Windows on Arm points it at the TEB in user mode, and macOS reserves it), SP
+  (signals and the runtime's requests to suspend land on the host's stack, so the guest's SP is a general
+  register), the engine's state, the budget, and two or three scratch registers for the TLB. That leaves about 25
+  host registers for the guest's 32 (X0..X30 and SP). Nine cover 64% of the hot blocks' references to registers
+  and eleven 72%, so 25 cover nearly all; the others are renamed to a scratch register, loaded before the
+  instruction and stored after it.
+- **Implicit operands.** BL and RET use X30; PACIASP and AUTIASP use X30 and SP, and sign with the host's keys
+  where the host has them enabled: a function entered in generated code and left through kwemu's interpreter, or
+  the other way round, would authenticate a pointer that was never signed, and the host's process would take the
+  fault. So the hint space is not copied wholesale either.
+- **The host's state.** An MSR of TPIDR_EL0 copied would overwrite the host thread's pointer (on Linux, glibc's
+  and CoreCLR's thread-local storage). The runtime expects FPCR as it left it, so entry and exit swap it.
+- **Alignment.** An exclusive or atomic access that is not aligned is an alignment fault in the host (SIGBUS), so
+  `RequireAligned` stays.
+
+**What it would take off.** The hot blocks' 4.9 host instructions a guest instruction, item by item:
+
+| Host instructions a guest instruction | x64 (measured) | arm64 (estimated) |
+|---|---|---|
+| The look into the TLB | 1.7 | 1.7: seven instructions, as above, for seven |
+| What a group's check found to add, kept | 0.15 | 0.15 |
+| Moves between host registers and the register file | 0.65 | Nearly none |
+| The budget | 0.29 | 0.29 |
+| NZCV stored where a later reader may not find it in the host's flags, and read back | 0.21 | None: checks by CBZ, CBNZ and TBZ leave the flags alone, so NZCV stays in the host's from a block's entry to its exit, without the look-ahead |
+| The jump cache | 0.17 | 0.17 |
+| The guest's own work | 1.8 | About 1.1: one instruction for one, three operands, no carry to invert (`cmc`, `stc`), the addend folded into the access |
+
+That comes to about 3.5. Host instructions are not time, and an arm64 host is another core; what the arithmetic
+does say is that the look into the TLB, a third of the host's instructions on x64, becomes half of what is left.
+So what The hot blocks concluded holds more strongly on arm64: what costs is one look for every pointer followed.
+
+Floating point and vectors change in kind rather than by a count:
+
+- Floating point is the architecture's own: NaNs, the underflow flag, FPCR's modes (FZ, DN, the rounding),
+  FRINTA and FCVTAS, the saturating conversions. Nothing is handed back (in a Speedometer run what is handed
+  back is ten times the instructions without a translation, NaNs most of it), and FPSR's cumulative flags are the
+  host's own.
+- V0..V31 live in the host's V0..V31, not in the register file.
+- What x64 does not translate yet (the pairs of exclusives and CASP, the estimates, CRC32, TBX, the saturating
+  instructions of 64-bit elements) is copied, where the host has the extension.
+- With several CPUs the memory model is the guest's: STLR, LDAR and DMB are themselves, with no exchange.
+- The first of What is left (keeping what a look found for SP and the frame pointer in host registers from block
+  to block) wants registers that x64 does not have. An arm64 host has them.
+
+**What an arm64 host asks for that x64 did not.**
+
+- **The reach of branches.** B reaches 128 MiB either way, B.cond, CBZ and CBNZ 1 MiB, TBZ and TBNZ 32 KiB. The
+  code cache is 1 GiB with its cold part from 11/16 of it on (`CpuEngine`), so the stubs of side exits go near
+  their blocks (an island every MiB or so), and a link farther than 128 MiB goes through a veneer.
+- **The instruction cache.** After a block is written and after a link is patched: DC CVAU, DSB, IC IVAU, DSB,
+  ISB (CTR_EL0's IDC and DIC say which of them may go). Windows has `FlushInstructionCache`, macOS
+  `sys_icache_invalidate`. A patched B is one aligned word, which another core may run while it changes; and since
+  every CPU's engine is its own, only its own thread needs the synchronization.
+- **Writable and executable memory.** macOS: `MAP_JIT`, `pthread_jit_write_protect_np` around every write, and the
+  allow-jit entitlement. Windows: `VirtualAlloc`, and unwind information for generated code
+  (`RtlAddGrowableFunctionTable`) where the host's exception dispatch may walk through it.
+- **Exclusives.** A memory access between LDXR and STXR (a look into the TLB is one) may make the STXR fail, and
+  then nothing guarantees progress. Either a CAS against what the LDXR read, as on x64, which needs LSE; or the
+  host address that the LDXR's look found, kept in a register, so that the STXR only compares the guest's address
+  (by CBNZ) and accesses nothing else. A host without LSE (Armv8.0, such as the Cortex-A72) needs the second.
+- **Returns.** For the host to predict guest returns by its own BL and RET, the host's X30 is saved around a
+  guest call and the guest's X30 lives in another host register.
+- **What the host has.** An instruction is copied where kwemu shows the guest its extension and the host has it
+  too; otherwise it is emitted as on x64 (SHA-512 by rotations, say) or left to kwemu. .NET 10's
+  `System.Runtime.Intrinsics.Arm` has no class for LSE, SHA-3 or SHA-512, so the operating system is asked:
+  `IsProcessorFeaturePresent` on Windows (`PF_ARM_V81_ATOMIC_INSTRUCTIONS_AVAILABLE`, and from Windows 11 24H2
+  `PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE` and `PF_ARM_SHA512_INSTRUCTIONS_AVAILABLE`), `getauxval(AT_HWCAP)` on
+  Linux, `sysctlbyname("hw.optional.arm.FEAT_...")` on macOS.
+
+**How it would be built.**
+
+- **Shared:** what `CpuEngine` does without the host's instruction set (pages and their snapshots, slots,
+  `SwitchSpace`, TLB fills, `Bounce`, the peers and IC IVAU), `GuestCpuHost`, `KernelCpuHooks`, kwemu's contract.
+- **The back end's side of a boundary to draw:** the stubs of entry and exit, `Probe`, the patching of links
+  (`Site`, `PlainSite`), the jump cache, the budget's check, the constants, the code's memory.
+- **A translator of its own.** The x64 one decodes and emits in one pass, and an arm64 one would emit something
+  else at nearly every case. What can be shared is the analysis: `Follow` and the groups of accesses.
+- **Checked as the x64 one is.** `eng/a64x`'s lock-step and fuzzing against Unicorn run on an arm64 host as they
+  are, and there the host's CPU is a second reference.
+- **In this order:** Linux on arm64 (x18 is free, mmap as now), then Windows on Arm, then macOS (W^X, pages of
+  16 KiB).
+
+**Or nothing translated: the host's hypervisor.** With the same instruction set the guest's EL0 code could run
+unchanged in a virtual machine: KVM, Hypervisor.framework, or the Windows Hypervisor Platform (on Arm64 from
+Windows 11 24H2, build 26100.3915, with a GICv3 configured). It would take a small EL1 shim in the machine that
+turns SVC and aborts into exits; the kernel's Wasm memory mapped as the machine's memory (stage 2), with no copy;
+and stage-1 tables in Arm's format made from kwemu's Sv48 ones, kept right by the hooks the engine has already
+(`kw_set_pgd` and the flushes). Against it:
+
+- The budget cannot be counted exactly. A timer would end the slices, which loosens kwemu's contract.
+- Every system call and every fault is an exit of microseconds, and the SDK script has 2.0 M TLB fills alone; the
+  tables would have to outlive the turns of address spaces.
+- It runs only where it is let: `/dev/kvm` and its permissions, nested virtualization in a cloud's machines,
+  macOS's hypervisor entitlement, the Windows feature turned on.
+
+So it would be a tier above the translator where it is available, not one in its place.
+
+**In order:** the copying back end first, as `CpuEngine`'s second. It will not come near native speed, since the
+look into the TLB stays, but its registers, flags and floating point are better than x64's can be. The
+hypervisor after it, if at all.
 
 ## What is not known
 
@@ -828,7 +977,8 @@ it):
   script, and each CPU's engine translates for itself (788,000 blocks on two CPUs for 448,000 on one).
 - What a second, optimizing tier would give where guest code does stay in loops (numeric code, a JIT's own
   compiled loops): the SDK's hot code has none to speak of, and nothing else was profiled so.
-- Windows on Arm and macOS: no measurement here is from an arm64 host.
+- Windows on Arm and macOS: no measurement here is from an arm64 host, and the figures of An arm64 host are
+  arithmetic on the x64 engine's.
 - Speedometer as the performance branch ran it (its main at 693a8c6): the scores here are of 3.1 as published,
   and one iteration a run; with WebKit's repository at hand the same scripts run that tree. Several iterations
   a run would narrow the spread of a score, which is a tenth here.
