@@ -18,9 +18,10 @@ public sealed record GuestCpuStatistics(
 /// The guest's CPU on the host's side (docs/guest-cpu-engine.md): where the kernel calls kwemu's run loop, the host
 /// runs the guest's code as machine code (<see cref="CpuEngine"/>) and calls kwemu itself, the body of that loop,
 /// only for what the engine does not have: an instruction without a translation, an instruction that hands itself
-/// back (an access that faults or crosses a page, a store into translated code, floating point that the host does
-/// not compute as A64 does), and the end of a slice. The events the kernel sees are kwemu's, but for a system call
-/// and for the fault of an access within one page, which the host makes as kwemu does.
+/// back (floating point that the host does not compute as A64 does, an access in two pages that faults), an
+/// interrupt, and the end of a short slice. The events the kernel sees are kwemu's, but for a system call, for the
+/// fault of an access within one page and for the end of a slice of the usual length, which the host makes as kwemu
+/// does.
 /// </summary>
 /// <remarks>
 /// The kernel's Wasm is rewritten for it (<see cref="KernelCpuHooks"/>). The engine reads the guest's page tables
@@ -32,7 +33,9 @@ public sealed record GuestCpuStatistics(
 /// page, at the next IC IVAU of the code or at a flush of its mapping, not at the next instruction: as on hardware,
 /// which asks for the IC IVAU. NZCV in an event's registers is what the guest's code can still read: flags that the code is about to
 /// set again without reading them may be older ones. The monitor of LDXR and STXR is the engine's own (closed at
-/// every entry from the kernel, which is where the kernel clears kwemu's).
+/// every entry from the kernel, which is where the kernel clears kwemu's). A slice of 4,096 instructions or more
+/// may end before its budget is used up, by fewer instructions than a block has (64): the budget that is left and
+/// the count of instructions are exact, the place of the slice's end is not kwemu's.
 /// </para>
 /// <para>
 /// Several CPUs (an SMP kernel): every CPU is an instance of the kernel in threads of its own, with its own
@@ -49,6 +52,9 @@ internal sealed unsafe class GuestCpuHost : IDisposable
     // struct kw_cpu's public fields
     private const int CpuPhysBase = 0, CpuPgd = 8, CpuIrqPending = 16, CpuBudget = 24, CpuIcount = 32, CpuEvKind = 40, CpuEvAccess = 44, CpuEvAddr = 48, CpuEvInsn = 56;
     private const int RegsNzcv = 264;
+    // A budget from which a slice may end before it is used up (the kernel's slices are of 200,000 instructions; a
+    // single step has a budget of one, and a profiler's period can be anything)
+    private const long LongSlice = 4096;
     private const ulong PteV = 1, PteR = 2, PteW = 4, PteX = 8, PteU = 16, PteA = 64, PteD = 128, PpnMask = (1UL << 44) - 1;
 
     private readonly CpuEngineOptions _options;
@@ -236,7 +242,7 @@ internal sealed unsafe class GuestCpuHost : IDisposable
                 _physBase = *(ulong*)(cpu + CpuPhysBase);
                 Engine.FlushAll();
             }
-            long budget = *(long*)(cpu + CpuBudget);
+            long budget = *(long*)(cpu + CpuBudget), slice = budget;
             ulong irq = *(ulong*)(cpu + CpuIrqPending);
             if (budget <= 0 || (irq != 0 && *(uint*)(_mem + irq) != 0)) return Interpret(regsAddress);
             // (with several CPUs generated code reads the word at every block, and leaves as for the end of a slice:
@@ -269,9 +275,21 @@ internal sealed unsafe class GuestCpuHost : IDisposable
                 switch (exit)
                 {
                     case CpuExit.Stop:
-                        // The budget does not cover the next block: kwemu ends the slice (and makes its event)
+                        // The budget does not cover the next block (or an interrupt is pending)
                         *nzcv = CpuEngine.NzcvFromFlags(Engine.Flags);
                         *(long*)(cpu + CpuBudget) = budget;
+                        if ((budget == 0 || slice >= LongSlice) && !(irq != 0 && *(uint*)(_mem + irq) != 0))
+                        {
+                            // A slice of the kernel's usual length is over here, some instructions early: what is
+                            // left of it (fewer than a block's) stays in the budget, and the count is exact. kwemu
+                            // would run them one by one, a block decoded for it at every slice's end.
+                            *(ulong*)(cpu + CpuEvKind) = EventBudget;
+                            *(ulong*)(cpu + CpuEvAddr) = 0;
+                            *(ulong*)(cpu + CpuEvInsn) = 0;
+                            return EventBudget;
+                        }
+                        // A short one (a single step, the end of a profiler's period) is kwemu's to end exactly,
+                        // and an interrupt is kwemu's to report
                         return Interpret(regsAddress);
                     case CpuExit.NoBlock:
                         break; // no code there: kwemu raises the fault
@@ -337,11 +355,11 @@ internal sealed unsafe class GuestCpuHost : IDisposable
                         throw new InvalidOperationException($"the engine came back with {exit}");
                 }
 
-                long slice = Math.Min(count, budget);
+                long part = Math.Min(count, budget);
                 *nzcv = CpuEngine.NzcvFromFlags(Engine.Flags);
-                *(long*)(cpu + CpuBudget) = slice;
+                *(long*)(cpu + CpuBudget) = part;
                 int ev = Interpret(regsAddress);
-                long done = slice - *(long*)(cpu + CpuBudget);
+                long done = part - *(long*)(cpu + CpuBudget);
                 budget -= done;
                 Interpreted += done;
                 InterpreterCalls++;
