@@ -1,7 +1,7 @@
 using System.Numerics;
-using static A64x.Asm;
+using static Nunkernel.GuestCpu.Asm;
 
-namespace A64x;
+namespace Nunkernel.GuestCpu;
 
 /// <summary>
 /// AArch64 to x64 in one pass over a block: no intermediate representation and no register allocation. Nine or ten
@@ -10,8 +10,12 @@ namespace A64x;
 /// could not find it there. A block is the instructions from an entry to the first unconditional transfer, within one
 /// page; conditional branches leave it by side exits, which are jumps straight to their targets' blocks.
 /// The integer instructions of A64 are translated (all that a compiler emits with -mgeneral-regs-only, except RBIT,
-/// REV16 and CLS); a block ends before anything else, and the prototype stops there.
+/// REV16 and CLS); a block ends before anything else, and that instruction is the interpreter's.
 /// </summary>
+/// <remarks>
+/// Exits are exact: wherever generated code is left, the register file holds what the instructions before the pc it
+/// names have done, and NZCV is stored unless nothing can read it before it is set again.
+/// </remarks>
 internal unsafe sealed class Translator
 {
     [Flags]
@@ -27,25 +31,40 @@ internal unsafe sealed class Translator
         Unknown = 64,     // not translated
     }
 
-    private readonly Engine _e;
+    private readonly CpuEngine _e;
     private readonly Asm a;
     private readonly int[] _map;
-    private readonly Options _opt;
+    private readonly CpuEngineOptions _opt;
     private readonly bool _soft;
     private readonly Dictionary<ulong, bool> _live = [];
+    private readonly List<uint> _deps = [];
 
     // The block being translated.
     private readonly uint[] _insn = new uint[128];
     private readonly Fc[] _fc = new Fc[128];
     private int _count;
     private ulong _pc0;
+    private byte* _source;                           // the page of guest memory the block is made from
+    private CpuEngine.PageCode _page = null!;
     private bool _hostFlags, _memFlags;
     private readonly int[] _segment = new int[128]; // instructions charged where instruction i starts (0: none)
+    private int _segmentEnd;                         // the last instruction of the stretch being emitted
+    private byte* _insnStart;                        // where the code of the instruction being emitted starts
     private readonly int _rb;                        // the host register that counts the budget down
 
-    public Translator(Engine e)
+    public Translator(CpuEngine e)
     {
-        _e = e; a = e.A; _map = e.Map; _opt = e.Opt; _soft = e.Opt.SoftTlb; _rb = e.BudgetReg;
+        _e = e; a = e.A; _map = e.Map; _opt = e.Opt; _soft = !e.Opt.FixedOffset; _rb = e.BudgetReg;
+    }
+
+    /// <summary>An instruction of the block's page; elsewhere 0, which no reader takes for more than "unknown".</summary>
+    private uint Word(ulong pc)
+    {
+        if (pc >> 12 != _pc0 >> 12) return 0;
+        uint w = *(uint*)(_source + (pc & 0xFFF));
+        // What the look-ahead reads outside the block is part of what the block's code rests on.
+        if (pc < _pc0 || pc >= _pc0 + (ulong)_count * 4) { _deps.Add((uint)(pc & 0xFFF)); _deps.Add(w); }
+        return w;
     }
 
     // ---- classification (flags and control flow), shared by the scan and by the look-ahead ----
@@ -83,7 +102,7 @@ internal unsafe sealed class Translator
                 if ((w & 0xFF000010) == 0x54000000) return Fc.Reads | Fc.CondBr;
                 if ((w & 0x7E000000) == 0x34000000 || (w & 0x7E000000) == 0x36000000) return Fc.CondBr | Fc.Clob;
                 if ((w & 0xFF9FFC1F) == 0xD61F0000 && ((w >> 21) & 3) != 3) return Fc.End;
-                if ((w & 0xFFE0001F) == 0xD4000001) return Fc.End;
+                if ((w & 0xFFE0001F) == 0xD4000001) return _opt.SvcExits ? Fc.End : Fc.Unknown;
                 if ((w & 0xFFFFF01F) == 0xD503201F) return Fc.None;
                 return Fc.Unknown;
             case 4 or 6 or 12 or 14: // loads and stores
@@ -169,7 +188,7 @@ internal unsafe sealed class Translator
         {
             for (int k = 0; k < 24; k++, p += 4)
             {
-                uint w = _e.ReadInsn(p);
+                uint w = Word(p);
                 Fc c = Classify(w);
                 if ((c & Fc.Reads) != 0) return true;
                 if ((c & Fc.Sets) != 0) return false;
@@ -220,7 +239,7 @@ internal unsafe sealed class Translator
     {
         int h = _map[g];
         if (h >= 0) return h;
-        a.MovRM(true, scratch, R14, Engine.Reg(g));
+        a.MovRM(true, scratch, R14, CpuEngine.Reg(g));
         return scratch;
     }
 
@@ -232,7 +251,7 @@ internal unsafe sealed class Translator
     }
 
     private int Dst(int g, int scratch) => _map[g] >= 0 ? _map[g] : scratch;
-    private void Commit(int g, int h) { if (_map[g] < 0) a.MovMR(true, R14, Engine.Reg(g), h); }
+    private void Commit(int g, int h) { if (_map[g] < 0) a.MovMR(true, R14, CpuEngine.Reg(g), h); }
     private int DstZ(int g, int scratch) => g == 31 ? scratch : Dst(g, scratch);
     private void CommitZ(int g, int h) { if (g != 31) Commit(g, h); }
 
@@ -240,7 +259,7 @@ internal unsafe sealed class Translator
     {
         if (_hostFlags && !a.FlagsDirty) return;
         if (!_memFlags) throw new InvalidOperationException($"NZCV is neither in the host's flags nor stored at {pc:x}");
-        a.Movzx16M(RAX, R14, Engine.OffFlags);
+        a.Movzx16M(RAX, R13, CpuEngine.SFlags);
         a.AddAl(0x7F);
         a.Sahf();
         _hostFlags = true;
@@ -254,7 +273,7 @@ internal unsafe sealed class Translator
         _memFlags = false;
         if (NeedSave(i))
         {
-            a.Lahf(); a.SetoAl(); a.MovM16R(R14, Engine.OffFlags, RAX);
+            a.Lahf(); a.SetoAl(); a.MovM16R(R13, CpuEngine.SFlags, RAX);
             _memFlags = true;
         }
     }
@@ -286,20 +305,44 @@ internal unsafe sealed class Translator
 
     // ---- the block ----
 
-    public byte* Translate(ulong pc)
+    private byte* _entry;
+    private int _index;
+    private bool _cold;
+    private bool _coldDirty;
+    private readonly List<(nint At, nint Fail, nint Guard, ulong Target, bool Linked)> _links = [];
+    private readonly List<(nint Jcc, ulong Target)> _guards = [];
+    private readonly List<(nint Jcc, int Info, ulong Pc, nint Resume)> _misses = [];
+
+    /// <summary>
+    /// Makes the block that starts at pc from the page's words: its code, or, when its first instruction has no
+    /// translation, how many instructions in a row are the interpreter's.
+    /// </summary>
+    public CpuEngine.Block Translate(ulong pc, CpuEngine.PageCode page)
     {
-        // Scan: the instructions of the block and their classes.
-        _pc0 = pc;
+        _pc0 = pc; _page = page; _source = page.Source;
         _count = 0;
+        _deps.Clear(); _live.Clear(); _links.Clear(); _guards.Clear(); _misses.Clear();
         bool ended = false, unsupported = false;
         ulong pageEnd = (pc | 0xFFF) + 1;
         for (ulong p = pc; p < pageEnd && _count < _opt.MaxBlock; p += 4)
         {
-            uint w = _e.ReadInsn(p);
+            uint w = *(uint*)(_source + (p & 0xFFF));
             Fc c = Classify(w);
             if ((c & Fc.Unknown) != 0) { unsupported = true; break; }
             _insn[_count] = w; _fc[_count] = c; _count++;
             if ((c & (Fc.Jump | Fc.End)) != 0) { ended = true; break; }
+        }
+        if (_count == 0)
+        {
+            // Untranslated instructions fall through or raise an event, so a run of them is the interpreter's in one
+            // go. It stops before an IC IVAU that is not its first: the host must see each of those.
+            int run = 1;
+            for (ulong p = pc + 4; p < pageEnd && run < _opt.MaxBlock; p += 4, run++)
+            {
+                uint w = *(uint*)(_source + (p & 0xFFF));
+                if ((Classify(w) & Fc.Unknown) == 0 || IsIcIvau(w)) break;
+            }
+            return new CpuEngine.Block { InterpCount = run, FirstWord = *(uint*)(_source + (pc & 0xFFF)) };
         }
         // The budget is charged by the stretch between two conditional branches, so that a side exit owes nothing.
         for (int i = 0, from = 0; i < _count; i++)
@@ -309,30 +352,28 @@ internal unsafe sealed class Translator
         }
 
         while (((nint)a.P & 15) != 0) a.Int3();
-        byte* entry = a.P;
-        _e.Blocks[pc] = (nint)entry;
-        _e.TranslatedBlocks++;
-        _e.TranslatedInsns += _count;
+        _entry = a.P;
         _hostFlags = false; _memFlags = true; a.FlagsDirty = true;
 
-        // Entry: the budget covers the whole block, and no interrupt is pending.
-        if (_count > 0)
+        // Entry: the budget covers the whole block (and no interrupt is pending).
+        a.AluI(CMP, true, _rb, _count);
+        byte* stopA = a.Jcc(CcL), stopB = null;
+        if (_opt.PollInterrupts)
         {
-            a.AluI(CMP, true, _rb, _count);
-            byte* stopA = a.Jcc(CcL);
-            a.AluMI(CMP, false, R14, Engine.OffIrq, 0);
-            byte* stopB = a.Jcc(CcNE);
-            byte* hot = ToCold();
-            Patch32(stopA, a.P); Patch32(stopB, a.P);
-            MovPc(pc);
-            a.MovRI(RAX, Engine.ExitBudget);
-            a.JmpTo(_e.ExitCommon);
-            ToHot(hot);
+            a.MovRM(true, RAX, R13, CpuEngine.SIrq);
+            a.AluMI(CMP, false, RAX, 0, 0);
+            stopB = a.Jcc(CcNE);
         }
 
         for (int i = 0; i < _count;)
         {
-            if (_segment[i] != 0) a.Lea(true, _rb, _rb, -_segment[i]);
+            if (_segment[i] != 0)
+            {
+                a.Lea(true, _rb, _rb, -_segment[i]);
+                _segmentEnd = i + _segment[i] - 1;
+            }
+            _index = i;
+            _insnStart = a.P;
             i += Emit(_insn[i], pc + (ulong)i * 4, i);
         }
 
@@ -342,57 +383,127 @@ internal unsafe sealed class Translator
             if (unsupported)
             {
                 MovPc(next);
-                a.MovRI(RAX, Engine.ExitUnsupported);
+                a.MovRI(RAX, CpuEngine.ExitUnsupported);
                 a.JmpTo(_e.ExitCommon);
             }
             else DirectJump(next);
         }
-        return entry;
+
+        // What rarely runs goes to its own part of the cache, away from the blocks.
+        byte* hot = ToCold();
+        Patch32(stopA, a.P);
+        if (stopB != null) Patch32(stopB, a.P);
+        MovPc(pc);
+        a.MovRI(RAX, CpuEngine.ExitBudget);
+        a.JmpTo(_e.ExitCommon);
+        foreach (var (jcc, target) in _guards)
+        {
+            Patch32((byte*)jcc, a.P);
+            Guarded(target, call: false);
+        }
+        foreach (var (at, fail, guard, target, linked) in _links)
+        {
+            if (fail != 0) Patch32((byte*)fail, a.P);
+            if (!linked) Patch32((byte*)at, a.P);
+            a.MovRI(RAX, (ulong)_e.Sites.Count);
+            _e.Sites.Add(new CpuEngine.Site { PatchAt = at, GuardAt = guard, Target = target });
+            a.JmpTo(_e.ExitLinkCommon);
+        }
+        foreach (var (jcc, info, at, resume) in _misses)
+        {
+            Patch32((byte*)jcc, a.P);
+            a.MovMR(true, R13, CpuEngine.SInfo2, RAX);
+            a.MovMI32(false, R13, CpuEngine.SInfo, info);
+            MovPc(at);
+            a.MovRI(RAX, (ulong)resume);
+            a.MovMR(true, R13, CpuEngine.SResume, RAX);
+            a.MovRI(RAX, CpuEngine.ExitTlbMiss);
+            a.JmpTo(_e.ExitCommon);
+        }
+        ToHot(hot);
+
+        var block = new CpuEngine.Block { Entry = (nint)_entry, Count = _count, FirstWord = _insn[0] };
+        block.SourceAt = _e.ArenaAdd(_insn.AsSpan(0, _count));
+        block.DepsCount = _deps.Count / 2;
+        block.DepsAt = _e.ArenaAdd(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_deps));
+        return block;
     }
 
-    // Code that rarely runs goes to its own part of the cache, away from the blocks.
-    private byte* ToCold() { byte* hot = a.P; a.P = _e.ColdP; _coldDirty = a.FlagsDirty; return hot; }
-    private void ToHot(byte* hot) { _e.ColdP = a.P; a.P = hot; a.FlagsDirty = _coldDirty; }
-    private bool _coldDirty;
+    internal static bool IsIcIvau(uint w) => (w & 0xFFFFFFE0) == 0xD50B7520;
+
+    private byte* ToCold()
+    {
+        if (_cold) throw new InvalidOperationException("already emitting cold code");
+        _cold = true;
+        byte* hot = a.P;
+        a.P = _e.ColdP;
+        _coldDirty = a.FlagsDirty;
+        return hot;
+    }
+
+    private void ToHot(byte* hot)
+    {
+        _cold = false;
+        _e.ColdP = a.P;
+        a.P = hot;
+        a.FlagsDirty = _coldDirty;
+    }
 
     private void MovPc(ulong pc)
     {
-        if (pc <= int.MaxValue) a.MovMI32(true, R14, Engine.OffPc, (int)pc);
-        else { a.MovRI(RAX, pc); a.MovMR(true, R14, Engine.OffPc, RAX); }
+        if (pc <= int.MaxValue) a.MovMI32(true, R14, CpuEngine.OffPc, (int)pc);
+        else { a.MovRI(RAX, pc); a.MovMR(true, R14, CpuEngine.OffPc, RAX); }
     }
 
-    /// <summary>A jump to the block at a guest pc: to its code if it exists, else to a stub that has it made and patches the jump.</summary>
-    private void DirectJump(ulong target, int cc = -1)
+    /// <summary>
+    /// A transfer to the block at a guest pc. Within the page it is a jump (a call, for a guest call) to that block's
+    /// code, through a stub that has the block made and patches the jump while there is none. To another page it
+    /// first compares that page's slot with the page the jump was linked to.
+    /// </summary>
+    private void DirectJump(ulong target, int cc = -1, bool call = false)
     {
-        if (!_opt.NoChain && _e.Blocks.TryGetValue(target, out nint host))
+        if (target >> 12 != _pc0 >> 12)
         {
-            if (cc < 0) a.JmpTo((byte*)host); else a.JccTo(cc, (byte*)host);
+            if (cc >= 0) _guards.Add(((nint)a.Jcc(cc), target));
+            else Guarded(target, call);
             return;
         }
-        byte* at = cc < 0 ? a.Jmp() : a.Jcc(cc);
-        LinkStub(at, target);
+        nint host = _opt.NoChain ? 0 : target == _pc0 ? (nint)_entry : _e.EntryInPage(_page, target);
+        if (host != 0)
+        {
+            if (call) a.CallTo((byte*)host); else if (cc < 0) a.JmpTo((byte*)host); else a.JccTo(cc, (byte*)host);
+            return;
+        }
+        _links.Add(((nint)(call ? a.Call() : cc < 0 ? a.Jmp() : a.Jcc(cc)), 0, 0, target, false));
     }
 
-    private void LinkStub(byte* at, ulong target)
+    private void Guarded(ulong target, bool call)
     {
-        byte* hot = ToCold();
-        Patch32(at, a.P);
-        a.MovRI(RAX, (ulong)_e.Sites.Count);
-        _e.Sites.Add(((nint)at, target));
-        a.JmpTo(_e.ExitLinkCommon);
-        ToHot(hot);
+        uint pageId = 0;
+        nint host = _opt.NoChain ? 0 : _e.EntryAcross(target, out pageId);
+        byte* guard = a.CmpMI32(R13, CpuEngine.SSlots + (int)((target >> 12) & (CpuEngine.SlotCount - 1)) * 4, (int)pageId);
+        byte* fail = a.Jcc(CcNE);
+        byte* at = call ? a.Call() : a.Jmp();
+        if (host != 0) Patch32(at, (byte*)host);
+        _links.Add(((nint)at, (nint)fail, (nint)guard, target, host != 0));
     }
 
-    /// <summary>RAX = the guest pc to go to.</summary>
+    /// <summary>RAX = the guest pc to go to: through the jump cache, if it has the pc and the pc's page is still the one it had.</summary>
     private void IndirectJump()
     {
         if (_opt.NoChain) { a.JmpTo(_e.IndirectMiss); return; }
         a.MovRR(true, RCX, RAX);
         a.Shift(SHR, true, RCX, 2);
-        a.AluI(AND, false, RCX, Engine.JcSize - 1);
-        a.AluRMIdx(CMP, true, RAX, R14, RCX, 3, Engine.OffJcPc);
+        a.AluI(AND, false, RCX, CpuEngine.JcSize - 1);
+        a.AluRMIdx(CMP, true, RAX, R13, RCX, 3, CpuEngine.SJcPc);
         a.JccTo(CcNE, _e.IndirectMiss);
-        a.JmpMemIdx(R14, RCX, 3, Engine.OffJcHost);
+        a.MovRR(true, RDX, RAX);
+        a.Shift(SHR, true, RDX, 12);
+        a.Movzx16(RDX, RDX);
+        a.MovRMIdx32(RDX, R13, RDX, 2, CpuEngine.SSlots);
+        a.AluRMIdx(CMP, false, RDX, R13, RCX, 2, CpuEngine.SJcPair);
+        a.JccTo(CcNE, _e.IndirectMiss);
+        a.JmpMemIdx(R13, RCX, 3, CpuEngine.SJcHost);
     }
 
     /// <summary>Translates the instruction at index i; returns how many instructions it covered.</summary>
@@ -565,7 +676,7 @@ internal unsafe sealed class Translator
             a.MovRI(RDX, keep);
             a.Alu(AND, sf, RDX, cur);
             a.Alu(OR, sf, RDX, RAX);
-            if (_map[rd] >= 0) a.MovRR(sf, _map[rd], RDX); else a.MovMR(true, R14, Engine.Reg(rd), RDX);
+            if (_map[rd] >= 0) a.MovRR(sf, _map[rd], RDX); else a.MovMR(true, R14, CpuEngine.Reg(rd), RDX);
             return;
         }
         bool signed = opc == 0;
@@ -629,8 +740,7 @@ internal unsafe sealed class Translator
             int d = Dst(30, RAX); a.MovRI(d, pc + 4); Commit(30, d);
             if (!callRet) { DirectJump(target); return; }
             PushReturn(pc + 4);
-            if (_e.Blocks.TryGetValue(target, out nint host)) a.CallTo((byte*)host);
-            else LinkStub(a.Call(), target);
+            DirectJump(target, call: true);
             DirectJump(pc + 4); // where the callee's return lands
         }
         else if ((w & 0xFF000010) == 0x54000000)
@@ -682,7 +792,7 @@ internal unsafe sealed class Translator
         else if ((w & 0xFFE0001F) == 0xD4000001)
         {
             MovPc(pc + 4);
-            a.MovRI(RAX, Engine.ExitSyscall);
+            a.MovRI(RAX, CpuEngine.ExitSyscall);
             a.JmpTo(_e.ExitCommon);
         }
         // else a hint: nothing
@@ -691,11 +801,11 @@ internal unsafe sealed class Translator
     /// <summary>Pushes the guest's return address for the host call that follows. Must not use RAX.</summary>
     private void PushReturn(ulong ret)
     {
-        a.AluRM(CMP, true, RSP, R14, Engine.OffSpLimit);
+        a.AluRM(CMP, true, RSP, R13, CpuEngine.SSpLimit);
         byte* deep = a.Jcc(CcB);
         byte* back = a.P;
         byte* hot = ToCold();
-        Patch32(deep, a.P); a.MovRM(true, RSP, R14, Engine.OffSpBase); a.JmpTo(back);
+        Patch32(deep, a.P); a.MovRM(true, RSP, R13, CpuEngine.SSpBase); a.JmpTo(back);
         ToHot(hot);
         if (ret <= int.MaxValue) a.PushImm((int)ret);
         else { a.MovRI(RDX, ret); a.Push(RDX); }
@@ -703,18 +813,27 @@ internal unsafe sealed class Translator
 
     // ---- loads and stores ----
 
-    /// <summary>RAX = a guest address; leaves the host address there. With ownMiss, a miss jumps to the returned place to patch.</summary>
-    private byte* Probe(int bytes, bool write, bool ownMiss = false)
+    /// <summary>
+    /// RAX = a guest address; leaves the host address there. On a miss the instruction is the engine's to sort out:
+    /// it fills the TLB and runs the instruction's code again, or the interpreter runs the instruction. With ownMiss
+    /// the miss jumps to the returned place instead.
+    /// </summary>
+    private byte* Probe(int bytes, bool write, ulong pc, bool ownMiss = false)
     {
-        byte* miss = null;
         a.MovRR(true, RCX, RAX);
         a.Shift(SHR, true, RCX, 12);
-        a.AluI(AND, false, RCX, Engine.TlbSize - 1);
+        a.AluI(AND, false, RCX, CpuEngine.TlbSize - 1);
         a.Lea(true, RDX, RAX, bytes - 1);
         a.AluI(AND, true, RDX, -4096);
-        a.AluRMIdx(CMP, true, RDX, R14, RCX, 3, write ? Engine.OffTlbWTag : Engine.OffTlbRTag);
-        if (ownMiss) miss = a.Jcc(CcNE); else a.JccTo(CcNE, _e.TlbMiss);
-        a.AluRMIdx(ADD, true, RAX, R14, RCX, 3, write ? Engine.OffTlbWAdd : Engine.OffTlbRAdd);
+        a.AluRMIdx(CMP, true, RDX, R13, RCX, 3, write ? CpuEngine.STlbWTag : CpuEngine.STlbRTag);
+        byte* miss = a.Jcc(CcNE);
+        if (!ownMiss)
+        {
+            // What the stretch was charged for this instruction and those behind it comes back if the interpreter runs it.
+            int info = (write ? 1 : 0) | BitOperations.Log2((uint)bytes) << 1 | (_segmentEnd + 1 - _index) << 8;
+            _misses.Add(((nint)miss, info, pc, (nint)_insnStart));
+        }
+        a.AluRMIdx(ADD, true, RAX, R13, RCX, 3, write ? CpuEngine.STlbWAdd : CpuEngine.STlbRAdd);
         return miss;
     }
 
@@ -732,7 +851,7 @@ internal unsafe sealed class Translator
             if (_soft)
             {
                 a.MovRI(RAX, addr);
-                Probe(1 << size, false);
+                Probe(1 << size, false, pc);
                 d = DstZ(rt, RCX);
                 a.Load(size, opc == 2, true, d, RAX, -1, 0);
             }
@@ -752,18 +871,23 @@ internal unsafe sealed class Translator
             if (_soft)
             {
                 if (b != RAX || acc != 0) a.Lea(true, RAX, b, acc);
-                byte* miss = Probe(2 * bytes, !load, ownMiss: true);
+                byte* miss = Probe(2 * bytes, !load, pc, ownMiss: true);
                 Pair(0); Pair(bytes);
                 byte* back = a.P;
                 if (mode is 1 or 3) { int bb = Src(rn, RAX); a.Lea(true, bb, bb, disp); Commit(rn, bb); }
-                // A pair on two pages: each half with a lookup of its own (RAX is still the guest address).
+                // No entry for both halves at once (RAX is still the guest address): each half is looked up, the
+                // second first, so that nothing is loaded or stored before both are there.
                 byte* hot = ToCold();
                 Patch32(miss, a.P);
-                a.MovMR(true, R14, Engine.OffInfo + 8, RAX);
-                Probe(bytes, !load); Pair(0, first: true);
-                a.MovRM(true, RAX, R14, Engine.OffInfo + 8);
+                a.MovMR(true, R13, CpuEngine.SScratch, RAX);
                 a.Lea(true, RAX, RAX, bytes);
-                Probe(bytes, !load); Pair(0, second: true);
+                Probe(bytes, !load, pc);
+                a.MovMR(true, R13, CpuEngine.SScratch + 8, RAX);
+                a.MovRM(true, RAX, R13, CpuEngine.SScratch);
+                Probe(bytes, !load, pc);
+                Pair(0, first: true);
+                a.MovRM(true, RAX, R13, CpuEngine.SScratch + 8);
+                Pair(0, second: true);
                 a.JmpTo(back);
                 ToHot(hot);
                 return;
@@ -827,7 +951,7 @@ internal unsafe sealed class Translator
             if (_soft)
             {
                 if (b != RAX || acc != 0) a.Lea(true, RAX, b, acc);
-                Probe(1 << size, store);
+                Probe(1 << size, store, pc);
                 if (store) a.Store(size, SrcZ(rt, RCX), RAX, -1, 0);
                 else { int d = DstZ(rt, RCX); a.Load(size, signed, to64, d, RAX, -1, 0); CommitZ(rt, d); }
                 if (mode != 0) { int bb = Src(rn, RAX); a.Lea(true, bb, bb, disp); Commit(rn, bb); }
@@ -997,7 +1121,7 @@ internal unsafe sealed class Translator
         {
             byte* toEnd = a.Jmp8();
             a.Here8(toElse);
-            a.MovRI(RAX, Engine.FlagsImage(nzcv));
+            a.MovRI(RAX, CpuEngine.FlagsFromNzcv((uint)nzcv << 28));
             a.AddAl(0x7F);
             a.Sahf();
             a.Here8(toEnd);
@@ -1100,7 +1224,7 @@ internal unsafe sealed class Translator
             if (n != RAX) a.MovRR(true, RAX, n);
             int mh = SrcZ(rm, RCX);
             a.MulDiv(op31 == 2 ? 5 : 4, true, mh);
-            if (_map[rd] >= 0) a.MovRR(true, _map[rd], RDX); else a.MovMR(true, R14, Engine.Reg(rd), RDX);
+            if (_map[rd] >= 0) a.MovRR(true, _map[rd], RDX); else a.MovMR(true, R14, CpuEngine.Reg(rd), RDX);
             return;
         }
         if (op31 == 0)

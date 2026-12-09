@@ -1,4 +1,4 @@
-namespace A64x;
+namespace Nunkernel.GuestCpu;
 
 /// <summary>
 /// A minimal x64 encoder that writes straight into the code cache. Every method that changes the host's arithmetic
@@ -71,6 +71,8 @@ internal unsafe sealed class Asm
     public void MovR16I(int dst, int imm) { B(0x66); Rex(false, 0, 0, dst); B(0xB8 | (dst & 7)); B(imm); B(imm >> 8); }
 
     public void MovRM(bool w, int dst, int bas, int disp) { Rex(w, dst, 0, bas); B(0x8B); ModMem(dst, bas, disp); }
+    /// <summary>mov r32, [bas + idx * 2^scale + disp]</summary>
+    public void MovRMIdx32(int dst, int bas, int idx, int scale, int disp) { Rex(false, dst, idx, bas); B(0x8B); ModMemIdx(dst, bas, idx, scale, disp); }
     public void MovMR(bool w, int bas, int disp, int src) { Rex(w, src, 0, bas); B(0x89); ModMem(src, bas, disp); }
     public void MovMI32(bool w, int bas, int disp, int imm) { Rex(w, 0, 0, bas); B(0xC7); ModMem(0, bas, disp); D(imm); }
 
@@ -142,6 +144,14 @@ internal unsafe sealed class Asm
         Rex(w, 0, 0, bas);
         if (imm is >= -128 and <= 127) { B(0x83); ModMem(op, bas, disp); B(imm); } else { B(0x81); ModMem(op, bas, disp); D(imm); }
         FlagsDirty = true;
+    }
+
+    /// <summary>cmp dword [bas + disp], imm32; returns the address of the immediate, to patch.</summary>
+    public byte* CmpMI32(int bas, int disp, int imm)
+    {
+        Rex(false, 0, 0, bas); B(0x81); ModMem(CMP, bas, disp); D(imm);
+        FlagsDirty = true;
+        return P - 4;
     }
 
     public void Test(bool w, int a, int b) { Rex(w, b, 0, a); B(0x85); ModRR(b, a); FlagsDirty = true; }

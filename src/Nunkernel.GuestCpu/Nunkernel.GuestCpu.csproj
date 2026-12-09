@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    The guest's CPU on the host's side: AArch64 user code translated straight to the host's machine code
+    (docs/guest-cpu-engine.md). It knows nothing of Wasm or of the kernel: a host gives it the guest's pages.
+  -->
+  <PropertyGroup>
+    <RootNamespace>Nunkernel.GuestCpu</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="a64x" />
+    <InternalsVisibleTo Include="Nunkernel.GuestCpu.Test" />
+  </ItemGroup>
+
+</Project>

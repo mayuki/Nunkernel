@@ -1,0 +1,607 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+
+namespace Nunkernel.GuestCpu;
+
+/// <summary>The guest's pages, as its page tables have them now. The engine asks and never keeps an answer past a flush.</summary>
+public unsafe interface IGuestPages
+{
+    /// <summary>
+    /// The host address of the 4 KiB page that the guest may execute at this virtual page now, or null. The address
+    /// also names the page of guest memory: two virtual pages with one answer are one page.
+    /// </summary>
+    byte* ResolveExec(ulong vpage);
+
+    /// <summary>The host address of the page that the guest may read (or write) at this virtual page without a fault now, or null.</summary>
+    byte* ResolveData(ulong vpage, bool write);
+}
+
+/// <summary>Why <see cref="CpuEngine.Run"/> came back.</summary>
+public enum CpuExit
+{
+    /// <summary>The budget does not cover the block at pc (or an interrupt is pending): the caller ends the slice.</summary>
+    Stop,
+    /// <summary>There is no code for pc yet: the caller interprets from there, or has it translated (<see cref="CpuEngine.Translate"/>).</summary>
+    NoBlock,
+    /// <summary>The instruction at pc must be interpreted: an access the engine cannot make (a fault, a page boundary, a store into translated code).</summary>
+    HandBack,
+    /// <summary><see cref="CpuEngine.ExitCount"/> instructions from pc have no translation: the caller interprets them.</summary>
+    Unsupported,
+    /// <summary>With <see cref="CpuEngineOptions.NoChain"/>: one block has run.</summary>
+    Block,
+    /// <summary>With <see cref="CpuEngineOptions.SvcExits"/>: an SVC has retired; pc is behind it.</summary>
+    Syscall,
+}
+
+/// <summary>What <see cref="CpuEngine.Translate"/> made of a pc.</summary>
+public enum TranslateResult
+{
+    /// <summary>Machine code: run it.</summary>
+    Native,
+    /// <summary>The instruction at pc has no translation: <see cref="CpuEngine.ExitCount"/> instructions from there are the interpreter's.</summary>
+    Interpreted,
+    /// <summary>The page is not executable now: the interpreter raises the fault.</summary>
+    NotExecutable,
+}
+
+public sealed class CpuEngineOptions
+{
+    /// <summary>Guest memory at a fixed offset from the guest's addresses (for the stand-alone harness); null: a software TLB filled from <see cref="IGuestPages"/>.</summary>
+    public nint FixedOffsetBase { get; init; }
+    public bool FixedOffset { get; init; }
+    /// <summary>Leave generated code after every block (lock-step checks).</summary>
+    public bool NoChain { get; init; }
+    /// <summary>Store NZCV after every instruction that sets it.</summary>
+    public bool AlwaysSaveFlags { get; init; }
+    /// <summary>Assume NZCV is dead across calls and returns.</summary>
+    public bool AbiFlags { get; init; }
+    /// <summary>A guest call is a host call, so that the host predicts the guest's returns.</summary>
+    public bool CallRet { get; init; } = true;
+    /// <summary>An SVC ends the run with <see cref="CpuExit.Syscall"/>; false: it is an instruction without a translation.</summary>
+    public bool SvcExits { get; init; }
+    /// <summary>Read the interrupt word at every block (several CPUs); false: only the budget ends a slice.</summary>
+    public bool PollInterrupts { get; init; }
+    /// <summary>Guest instructions per block at most.</summary>
+    public int MaxBlock { get; init; } = 64;
+    /// <summary>Guest registers held in host registers, the most wanted first (31 = SP).</summary>
+    public int[] Mapped { get; init; } = [31, 0, 1, 8, 9, 19, 20, 2, 10, 21];
+    /// <summary>Bytes of address space for generated code.</summary>
+    public int CodeCacheBytes { get; init; } = 256 << 20;
+}
+
+/// <summary>Counters of an engine.</summary>
+public readonly record struct CpuEngineStatistics(
+    long Blocks, long Instructions, long CodeBytes, long StubBytes, TimeSpan TranslateTime, long NativeExits, long LinkExits,
+    long IndirectMisses, long TlbFills, long HandBacks, long Invalidated, long PageRefills, long CacheFlushes);
+
+/// <summary>
+/// AArch64 user code as x64 machine code: the code cache, the guest's pages as the engine knows them (a software TLB
+/// for data, a slot per virtual page for code), and the loop that runs blocks and links them.
+/// </summary>
+/// <remarks>
+/// The guest's registers are where the kernel has them (<c>struct kw_regs</c>: X0..X30, SP, pc, NZCV, ...), and
+/// generated code works on that memory through R14. The engine's own state is behind R13, the instruction budget is
+/// in R15 (R12 with a fixed offset, where R15 is the memory's base).
+/// <para>
+/// When is a block's code right? A block is made from one page of guest memory (the host address its virtual page
+/// resolved to), and it may run while (a) its virtual page still resolves to that page and (b) the words it was made
+/// from are what the page holds. A slot per virtual page says (a) holds: generated code enters a block of another
+/// page only after comparing that page's slot (jumps within a page need nothing, whoever runs in a page came through
+/// its slot), and a flush empties slots. (b) is checked when a slot is filled again, block by block, and at once
+/// when the guest stores into a page that has blocks (the write TLB never maps such a page, so the store comes
+/// here) or announces new code (IC IVAU). A block that fails is unlinked: its entry becomes a jump out.
+/// </para>
+/// </remarks>
+public sealed unsafe partial class CpuEngine : IDisposable
+{
+    internal const int JcSize = 16384, TlbSize = 16384, SlotCount = 65536;
+
+    // The guest's register file (struct kw_regs), from R14, which points 128 bytes into it.
+    internal const int RegsBias = 128;
+    internal static int Reg(int g) => g * 8 - RegsBias;
+    internal const int OffPc = 256 - RegsBias, OffNzcv = 264 - RegsBias, OffTpidr = 280 - RegsBias;
+    internal static int Vreg(int n) => 288 - RegsBias + 16 * n;
+
+    // The engine's state, from R13.
+    internal const int SFlags = 0, SBudget = 8, SIrq = 16, SInfo = 24, SInfo2 = 32, SResume = 40, SSpBase = 48, SSpLimit = 56, SScratch = 64;
+    internal const int SSlots = 128, SJcPc = SSlots + SlotCount * 4, SJcHost = SJcPc + JcSize * 8, SJcPair = SJcHost + JcSize * 8;
+    internal const int STlbRTag = SJcPair + JcSize * 4, STlbRAdd = STlbRTag + TlbSize * 8, STlbWTag = STlbRAdd + TlbSize * 8, STlbWAdd = STlbWTag + TlbSize * 8;
+    internal const int StateSize = STlbWAdd + TlbSize * 8;
+
+    internal const int ExitLink = 1, ExitIndirect = 2, ExitSyscall = 3, ExitBudget = 4, ExitUnsupported = 5, ExitTlbMiss = 6, ExitGone = 7;
+
+    private static readonly int[] s_hostRegs = [Asm.RBX, Asm.RSI, Asm.RDI, Asm.R8, Asm.R9, Asm.R10, Asm.R11, Asm.RBP, Asm.R12];
+
+    internal sealed class PageCode
+    {
+        public uint Id;
+        public ulong Vpage;
+        public byte* Source;
+        public readonly List<Block> Blocks = [];
+    }
+
+    internal sealed class Block
+    {
+        public PageCode Page = null!;
+        public ulong Pc;
+        public nint Entry;            // 0: no code, InterpCount instructions from Pc are the interpreter's
+        public int Count, InterpCount;
+        public uint FirstWord;
+        public int SourceAt, DepsAt, DepsCount; // in the arena: Count words, then DepsCount pairs of (offset in the page, word)
+        public Block? Dead;           // a block of this pc before, whose entry jumps to this one's
+    }
+
+    internal struct Site
+    {
+        public nint PatchAt, GuardAt;
+        public ulong Target;
+    }
+
+    internal readonly CpuEngineOptions Opt;
+    internal readonly int[] Map = new int[32];
+    internal readonly Asm A = new();
+    internal byte* ColdP;
+    internal byte* ExitCommon, ExitLinkCommon, IndirectMiss;
+    internal readonly List<Site> Sites = [];
+    internal PageCode? Translating;
+
+    private readonly IGuestPages _pages;
+    private readonly byte* _state, _code, _hotEnd, _codeEnd;
+    private byte* _hotStart, _coldStart;
+    private readonly delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, int> _enter;
+    private readonly Translator _translator;
+    private readonly PageCode?[] _slotPage = new PageCode?[SlotCount];
+    private readonly Dictionary<(ulong Vpage, nint Source), PageCode> _pageCodes = [];
+    private readonly Dictionary<nint, List<PageCode>> _bySource = [];
+    private readonly Dictionary<ulong, Block> _blocks = [];
+    private uint[] _arena = new uint[1 << 16];
+    private int _arenaUsed;
+    private uint _nextPageId = 1;
+    private long _translatedBlocks, _translatedInsns, _translateTicks, _nativeExits, _linkExits, _indirectMisses, _tlbFills, _handBacks, _invalidated, _refills, _cacheFlushes;
+
+    /// <summary>After <see cref="CpuExit.Unsupported"/> or <see cref="TranslateResult.Interpreted"/>: how many instructions from pc are the interpreter's.</summary>
+    public int ExitCount { get; private set; }
+    /// <summary>After <see cref="CpuExit.Unsupported"/> or <see cref="TranslateResult.Interpreted"/>: the first of them.</summary>
+    public uint ExitWord { get; private set; }
+    /// <summary>After <see cref="CpuExit.HandBack"/>: the page of translated code that the instruction stores into, or null. Once it has run, <see cref="Revalidate"/> that page.</summary>
+    public byte* HandBackStore { get; private set; }
+
+    public CpuEngine(CpuEngineOptions options, IGuestPages pages)
+    {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || !OperatingSystem.IsLinux())
+            throw new PlatformNotSupportedException("the guest CPU engine makes x64 code for Linux only so far");
+        Opt = options;
+        _pages = pages;
+        _state = (byte*)MapMemory(StateSize, exec: false);
+        _code = (byte*)MapMemory((nuint)options.CodeCacheBytes, exec: true);
+        _codeEnd = _code + options.CodeCacheBytes;
+        _hotEnd = _code + options.CodeCacheBytes / 4 * 3;
+        A.P = _code;
+        ColdP = _hotEnd;
+        Array.Fill(Map, -1);
+        int mapped = Math.Min(options.Mapped.Length, options.FixedOffset ? s_hostRegs.Length - 1 : s_hostRegs.Length);
+        for (int i = 0; i < mapped; i++) Map[options.Mapped[i]] = s_hostRegs[i];
+        _enter = (delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, int>)EmitStubs();
+        _hotStart = A.P;
+        _coldStart = ColdP;
+        _translator = new Translator(this);
+        ClearTlb();
+    }
+
+    /// <summary>The host register that counts the instruction budget down.</summary>
+    internal int BudgetReg => Opt.FixedOffset ? Asm.R12 : Asm.R15;
+
+    public CpuEngineStatistics Statistics => new(_translatedBlocks, _translatedInsns, A.P - _hotStart, ColdP - _coldStart,
+        Stopwatch.GetElapsedTime(0, _translateTicks), _nativeExits, _linkExits, _indirectMisses, _tlbFills, _handBacks, _invalidated, _refills, _cacheFlushes);
+
+    // ---- NZCV, as generated code keeps it when it is not in the host's flags ----
+
+    /// <summary>The stored form of NZCV: AH as LAHF gives it after a compare (so CF is the inverse of C), OF in bit 0.</summary>
+    public static ushort FlagsFromNzcv(uint nzcv)
+    {
+        uint n = nzcv >> 31, z = (nzcv >> 30) & 1, c = (nzcv >> 29) & 1, v = (nzcv >> 28) & 1;
+        return (ushort)((n << 7 | z << 6 | 2 | (c ^ 1)) << 8 | v);
+    }
+
+    public static uint NzcvFromFlags(ushort flags)
+    {
+        uint ah = (uint)flags >> 8;
+        return ((ah >> 7) & 1) << 31 | ((ah >> 6) & 1) << 30 | (~ah & 1) << 29 | ((uint)flags & 1) << 28;
+    }
+
+    /// <summary>NZCV in the engine's form. Generated code stores it only where something may read it: a value that nothing reads may be stale.</summary>
+    public ushort Flags
+    {
+        get => *(ushort*)(_state + SFlags);
+        set => *(ushort*)(_state + SFlags) = value;
+    }
+
+    /// <summary>The word generated code reads for a pending interrupt (<see cref="CpuEngineOptions.PollInterrupts"/>).</summary>
+    public uint* InterruptWord
+    {
+        set => *(uint**)(_state + SIrq) = value;
+    }
+
+    // ---- stubs ----
+
+    private byte* EmitStubs()
+    {
+        var a = A;
+        int rb = BudgetReg;
+        // exit_common: EAX = the reason. The guest's registers go back to the register file.
+        ExitCommon = a.P;
+        for (int g = 0; g < 32; g++) if (Map[g] >= 0) a.MovMR(true, Asm.R14, Reg(g), Map[g]);
+        a.MovMR(true, Asm.R13, SBudget, rb);
+        a.MovRM(true, Asm.RSP, Asm.R13, SSpBase); // whatever guest calls had pushed goes
+        a.AluI(Asm.ADD, true, Asm.RSP, 16 + 8);
+        a.Pop(Asm.R15); a.Pop(Asm.R14); a.Pop(Asm.R13); a.Pop(Asm.R12); a.Pop(Asm.RBP); a.Pop(Asm.RBX);
+        a.Ret();
+
+        ExitLinkCommon = a.P; // EAX = the site
+        a.MovMR(false, Asm.R13, SInfo, Asm.RAX);
+        a.MovRI(Asm.RAX, ExitLink);
+        a.JmpTo(ExitCommon);
+
+        IndirectMiss = a.P; // RAX = the guest pc
+        a.MovMR(true, Asm.R14, OffPc, Asm.RAX);
+        a.MovRI(Asm.RAX, ExitIndirect);
+        a.JmpTo(ExitCommon);
+
+        byte* enter = a.P; // (RDI = the register file + bias, RSI = the engine's state, RDX = code, RCX = the memory's base)
+        a.Push(Asm.RBX); a.Push(Asm.RBP); a.Push(Asm.R12); a.Push(Asm.R13); a.Push(Asm.R14); a.Push(Asm.R15);
+        a.AluI(Asm.SUB, true, Asm.RSP, 8);
+        a.MovRR(true, Asm.R14, Asm.RDI);
+        a.MovRR(true, Asm.R13, Asm.RSI);
+        a.MovRR(true, Asm.RAX, Asm.RDX);
+        if (Opt.FixedOffset) a.MovRR(true, Asm.R15, Asm.RCX);
+        // The bottom of the stack of guest calls: an entry that no return address matches.
+        a.PushImm(-1); a.PushImm(0);
+        a.MovMR(true, Asm.R13, SSpBase, Asm.RSP);
+        a.Lea(true, Asm.RCX, Asm.RSP, -(1 << 20));
+        a.MovMR(true, Asm.R13, SSpLimit, Asm.RCX);
+        for (int g = 0; g < 32; g++) if (Map[g] >= 0) a.MovRM(true, Map[g], Asm.R14, Reg(g));
+        a.MovRM(true, rb, Asm.R13, SBudget);
+        a.JmpReg(Asm.RAX);
+        while (((nint)a.P & 63) != 0) a.Int3();
+        return enter;
+    }
+
+    // ---- running ----
+
+    /// <summary>
+    /// Runs generated code from the pc of the register file (<c>struct kw_regs</c>) for as long as there is some,
+    /// within the budget, which is counted down by the instructions that retire.
+    /// </summary>
+    public CpuExit Run(byte* regs, ref long budget)
+    {
+        ulong* x = (ulong*)regs;
+        ref ulong pc = ref x[32];
+        while (true)
+        {
+            Block? block = Lookup(pc);
+            if (block is null) return CpuExit.NoBlock;
+            if (block.Entry == 0)
+            {
+                ExitCount = block.InterpCount;
+                ExitWord = block.FirstWord;
+                return CpuExit.Unsupported;
+            }
+            nint host = block.Entry;
+        enter:
+            *(long*)(_state + SBudget) = budget;
+            int reason = _enter(regs + RegsBias, _state, (byte*)host, (byte*)Opt.FixedOffsetBase);
+            budget = *(long*)(_state + SBudget);
+            _nativeExits++;
+            switch (reason)
+            {
+                case ExitLink:
+                    {
+                        _linkExits++;
+                        Site site = Sites[*(int*)(_state + SInfo)];
+                        pc = site.Target;
+                        if (Opt.NoChain) return CpuExit.Block;
+                        if (Lookup(site.Target) is { Entry: not 0 } target)
+                        {
+                            if (site.GuardAt != 0) *(uint*)site.GuardAt = target.Page.Id;
+                            Asm.Patch32((byte*)site.PatchAt, (byte*)target.Entry);
+                        }
+                        continue;
+                    }
+                case ExitIndirect:
+                    {
+                        _indirectMisses++;
+                        if (Opt.NoChain) return CpuExit.Block;
+                        if (Lookup(pc) is { Entry: not 0 } target)
+                        {
+                            long slot = (long)((pc >> 2) & (JcSize - 1));
+                            *(ulong*)(_state + SJcPc + slot * 8) = pc;
+                            *(nint*)(_state + SJcHost + slot * 8) = target.Entry;
+                            *(uint*)(_state + SJcPair + slot * 4) = target.Page.Id;
+                        }
+                        continue;
+                    }
+                case ExitTlbMiss:
+                    {
+                        ulong address = *(ulong*)(_state + SInfo2);
+                        int info = *(int*)(_state + SInfo);
+                        bool write = (info & 1) != 0;
+                        int size = 1 << ((info >> 1) & 7);
+                        HandBackStore = null;
+                        if ((address & 0xFFF) + (ulong)size <= 0x1000 && FillTlb(address, write))
+                        {
+                            host = *(nint*)(_state + SResume);
+                            goto enter;
+                        }
+                        // The interpreter's: the rest of the stretch that was charged has not run.
+                        budget += info >> 8;
+                        _handBacks++;
+                        return CpuExit.HandBack;
+                    }
+                case ExitSyscall:
+                    return CpuExit.Syscall;
+                case ExitBudget:
+                    return CpuExit.Stop;
+                case ExitUnsupported or ExitGone:
+                    if (Opt.NoChain && reason == ExitUnsupported) return CpuExit.Block;
+                    continue;
+                default:
+                    throw new InvalidOperationException($"generated code left for reason {reason}");
+            }
+        }
+    }
+
+    // ---- code by page ----
+
+    private static ulong Key(uint pageId, ulong pc) => (ulong)pageId << 10 | (pc >> 2) & 0x3FF;
+
+    /// <summary>The block at pc if its page may run now; fills the page's slot when it is empty.</summary>
+    private Block? Lookup(ulong pc)
+    {
+        if ((pc & 3) != 0) return null;
+        PageCode? page = PageAt(pc >> 12);
+        return page is not null && _blocks.TryGetValue(Key(page.Id, pc), out Block? block) ? block : null;
+    }
+
+    private PageCode? PageAt(ulong vpage)
+    {
+        int index = (int)(vpage & (SlotCount - 1));
+        PageCode? page = _slotPage[index];
+        if (page is not null && page.Vpage == vpage && Slot(index) != 0) return page;
+        return Refill(vpage, index);
+    }
+
+    private ref uint Slot(int index) => ref *(uint*)(_state + SSlots + index * 4);
+
+    /// <summary>Asks where the virtual page is now, and checks the blocks made from that page against what it holds.</summary>
+    private PageCode? Refill(ulong vpage, int index)
+    {
+        _refills++;
+        Slot(index) = 0;
+        byte* source = vpage >> 36 == 0 ? _pages.ResolveExec(vpage) : null;
+        if (source == null) return null;
+        if (!_pageCodes.TryGetValue((vpage, (nint)source), out PageCode? page))
+        {
+            page = new PageCode { Id = _nextPageId++, Vpage = vpage, Source = source };
+            _pageCodes.Add((vpage, (nint)source), page);
+            if (!_bySource.TryGetValue((nint)source, out var list)) _bySource[(nint)source] = list = [];
+            list.Add(page);
+        }
+        else Check(page);
+        _slotPage[index] = page;
+        Slot(index) = page.Id;
+        return page;
+    }
+
+    /// <summary>Unlinks the blocks of a page whose code, or what they read beside it, is no longer what the page holds.</summary>
+    private void Check(PageCode page)
+    {
+        for (int i = page.Blocks.Count - 1; i >= 0; i--)
+        {
+            Block b = page.Blocks[i];
+            bool same = new ReadOnlySpan<uint>(page.Source + (b.Pc & 0xFFF), b.Count).SequenceEqual(_arena.AsSpan(b.SourceAt, b.Count));
+            for (int d = 0; same && d < b.DepsCount; d++)
+                same = *(uint*)(page.Source + _arena[b.DepsAt + 2 * d]) == _arena[b.DepsAt + 2 * d + 1];
+            if (!same) Invalidate(b, i);
+        }
+    }
+
+    private void Invalidate(Block b, int index)
+    {
+        _invalidated++;
+        PageCode page = b.Page;
+        page.Blocks.RemoveAt(index);
+        _blocks.Remove(Key(page.Id, b.Pc));
+        if (b.Entry != 0)
+        {
+            // Its entry becomes a jump out; a block made for this pc later takes the jump over.
+            byte* hot = A.P;
+            A.P = ColdP;
+            byte* gone = A.P;
+            A.MovRI(Asm.RAX, b.Pc);
+            A.MovMR(true, Asm.R14, OffPc, Asm.RAX);
+            A.MovRI(Asm.RAX, ExitGone);
+            A.JmpTo(ExitCommon);
+            ColdP = A.P;
+            A.P = (byte*)b.Entry;
+            A.JmpTo(gone);
+            A.P = hot;
+            _dead[Key(page.Id, b.Pc)] = b;
+        }
+        if (page.Blocks.Count == 0) _codeSources.Remove((nint)page.Source);
+    }
+
+    private readonly Dictionary<ulong, Block> _dead = [];
+    private readonly HashSet<nint> _codeSources = [];
+
+    /// <summary>
+    /// Makes code for the block at pc (the pc of the register file), or finds that its first instruction has no
+    /// translation.
+    /// </summary>
+    public TranslateResult Translate(ulong pc)
+    {
+        if ((pc & 3) != 0) return TranslateResult.NotExecutable;
+        PageCode? page = PageAt(pc >> 12);
+        if (page is null) return TranslateResult.NotExecutable;
+        if (_blocks.TryGetValue(Key(page.Id, pc), out Block? block))
+        {
+            ExitCount = block.InterpCount; ExitWord = block.FirstWord;
+            return block.Entry != 0 ? TranslateResult.Native : TranslateResult.Interpreted;
+        }
+        if (_hotEnd - A.P < 1 << 16 || _codeEnd - ColdP < 1 << 16)
+        {
+            FlushCode();
+            page = PageAt(pc >> 12);
+            if (page is null) return TranslateResult.NotExecutable;
+        }
+        long t0 = Stopwatch.GetTimestamp();
+        Translating = page;
+        block = _translator.Translate(pc, page);
+        _translateTicks += Stopwatch.GetTimestamp() - t0;
+        block.Page = page;
+        block.Pc = pc;
+        _blocks.Add(Key(page.Id, pc), block);
+        page.Blocks.Add(block);
+        if (block.Entry == 0)
+        {
+            ExitCount = block.InterpCount; ExitWord = block.FirstWord;
+            return TranslateResult.Interpreted;
+        }
+        _translatedBlocks++;
+        _translatedInsns += block.Count;
+        if (_dead.Remove(Key(page.Id, pc), out Block? dead))
+        {
+            block.Dead = dead;
+            for (Block? d = dead; d is not null; d = d.Dead) Asm.Patch32((byte*)d.Entry + 1, (byte*)block.Entry);
+        }
+        // From now on a store into this page must come by the engine: no write-TLB entry may map it.
+        if (_codeSources.Add((nint)page.Source)) ClearTlb(read: false);
+        return TranslateResult.Native;
+    }
+
+    /// <summary>A place for a block's source words and what it read beside them, for <see cref="Check"/>.</summary>
+    internal int ArenaAdd(ReadOnlySpan<uint> words)
+    {
+        if (_arenaUsed + words.Length > _arena.Length) Array.Resize(ref _arena, Math.Max(_arena.Length * 2, _arenaUsed + words.Length));
+        words.CopyTo(_arena.AsSpan(_arenaUsed));
+        _arenaUsed += words.Length;
+        return _arenaUsed - words.Length;
+    }
+
+    /// <summary>The code of a block of the page being translated, if there is one (for a jump within the page).</summary>
+    internal nint EntryInPage(PageCode page, ulong pc)
+        => _blocks.TryGetValue(Key(page.Id, pc), out Block? b) ? b.Entry : 0;
+
+    /// <summary>The code of a block of another page and its page's id, if that page's slot is filled now.</summary>
+    internal nint EntryAcross(ulong pc, out uint pageId)
+    {
+        pageId = 0;
+        ulong vpage = pc >> 12;
+        int index = (int)(vpage & (SlotCount - 1));
+        PageCode? page = _slotPage[index];
+        if (page is null || page.Vpage != vpage || Slot(index) == 0 || (pc & 3) != 0) return 0;
+        if (!_blocks.TryGetValue(Key(page.Id, pc), out Block? b) || b.Entry == 0) return 0;
+        pageId = page.Id;
+        return b.Entry;
+    }
+
+    /// <summary>Everything translated goes: the cache is full.</summary>
+    private void FlushCode()
+    {
+        _cacheFlushes++;
+        A.P = _hotStart;
+        ColdP = _coldStart;
+        _blocks.Clear(); _dead.Clear(); _pageCodes.Clear(); _bySource.Clear(); _codeSources.Clear();
+        Sites.Clear();
+        _arenaUsed = 0;
+        Array.Clear(_slotPage);
+        new Span<byte>(_state + SSlots, SlotCount * 4).Clear();
+        new Span<byte>(_state + SJcPc, JcSize * 8).Fill(0xFF);
+        ClearTlb();
+    }
+
+    // ---- what the guest's page tables say, and when they change ----
+
+    private bool FillTlb(ulong address, bool write)
+    {
+        ulong vpage = address >> 12;
+        if (vpage >> 36 != 0) return false;
+        byte* page = _pages.ResolveData(vpage, write);
+        if (page == null) return false;
+        if (write && _codeSources.Contains((nint)page))
+        {
+            HandBackStore = page;
+            return false;
+        }
+        long i = (long)(vpage & (TlbSize - 1));
+        *(ulong*)(_state + (write ? STlbWTag : STlbRTag) + i * 8) = vpage << 12;
+        *(ulong*)(_state + (write ? STlbWAdd : STlbRAdd) + i * 8) = (ulong)page - (vpage << 12);
+        _tlbFills++;
+        return true;
+    }
+
+    private void ClearTlb(bool read = true)
+    {
+        if (read) new Span<byte>(_state + STlbRTag, TlbSize * 8).Fill(0xFF);
+        new Span<byte>(_state + STlbWTag, TlbSize * 8).Fill(0xFF);
+    }
+
+    /// <summary>The address space changed, or any mapping of it may have.</summary>
+    public void FlushAll()
+    {
+        ClearTlb();
+        new Span<byte>(_state + SSlots, SlotCount * 4).Clear();
+    }
+
+    /// <summary>The mappings of [start, end) may have changed.</summary>
+    public void FlushRange(ulong start, ulong end)
+    {
+        ulong first = start >> 12, last = (end - 1) >> 12;
+        if (end <= start) return;
+        if (last - first >= 1024) { FlushAll(); return; }
+        for (ulong vpage = first; vpage <= last; vpage++)
+        {
+            long i = (long)(vpage & (TlbSize - 1));
+            if (*(ulong*)(_state + STlbRTag + i * 8) == vpage << 12) *(ulong*)(_state + STlbRTag + i * 8) = ulong.MaxValue;
+            if (*(ulong*)(_state + STlbWTag + i * 8) == vpage << 12) *(ulong*)(_state + STlbWTag + i * 8) = ulong.MaxValue;
+            int index = (int)(vpage & (SlotCount - 1));
+            if (_slotPage[index] is { } page && page.Vpage == vpage) Slot(index) = 0;
+        }
+    }
+
+    /// <summary>The guest stored into this page of translated code, or announced new code in it: its blocks are checked now.</summary>
+    public void Revalidate(byte* page)
+    {
+        if (_bySource.TryGetValue((nint)page, out var list))
+            foreach (PageCode p in list) Check(p);
+    }
+
+    /// <summary>IC IVAU: the guest announces new code at this address.</summary>
+    public void CodeChanged(ulong address)
+    {
+        ulong vpage = address >> 12;
+        byte* page = vpage >> 36 == 0 ? _pages.ResolveExec(vpage) : null;
+        if (page != null) Revalidate(page);
+        int index = (int)(vpage & (SlotCount - 1));
+        if (_slotPage[index] is { } p && p.Vpage == vpage && p.Source != page) Slot(index) = 0;
+    }
+
+    public void Dispose()
+    {
+        munmap((nint)_state, StateSize);
+        munmap((nint)_code, (nuint)Opt.CodeCacheBytes);
+    }
+
+    private static nint MapMemory(nuint size, bool exec)
+    {
+        const int PROT_READ = 1, PROT_WRITE = 2, PROT_EXEC = 4, MAP_PRIVATE = 2, MAP_ANONYMOUS = 0x20, MAP_NORESERVE = 0x4000;
+        nint p = mmap(0, size, PROT_READ | PROT_WRITE | (exec ? PROT_EXEC : 0), MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (p == -1) throw new OutOfMemoryException($"mmap of {size} bytes failed ({Marshal.GetLastPInvokeError()})");
+        return p;
+    }
+
+    [LibraryImport("libc", SetLastError = true)]
+    private static partial nint mmap(nint addr, nuint length, int prot, int flags, int fd, nint offset);
+
+    [LibraryImport("libc")]
+    private static partial int munmap(nint addr, nuint length);
+}
