@@ -69,11 +69,14 @@ internal unsafe sealed class Arm64Translator : ITranslator
     private readonly List<(nint At, int Reg, int Info, ulong Pc, nint Resume, int Refund)> _groupMisses = [];
 
     // Accesses in groups, as on x64 (Translator.Groups.cs, whose analysis this back end asks for): by instruction
-    // its group or -1, and its base register less the group's base. And the group whose addend S1 holds behind the
-    // instruction just made (-1: none), and behind the one before it: an access that only adds is never where the
-    // engine comes back to after a miss, so it may count on the register.
+    // its group or -1, and its base register less the group's base. And the group whose address (or addend) S1
+    // holds where the instruction being made begins (-1: none): an access of a group that is not its first is
+    // never where the engine comes back to after a miss, so it may count on the register. What S1 holds is
+    // stored in the group's slot only before an instruction that uses S1 for something else, and only if an
+    // access of the group follows (KeepS1): by group, whether the block's code so far has stored it.
     private readonly int[] _groupOf = new int[128], _groupRel = new int[128];
-    private int _s1Group = -1, _s1Was = -1;
+    private int _s1Group = -1;
+    private readonly bool[] _groupStored = new bool[CpuEngine.GroupSlots];
     private readonly List<nint> _stops = [];
 
     private struct Guard
@@ -265,7 +268,7 @@ internal unsafe sealed class Arm64Translator : ITranslator
         Span<(int At, Rf How)> fields = stackalloc (int, Rf)[4];
         int n = Fields(w, fields);
         Span<int> guest = stackalloc int[4], scratch = stackalloc int[4];
-        ReadOnlySpan<int> free = [S0, S1, S2, S3];
+        ReadOnlySpan<int> free = [S0, S1, S2, S3]; // (S0 first: with one such register S1 is left alone, which LeavesS1 counts on)
         int used = 0;
         uint loaded = 0, written = 0;
         for (int i = 0; i < n; i++)
@@ -387,8 +390,8 @@ internal unsafe sealed class Arm64Translator : ITranslator
                 _segmentEnd = i + _segment[i] - 1;
             }
             _index = i;
+            KeepS1();
             _insnStart = a.P;
-            _s1Was = _s1Group; _s1Group = -1;
             a.Kind = Own;
             Emit(_insn[i], pc + (ulong)i * 4);
         }
@@ -986,6 +989,55 @@ internal unsafe sealed class Arm64Translator : ITranslator
     }
 
     /// <summary>
+    /// Before an instruction is made: what S1 holds for a group is stored in the group's slot if the instruction
+    /// uses S1 for something else and an access of the group follows it. This is behind the instruction before,
+    /// not part of this one: where the engine comes back to this instruction after a miss, S1 holds nothing.
+    /// </summary>
+    private void KeepS1()
+    {
+        int g = _s1Group;
+        if (g < 0) return;
+        uint w = _insn[_index];
+        if (_groupOf[_index] == g && _known.GroupAt(g).First != _index) return;
+        if (LeavesS1(w)) return;
+        _s1Group = -1;
+        if (_groupStored[g]) return;
+        for (int j = _index + 1; j < _count; j++)
+        {
+            if (_groupOf[j] != g) continue;
+            int was = As(Address);
+            a.Str(3, S1, State, CpuEngine.SGroup + 8 * g);
+            a.Kind = was;
+            _groupStored[g] = true;
+            return;
+        }
+    }
+
+    /// <summary>
+    /// Whether what an instruction comes to leaves S1 as it was: ADR and ADRP, and an instruction that is copied
+    /// with one register at most that no host register holds (<see cref="Copy"/> takes S0 for the first).
+    /// </summary>
+    private bool LeavesS1(uint w)
+    {
+        switch ((w >> 25) & 0xF)
+        {
+            case 8 or 9 when ((w >> 23) & 7) <= 1: return true;
+            case 10 or 11 or 4 or 6 or 12 or 14: return false;
+        }
+        Span<(int At, Rf How)> fields = stackalloc (int, Rf)[4];
+        int n = Fields(w, fields), first = -1;
+        for (int i = 0; i < n; i++)
+        {
+            var (at, how) = fields[i];
+            int r = (int)(w >> at) & 31;
+            if (r == 31 && (how & Rf.Sp) == 0 || _map[r] >= 0) continue;
+            if (first >= 0 && first != r) return false;
+            first = r;
+        }
+        return true;
+    }
+
+    /// <summary>
     /// The access of an instruction that is of a group: accesses through one base register at constant offsets,
     /// within a few hundred bytes. The group's first access checks that the whole range lies in one page of the
     /// TLB (for stores if the group has one: what may be written may be read), and the others go without a look.
@@ -1028,14 +1080,14 @@ internal unsafe sealed class Arm64Translator : ITranslator
                 a.AddRR(true, S1, from, S1);
                 if (_groupPlace[g] != lo) a.AddI(S1, S1, _groupPlace[g] - lo);
             }
-            a.Str(3, S1, State, slot);
+            _groupStored[g] = false;
             // (an access at what S1 is added to is at the range's start, which is at hand)
             b = from;
             adjust -= lo;
         }
         else
         {
-            if (_s1Was != g)
+            if (_s1Group != g)
             {
                 a.Kind = Address;
                 a.Ldr(3, S1, State, slot);

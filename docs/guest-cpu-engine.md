@@ -1178,7 +1178,7 @@ is looked for as one at a multiple of its size, which compiled code's nearly alw
 address's page and the bits below the size, an entry's word has none of those bits, and so an address elsewhere
 takes the branch as a page that is not in the TLB does. Behind the branch the look is made that assumes nothing,
 the page of the access's last byte against the entry's, and it goes back to the access when that is the
-entry's page after all. On the run of Node.js below that happens 421 thousand times in 1.8 G guest instructions,
+entry's page after all. On the run of Node.js below that happens 0.4 million times in 1.8 G guest instructions,
 six instructions each, for an instruction less in every other such look (`NUNKERNEL_CPU_ALIGNED=0`: every look is
 the one that assumes nothing). Sixteen bytes of a vector register, a pair and a vector structure are looked for
 with nothing assumed, in line: those are often at a multiple of eight only. A pair, an atomic and a vector
@@ -1230,7 +1230,6 @@ guest:  stp x29, x30, [sp, #-48]!   host:
         sub   x16, x12, #48               the range's start (x12 holds the guest's SP)
         ...                               the look for its 40 bytes: seven instructions
         add   x17, x16, x17               the host address of the range's start
-        str   x17, [x28, #group]          kept for an access behind another look
         stp   x29, x13, [x17]             (x13 holds the guest's X30)
         sub   x12, x12, #48
 guest:  stp x19, x20, [sp, #16]     host: stp x19, x20, [x17, #16]
@@ -1239,6 +1238,10 @@ guest:  str x21, [sp, #32]          host: str x21, [x17, #32]
 
 The other is what to add to a guest address, as an access outside a group has it: fewer instructions where the
 accesses are at the base register itself, as after a write-back or for a value that is read and stored again.
+Either stays in X17 for as long as the instructions between the group's accesses leave that register alone,
+which a copied instruction does unless it names two guest registers that no host register holds; only before
+an instruction that takes X17, another look first of all, is it stored in the engine's state, and only if an
+access of the group is still to come, which then loads it again.
 Where the range lies in two pages, or a load's look for the group's stores finds a page that may not be
 written, the block goes on in its plain form.
 
@@ -1247,35 +1250,36 @@ the kernels of `eng/a64x/bench/kb.c`, with the x64 back end beside it:
 
 | Kernel | x64 | arm64 | x64, fixed offset | arm64, fixed offset |
 |---|---|---|---|---|
-| mem (copies and fills) | 4.14 | 3.66 | 2.07 | 1.87 |
-| fib (calls) | 4.50 | 2.97 | 3.82 | 2.63 |
-| sha | 3.05 | 1.95 | 2.52 | 1.52 |
+| mem (copies and fills) | 4.14 | 3.53 | 2.07 | 1.87 |
+| fib (calls) | 4.50 | 2.83 | 3.82 | 2.63 |
+| sha | 3.05 | 1.91 | 2.52 | 1.52 |
 | interp (a bytecode loop) | 5.24 | 3.94 | 3.49 | 2.44 |
-| hash (lists) | 4.73 | 3.49 | 3.33 | 2.28 |
+| hash (lists) | 4.73 | 3.47 | 3.33 | 2.28 |
 | sieve | 4.04 | 3.36 | 2.19 | 1.84 |
 | sort | 3.65 | 2.68 | 2.33 | 1.64 |
 
 The fixed offset (guest memory at one distance from its addresses, which only the harness has) is the back end
-without the look into the TLB: 1.5 to 2.6, where one would be the guest's code itself. With the TLB it is 12 to
-36% below x64. Under the kernel, Debian's start and one run of the Node.js benchmark script (1.8 G guest
-instructions, the same output) take 3.74 host instructions a guest instruction for x64's 5.24. By what the
+without the look into the TLB: 1.5 to 2.6, where one would be the guest's code itself. With the TLB it is 15 to
+37% below x64. Under the kernel, Debian's start and one run of the Node.js benchmark script (1.8 G guest
+instructions, the same output) take 3.67 host instructions a guest instruction for x64's 5.24. By what the
 instructions are for (`NUNKERNEL_CPU_COUNT=kinds`, which the arm64 back end has: the assembler is told the kind
 of what it writes):
 
 | Host instructions a guest instruction | Node.js |
 |---|---|
 | The guest's own: copied, or the access itself | 1.04 |
-| Looks into the TLB | 1.37 |
-| Addresses: a base and its offset added, a group's address kept and read | 0.39 |
+| Looks into the TLB | 1.36 |
+| Addresses: a base and its offset added, a group's address made, stored and loaded | 0.33 |
 | Guest registers that no host register holds: loads and stores of the engine's state | 0.13 |
 | The budget | 0.40 |
-| Transfers: jumps, guards, the jump cache, what a call pushes and a return compares | 0.42 |
+| Transfers: jumps, guards, the jump cache, what a call pushes and a return compares | 0.41 |
 | Emulated | 0.00 |
-| | 3.74 |
+| | 3.67 |
 
 A look is six or seven instructions, so one guest instruction in five has one, a group's among them. Before the
-groups the run took 4.9, with them 4.0; a group's host address took the addresses from 0.51 to 0.39 and the
-looks at multiples of a size took the looks from 1.50 to 1.37. The plan that this section began as came to 3.5
+groups the run took 4.9, with them 4.0; a group's host address, in its register for as long as that is left
+alone, took the addresses from 0.51 to 0.33, and the looks at multiples of a size took the looks from 1.50 to
+1.36. The plan that this section began as came to 3.5
 by the hot blocks' mix; what is between is mostly the single looks, for a pointer that was just loaded, which
 no group takes, here as on x64. The budget is charged where a block begins and again behind every conditional
 branch inside it, so that the count of guest instructions is exact wherever the block is left.

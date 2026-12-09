@@ -664,6 +664,35 @@ public unsafe class EngineTests
         if (CpuEngine.DefaultHost == Architecture.Arm64) Assert.Equal(unaligned, m.Engine.Statistics.UnalignedLooks + m.Engine.Statistics.TwoPageAccesses);
     }
 
+    [Theory]
+    [InlineData(0x100, 1)]
+    [InlineData(0xFE8, 1)]  // the group's range in two pages: every access looks for itself
+    [InlineData(0x100, 0)]  // the branch in the group's middle is taken
+    public void AGroupsAccessesAreItsOwnBehindOtherInstructions(int at, ulong x14)
+    {
+        // What a group keeps for its accesses lasts over an instruction that is copied, one that needs the
+        // engine's registers, a look of another access (which misses, and is come back to) and a branch
+        using var m = NewMachine();
+        m.Map(Data + 0x1000, TestMachine.SparePage, write: true);
+        ulong[] words = [0x1111_0000_0000_0001, 0x2222_0000_0000_0002, 0x3333_0000_0000_0003, 0x4444_0000_0000_0004, 0x5555_0000_0000_0005];
+        for (int i = 0; i < words.Length; i++) *(ulong*)m.At(Data + (ulong)(at + 8 * i)) = words[i];
+        *(ulong*)m.At(Data + 0x1800) = 0x7777_0000_0000_0007;
+        m.X(1) = Data + (ulong)at; m.X(9) = 41; m.X(10) = Data + 0x1800; m.X(11) = 0; m.X(13) = 0x100; m.X(14) = x14;
+        m.X(7) = 99;
+
+        m.RunToEnd(Programs.Between);
+
+        Assert.Equal(words[0], m.X(2));
+        Assert.Equal(words[1], m.X(24));
+        Assert.Equal(words[1] + 0x100, m.X(25));
+        Assert.Equal(words[2], m.X(5));
+        Assert.Equal(0x7777_0000_0000_0007UL, m.X(4));
+        Assert.Equal(words[3], m.X(6));
+        Assert.Equal(42UL, m.X(9));
+        Assert.Equal(x14 != 0 ? words[1] + 0x100 : 99, m.X(7));
+        Assert.Equal(x14 != 0 ? words[1] + 0x100 : words[4], *(ulong*)m.At(Data + (ulong)(at + 32)));
+    }
+
     [Fact]
     public void AnAccessThatFaultsLeavesWithNothingOfItDone()
     {
