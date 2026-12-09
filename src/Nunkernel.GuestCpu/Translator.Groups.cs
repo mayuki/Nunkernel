@@ -7,13 +7,14 @@ namespace Nunkernel.GuestCpu;
 // group are within a few hundred bytes of each other, so nearly always in one page, and then one look into the
 // TLB serves them all: the first access of the group checks the whole range and keeps what to add to a guest
 // address, the others only add it. That takes the look-up off the path from a base register to the value loaded
-// through it, and most of its instructions out of the block. Loads and stores are checked apart, the stores by
-// the first store: a page that may be read and not yet written (a clean page, a shared one) is common, and its
-// loads must not wait for the store's fault.
+// through it, and most of its instructions out of the block. A group that stores is checked for stores, also when
+// its first access is a load: what may be written may be read.
 //
-// When the range is not within one page (or its page is not in the TLB and cannot be: a fault is due, or the page
-// holds translated code), the block cannot go on like that. It continues in a plain translation of itself from that
-// instruction, one that checks every access on its own.
+// When the range is not within one page, the block cannot go on like that. It continues in a plain translation of
+// itself from that instruction, one that checks every access on its own. So it does where a group that stores is
+// checked by a load and the page may not be written now: a page that may be read and not yet written (a clean
+// page, a shared one) is common, its loads must not wait for the store's fault, and the fault is the store's to
+// raise, not the load's.
 internal unsafe sealed partial class Translator
 {
     /// <summary>The bytes that the accesses of a group may span.</summary>
@@ -171,7 +172,7 @@ internal unsafe sealed partial class Translator
             int g = _groupOf[i];
             if (g < 0) continue;
             if (_groups[g].Count < 2) _groupOf[i] = -1;
-            else if (_groups[g].First != i && _groups[g].FirstStore != i) _fc[i] &= ~Fc.Clob;
+            else if (_groups[g].First != i) _fc[i] &= ~Fc.Clob;
         }
 
         void ClearWritten(uint word)
@@ -189,11 +190,12 @@ internal unsafe sealed partial class Translator
         ref Group group = ref _groups[g];
         GroupAccess(w, out int rn, out int offset, out _, out _, out int writeBack);
         int slot = CpuEngine.SGroup + 8 * g;
-        if (group.First == i || group.FirstStore == i)
+        if (group.First == i)
         {
-            // The whole range in one page of the TLB: its last byte's page is the entry of its first byte's. The
-            // first store checks for the stores, the first access (if it is no store) for the loads.
-            GroupAccess(w, out _, out _, out _, out bool stores, out _);
+            // The whole range in one page of the TLB: its last byte's page is the entry of its first byte's. For
+            // stores if the group has one.
+            GroupAccess(w, out _, out _, out _, out bool store, out _);
+            bool stores = group.FirstStore >= 0;
             int rel = _groupRel[i], tlb = stores ? CpuEngine.STlbW : CpuEngine.STlbR;
             int b = Src(rn, RAX);
             a.Lea(true, RDX, b, group.Hi - rel - 1);
@@ -205,9 +207,9 @@ internal unsafe sealed partial class Translator
             a.AluRMIdx(CMP, true, RDX, R13, RCX, 0, tlb);
             byte* miss = a.Jcc(CcNE);
             a.MovRMIdx(true, RCX, R13, RCX, 0, tlb + 8);
-            if (group.First == i) a.MovMR(true, R13, slot, RCX);
+            a.MovMR(true, R13, slot, RCX);
             int refund = _segmentEnd + 1 - _index;
-            int info = (stores ? 1 : 0) | (group.Hi - group.Lo) << 1 | CpuEngine.MissOfGroup | refund << 16;
+            int info = (stores ? 1 : 0) | (group.Hi - group.Lo) << 1 | CpuEngine.MissOfGroup | (stores && !store ? CpuEngine.MissOfOthers : 0) | refund << 16;
             _groupMisses.Add(((nint)miss, info, pc, (nint)_insnStart, refund));
         }
         else a.MovRM(true, RCX, R13, slot);
@@ -273,8 +275,9 @@ internal unsafe sealed partial class Translator
         foreach (var (jcc, info, pc, resume, refund) in _groupMisses)
         {
             // RAX = the guest address of the range's first byte, RDX = the page of its last. In one page: the
-            // TLB may take the page, and the check is made again. Else, and where the TLB may not take it, the
-            // block goes on in its plain form: by this jump, once that form is made.
+            // TLB may take the page, and the check is made again. Else the block goes on in its plain form: by
+            // this jump, once that form is made. (The engine makes the call a jump there when a load's check for
+            // the group's stores keeps failing: CpuEngine.MissOfOthers.)
             Patch32((byte*)jcc, a.P);
             a.MovRR(true, RCX, RAX);
             a.AluI(AND, true, RCX, -4096);

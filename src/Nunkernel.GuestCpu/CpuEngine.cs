@@ -182,10 +182,13 @@ public sealed unsafe partial class CpuEngine : IDisposable
 
     internal const int ExitLink = 1, ExitIndirect = 2, ExitSyscall = 3, ExitBudget = 4, ExitUnsupported = 5, ExitTlbMiss = 6, ExitGone = 7, ExitHandBack = 8, ExitPlain = 9, ExitCode = 10, ExitBounce = 11;
     internal const int MissOfGroup = 1 << 13;
+    // A group's check for stores, made by a load: where the page may not be written, that is no fault of the
+    // load's. The block goes on in its plain form then; from bit 24 of the site's word, how often that was so
+    internal const int MissOfOthers = 1 << 14, MissFailedShift = 24, MissFailedMost = 4;
 
     /// <summary>
     /// What follows the call of a miss stub, for the engine to read: the access (bit 0: a store; bits 1 to 12: its
-    /// bytes; <see cref="MissOfGroup"/>: it is a group's, made by the instruction for the group's range; from bit 16 the instructions to give back to the budget if
+    /// bytes; <see cref="MissOfGroup"/>: it is a group's, made by the instruction for the group's range; from bit 16 (seven bits) the instructions to give back to the budget if
     /// the instruction does not run here), where the instruction's code starts (relative to this field's end), and
     /// the instruction's pc.
     /// </summary>
@@ -554,6 +557,8 @@ public sealed unsafe partial class CpuEngine : IDisposable
                         {
                             if (site.GuardAt != 0) *(uint*)site.GuardAt = target.Page.Id;
                             Asm.Patch32((byte*)site.PatchAt, (byte*)target.Entry);
+                            host = target.Entry;
+                            goto enter;
                         }
                         continue;
                     }
@@ -567,6 +572,8 @@ public sealed unsafe partial class CpuEngine : IDisposable
                             *(ulong*)entry = pc;
                             *(nint*)(entry + 8) = target.Entry;
                             *(uint*)(entry + 16) = target.Page.Id;
+                            host = target.Entry;
+                            goto enter;
                         }
                         continue;
                     }
@@ -585,7 +592,22 @@ public sealed unsafe partial class CpuEngine : IDisposable
                         }
                         // Not here: the rest of the stretch that was charged has not run
                         pc = site->Pc;
-                        budget += info >> 16;
+                        budget += (info >> 16) & 0x7F;
+                        if ((info & MissOfOthers) != 0)
+                        {
+                            // A load that checked for its group's stores: on in the form that checks each access
+                            // for what it is. Where that keeps happening, without asking here first
+                            if ((uint)info >> MissFailedShift < MissFailedMost) site->Info = info + (1 << MissFailedShift);
+                            else
+                            {
+                                byte* call = (byte*)site - 5;
+                                call[0] = 0xE9;
+                                *(int*)(call + 1) = sizeof(MissSite);
+                            }
+                            host = EnterPlain(pc);
+                            if (host == 0) continue;
+                            goto enter;
+                        }
                         if (_noPage && (address & 0xFFF) + (ulong)size <= 0x1000)
                         {
                             // One page, and the guest may not access it so: a fault, which needs no interpreter.
