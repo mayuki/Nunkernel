@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Reflection.Emit;
 using System.Runtime.InteropServices;
 using Fc = Nunkernel.GuestCpu.Translator.Fc;
@@ -45,7 +46,7 @@ public sealed unsafe partial class CpuEngine
 
     private readonly ConcurrentQueue<(Block Block, nint Entry, int Generation)> _ilMade = new();
     private int _ilGeneration;
-    private long _ilStretches, _ilInstalled;
+    private long _ilStretches, _ilInstalled, _ilPendingHits;
     private readonly Block _notMade = new(); // (what LookupOrMake gives for code that is not made yet)
     // (diagnostics: NUNKERNEL_CPU_IL_STRETCH=n has the interpreter run at least n instructions of code not made yet)
     private static readonly int s_stretch = int.TryParse(Environment.GetEnvironmentVariable("NUNKERNEL_CPU_IL_STRETCH"), out int n) ? n : 0;
@@ -57,19 +58,24 @@ public sealed unsafe partial class CpuEngine
     private Block Heat(ulong pc, PageCode page)
     {
         int key = Key(pc);
+        // (the count in the low half; in the upper, the stretch to the first jump once it has been found)
         ref int heat = ref CollectionsMarshal.GetValueRefOrAddDefault(page.Heat ??= [], key, out _);
-        if (++heat >= Opt.IlHot)
+        if ((++heat & 0xFFFF) >= Opt.IlHot)
         {
             page.Heat.Remove(key);
             return Make(pc, page, Form.Grouped);
         }
         _ilStretches++;
         byte* source = page.Source;
-        int n = 0;
-        for (ulong p = pc, end = (pc | 0xFFF) + 1; p < end && n < Opt.MaxBlock; p += 4)
+        int n = heat >>> 16;
+        if (n == 0)
         {
-            n++;
-            if ((_translator.ClassOf(*(uint*)(source + (p & 0xFFF))) & (Fc.Jump | Fc.End)) != 0) break;
+            for (ulong p = pc, end = (pc | 0xFFF) + 1; p < end && n < Opt.MaxBlock; p += 4)
+            {
+                n++;
+                if ((_translator.ClassOf(*(uint*)(source + (p & 0xFFF))) & (Fc.Jump | Fc.End)) != 0) break;
+            }
+            heat |= n << 16;
         }
         _notMade.Pc = pc;
         _notMade.InterpCount = Math.Max(n, s_stretch);
@@ -85,7 +91,7 @@ public sealed unsafe partial class CpuEngine
     {
         if (Opt.IlHot <= 0) return true;
         int key = Key(pc);
-        return page.ByPc.ContainsKey(key) || page.Heat is { } heat && heat.TryGetValue(key, out int n) && n >= Opt.IlHot / 4;
+        return page.ByPc.ContainsKey(key) || page.Heat is { } heat && heat.TryGetValue(key, out int n) && (n & 0xFFFF) >= Opt.IlHot / 4;
     }
 
     // ---- the second tier: regions of what is entered most ----
@@ -98,6 +104,7 @@ public sealed unsafe partial class CpuEngine
     // and which then takes the place of its code: the cells and the jump cache that lead to it lead there.
 
     private long _ilPromoted;
+    private static long IlCompilerWaitTicks => IlCompiler.WaitTicks;
 
     /// <summary>A counter of a method's entries, from the cells' chunks (gone with them when all code goes).</summary>
     private nint NewCounter()
@@ -168,8 +175,10 @@ public sealed unsafe partial class CpuEngine
         var dm = (DynamicMethod)b.Method!;
         int generation = _ilGeneration;
         IlTranslator il = _il!;
-        IlCompiler.Queue(() =>
+        IlCompiler.Queue(b, () =>
         {
+            // (a block gone meanwhile, or all code: nothing to compile)
+            if (generation != _ilGeneration || (b.Replaces ?? b).Gone) return;
             nint entry;
             try { entry = il.Compile(dm); }
             catch (Exception) { entry = 0; } // (the interpreter's, then, as code without a translation)
@@ -204,7 +213,8 @@ public sealed unsafe partial class CpuEngine
     {
         ExitCount = b.InterpCount;
         ExitWord = b.FirstWord;
-        return b == _notMade || b.Pending ? CpuExit.Interpret : CpuExit.Unsupported;
+        if (b.Pending) { b.PendingHits++; _ilPendingHits++; return CpuExit.Interpret; }
+        return b == _notMade ? CpuExit.Interpret : CpuExit.Unsupported;
     }
 
     /// <summary>
@@ -213,20 +223,59 @@ public sealed unsafe partial class CpuEngine
     /// </summary>
     private static class IlCompiler
     {
-        private static readonly BlockingCollection<Action> s_work = Start();
+        // The compiles asked for, in order; a thread takes the one whose block has been reached most while it waited
+        // (each time a way out to the interpreter), the first asked for of those (IL_JIT_ORDER=fifo: the first)
+        private static readonly bool s_fifo = Environment.GetEnvironmentVariable("IL_JIT_ORDER") == "fifo";
+        private static readonly List<(Block Block, Action Compile, long Queued)> s_jobs = Start();
 
-        private static BlockingCollection<Action> Start()
+        private static List<(Block, Action, long)> Start()
         {
-            var work = new BlockingCollection<Action>();
             // (three on this study's host of four cores: Node.js's session took 39 s for 43 with two, 1 for 2 for the
             // shell's workloads' first round)
             int threads = int.TryParse(Environment.GetEnvironmentVariable("NUNKERNEL_CPU_IL_THREADS"), out int n) && n > 0 ? n : Math.Clamp(Environment.ProcessorCount - 1, 1, 4);
             for (int i = 0; i < threads; i++)
-                new Thread(() => { foreach (Action a in work.GetConsumingEnumerable()) a(); }) { IsBackground = true, Name = "CIL blocks" }.Start();
-            return work;
+                new Thread(Work) { IsBackground = true, Name = "CIL blocks" }.Start();
+            return [];
         }
 
-        public static void Queue(Action compile) => s_work.Add(compile);
+        private static void Work()
+        {
+            while (true)
+            {
+                (Block Block, Action Compile, long Queued) job;
+                lock (s_jobs)
+                {
+                    while (s_jobs.Count == 0) System.Threading.Monitor.Wait(s_jobs);
+                    int best = 0;
+                    if (!s_fifo)
+                        for (int i = 1, most = Priority(s_jobs[0].Block); i < s_jobs.Count; i++)
+                            if (Priority(s_jobs[i].Block) is var p && p > most) { best = i; most = p; }
+                    job = s_jobs[best];
+                    s_jobs.RemoveAt(best);
+                }
+                Interlocked.Add(ref WaitTicks, Stopwatch.GetTimestamp() - job.Queued);
+                job.Compile();
+            }
+        }
+
+        /// <summary>
+        /// How much a compile is wanted: a block's ways out to the interpreter while it waited; a region (whose block
+        /// has code) as much as a block reached as often as makes one.
+        /// </summary>
+        private static int Priority(Block b) => b.Replaces is not null ? RegionPriority : b.PendingHits;
+        private const int RegionPriority = 128; // (the default IlHot)
+
+        public static void Queue(Block b, Action compile)
+        {
+            lock (s_jobs)
+            {
+                s_jobs.Add((b, compile, Stopwatch.GetTimestamp()));
+                System.Threading.Monitor.Pulse(s_jobs);
+            }
+        }
+
+        /// <summary>Diagnostics: how long the compiles waited for a thread of the JIT, together.</summary>
+        public static long WaitTicks;
     }
 
     /// <summary>A new jump site of the block being made: its index (for the run loop) and its cell, empty.</summary>

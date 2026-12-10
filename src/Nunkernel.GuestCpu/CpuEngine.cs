@@ -179,7 +179,7 @@ public readonly record struct CpuEngineStatistics(
     long IndirectMisses, long TlbFills, long HandBacks, long Invalidated, long PageRefills, long CacheFlushes, long Flushes, long Faults, long StoresIntoCode,
     long Announced = 0, long PagesChecked = 0, long TwoPageAccesses = 0, long Switches = 0, long BroughtBack = 0, TimeSpan SwitchTime = default,
     long HostInstructions = 0, long RegisterMaps = 0, long MapChanges = 0, long IlBytes = 0, TimeSpan JitTime = default,
-    long IlCompiledLater = 0, long IlStretches = 0, TimeSpan InBlocks = default, long IlPromoted = 0)
+    long IlCompiledLater = 0, long IlStretches = 0, TimeSpan InBlocks = default, long IlPromoted = 0, TimeSpan JitWait = default, long IlPendingHits = 0)
 {
     /// <summary>The counters of two engines together.</summary>
     public static CpuEngineStatistics operator +(CpuEngineStatistics a, CpuEngineStatistics b) => new(
@@ -189,7 +189,8 @@ public readonly record struct CpuEngineStatistics(
         a.StoresIntoCode + b.StoresIntoCode, a.Announced + b.Announced, a.PagesChecked + b.PagesChecked, a.TwoPageAccesses + b.TwoPageAccesses,
         a.Switches + b.Switches, a.BroughtBack + b.BroughtBack, a.SwitchTime + b.SwitchTime, a.HostInstructions + b.HostInstructions,
         Math.Max(a.RegisterMaps, b.RegisterMaps), a.MapChanges + b.MapChanges, a.IlBytes + b.IlBytes, a.JitTime + b.JitTime,
-        a.IlCompiledLater + b.IlCompiledLater, a.IlStretches + b.IlStretches, a.InBlocks + b.InBlocks, a.IlPromoted + b.IlPromoted);
+        a.IlCompiledLater + b.IlCompiledLater, a.IlStretches + b.IlStretches, a.InBlocks + b.InBlocks, a.IlPromoted + b.IlPromoted,
+        a.JitWait > b.JitWait ? a.JitWait : b.JitWait, a.IlPendingHits + b.IlPendingHits); // (the JIT's threads are the process's: the same for every engine)
 }
 
 /// <summary>
@@ -326,6 +327,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         public object? Method;        // made as CIL: its dynamic method (which keeps the code at Entry),
         public List<nint>? Incoming;  // and the cells that have been linked to it;
         public bool Pending, Gone;    // compiled in the background yet, and unlinked meanwhile;
+        public int PendingHits;       // while it waits for the JIT: how often it has been reached (and interpreted);
         public List<nint>? SelfCells; // and its jumps to itself, to link once it is;
         public bool Promoted;         // its region asked for (made as CIL, entries counted),
         public Block? Replaces;       // or, a region being made, the block whose code it is to replace;
@@ -524,7 +526,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     public CpuEngineStatistics Statistics => new(_translatedBlocks, _translatedInsns, A.P - _hotStart, ColdP - _coldStart,
         Stopwatch.GetElapsedTime(0, _translateTicks), _nativeExits, _linkExits, _indirectMisses, _tlbFills, _handBacks, _invalidated, _refills, _cacheFlushes, _flushes, _faults, _unprotected, _announcedPages, _checks, _twoPages,
         _switches, _broughtBack, Stopwatch.GetElapsedTime(0, _switchTicks), *(long*)(_state + SHost), _maps.Count, _mapChanges,
-        _il?.IlBytes ?? 0, Stopwatch.GetElapsedTime(0, _il?.JitTicks ?? 0), _ilInstalled, _ilStretches, Stopwatch.GetElapsedTime(0, BlockTicks), _ilPromoted);
+        _il?.IlBytes ?? 0, Stopwatch.GetElapsedTime(0, _il?.JitTicks ?? 0), _ilInstalled, _ilStretches, Stopwatch.GetElapsedTime(0, BlockTicks), _ilPromoted, Stopwatch.GetElapsedTime(0, IlCompilerWaitTicks), _ilPendingHits);
 
     // ---- NZCV, as generated code keeps it when it is not in the host's flags ----
 

@@ -1107,7 +1107,8 @@ checks of code, the run loop and its ways out are the engine's own; what a block
   interprets it. Then the block is made: its CIL is emitted on the engine's thread (a few µs), the JIT
   compiles it on a thread of its own, and the engine takes the code in at its next look-up, interpreting the
   block meanwhile. 128 is about what interpreting a block costs (3 µs a way out to kwemu and back) against the JIT's
-  0.4 ms. The JIT has all the cores but one, one to four threads (`NUNKERNEL_CPU_IL_THREADS`).
+  0.4 ms. The JIT has all the cores but one, one to four threads (`NUNKERNEL_CPU_IL_THREADS`), and takes first
+  the block that has been reached most while it waited (The first tier, below).
 - What it has: the integer instructions; loads and stores of every kind, of FP and SIMD registers too; exclusives,
   CAS and LSE atomics, for several CPUs as the machine code has them (`Interlocked`'s compare-and-swaps and swaps,
   a store-exclusive a compare-and-swap against what its load-exclusive read, a load-acquire a volatile load and a
@@ -1252,6 +1253,28 @@ runs, ms:
 - What is left is still the JIT: in the SDK script 172,000 methods of 365 MB of CIL took 144 s of its threads,
   200 bytes of CIL a guest instruction (Shorter CIL, below).
 
+**The first tier.** In Node.js (`NUNKERNEL_CPU_TIMES=1`): of 40.9 s in `kw_run`, 22.3 s in blocks, 7.4 s in the
+engine around them and 9.8 s in kwemu's interpreter (210 to 290 M instructions in 17 to 23 M calls). Of perf's
+samples of the guest's threads: blocks 35 %, kwemu 29 % (its decoder two fifths of that), the translator's helpers
+that blocks call 10 %, the engine 7 %, its dictionaries 5.5 %, the CIL emitted 2 %.
+
+- Of the interpreter's calls half were for code that had no block yet (12 M stretches) and half for blocks that
+  waited for the JIT (9.5 to 10.7 M: a block was reached 150 times while it waited, 10 to 20 ms in the queue). The
+  JIT's queue now gives a thread the block reached most while it waited (each time a way out to kwemu and back), a
+  region as much as a block reached 128 times, and drops a compile whose block has gone (`IL_JIT_ORDER=fifo`: in
+  order, as before). With three threads the blocks that waited took 6.1 to 7.4 M calls, and kwemu interpreted a
+  seventh fewer instructions, but the session took what it took (41.7 s on average for 41.1, five turns of each):
+  what kwemu costs is the code it sees the first time and decodes, not the blocks it runs again. With one thread
+  (`NUNKERNEL_CPU_IL_THREADS=1`, as on a host of two cores) Node.js took 52.5 and 56.4 s for 62.5 and 67.8 (34 M
+  calls of the interpreter for 122 M), and the shell's first round awk 1.52 s for 1.89, the loop 0.56 for 0.78.
+- The stretch to a block's first jump is found once and kept in the upper half of its count (the classification of
+  its words each time was a percent of the samples).
+- A threshold of 32, 64 or 96 instead of 128 made no difference that the turns could tell (32 doubled the JIT's
+  work and its queue: 247 ms a compile), nor did the queue in reverse order. kwemu's flushes for the guest's IC
+  IVAU were 2,433 in the session: not why it decodes.
+- What is left of the first tier is kwemu's interpreter on code it sees the first time, and the engine's ways out
+  (6 M to link and 5 M indirect, most of them into code not compiled yet).
+
 **Shorter CIL.** What a block's CIL is (`IL_SIZES=1`, the shell's workloads): its instructions 53 %, 54 bytes
 each; the ways out of TLB misses 17 % (55 bytes each), the pairs' way of their own where the TLB has no entry for
 both halves 14 % (277 bytes each), conditional branches' ways out 12.5 % (85 bytes each), budget checks' 2.5 %.
@@ -1332,7 +1355,7 @@ Diagnostics: `IL_REGION=n` (regions of n instructions at most, made the first ti
 halves looked up apart, and registers stored as written (stored on every way out instead); `IL_GROUPS=1` makes
 groups of accesses (`IL_GROUP_LEAST=n`, of n accesses at least, three by default);
 `NUNKERNEL_CPU_IL_THREADS` the JIT's threads for blocks compiled in the background (by default all the cores but
-one, one to four), `NUNKERNEL_CPU_IL_PROMOTE=n` the entries after which a block gets its region (0: regions with
+one, one to four), `IL_JIT_ORDER=fifo` their queue in the order asked for, `NUNKERNEL_CPU_IL_PROMOTE=n` the entries after which a block gets its region (0: regions with
 every block, as before), `IL_REGION_LOOPS=1` regions of loops only, `NUNKERNEL_CPU_IL_STRETCH=n` the least the interpreter runs of code not made yet (longer stretches
 were not faster); `NUNKERNEL_CPU_TIMES=1` times `kw_run`, the engine, its blocks and kwemu's interpreter (`-v`
 prints them), and `IL_COUNT=1` has every method count its entries where the machine code counts its host
