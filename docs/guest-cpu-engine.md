@@ -1073,28 +1073,39 @@ checks of code, the run loop and its ways out are the engine's own; what a block
   engine's state; a RET to the address on top pops it and returns from the method, so that the host predicts the
   guest's returns, as the machine code's `call` and `ret` have it. The calling block ends at the call and goes on
   into the next instruction's block.
-- **Regions.** A block made when it is hot (below) takes into its method the blocks of its page that it leads to by
-  direct branches, and those they lead to (behind a call too), as far as each is warm (made already, or reached a
-  quarter as often as makes a block) and 256 instructions: a branch between them is a branch of the method, with
-  the budget charged and NZCV stored where the target may read it, and the registers any of them reads are loaded
-  once at the method's entry (after a call, anew). The JIT then allocates registers across the blocks of a loop,
-  and a frame is paid per region. A block that jumps to its own start is the smallest region; made the first
-  time, with no interpreter before it, a block has no other, since a region of code not known to be hot is all
-  the code it leads to, at the JIT's price.
+- **Regions.** A region is a method of a block and the blocks of its page that it leads to by direct branches,
+  and those they lead to (behind a call too), as far as each is warm (made already, or reached a quarter as often
+  as makes a block) and 256 instructions: a branch between them is a branch of the method, with the budget charged
+  and NZCV stored where the target may read it, and the registers any of them reads are loaded once at the
+  method's entry (after a call, anew). The JIT then allocates registers across the blocks of a loop, and a frame
+  is paid per region. A block that jumps to its own start is the smallest region; made the first time, with no
+  interpreter before it, a block has no other, since a region of code not known to be hot is all the code it
+  leads to, at the JIT's price.
+- **Regions as a second tier.** A block made when it is hot (below) is a method of its own, without a region but
+  its loop to itself, that counts its entries; entered 8,192 times (`NUNKERNEL_CPU_IL_PROMOTE`) it leaves to ask
+  for its region, which the JIT compiles in the background and which then takes the place of its code: the cells
+  and the jump cache that lead to the block lead to the region (where the page still has the words the region
+  was made of; the old code stays while a frame of it may wait on a call). A region is the code of its blocks
+  again, and a block of straight-line code is in the region of every block that leads to it: made with every
+  block, in a session of Node.js they were 329 MB of CIL for 105 and the JIT's 117 s for 48 (Large programs,
+  below).
 - **Hot code only, compiled in the background** (`CpuEngineOptions.IlHot`, `NUNKERNEL_CPU_IL_HOT`; the kernel's
   host has 128, a64x 0). Code that no block is made for is counted where the engine reaches it; till it has been
   reached so often the engine leaves with `CpuExit.Interpret` for the stretch to the next jump, and kwemu
-  interprets it. Then the block (or region) is made: its CIL is emitted on the engine's thread (a few µs), the JIT
+  interprets it. Then the block is made: its CIL is emitted on the engine's thread (a few µs), the JIT
   compiles it on a thread of its own, and the engine takes the code in at its next look-up, interpreting the
   block meanwhile. 128 is about what interpreting a block costs (3 µs a way out to kwemu and back) against the JIT's
-  0.4 ms.
+  0.4 ms. The JIT has all the cores but one, one to four threads (`NUNKERNEL_CPU_IL_THREADS`).
 - What it has: the integer instructions; loads and stores of every kind, of FP and SIMD registers too; exclusives
   and LSE atomics as for one CPU; of FP and SIMD the moves (FMOV, DUP, INS, UMOV, SMOV, MOVI and its kin, the
   vector logic), FCMP, FCCMP, FCSEL, the conversions between integers and FP values by every rounding, FADD, FSUB,
   FMUL, FDIV, FMADD and its kin, FNMUL, FMAX, FMIN, FMAXNM, FMINNM, FABS, FNEG, FSQRT, FRINT*, FCVT between singles
   and doubles, and the same of vectors (lane-wise, by an element, pairwise, across the lanes, with the scalar
   forms: `IlTranslator.Fp.cs`); AdvSIMD's integer arithmetic (below), its saturating arithmetic and its shifts by a
-  register (`IlTranslator.Saturating.cs`: a helper a lane at a time, QC where one saturates). CIL sees no MXCSR,
+  register (`IlTranslator.Saturating.cs`: a helper a lane at a time, QC where one saturates); the cryptographic
+  extensions (AES, SHA-1, SHA-256, SHA-512, SHA-3's EOR3, RAX1, XAR, BCAX, PMULL, PMUL) and CRC32, by the host's
+  instructions where .NET has them (arm64's own, AES-NI and PCLMULQDQ on x64), else in software
+  (`IlTranslator.Crypto.cs`; SHA-512 always). CIL sees no MXCSR,
   so FP arithmetic is the host's only where the flags it raises can be had exactly: finite operands and a result
   that is a normal number or an exact zero, inexact by an error-free transformation (TwoSum for a sum, a fused
   multiply-add for the error of a product, the remainder of a quotient or of a square root, Boldo and Muller's
@@ -1196,6 +1207,34 @@ runs, ms:
   only where the product was exact, which real operands rarely are: with ErrFma, of random FMADD words 65 % run
   as code for a few before, of FMLA of doubles 43 % for 4 %.
 
+**Large programs.** Node.js (Node.js, above: `node-bench.sh`, `--distro debian --mem 2048 --precompile`) and the
+.NET SDK script (the SDK workload, above; SDK 10.0.405 for linux-arm64), on the host the work moved to last
+(seconds; kwemu's JIT as measured above, on another):
+
+| | Node.js | The SDK script |
+|---|---|---|
+| x64 machine code | 9.5 | 46.3 |
+| kwemu (JIT) | 35.5 | 160 |
+| CIL as it was: regions made with every block, no cryptographic extensions | 57.2–61.6 | 190 |
+| CIL, the cryptographic extensions made | 61.6 | |
+| no regions (`IL_REGION=0`) | 40.4 | |
+| regions of loops only (`IL_REGION_LOOPS=1`) | 44.5 | |
+| regions as a second tier | 42.8 | 160.8 |
+| and three threads of the JIT, now the default here | 38.9 | |
+
+- Every step prints the same on CIL as on the machine code. What first left Node.js and the SDK to the
+  interpreter was cryptographic: OpenSSL's AES-GCM, SHA-1, SHA-256 and SHA-512 by A64's instructions for them and
+  PMULL (1.39 G instructions interpreted in 145 M calls), and DUP of a scalar.
+- The rest was the JIT: a large program is mostly code that is warm, not hot, and a block of it waits for the JIT
+  while kwemu interprets it (12 M stretches in Node.js, 34 M in the SDK script), going out of compiled code at
+  every jump into it (32 M ways out for 0.33 M on the machine code). Made with every block, regions tripled
+  the JIT's work. Of loops only they halved it, but awk then lost most of what regions gave; as a second tier
+  they cost a twentieth more than none in Node.js and made the shell's workloads faster than before (awk
+  1.18 s for 1.37, sort 0.49 for 0.57 in turns), the first compile of each block being cheaper. 2,048 or 32,768
+  entries instead of 8,192 made no difference.
+- What is left is still the JIT: in the SDK script 172,000 methods of 365 MB of CIL took 144 s of its threads,
+  200 bytes of CIL a guest instruction (Shorter CIL, the next step).
+
 **Under the kernel.** The five workloads of the base shell (`--distro none`), three rounds in one boot each, every
 configuration in the same hour; the third round, and the whole run (boot, the files the workloads use, three
 rounds), seconds:
@@ -1253,8 +1292,9 @@ Diagnostics: `IL_REGION=n` (regions of n instructions at most, made the first ti
 `IL_NOCALLS=1`, `IL_SPLIT=0` and `IL_WRITEBACK=1` turn off, for comparison, regions, the loops, the calls, the pairs'
 halves looked up apart, and registers stored as written (stored on every way out instead); `IL_GROUPS=1` makes
 groups of accesses (`IL_GROUP_LEAST=n`, of n accesses at least, three by default);
-`NUNKERNEL_CPU_IL_THREADS` the JIT's threads for blocks compiled in the background (by default half the cores,
-one to four), `NUNKERNEL_CPU_IL_STRETCH=n` the least the interpreter runs of code not made yet (longer stretches
+`NUNKERNEL_CPU_IL_THREADS` the JIT's threads for blocks compiled in the background (by default all the cores but
+one, one to four), `NUNKERNEL_CPU_IL_PROMOTE=n` the entries after which a block gets its region (0: regions with
+every block, as before), `IL_REGION_LOOPS=1` regions of loops only, `NUNKERNEL_CPU_IL_STRETCH=n` the least the interpreter runs of code not made yet (longer stretches
 were not faster); `NUNKERNEL_CPU_TIMES=1` times `kw_run`, the engine, its blocks and kwemu's interpreter (`-v`
 prints them), and `IL_COUNT=1` has every method count its entries where the machine code counts its host
 instructions (`-v` prints the count as theirs).

@@ -88,6 +88,64 @@ public sealed unsafe partial class CpuEngine
         return page.ByPc.ContainsKey(key) || page.Heat is { } heat && heat.TryGetValue(key, out int n) && n >= Opt.IlHot / 4;
     }
 
+    // ---- the second tier: regions of what is entered most ----
+    //
+    // A block made when it is hot is a method of its own, without a region, which counts its entries: a region is
+    // the code of its blocks again (and a block of straight-line code is in the region of every block that leads
+    // to it), which the JIT costs three times as much for code that is warm only (in a session of Node.js 329 MB
+    // of CIL for 105, the JIT's 117 s for 48, and the session 62 s for 40). Entered so often (IlTranslator.Promotes:
+    // NUNKERNEL_CPU_IL_PROMOTE) its method leaves to ask for its region, which the JIT compiles in the background
+    // and which then takes the place of its code: the cells and the jump cache that lead to it lead there.
+
+    private long _ilPromoted;
+
+    /// <summary>A counter of a method's entries, from the cells' chunks (gone with them when all code goes).</summary>
+    private nint NewCounter()
+    {
+        if (_cellChunk == _cellChunks.Count) _cellChunks.Add((nint)NativeMemory.AllocZeroed(CellsPerChunk * CellBytes));
+        nint cell = _cellChunks[_cellChunk] + _cellsUsed * CellBytes;
+        if (++_cellsUsed == CellsPerChunk) { _cellChunk++; _cellsUsed = 0; }
+        *(int*)cell = IlTranslator.PromoteAfter;
+        return cell;
+    }
+
+    /// <summary>The block's region made in the background, to take the place of its code (once).</summary>
+    private void Promote(Block b)
+    {
+        if (b.Promoted || b.Gone || _il is null) return;
+        b.Promoted = true;
+        if (_il.Translate(b.Pc, b.Page, b.Form, compile: false, promote: true) is not { } region) return;
+        region.Replaces = b;
+        region.Page = b.Page;
+        region.Pc = b.Pc;
+        region.Form = b.Form;
+        _ilPromoted++;
+        CompileLater(region);
+    }
+
+    /// <summary>A region compiled: its code takes the place of the block's, where the page still has the words it was made of.</summary>
+    private void Install(Block b, Block region, nint entry)
+    {
+        if (b.Gone || entry == 0 || b.Entry == 0 || !Same(region, b.Page.Source)) return;
+        nint old = b.Entry;
+        b.Entry = entry;
+        if (b.Incoming is { } cells)
+            foreach (nint cell in cells)
+                if (*(nint*)cell == old) *(nint*)cell = entry;
+        if (region.SelfCells is { } own)
+        {
+            foreach (nint cell in own) *(nint*)cell = entry;
+            (b.Incoming ??= []).AddRange(own);
+        }
+        byte* jc = _state + SJc + (long)((b.Pc >> 2) & (JcSize - 1)) * JcEntry;
+        if (*(nint*)(jc + 8) == old) *(nint*)(jc + 8) = entry;
+        // (what the region rests on; the old code stays while a frame of it may wait on a call)
+        b.DepsAt = region.DepsAt;
+        b.DepsCount = region.DepsCount;
+        if (b.Method is not null) _graveyard.Add(b.Method);
+        b.Method = region.Method;
+    }
+
     /// <summary>A pending block's method to the JIT, on a thread of its own (<see cref="IlCompiler"/>).</summary>
     private void CompileLater(Block b)
     {
@@ -109,7 +167,9 @@ public sealed unsafe partial class CpuEngine
         while (_ilMade.TryDequeue(out var made))
         {
             Block b = made.Block;
-            if (made.Generation != _ilGeneration || b.Gone) continue;
+            if (made.Generation != _ilGeneration) continue;
+            if (b.Replaces is { } replaced) { Install(replaced, b, made.Entry); continue; }
+            if (b.Gone) continue;
             b.Pending = false;
             if (made.Entry == 0) continue;
             b.Entry = made.Entry;
@@ -132,8 +192,8 @@ public sealed unsafe partial class CpuEngine
     }
 
     /// <summary>
-    /// The JIT's threads for blocks compiled in the background, for every engine of the process: half the cores, one
-    /// to four (<c>NUNKERNEL_CPU_IL_THREADS</c>: another number). A JIT's compile is a millisecond of one core.
+    /// The JIT's threads for blocks compiled in the background, for every engine of the process: all the cores but
+    /// one, one to four (<c>NUNKERNEL_CPU_IL_THREADS</c>: another number). A JIT's compile is a millisecond of one core.
     /// </summary>
     private static class IlCompiler
     {
@@ -142,8 +202,9 @@ public sealed unsafe partial class CpuEngine
         private static BlockingCollection<Action> Start()
         {
             var work = new BlockingCollection<Action>();
-            // (two on this study's host of four cores: the first round of a workload waited half as long for its code)
-            int threads = int.TryParse(Environment.GetEnvironmentVariable("NUNKERNEL_CPU_IL_THREADS"), out int n) && n > 0 ? n : Math.Clamp(Environment.ProcessorCount / 2, 1, 4);
+            // (three on this study's host of four cores: Node.js's session took 39 s for 43 with two, 1 for 2 for the
+            // shell's workloads' first round)
+            int threads = int.TryParse(Environment.GetEnvironmentVariable("NUNKERNEL_CPU_IL_THREADS"), out int n) && n > 0 ? n : Math.Clamp(Environment.ProcessorCount - 1, 1, 4);
             for (int i = 0; i < threads; i++)
                 new Thread(() => { foreach (Action a in work.GetConsumingEnumerable()) a(); }) { IsBackground = true, Name = "CIL blocks" }.Start();
             return work;
@@ -285,6 +346,17 @@ public sealed unsafe partial class CpuEngine
                         Link(site.Cell, target);
                         host = target.Entry;
                         goto enter;
+                    }
+                case ExitPromote:
+                    {
+                        // Entered often enough for its region: asked for, and on in the code as it is
+                        if (PageAt(pc >> 12) is { } p && p.ByPc.TryGetValue(Key(pc), out Block? hot) && hot.Entry != 0)
+                        {
+                            Promote(hot);
+                            host = hot.Entry;
+                            goto enter;
+                        }
+                        continue;
                     }
                 case ExitIndirect:
                     {

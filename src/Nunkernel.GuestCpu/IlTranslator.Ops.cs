@@ -432,6 +432,7 @@ internal sealed unsafe partial class IlTranslator
 
     private bool Dp2(uint w, bool emit)
     {
+        if (IsCrc32(w)) return Crc32(w, emit);
         if (!emit) return true;
         bool sf = (w >> 31) != 0;
         int rm = (int)(w >> 16) & 31, opcode = (int)(w >> 10) & 63, rn = (int)(w >> 5) & 31, rd = (int)w & 31;

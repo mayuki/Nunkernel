@@ -179,7 +179,7 @@ public readonly record struct CpuEngineStatistics(
     long IndirectMisses, long TlbFills, long HandBacks, long Invalidated, long PageRefills, long CacheFlushes, long Flushes, long Faults, long StoresIntoCode,
     long Announced = 0, long PagesChecked = 0, long TwoPageAccesses = 0, long Switches = 0, long BroughtBack = 0, TimeSpan SwitchTime = default,
     long HostInstructions = 0, long RegisterMaps = 0, long MapChanges = 0, long IlBytes = 0, TimeSpan JitTime = default,
-    long IlCompiledLater = 0, long IlStretches = 0, TimeSpan InBlocks = default)
+    long IlCompiledLater = 0, long IlStretches = 0, TimeSpan InBlocks = default, long IlPromoted = 0)
 {
     /// <summary>The counters of two engines together.</summary>
     public static CpuEngineStatistics operator +(CpuEngineStatistics a, CpuEngineStatistics b) => new(
@@ -189,7 +189,7 @@ public readonly record struct CpuEngineStatistics(
         a.StoresIntoCode + b.StoresIntoCode, a.Announced + b.Announced, a.PagesChecked + b.PagesChecked, a.TwoPageAccesses + b.TwoPageAccesses,
         a.Switches + b.Switches, a.BroughtBack + b.BroughtBack, a.SwitchTime + b.SwitchTime, a.HostInstructions + b.HostInstructions,
         Math.Max(a.RegisterMaps, b.RegisterMaps), a.MapChanges + b.MapChanges, a.IlBytes + b.IlBytes, a.JitTime + b.JitTime,
-        a.IlCompiledLater + b.IlCompiledLater, a.IlStretches + b.IlStretches, a.InBlocks + b.InBlocks);
+        a.IlCompiledLater + b.IlCompiledLater, a.IlStretches + b.IlStretches, a.InBlocks + b.InBlocks, a.IlPromoted + b.IlPromoted);
 }
 
 /// <summary>
@@ -250,7 +250,8 @@ public sealed unsafe partial class CpuEngine : IDisposable
 
     internal const int ExitLink = 1, ExitIndirect = 2, ExitSyscall = 3, ExitBudget = 4, ExitUnsupported = 5, ExitTlbMiss = 6, ExitGone = 7, ExitHandBack = 8, ExitPlain = 9, ExitCode = 10, ExitBounce = 11,
         ExitNotKept = 12, // (from the entry that tests the Windows convention elsewhere: a register it keeps came back changed)
-        ExitReturn = 13;  // (blocks made as CIL: a guest return to the block that called, IlTranslator.Return)
+        ExitReturn = 13,  // (blocks made as CIL: a guest return to the block that called, IlTranslator.Return)
+        ExitPromote = 14; // (blocks made as CIL: entered so often that its region is made, CpuEngine.Promote)
     internal const int MissOfGroup = 1 << 13;
     // A group's check for stores, made by a load: where the page may not be written, that is no fault of the
     // load's. The block goes on in its plain form then; from bit 24 of the site's word, how often that was so
@@ -325,7 +326,9 @@ public sealed unsafe partial class CpuEngine : IDisposable
         public object? Method;        // made as CIL: its dynamic method (which keeps the code at Entry),
         public List<nint>? Incoming;  // and the cells that have been linked to it;
         public bool Pending, Gone;    // compiled in the background yet, and unlinked meanwhile;
-        public List<nint>? SelfCells; // and its jumps to itself, to link once it is
+        public List<nint>? SelfCells; // and its jumps to itself, to link once it is;
+        public bool Promoted;         // its region asked for (made as CIL, entries counted),
+        public Block? Replaces;       // or, a region being made, the block whose code it is to replace
     }
 
     internal struct Site
@@ -518,7 +521,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     public CpuEngineStatistics Statistics => new(_translatedBlocks, _translatedInsns, A.P - _hotStart, ColdP - _coldStart,
         Stopwatch.GetElapsedTime(0, _translateTicks), _nativeExits, _linkExits, _indirectMisses, _tlbFills, _handBacks, _invalidated, _refills, _cacheFlushes, _flushes, _faults, _unprotected, _announcedPages, _checks, _twoPages,
         _switches, _broughtBack, Stopwatch.GetElapsedTime(0, _switchTicks), *(long*)(_state + SHost), _maps.Count, _mapChanges,
-        _il?.IlBytes ?? 0, Stopwatch.GetElapsedTime(0, _il?.JitTicks ?? 0), _ilInstalled, _ilStretches, Stopwatch.GetElapsedTime(0, BlockTicks));
+        _il?.IlBytes ?? 0, Stopwatch.GetElapsedTime(0, _il?.JitTicks ?? 0), _ilInstalled, _ilStretches, Stopwatch.GetElapsedTime(0, BlockTicks), _ilPromoted);
 
     // ---- NZCV, as generated code keeps it when it is not in the host's flags ----
 
@@ -1316,7 +1319,9 @@ public sealed unsafe partial class CpuEngine : IDisposable
         Translating = page;
         // (a block made as CIL of code that has been reached often, CpuEngineOptions.IlHot, is compiled in the background)
         bool later = _il is not null && Opt.IlHot > 0 && form != Form.Bounced;
-        Block block = _il is not null ? _il.Translate(pc, page, form, compile: !later) : _translator.Translate(pc, page, form);
+        // (and without a region, entries counted till it is worth one: CpuEngine.Promote)
+        nint counter = later && IlTranslator.Promotes ? NewCounter() : 0;
+        Block block = _il is not null ? _il.Translate(pc, page, form, compile: !later, counter: counter)! : _translator.Translate(pc, page, form);
         _translateTicks += Stopwatch.GetTimestamp() - t0;
         block.Page = page;
         block.Pc = pc;

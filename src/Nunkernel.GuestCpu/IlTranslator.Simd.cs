@@ -43,6 +43,16 @@ internal sealed unsafe partial class IlTranslator
         if ((w & 0xFF800000) == 0x1F000000) return FpFused(w, emit);
         if ((w & 0x9F20DC00) == 0x0E200C00 || (w & 0xDF20DC00) == 0x5E200C00) return SaturatingAddSub(w, emit);
         if ((w & 0x9FE08400) == 0x0E000400) return Copy(w, emit);
+        if ((w & 0xFFE0FC00) == 0x5E000400 && ((w >> 16) & 15) != 0)
+        {
+            // DUP (element) of a scalar (MOV Bd, Vn.B[i] and its kin): the element, the rest of the register zero
+            if (!emit) return true;
+            int imm5 = (int)(w >> 16) & 31, size = System.Numerics.BitOperations.TrailingZeroCount(imm5);
+            LdElem((int)(w >> 5) & 31, size, imm5 >> (size + 1)); St(T1);
+            StVec((int)w & 31, T1, null);
+            return true;
+        }
+        if (Crypto(w, emit)) return true;
         if ((w & 0x9FF80C00) == 0x0F000400) return ModifiedImmediate(w, emit);
         if ((w & 0x9F20FC00) == 0x0E201C00) return VectorLogic(w, emit);
         return AdvSimd(w, emit);

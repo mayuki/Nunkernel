@@ -488,7 +488,9 @@ internal sealed unsafe partial class IlTranslator
                 : (w & 0xFFA00C00) == 0x1E200400 ? Fc.Reads | Fc.Sets
                 : Fc.None;
         Fc c = _native.ClassOf(w);
-        if ((c & Fc.Unknown) != 0 || !Insn(w, emit: false)) return Fc.Unknown;
+        // (CRC32, which the machine code has not)
+        if ((c & Fc.Unknown) != 0) return IsCrc32(w) && Crc32(w, emit: false) ? Fc.None : Fc.Unknown;
+        if (!Insn(w, emit: false)) return Fc.Unknown;
         return c;
     }
 
@@ -513,7 +515,12 @@ internal sealed unsafe partial class IlTranslator
     /// Compile the method now; false: the block is pending (<see cref="CpuEngine.Block.Pending"/>), to be compiled by
     /// <see cref="Compile"/>, on any thread.
     /// </param>
-    public CpuEngine.Block Translate(ulong pc, CpuEngine.PageCode page, CpuEngine.Form form, bool compile = true)
+    /// <param name="counter">
+    /// Where the method counts its entries down, to leave with <see cref="CpuEngine.ExitPromote"/> at zero (0: it
+    /// counts nothing); a block that counts is made without a region but the loop to its own start.
+    /// </param>
+    /// <param name="promote">Made as a region (of the blocks the head leads to); null where that is no more than the block.</param>
+    public CpuEngine.Block? Translate(ulong pc, CpuEngine.PageCode page, CpuEngine.Form form, bool compile = true, nint counter = 0, bool promote = false)
     {
         long t0 = Stopwatch.GetTimestamp();
         _pc0 = pc; _page = page; _source = page.Source; _bounce = form == CpuEngine.Form.Bounced;
@@ -540,7 +547,9 @@ internal sealed unsafe partial class IlTranslator
         _bodies.Clear();
         _bodies.Add(head);
         bool preloads = !_opt.NoChain && !_bounce;
-        if (preloads && RegionMost > 0) Grow();
+        _regionMost = promote ? s_regionForced ?? 256 : counter != 0 ? 0 : RegionMost;
+        if (preloads && _regionMost > 0) { Grow(); if (s_regionLoops) KeepLoops(); }
+        if (promote && _bodies.Count < 2) return null;
         _region = preloads && (_bodies.Count > 1 || (!s_noLoop && Leads(head, pc)));
         if (!_region && _bodies.Count > 1) _bodies.RemoveRange(1, _bodies.Count - 1);
         // (what the region rests on beyond the head's words: the others')
@@ -562,6 +571,12 @@ internal sealed unsafe partial class IlTranslator
         // Entry: the budget covers the whole block (and no interrupt is pending, nor anything from another CPU)
         Label stop = Cold(() => Exit(CpuEngine.ExitBudget, pc, new Snap(0, FK.Stored, true, 0)));
         StopUnless(stop, head.Count);
+        if (counter != 0)
+        {
+            Label promoteExit = Cold(() => Exit(CpuEngine.ExitPromote, pc, new Snap(0, FK.Stored, true, 0)));
+            Ptr(counter); Ptr(counter); E(OpCodes.Ldind_I4); I4(1); E(OpCodes.Sub); E(OpCodes.Dup); St(Ti); E(OpCodes.Stind_I4);
+            Ld(Ti); E(OpCodes.Brfalse, promoteExit);
+        }
         if (s_countEntries) { SAddr(CpuEngine.SHost); SAddr(CpuEngine.SHost); E(OpCodes.Ldind_I8); I8(1); E(OpCodes.Add); E(OpCodes.Stind_I8); }
         Label preload = il.DefineLabel();
         // A region: entry, the registers loaded (at the method's end, where its code has said which), its blocks
@@ -643,6 +658,14 @@ internal sealed unsafe partial class IlTranslator
     // (diagnostics: IL_REGION=n has regions of n instructions at most either way; 0: none, a block a method)
     private static readonly int? s_regionForced = int.TryParse(Environment.GetEnvironmentVariable("IL_REGION"), out int most) ? most : null;
     private int RegionMost => s_regionForced ?? (_opt.IlHot > 0 ? 256 : 0);
+    private int _regionMost;
+
+    /// <summary>
+    /// Whether blocks made in the background are made first without regions, which they get once entered
+    /// <see cref="PromoteAfter"/> times (not with IL_REGION=n, nor NUNKERNEL_CPU_IL_PROMOTE=0).
+    /// </summary>
+    public static bool Promotes => s_regionForced is null && PromoteAfter > 0;
+    public static readonly int PromoteAfter = int.TryParse(Environment.GetEnvironmentVariable("NUNKERNEL_CPU_IL_PROMOTE"), out int after) ? after : 8192;
 
     // Registers stored on the ways out, not as written (IL_WRITEBACK=1): in a region, those that any of its blocks
     // writes are loaded at its entry and taken as changed at the start of each block, so that a branch between its
@@ -718,6 +741,29 @@ internal sealed unsafe partial class IlTranslator
         if (!b.Ended && !b.Unsupported) yield return b.Start + (ulong)b.Count * 4;
     }
 
+    // (diagnostics: IL_REGION_LOOPS=1 keeps in a region only the blocks of its loops through the head: in a session
+    // of Node.js the JIT's time a half of all blocks', but awk lost most of what its regions gave)
+    private static readonly bool s_regionLoops = Environment.GetEnvironmentVariable("IL_REGION_LOOPS") == "1";
+
+    /// <summary>Keeps of the region only the blocks of a loop through the head: those that lead back to it.</summary>
+    private void KeepLoops()
+    {
+        if (_bodies.Count < 2) return;
+        var back = new bool[_bodies.Count];
+        back[0] = true;
+        for (bool more = true; more;)
+        {
+            more = false;
+            for (int k = 1; k < _bodies.Count; k++)
+            {
+                if (back[k]) continue;
+                foreach (ulong t in Successors(_bodies[k]))
+                    if (_bodies.FindIndex(b => b.Start == t) is int j and >= 0 && back[j]) { back[k] = more = true; break; }
+            }
+        }
+        for (int k = _bodies.Count - 1; k >= 1; k--) if (!back[k]) _bodies.RemoveAt(k);
+    }
+
     /// <summary>
     /// The region of the head (the first body): the blocks of its page that it leads to, and they to, by direct
     /// branches, as far as the engine says each is worth it (<see cref="CpuEngine.Warm"/>) and the region's most.
@@ -730,7 +776,7 @@ internal sealed unsafe partial class IlTranslator
             {
                 if (t >> 12 != _pc0 >> 12 || _bodies.Exists(b => b.Start == t) || !_e.Warm(_page, t)) continue;
                 Body next = Scan(t);
-                if (next.Count == 0 || instructions + next.Count > RegionMost) continue;
+                if (next.Count == 0 || instructions + next.Count > _regionMost) continue;
                 instructions += next.Count;
                 _bodies.Add(next);
             }
