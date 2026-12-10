@@ -279,8 +279,9 @@ what was checked on the guest kernel and the milestones are in [docs/containers.
 images are pulled (their linux/arm64 variants, from Docker Hub, ghcr.io, mcr.microsoft.com and other registries,
 with the credentials of `docker login`) and kept in a store (`NUNKERNEL_CONTAINERS_DIR`, default
 `~/.local/share/nunkernel/containers`), and containers run, each in a helper process of its own (so they outlive
-the command that starts them), with volumes, bind mounts and tmpfs, and files copied in and out; the daemon serves
-the Docker Engine API to the `docker` CLI and to Testcontainers (networks, and with them Aspire, come next):
+the command that starts them), with volumes, bind mounts and tmpfs, files copied in and out, and networks on which
+containers reach each other by name, alias and address; the daemon serves the Docker Engine API to the `docker` CLI,
+to Testcontainers and to Aspire:
 
 ```bash
 alias nunc='dotnet run --project src/Nunkernel.Containers.Cli -c Release --'
@@ -295,9 +296,14 @@ nunc run -d --name db -e POSTGRES_PASSWORD=pw -v pgdata:/var/lib/postgresql/data
 nunc run --rm -v "$PWD":/src:ro alpine ls /src
 nunc cp ./init.sql db:/tmp/; nunc cp db:/var/lib/postgresql/data/postgresql.conf .
 nunc volume ls
+nunc network create app
+nunc run -d --name api --network app --network-alias backend nginx:alpine
+nunc run --rm --network app alpine wget -qO- http://backend/ | head -4    # by alias, name or address
+nunc run --rm alpine wget -qO- http://host.docker.internal:8000/            # a server on the host's loopback
 ```
 
-The Docker Engine API, for the `docker` CLI and Testcontainers (Testcontainers' Ryuk is served by the daemon itself):
+The Docker Engine API (1.48, as Docker 28), for the `docker` CLI and Testcontainers (Testcontainers' Ryuk is served
+by the daemon itself):
 
 ```bash
 nunc daemon &                  # prints DOCKER_HOST; containers go on after it ends
@@ -305,6 +311,15 @@ export DOCKER_HOST=unix://$HOME/.local/share/nunkernel/containers/run/docker.soc
 docker run --rm -p 8080:80 -d --name web nginx:alpine && curl -s localhost:8080 | head -4
 docker exec web nginx -v; docker logs web; docker rm -f web
 dotnet test                    # Testcontainers finds the daemon through DOCKER_HOST
+```
+
+Aspire, through the `docker` CLI pointed at the daemon, with the container tunnel off (containers reach the host's
+processes at `host.docker.internal`); `samples/Nunkernel.Containers.AspireCheck` is an AppHost that checks Redis,
+PostgreSQL, nginx and name resolution between its containers by itself:
+
+```bash
+export ASPIRE_CONTAINER_RUNTIME=docker ASPIRE_ENABLE_CONTAINER_TUNNEL=false
+cd samples/Nunkernel.Containers.AspireCheck && aspire run
 ```
 
 From .NET:
@@ -330,8 +345,8 @@ var ping = await redis.ExecAsync(["redis-cli", "ping"]);
 | `src/Nunkernel.Host` | The kernel host: WASI, unkernel imports, task switching, IRQs, console, devices (block, vsock, 9p, network, shared memory, virtio-gpu) |
 | `src/Nunkernel` | The public API: `LinuxMachine`, guest programs, port forwarding, mounts, distro images, the kernel precompiler |
 | `src/Nunkernel.Cli` | The console CLI |
-| `src/Nunkernel.Containers` | Containers (docs/containers.md): image references, the registry client, the image store, sandboxes (a machine per container) and its guest agent, volumes |
-| `src/Nunkernel.Containers.Cli` | `nunc`, the Docker-like CLI for containers (images, containers, volumes, `cp`, `daemon`) |
+| `src/Nunkernel.Containers` | Containers (docs/containers.md): image references, the registry client, the image store, sandboxes (a machine per container) and its guest agent, volumes, networks |
+| `src/Nunkernel.Containers.Cli` | `nunc`, the Docker-like CLI for containers (images, containers, volumes, networks, `cp`, `daemon`) |
 | `src/Nunkernel.Containers.DockerApi` | The Docker Engine API daemon (an HTTP/1.1 server of its own on a Unix socket, a named pipe or TCP), with Testcontainers' Ryuk emulated |
 | `src/Nunkernel.Wayland` | A Wayland compositor for the apps behind the guest's relay: the relay's link protocol, the Wayland protocols, buffers, input; platform-independent, no UI |
 | `src/Nunkernel.Desktop.Windows` | The desktop app for Windows (WPF): boots the guest, serves its Wayland relay, a window per app window |
@@ -339,7 +354,8 @@ var ping = await redis.ExecAsync(["redis-cli", "ping"]);
 | `tests/Nunkernel.Runtime.Test` | Compiler unit tests (Wasm modules built in C#) |
 | `tests/Nunkernel.Host.Test` | Task switcher, block device, vsock, 9p backend, network stack, virtio transport and graphics card unit tests |
 | `tests/Nunkernel.Test` | Integration tests that boot the kernel (skipped without the kernel) |
-| `tests/Nunkernel.Containers.Test` | Containers tests: references, credentials, pulls against a registry in memory, containers in real machines, the Docker Engine API with raw requests and Testcontainers (skipped without the kernel) |
+| `tests/Nunkernel.Containers.Test` | Containers tests: references, credentials, pulls against a registry in memory, containers in real machines, networks, the Docker Engine API with raw requests and Testcontainers (skipped without the kernel) |
+| `samples/Nunkernel.Containers.AspireCheck` | An Aspire AppHost that checks itself against `nunc daemon` (not in the solution: it needs the Aspire CLI and the `docker` CLI) |
 | `tests/Nunkernel.Wayland.Test` | Compositor unit tests against a scripted relay (no guest) |
 | `tests/guest` | .NET programs for the guest (runtime checks, an ASP.NET Core app), built into `artifacts/guest` |
 | `kernel/` | The kernel (`unkernel.wasm`: upstream's, built with the patches in `patches/`) and its CIL (`unkernel.cil.dll`, and `unkernel.smp.cil.dll` for several CPUs), GPL-2.0, with where their source is (`SOURCE.md`) |

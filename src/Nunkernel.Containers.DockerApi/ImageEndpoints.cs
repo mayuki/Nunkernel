@@ -47,7 +47,7 @@ internal static class ImageEndpoints
         return context.JsonAsync(result);
     }
 
-    // The one platform's manifest an image of the store has (API 1.47, manifests=1): what docker images shows as its sizes
+    // The one platform's manifest an image of the store has (API 1.47 and later, manifests=1): what docker images shows as its sizes
     private static JsonObject ManifestSummary(ContainerImage image, IReadOnlyList<ContainerInfo> users)
     {
         var platform = new JsonObject { ["architecture"] = image.Architecture, ["os"] = image.Os };

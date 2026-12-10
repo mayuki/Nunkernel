@@ -47,7 +47,7 @@ namespace Nunkernel.Containers.Cli
     internal static class Commands
     {
         // Milestones of docs/containers.md
-        private const string Networks = "5", Processes = "6";
+        private const string Processes = "6";
 
         public static Command Pull() => ImageCommands.Pull();
         public static Command Images() => ImageCommands.List();
@@ -94,16 +94,7 @@ namespace Nunkernel.Containers.Cli
 
         public static Command Wait() => ContainerCommands.Wait();
 
-        public static Command Network() => new Command("network", "Manage networks (names and aliases that containers reach each other by)")
-        {
-            new Command("create") { new Argument<string>("NETWORK"), new Option<string?>("--subnet"), new Option<string[]>("--label") }.NotYet(Networks),
-            new Command("ls") { new Option<bool>("--quiet", "-q"), new Option<string[]>("--filter", "-f") }.NotYet(Networks),
-            new Command("inspect") { new Argument<string[]>("NETWORK") { Arity = ArgumentArity.OneOrMore } }.NotYet(Networks),
-            new Command("connect") { new Argument<string>("NETWORK"), new Argument<string>("CONTAINER"), new Option<string[]>("--alias") }.NotYet(Networks),
-            new Command("disconnect") { new Argument<string>("NETWORK"), new Argument<string>("CONTAINER"), new Option<bool>("--force", "-f") }.NotYet(Networks),
-            new Command("rm") { new Argument<string[]>("NETWORK") { Arity = ArgumentArity.OneOrMore } }.NotYet(Networks),
-            new Command("prune").NotYet(Networks),
-        };
+        public static Command Network() => NetworkCommands.Network();
 
         public static Command Volume() => StorageCommands.Volume();
 

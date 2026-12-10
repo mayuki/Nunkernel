@@ -21,8 +21,9 @@ internal sealed class ContainerFlags
     public readonly Option<string[]> Volume = new("--volume", "-v") { Description = "Mount a volume (NAME:TARGET), a host directory or file (/PATH:TARGET), or a new anonymous volume (TARGET); :ro for read-only" };
     public readonly Option<string[]> Mount = new("--mount") { Description = "type=bind|volume|tmpfs,source=...,target=...[,readonly][,tmpfs-size=...]" };
     public readonly Option<string[]> Tmpfs = new("--tmpfs") { Description = "Mount a tmpfs: PATH[:OPTIONS]" };
-    public readonly Option<string?> Network = new("--network") { Description = "Connect to a network (only the default so far; milestone 5)" };
-    public readonly Option<string[]> NetworkAlias = new("--network-alias") { Description = "A name other containers on the network reach this one by (milestone 5)" };
+    public readonly Option<string[]> Network = new("--network", "--net") { Description = "Connect to a network (bridge, the default; none; or a network's name), more than one for several" };
+    public readonly Option<string[]> NetworkAlias = new("--network-alias") { Description = "A name other containers on the (first) network find this one by" };
+    public readonly Option<string?> Ip = new("--ip") { Description = "Its address on the (first) network (default: the next free one)" };
     public readonly Option<string?> Hostname = new("--hostname", "-h") { Description = "The container's hostname" };
     public readonly Option<string[]> AddHost = new("--add-host") { Description = "Add HOST:IP to /etc/hosts (host-gateway: the host)" };
     public readonly Option<string?> Entrypoint = new("--entrypoint") { Description = "Override the image's entrypoint" };
@@ -49,7 +50,7 @@ internal sealed class ContainerFlags
             command.Options.Add(Remove);
         }
         foreach (Option option in (Option[])[Name, Interactive, Tty, Env, EnvFile, Publish, PublishAll, Volume, Mount, Tmpfs, Network,
-            NetworkAlias, Hostname, AddHost, Entrypoint, Workdir, User, Label, Memory, Cpus, Restart, StopSignal, StopTimeout, Platform, Pull, CpuNative])
+            NetworkAlias, Ip, Hostname, AddHost, Entrypoint, Workdir, User, Label, Memory, Cpus, Restart, StopSignal, StopTimeout, Platform, Pull, CpuNative])
             command.Options.Add(option);
         command.Arguments.Add(Image);
         command.Arguments.Add(Command);
@@ -84,10 +85,43 @@ internal sealed class ContainerFlags
 
     public ContainerSpec ToSpec(ContainerEngine engine, ParseResult parse)
     {
-        if (parse.GetValue(Network) is { } network && network is not ("bridge" or "default"))
-            throw new NotSupportedException($"--network {network}: networks other than the default come with milestone 5 (docs/containers.md)");
-        if (parse.GetValue(NetworkAlias) is { Length: > 0 })
-            throw new NotSupportedException("--network-alias: networks come with milestone 5 (docs/containers.md)");
+        // --network NAME (repeated for several), the aliases and address for the first; Docker's
+        // --network name=NAME,alias=A,ip=IP too
+        var networks = new List<ContainerNetworkAttachment>();
+        foreach (string value in parse.GetValue(Network) ?? [])
+        {
+            if (!value.Contains('=')) { networks.Add(new ContainerNetworkAttachment(value)); continue; }
+            string? networkName = null, address = null;
+            var aliases = new List<string>();
+            foreach (string field in value.Split(','))
+            {
+                int eq = field.IndexOf('=');
+                string key = eq < 0 ? field : field[..eq], fieldValue = eq < 0 ? "" : field[(eq + 1)..];
+                switch (key)
+                {
+                    case "name": networkName = fieldValue; break;
+                    case "alias": aliases.Add(fieldValue); break;
+                    case "ip": address = fieldValue; break;
+                    default: throw new FormatException($"invalid --network field {key} (name, alias, ip)");
+                }
+            }
+            networks.Add(new ContainerNetworkAttachment(networkName ?? throw new FormatException($"--network {value}: no name"), aliases, address));
+        }
+        if (parse.GetValue(NetworkAlias) is { Length: > 0 } || parse.GetValue(Ip) is not null)
+        {
+            if (networks.Count == 0) networks.Add(new ContainerNetworkAttachment(NetworkService.BridgeName));
+            networks[0] = networks[0] with
+            {
+                Aliases = [.. networks[0].Aliases ?? [], .. parse.GetValue(NetworkAlias) ?? []],
+                IPAddress = parse.GetValue(Ip) ?? networks[0].IPAddress,
+            };
+        }
+        string? networkMode = networks.Count > 0 ? networks[0].Network : null;
+        if (networkMode is "none" or "host" || networkMode?.StartsWith("container:", StringComparison.Ordinal) == true)
+        {
+            if (networks.Count > 1) throw new FormatException("container cannot be connected to multiple networks with one of the networks in private (none) mode");
+            networks.Clear();
+        }
         if (parse.GetValue(Restart) is { } restart && restart != "no")
             throw new NotSupportedException($"--restart {restart}: restart policies come with milestone 7 (docs/containers.md)");
         if (parse.GetValue(Tty)) Console.Error.WriteLine("nunc: -t: no terminal yet (milestone 7); the process runs on pipes");
@@ -144,6 +178,8 @@ internal sealed class ContainerFlags
             Cpus = parse.GetValue(Cpus) is { } cpus ? (int)Math.Ceiling(cpus) : null,
             GuestCpu = parse.GetValue(CpuNative) ? true : null,
             AutoRemove = parse.GetValue(Remove),
+            NetworkMode = networkMode,
+            Networks = networks,
         };
     }
 

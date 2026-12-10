@@ -71,6 +71,7 @@ public static class DockerShapes
                 ["HostPort"] = p.HostPort == 0 ? "" : p.HostPort.ToString(CultureInfo.InvariantCulture),
             })]);
         var args = c.Args;
+        var bridge = running ? c.Networks.FirstOrDefault(n => n.Name == NetworkService.BridgeName) : null;
         return new JsonObject
         {
             ["Id"] = c.Id,
@@ -106,7 +107,7 @@ public static class DockerShapes
             ["ExecIDs"] = null,
             ["HostConfig"] = new JsonObject
             {
-                ["NetworkMode"] = "bridge",
+                ["NetworkMode"] = c.NetworkMode,
                 ["PortBindings"] = bindings,
                 ["RestartPolicy"] = new JsonObject { ["Name"] = "no", ["MaximumRetryCount"] = 0 },
                 ["AutoRemove"] = c.AutoRemove,
@@ -146,12 +147,23 @@ public static class DockerShapes
             {
                 ["Bridge"] = "",
                 ["SandboxID"] = "",
+                ["SandboxKey"] = "",
                 ["Ports"] = running ? PortsOf(c) : new JsonObject(),
-                ["Gateway"] = running ? Gateway : "",
-                ["IPAddress"] = running ? Address : "",
-                ["IPPrefixLen"] = running ? 24 : 0,
-                ["MacAddress"] = "",
-                ["Networks"] = new JsonObject { ["bridge"] = BridgeEndpoint(running) },
+                ["HairpinMode"] = false,
+                ["LinkLocalIPv6Address"] = "",
+                ["LinkLocalIPv6PrefixLen"] = 0,
+                ["SecondaryIPAddresses"] = null,
+                ["SecondaryIPv6Addresses"] = null,
+                // The default bridge's address, as Docker still gives it here
+                ["EndpointID"] = bridge is null ? "" : EndpointId(bridge.NetworkId, c.Id),
+                ["Gateway"] = bridge?.Gateway ?? "",
+                ["GlobalIPv6Address"] = "",
+                ["GlobalIPv6PrefixLen"] = 0,
+                ["IPAddress"] = bridge?.IPAddress ?? "",
+                ["IPPrefixLen"] = bridge?.PrefixLength ?? 0,
+                ["IPv6Gateway"] = "",
+                ["MacAddress"] = bridge is null ? "" : MacAddress(bridge.IPAddress),
+                ["Networks"] = NetworksOf(c),
             },
         };
     }
@@ -184,11 +196,80 @@ public static class DockerShapes
             ["Labels"] = Map(c.Labels),
             ["State"] = State(c.Status),
             ["Status"] = StatusText(c),
-            ["HostConfig"] = new JsonObject { ["NetworkMode"] = "bridge" },
-            ["NetworkSettings"] = new JsonObject { ["Networks"] = new JsonObject { ["bridge"] = BridgeEndpoint(running) } },
+            ["HostConfig"] = new JsonObject { ["NetworkMode"] = c.NetworkMode },
+            ["NetworkSettings"] = new JsonObject { ["Networks"] = NetworksOf(c) },
             ["Mounts"] = MountsOf(c, engine),
         };
     }
+
+    /// <summary>A network (<c>GET /networks/{id}</c>, <c>docker network inspect</c>); with its running containers' endpoints for inspect.</summary>
+    public static JsonObject NetworkInspect(NetworkInfo network, ContainerEngine engine, bool withContainers)
+    {
+        var containers = new JsonObject();
+        if (withContainers)
+            foreach (var endpoint in network.Endpoints)
+                if (engine.Containers.Find(endpoint.ContainerId)?.Info is { Status: ContainerStatus.Running } c)
+                    containers[c.Id] = new JsonObject
+                    {
+                        ["Name"] = c.Name,
+                        ["EndpointID"] = EndpointId(network.Id, c.Id),
+                        ["MacAddress"] = MacAddress(endpoint.IPAddress),
+                        ["IPv4Address"] = $"{endpoint.IPAddress}/{network.PrefixLength}",
+                        ["IPv6Address"] = "",
+                    };
+        return new JsonObject
+        {
+            ["Name"] = network.Name,
+            ["Id"] = network.Id,
+            ["Created"] = Time(network.Created),
+            ["Scope"] = "local",
+            ["Driver"] = network.Driver,
+            ["EnableIPv4"] = true,
+            ["EnableIPv6"] = false,
+            ["IPAM"] = new JsonObject
+            {
+                ["Driver"] = "default",
+                ["Options"] = null,
+                ["Config"] = new JsonArray(new JsonObject { ["Subnet"] = network.Subnet, ["Gateway"] = network.Gateway }),
+            },
+            ["Internal"] = network.Internal,
+            ["Attachable"] = network.Attachable,
+            ["Ingress"] = false,
+            ["ConfigFrom"] = new JsonObject { ["Network"] = "" },
+            ["ConfigOnly"] = false,
+            ["Containers"] = containers,
+            ["Options"] = Map(network.Options),
+            ["Labels"] = Map(network.Labels),
+        };
+    }
+
+    /// <summary>Docker's networks that are not networks of the store, <c>host</c> and <c>none</c>: (name, ID, driver).</summary>
+    public static readonly (string Name, string Id, string Driver)[] PseudoNetworks =
+    [
+        ("host", HostNetworkId, "host"),
+        ("none", NoneNetworkId, "null"),
+    ];
+
+    /// <summary><c>host</c> or <c>none</c>, as Docker shows them.</summary>
+    public static JsonObject PseudoNetwork(string name, string id, string driver) => new()
+    {
+        ["Name"] = name,
+        ["Id"] = id,
+        ["Created"] = Time(DateTimeOffset.UnixEpoch),
+        ["Scope"] = "local",
+        ["Driver"] = driver,
+        ["EnableIPv4"] = true,
+        ["EnableIPv6"] = false,
+        ["IPAM"] = new JsonObject { ["Driver"] = "default", ["Options"] = null, ["Config"] = new JsonArray() },
+        ["Internal"] = false,
+        ["Attachable"] = false,
+        ["Ingress"] = false,
+        ["ConfigFrom"] = new JsonObject { ["Network"] = "" },
+        ["ConfigOnly"] = false,
+        ["Containers"] = new JsonObject(),
+        ["Options"] = new JsonObject(),
+        ["Labels"] = new JsonObject(),
+    };
 
     /// <summary>A volume (<c>GET /volumes/{name}</c>, <c>docker volume inspect</c>).</summary>
     public static JsonObject VolumeInspect(VolumeInfo v) => new()
@@ -248,8 +329,8 @@ public static class DockerShapes
     public static string Time(DateTimeOffset? time)
         => time is { } t ? t.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffffffZ", CultureInfo.InvariantCulture) : "0001-01-01T00:00:00Z";
 
-    // The machine's own network, as user-mode NAT gives it
-    internal const string Address = "10.0.2.15", Gateway = "10.0.2.2";
+    /// <summary>The host as a container's machine reaches it (its NAT's gateway; <c>host-gateway</c>, <c>host.docker.internal</c>).</summary>
+    internal const string Gateway = "10.0.2.2";
 
     private static JsonObject PortsOf(ContainerInfo c)
     {
@@ -264,24 +345,50 @@ public static class DockerShapes
         return ports;
     }
 
-    private static JsonObject BridgeEndpoint(bool running) => new()
+    // The container's networks (Docker's EndpointSettings), their addresses while it runs, as Docker's endpoints are
+    private static JsonObject NetworksOf(ContainerInfo c)
+    {
+        bool running = c.Status == ContainerStatus.Running;
+        var networks = new JsonObject();
+        if (c.NetworkMode == "none")
+            networks["none"] = Endpoint(NoneNetworkId, "", "", "", 0, null, null);
+        foreach (var n in c.Networks)
+            networks[n.Name] = running
+                ? Endpoint(n.NetworkId, EndpointId(n.NetworkId, c.Id), n.IPAddress, n.Gateway, n.PrefixLength, n.Aliases, n.DnsNames)
+                : Endpoint(n.NetworkId, "", "", "", 0, n.Aliases, null);
+        return networks;
+    }
+
+    private static JsonObject Endpoint(string networkId, string endpointId, string address, string gateway, int prefixLength, IReadOnlyList<string>? aliases, IReadOnlyList<string>? dnsNames) => new()
     {
         ["IPAMConfig"] = null,
         ["Links"] = null,
-        ["Aliases"] = null,
-        ["NetworkID"] = BridgeNetworkId,
-        ["EndpointID"] = "",
-        ["Gateway"] = running ? Gateway : "",
-        ["IPAddress"] = running ? Address : "",
-        ["IPPrefixLen"] = running ? 24 : 0,
+        ["Aliases"] = aliases is { Count: > 0 } ? Strings(aliases) : null,
+        ["MacAddress"] = address.Length > 0 ? MacAddress(address) : "",
+        ["DriverOpts"] = null,
+        ["GwPriority"] = 0,
+        ["NetworkID"] = networkId,
+        ["EndpointID"] = endpointId,
+        ["Gateway"] = gateway,
+        ["IPAddress"] = address,
+        ["IPPrefixLen"] = prefixLength,
         ["IPv6Gateway"] = "",
         ["GlobalIPv6Address"] = "",
         ["GlobalIPv6PrefixLen"] = 0,
-        ["MacAddress"] = "",
+        ["DNSNames"] = dnsNames is { Count: > 0 } ? Strings(dnsNames) : null,
     };
 
-    /// <summary>The ID of the default network, <c>bridge</c> (each machine's own NAT until networks come).</summary>
-    public const string BridgeNetworkId = "6e756e6b65726e656c2062726964676520000000000000000000000000000001";
+    /// <summary>A container's endpoint on a network: an ID made from both.</summary>
+    internal static string EndpointId(string networkId, string containerId)
+        => Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.ASCII.GetBytes(networkId + "/" + containerId)));
+
+    /// <summary>The MAC address Docker gives an address: 02:42 and its four bytes.</summary>
+    internal static string MacAddress(string address)
+        => "02:42:" + string.Join(':', System.Net.IPAddress.Parse(address).GetAddressBytes().Select(b => b.ToString("x2", CultureInfo.InvariantCulture)));
+
+    /// <summary>The IDs of Docker's two networks that are not networks of the store: <c>host</c> and <c>none</c> (listed, never joined).</summary>
+    public const string HostNetworkId = "eb42066038bc79690e56811cd908be27441bd7d8f5e6759a3e24d87057e0380f",
+        NoneNetworkId = "df0d7e17014f6193cc3e55133163559f0fdae08c6dbb4947e73ca69a1ac96a40";
 
     private static JsonArray MountsOf(ContainerInfo c, ContainerEngine? engine) => new([.. c.Mounts.Select(m => (JsonNode)(m.Type switch
     {

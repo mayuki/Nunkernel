@@ -44,14 +44,17 @@ public sealed record DockerApiOptions
 /// </summary>
 public sealed class DockerApiServer : IAsyncDisposable
 {
-    /// <summary>The highest API version served (Docker 27); clients negotiate down to it.</summary>
-    public const string ApiVersion = "1.47";
+    /// <summary>The highest API version served (Docker 28.0); clients negotiate down to it.</summary>
+    public const string ApiVersion = "1.48";
 
     /// <summary>The lowest API version clients may ask for.</summary>
     public const string MinApiVersion = "1.24";
 
-    /// <summary>The engine version reported by default.</summary>
-    public const string DefaultVersion = "27.5.1-nunkernel";
+    /// <summary>
+    /// The engine version reported by default: Docker's that goes with <see cref="ApiVersion"/> (tools compare it: Aspire
+    /// wants 28 or later), Nunkernel's own in <c>/version</c>'s components.
+    /// </summary>
+    public const string DefaultVersion = "28.0.4-nunkernel";
 
     private readonly HttpServer _http;
     private readonly ApiState _state;
@@ -180,7 +183,9 @@ public sealed class DockerApiServer : IAsyncDisposable
         ImageNotFoundException n => (404, $"No such image: {n.NameOrId}"),
         VolumeNotFoundException => (404, e.Message.Replace("no such volume: ", "get ", StringComparison.Ordinal) + ": no such volume"),
         ContainerPathNotFoundException p => (404, $"Could not find the file {p.Path} in container"),
-        ContainerConflictException or VolumeInUseException => (409, e.Message),
+        NetworkNotFoundException => (404, e.Message),
+        ContainerConflictException or VolumeInUseException or NetworkConflictException => (409, e.Message),
+        NetworkInUseException or NetworkForbiddenException => (403, e.Message),
         ImagePlatformException => (404, e.Message),
         RegistryException r when r.Message.Contains("401") || r.Message.Contains("403") || r.Message.Contains("404") || r.Message.Contains("not found", StringComparison.OrdinalIgnoreCase)
             => (404, $"pull access denied or repository does not exist: {r.Message}"),

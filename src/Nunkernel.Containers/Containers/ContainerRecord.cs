@@ -43,6 +43,9 @@ internal sealed class ContainerHostRecord
     [JsonPropertyName("guestCpu")] public bool GuestCpu { get; set; }
     [JsonPropertyName("autoRemove")] public bool AutoRemove { get; set; }
     [JsonPropertyName("mounts")] public List<MountRecord> Mounts { get; set; } = [];
+
+    /// <summary>bridge, none, or the primary network's name.</summary>
+    [JsonPropertyName("networkMode")] public string? NetworkMode { get; set; }
 }
 
 internal sealed class MountRecord
@@ -94,7 +97,7 @@ internal sealed partial class ContainerJson : JsonSerializerContext;
 /// <summary>A container's state and config at a moment.</summary>
 public sealed class ContainerInfo
 {
-    internal ContainerInfo(ContainerRecord record, ContainerStatus status, string? error)
+    internal ContainerInfo(ContainerRecord record, ContainerStatus status, string? error, IReadOnlyList<NetworkInfo> networks)
     {
         Id = record.Id;
         Name = record.Name;
@@ -125,6 +128,16 @@ public sealed class ContainerInfo
         FinishedAt = record.State.FinishedAt;
         Ports = status == ContainerStatus.Running ? [.. record.State.Ports] : [];
         OwnerPid = status == ContainerStatus.Running ? record.State.OwnerPid : null;
+        NetworkMode = record.Host.NetworkMode ?? NetworkService.BridgeName;
+        var joined = new List<ContainerNetwork>();
+        foreach (var network in networks)
+        {
+            if (network.Endpoints.FirstOrDefault(e => e.ContainerId == record.Id) is not { } endpoint) continue;
+            IReadOnlyList<string> dnsNames = network.Name == NetworkService.BridgeName ? [] : [record.Name, .. endpoint.Aliases.Where(a => a != record.Name), record.Id[..12]];
+            joined.Add(new ContainerNetwork(network.Id, network.Name, endpoint.IPAddress, network.PrefixLength, network.Gateway, endpoint.Aliases, dnsNames));
+        }
+        // The primary network first
+        Networks = [.. joined.OrderBy(n => n.Name == NetworkMode || n.NetworkId == NetworkMode ? 0 : 1)];
     }
 
     public string Id { get; }
@@ -170,4 +183,10 @@ public sealed class ContainerInfo
 
     /// <summary>The host process that runs it, while it runs.</summary>
     public int? OwnerPid { get; }
+
+    /// <summary><c>bridge</c>, <c>none</c>, or its primary network's name.</summary>
+    public string NetworkMode { get; }
+
+    /// <summary>The networks it is on, its primary one first.</summary>
+    public IReadOnlyList<ContainerNetwork> Networks { get; }
 }

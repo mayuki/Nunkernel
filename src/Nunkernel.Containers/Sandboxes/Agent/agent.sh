@@ -3,7 +3,8 @@
 # container in this machine (docs/containers.md, The guest agent). /data is the container's disk; the root is
 # unpacked in /data/rootfs.
 #
-#   agent setup HOSTNAME          hosts, hostname and resolv.conf for the container (extra hosts lines on stdin)
+#   agent setup HOSTNAME [ADDR]   hosts, hostname and resolv.conf for the container (extra hosts lines on stdin); ADDR,
+#                                 its address on its network, is its hostname's (and the machine's, on lo)
 #   agent ready IMAGE-ID          exits 0 when the root is unpacked from that image
 #   agent whiteouts               "d PATH" removes PATH, "o DIR" empties DIR, "r PATH" removes a whiteout file (stdin)
 #   agent unpack                  unpacks a layer's tar from stdin over the root
@@ -28,7 +29,9 @@ case $1 in
 setup)
 	$bb mkdir -p $K "$R"
 	echo "$2" > $K/hostname
-	printf '127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n10.0.2.15\t%s\n' "$2" > $K/hosts
+	a=${3:-10.0.2.15}
+	[ -n "$3" ] && { $bb ip addr add "$3/32" dev lo 2>/dev/null || true; }
+	printf '127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n%s\t%s\n' "$a" "$2" > $K/hosts
 	$bb cat >> $K/hosts
 	echo "nameserver 10.0.2.3" > $K/resolv.conf
 	;;

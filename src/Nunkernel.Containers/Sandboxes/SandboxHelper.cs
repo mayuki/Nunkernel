@@ -204,6 +204,9 @@ internal sealed class HelperServer(string store, string id, string? kernel, bool
                     case "exec":
                         await ExecAsync(stream, gate, request);
                         break;
+                    case "connect":
+                        await ConnectAsync(stream, gate, request.Port);
+                        break;
                     default:
                         await RespondAsync(stream, gate, new HelperResponse { Kind = "container", Error = $"unknown request {request.Op}" });
                         break;
@@ -327,6 +330,35 @@ internal sealed class HelperServer(string store, string id, string? kernel, bool
             attacher.Output.Writer.TryComplete();
             try { await attacher.Writing; } catch (Exception) { }
         }
+    }
+
+    // A connection to the guest's port (another container's, on a network with it): the bytes both ways, then each
+    // direction's end passed on as a half-close
+    private async Task ConnectAsync(NetworkStream stream, SemaphoreSlim gate, int port)
+    {
+        if (port is < 1 or > 65535) throw new ContainerException($"invalid port {port}");
+        var running = _engine.Containers.GetRunning(id) ?? throw new ContainerConflictException($"container {id[..12]} is not running");
+        await using var guest = await running.Sandbox.Machine.ConnectGuestAsync(port, TimeSpan.FromSeconds(20));
+        await RespondAsync(stream, gate, HelperResponse.Success);
+        var toGuest = Task.Run(async () =>
+        {
+            byte[] buffer = new byte[64 * 1024];
+            int n;
+            while ((n = await stream.ReadAsync(buffer)) > 0) await guest.WriteAsync(buffer.AsMemory(0, n));
+            guest.ShutdownSend();
+        });
+        var fromGuest = Task.Run(async () =>
+        {
+            byte[] buffer = new byte[64 * 1024];
+            int n;
+            while ((n = await guest.ReadAsync(buffer)) > 0) await stream.WriteAsync(buffer.AsMemory(0, n));
+            stream.Socket.Shutdown(SocketShutdown.Send);
+        });
+        // Until both directions end, or one fails (which ends the other with the streams' disposal)
+        var first = await Task.WhenAny(toGuest, fromGuest);
+        if (first.IsFaulted) return;
+        try { await (first == toGuest ? fromGuest : toGuest); }
+        catch (Exception) { }
     }
 
     private async Task ExecAsync(Stream stream, SemaphoreSlim gate, HelperRequest request)
@@ -500,6 +532,26 @@ internal static class HelperClient
             return (ContainerExitStatus?)null;
         });
         return new ContainerAttachment(stdin ? new FrameWriteStream(stream, gate) : null, exited, () => stream.DisposeAsync());
+    }
+
+    /// <summary>Connects to a port of the container's guest through its helper.</summary>
+    public static async Task<PeerConnection> ConnectPortAsync(string socket, int port, CancellationToken cancellationToken)
+    {
+        var stream = await ConnectAsync(socket, cancellationToken);
+        try
+        {
+            await SendAsync(stream, new SemaphoreSlim(1, 1), new HelperRequest { Op = "connect", Port = port }, null, cancellationToken);
+        }
+        catch
+        {
+            await stream.DisposeAsync();
+            throw;
+        }
+        return new PeerConnection(stream, () =>
+        {
+            try { stream.Socket.Shutdown(SocketShutdown.Send); }
+            catch (Exception e) when (e is SocketException or ObjectDisposedException) { }
+        });
     }
 
     public static async Task<ContainerProcess> ExecAsync(string socket, HelperRequest request, CancellationToken cancellationToken)

@@ -32,14 +32,17 @@ public sealed partial class ContainerService
     private readonly string _directory;
     private readonly ImageService _images;
     private readonly VolumeService _volumes;
+    private readonly NetworkService _networks;
     private readonly ContainerEngineOptions _options;
     private readonly StoreFile<ContainerNamesFile> _names;
     private readonly ConcurrentDictionary<string, RunningContainer> _running = new();
     private readonly ConcurrentDictionary<string, ContainerAttachment> _attached = new();
 
-    internal ContainerService(string storeDirectory, ImageService images, VolumeService volumes, ContainerEngineOptions options)
+    internal ContainerService(string storeDirectory, ImageService images, VolumeService volumes, NetworkService networks, ContainerEngineOptions options)
     {
         _volumes = volumes;
+        _networks = networks;
+        networks.IsRunning = id => TryInspect(id, [])?.Status == ContainerStatus.Running;
         volumes.UsedBy = name => [.. List(all: true).Where(c => c.Mounts.Any(m => m.Type == ContainerMountType.Volume && m.Source == name)).Select(c => c.Name)];
         _store = storeDirectory;
         _directory = Path.Combine(storeDirectory, "containers");
@@ -94,6 +97,7 @@ public sealed partial class ContainerService
             mounts.Add(mountRecord);
         }
         if (spec.MemoryMiB is < 128) throw new ArgumentOutOfRangeException(nameof(spec), "a container has at least 128 MiB of memory");
+        var (networkMode, joins) = PlanNetworks(spec);
 
         List<string> entrypoint, cmd;
         if (spec.Entrypoint is not null)
@@ -161,6 +165,7 @@ public sealed partial class ContainerService
                 GuestCpu = spec.GuestCpu ?? _options.GuestCpu,
                 AutoRemove = spec.AutoRemove,
                 Mounts = mounts,
+                NetworkMode = networkMode,
             },
             State = new ContainerStateRecord { Status = ContainerStatus.Created },
         };
@@ -177,7 +182,56 @@ public sealed partial class ContainerService
             RecordFile(id).UpdateAsync(r => CopyInto(record, r)).GetAwaiter().GetResult();
             return 0;
         }, cancellationToken);
+        try
+        {
+            foreach (var join in joins) await _networks.ConnectAsync(join.Network.Id, id, join.Aliases, join.Address, cancellationToken);
+        }
+        catch
+        {
+            await DeleteAsync(id, record.Name, removeVolumes: true);
+            throw;
+        }
         return new Container(this, id);
+    }
+
+    /// <summary>
+    /// The networks a container joins, its primary one first, and its network mode: <c>none</c>, or the primary
+    /// network's name (<c>bridge</c> when none is given).
+    /// </summary>
+    private (string Mode, List<(NetworkInfo Network, IReadOnlyList<string> Aliases, string? Address)> Joins) PlanNetworks(ContainerSpec spec)
+    {
+        string? mode = spec.NetworkMode is { Length: > 0 } given && given != "default" ? given : null;
+        if (mode == "host")
+            throw new NotSupportedException("network mode host is not supported: a container is a machine of its own (it reaches the host at host.docker.internal, and publishes its ports with -p)");
+        if (mode?.StartsWith("container:", StringComparison.Ordinal) == true)
+            throw new NotSupportedException($"network mode {mode} is not supported: a container is a machine of its own");
+        if (mode == "none")
+        {
+            if (spec.Networks.Any(n => n.Network != "none"))
+                throw new FormatException("container cannot be connected to multiple networks with one of the networks in private (none) mode");
+            return ("none", []);
+        }
+        var joins = new List<(NetworkInfo Network, IReadOnlyList<string> Aliases, string? Address)>();
+        foreach (var attachment in spec.Networks)
+        {
+            // "default" is the bridge (the docker CLI names it so in NetworkingConfig)
+            var network = _networks.Get(attachment.Network == "default" ? NetworkService.BridgeName : attachment.Network);
+            if (joins.Any(j => j.Network.Id == network.Id)) continue;
+            joins.Add((network, [.. (attachment.Aliases ?? []).Where(a => a.Length > 0).Distinct()], attachment.IPAddress is { Length: > 0 } ip ? ip : null));
+        }
+        if (mode is not null)
+        {
+            var primary = _networks.Get(mode);
+            int at = joins.FindIndex(j => j.Network.Id == primary.Id);
+            var join = at >= 0 ? joins[at] : (primary, [], null);
+            if (at >= 0) joins.RemoveAt(at);
+            joins.Insert(0, join);
+        }
+        else if (joins.Count == 0)
+        {
+            joins.Add((_networks.Bridge, [], null));
+        }
+        return (joins[0].Network.Name, joins);
     }
 
     private static int CopyInto(ContainerRecord from, ContainerRecord to)
@@ -192,9 +246,10 @@ public sealed partial class ContainerService
     {
         if (!Directory.Exists(_directory)) return [];
         var result = new List<ContainerInfo>();
+        var networks = _networks.List();
         foreach (string dir in Directory.EnumerateDirectories(_directory))
         {
-            var info = TryInspect(Path.GetFileName(dir));
+            var info = TryInspect(Path.GetFileName(dir), networks);
             if (info is not null && (all || info.Status == ContainerStatus.Running)) result.Add(info);
         }
         return [.. result.OrderByDescending(c => c.Created)];
@@ -257,6 +312,7 @@ public sealed partial class ContainerService
             if (file.Names.TryGetValue(name, out string? owner) && owner == id) file.Names.Remove(name);
             return 0;
         });
+        await _networks.RemoveContainerAsync(id);
         for (int attempt = 0; ; attempt++)
         {
             try
@@ -285,17 +341,34 @@ public sealed partial class ContainerService
 
     internal ContainerInfo Inspect(string id) => TryInspect(id) ?? throw new ContainerNotFoundException(id);
 
-    private ContainerInfo? TryInspect(string id)
+    /// <param name="networks">The networks (to find the container's in); default: read now.</param>
+    private ContainerInfo? TryInspect(string id, IReadOnlyList<NetworkInfo>? networks = null)
     {
         if (!File.Exists(RecordPath(id))) return null;
         ContainerRecord record;
         try { record = RecordFile(id).Read(); }
         catch (System.Text.Json.JsonException) { return null; }
         if (record.Id.Length == 0) return null;
-        if (record.State.Status != ContainerStatus.Running) return new ContainerInfo(record, record.State.Status, null);
-        if (_running.ContainsKey(id) || OwnerAlive(record.State)) return new ContainerInfo(record, ContainerStatus.Running, null);
+        networks ??= _networks.ListFor(id);
+        if (record.State.Status != ContainerStatus.Running) return new ContainerInfo(record, record.State.Status, null, networks);
+        if (_running.ContainsKey(id) || OwnerAlive(record.State)) return new ContainerInfo(record, ContainerStatus.Running, null, networks);
         // The process that ran it ended (and its machine with it)
-        return new ContainerInfo(record, ContainerStatus.Exited, $"the process that ran it (pid {record.State.OwnerPid}) ended");
+        return new ContainerInfo(record, ContainerStatus.Exited, $"the process that ran it (pid {record.State.OwnerPid}) ended", networks);
+    }
+
+    /// <summary>A container's name and whether it runs (for its peers' networks), or null when it is gone.</summary>
+    internal (string Name, bool Running)? Peer(string id) => TryInspect(id, []) is { } info ? (info.Name, info.Status == ContainerStatus.Running) : null;
+
+    /// <summary>Connects to a port of a running container's guest (127.0.0.1:PORT in it), wherever its machine runs.</summary>
+    /// <exception cref="GuestProcessException">ECONNREFUSED: nothing listens there.</exception>
+    internal async Task<PeerConnection> ConnectPortAsync(string id, int port, CancellationToken cancellationToken)
+    {
+        if (_running.TryGetValue(id, out var running))
+        {
+            var socket = await running.Sandbox.Machine.ConnectGuestAsync(port, TimeSpan.FromSeconds(20), cancellationToken);
+            return new PeerConnection(socket, socket.ShutdownSend);
+        }
+        return await HelperClient.ConnectPortAsync(HelperSocketOf(id)!, port, cancellationToken);
     }
 
     private static bool OwnerAlive(ContainerStateRecord state)
@@ -379,6 +452,10 @@ public sealed partial class ContainerService
         try
         {
             locks.AddRange(LockDisks(id, record));
+            // Its address on its primary network, for its hosts file
+            var networks = _networks.ListFor(id);
+            string? hostsAddress = (networks.FirstOrDefault(n => n.Name == record.Host.NetworkMode) ?? networks.FirstOrDefault())?
+                .Endpoints.First(e => e.ContainerId == id).IPAddress;
             var volumes = record.Host.Mounts.Where(m => m.Type == ContainerMountType.Volume).Select(m => m.Source!).Distinct().ToList();
             sandbox = await Sandbox.BootAsync(new SandboxOptions
             {
@@ -391,8 +468,9 @@ public sealed partial class ContainerService
                 GuestCpu = record.Host.GuestCpu,
                 PrecompileProgress = _options.PrecompileProgress,
                 Log = _options.Log,
+                NetworkBackend = new ContainerNetworkBackend(this, _networks, id, noNetwork: record.Host.NetworkMode == "none"),
             }, cancellationToken);
-            await sandbox.SetupAsync(record.Config.Hostname, record.Host.ExtraHosts, cancellationToken);
+            await sandbox.SetupAsync(record.Config.Hostname, record.Host.ExtraHosts, hostsAddress, cancellationToken);
             await sandbox.MountAsync([.. record.Host.Mounts.Select(m => new SandboxMount(m.Type, m.Target, m.ReadOnly, m.Source,
                 m.Type == ContainerMountType.Volume ? volumes.IndexOf(m.Source!) : -1, m.TmpfsOptions))], cancellationToken);
             await sandbox.PrepareRootAsync(_images, image, cancellationToken);

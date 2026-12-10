@@ -60,7 +60,8 @@ public sealed class ContainerEngine : IAsyncDisposable
         StoreDirectory = storeDirectory;
         Images = images;
         Volumes = new VolumeService(storeDirectory);
-        Containers = new ContainerService(storeDirectory, images, Volumes, options);
+        Networks = new NetworkService(storeDirectory);
+        Containers = new ContainerService(storeDirectory, images, Volumes, Networks, options);
         _kernelRelease = new(() => ReadKernelRelease(options.KernelPath ?? LinuxMachine.FindKernel()));
     }
 
@@ -100,6 +101,9 @@ public sealed class ContainerEngine : IAsyncDisposable
 
     /// <summary>The volumes.</summary>
     public VolumeService Volumes { get; }
+
+    /// <summary>The networks.</summary>
+    public NetworkService Networks { get; }
 
     /// <summary>
     /// <c>NUNKERNEL_CONTAINERS_DIR</c>, else the user's data directory: <c>%LOCALAPPDATA%\Nunkernel\containers</c> on

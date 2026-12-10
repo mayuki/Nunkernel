@@ -174,20 +174,20 @@ internal static class ImageCommands
 
     public static Command Inspect(string name = "inspect", bool anyType = false) => InspectCommand(name, anyType ? null : "image");
 
-    /// <summary><c>inspect</c> (<paramref name="only"/> null: containers, then images), <c>image inspect</c>, <c>container inspect</c>.</summary>
+    /// <summary><c>inspect</c> (<paramref name="only"/> null: containers, images, networks, then volumes, as Docker looks), <c>image inspect</c>, <c>container inspect</c>.</summary>
     internal static Command InspectCommand(string name, string? only)
     {
         var names = new Argument<string[]>(only?.ToUpperInvariant() ?? "NAME") { Arity = ArgumentArity.OneOrMore };
         var format = new Option<string?>("--format", "-f") { Description = "A Go template ({{.Id}}, {{json .Config}}, {{index .Config.Labels \"key\"}})" };
-        var type = new Option<string?>("--type") { Description = "container, image or volume (networks come with milestone 5)" };
+        var type = new Option<string?>("--type") { Description = "container, image, network or volume" };
         var command = only is null
-            ? new Command(name, "Show details of containers and images (and, in later milestones, networks, volumes) as JSON") { names, format, type }
+            ? new Command(name, "Show details of containers, images, networks and volumes as JSON") { names, format, type }
             : new Command(name, $"Show {only}s' details as JSON") { names, format };
         command.SetAction((parse, cancellationToken) => Cli.RunAsync(engine =>
         {
             string? kind = only ?? parse.GetValue(type);
-            if (kind is not (null or "image" or "container" or "volume"))
-                throw new NotSupportedException($"--type {kind}: containers, images and volumes (networks come with milestone 5)");
+            if (kind is not (null or "image" or "container" or "network" or "volume"))
+                throw new NotSupportedException($"--type {kind}: container, image, network or volume");
             var found = new JsonArray();
             int status = 0;
             foreach (string item in parse.GetValue(names)!)
@@ -196,6 +196,8 @@ internal static class ImageCommands
                     found.Add(DockerShapes.ContainerInspect(container.Info, engine));
                 else if (kind is null or "image" && engine.Images.Find(item) is { } image)
                     found.Add(DockerShapes.ImageInspect(image, engine.Images.GetConfig(image)));
+                else if (kind is null or "network" && NetworkCommands.Find(engine, item) is { } network)
+                    found.Add(network);
                 else if (kind is null or "volume" && engine.Volumes.Find(item) is { } volume)
                     found.Add(DockerShapes.VolumeInspect(volume));
                 else

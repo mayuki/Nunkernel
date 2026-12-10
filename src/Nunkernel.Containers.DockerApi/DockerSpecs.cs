@@ -85,6 +85,16 @@ public static class DockerSpecs
             if (eq > 0) environment[entry[..eq]] = entry[(eq + 1)..];
         }
 
+        // The networks: HostConfig.NetworkMode, and NetworkingConfig's endpoints (with aliases, and an address asked for)
+        var networks = new List<ContainerNetworkAttachment>();
+        if (Json.Obj(Json.Obj(body, "NetworkingConfig"), "EndpointsConfig") is { } endpoints)
+            foreach (var (network, value) in endpoints)
+            {
+                var endpoint = value as JsonObject;
+                networks.Add(new ContainerNetworkAttachment(network, Json.Strings(endpoint, "Aliases"),
+                    Json.Str(Json.Obj(endpoint, "IPAMConfig"), "IPv4Address") is { Length: > 0 } address ? address : null));
+            }
+
         var entrypoint = Json.Strings(body, "Entrypoint");
         if (entrypoint is [""]) entrypoint = [];
         TimeSpan? stopTimeout = Json.Long(body, "StopTimeout") is { } seconds and >= 0 ? TimeSpan.FromSeconds(seconds) : null;
@@ -111,6 +121,8 @@ public static class DockerSpecs
             MemoryMiB = memory,
             Cpus = cpus,
             AutoRemove = Json.Bool(host, "AutoRemove"),
+            NetworkMode = Json.Str(host, "NetworkMode") is { Length: > 0 } mode ? mode : null,
+            Networks = networks,
         };
     }
 
@@ -189,6 +201,29 @@ public static class DockerSpecs
         string ip = text[(colon + 1)..].Trim('[', ']');
         if (ip == "host-gateway") ip = DockerShapes.Gateway;
         return $"{ip} {text[..colon]}";
+    }
+
+    /// <summary>A prune's <c>until</c>: a time (Unix seconds or RFC 3339), or a Go duration before now (<c>24h</c>, <c>1h30m</c>).</summary>
+    public static DateTimeOffset ParseUntil(string text)
+    {
+        var match = System.Text.RegularExpressions.Regex.Match(text, @"^(?:(\d+(?:\.\d+)?)(h|m|s|ms))+$");
+        if (match.Success)
+        {
+            var span = TimeSpan.Zero;
+            for (int i = 0; i < match.Groups[1].Captures.Count; i++)
+            {
+                double value = double.Parse(match.Groups[1].Captures[i].Value, CultureInfo.InvariantCulture);
+                span += match.Groups[2].Captures[i].Value switch
+                {
+                    "h" => TimeSpan.FromHours(value),
+                    "m" => TimeSpan.FromMinutes(value),
+                    "s" => TimeSpan.FromSeconds(value),
+                    _ => TimeSpan.FromMilliseconds(value),
+                };
+            }
+            return DateTimeOffset.UtcNow - span;
+        }
+        return DateTimeOffset.UnixEpoch.AddTicks(SystemEndpoints.ParseNanos(text)!.Value / 100);
     }
 
     private static (int Port, string Protocol) ParsePortKey(string key)

@@ -24,6 +24,9 @@ internal sealed record SandboxOptions
 
     /// <summary>The volumes' disks, attached after the container's (wdb, wdc, ...; made from the template when missing).</summary>
     public IReadOnlyList<string> Volumes { get; init; } = [];
+
+    /// <summary>The machine network's transport (owned by the sandbox); default: this machine's sockets.</summary>
+    public INetworkBackend? NetworkBackend { get; init; }
 }
 
 /// <summary>A mount in the container: tmpfs, a host directory or file (bind), or a volume (by its index in <see cref="SandboxOptions.Volumes"/>).</summary>
@@ -53,14 +56,16 @@ internal sealed class Sandbox : IAsyncDisposable
 
     private readonly LinuxMachine _machine;
     private readonly NetStack _network;
+    private readonly INetworkBackend? _backend;
     private readonly FileBlockDevice[] _disks;
     private readonly List<PortForward> _forwards = [];
     private readonly List<GuestMount> _mounts = [];
 
-    private Sandbox(LinuxMachine machine, NetStack network, FileBlockDevice[] disks)
+    private Sandbox(LinuxMachine machine, NetStack network, INetworkBackend? backend, FileBlockDevice[] disks)
     {
         _machine = machine;
         _network = network;
+        _backend = backend;
         _disks = disks;
     }
 
@@ -78,19 +83,20 @@ internal sealed class Sandbox : IAsyncDisposable
     /// <summary>Boots a sandbox and waits for its agent.</summary>
     public static async Task<Sandbox> BootAsync(SandboxOptions options, CancellationToken cancellationToken)
     {
-        string kernel = options.KernelPath ?? LinuxMachine.FindKernel()
-            ?? throw new FileNotFoundException("unkernel.wasm was not found: set NUNKERNEL_KERNEL, or run from the repository (kernel/unkernel.wasm)");
-        if (!File.Exists(options.DiskPath)) DataDisk.Create(kernel, options.DiskPath, options.DiskSize);
-        if (options.Volumes.Count > 15) throw new ContainerException("a container has at most 15 volumes (a machine has 16 disks)");
-        bool[] fresh = [.. options.Volumes.Select(v => !File.Exists(v))];
-        for (int i = 0; i < fresh.Length; i++)
-            if (fresh[i]) DataDisk.Create(kernel, options.Volumes[i], SandboxDefaults.DiskSize, VolumeLabel);
-
-        var network = new NetStack(new NetStackOptions { HostLoopback = true });
+        NetStack? network = null;
         var disks = new List<FileBlockDevice>();
         LinuxMachine? machine = null;
         try
         {
+            string kernel = options.KernelPath ?? LinuxMachine.FindKernel()
+                ?? throw new FileNotFoundException("unkernel.wasm was not found: set NUNKERNEL_KERNEL, or run from the repository (kernel/unkernel.wasm)");
+            if (!File.Exists(options.DiskPath)) DataDisk.Create(kernel, options.DiskPath, options.DiskSize);
+            if (options.Volumes.Count > 15) throw new ContainerException("a container has at most 15 volumes (a machine has 16 disks)");
+            bool[] fresh = [.. options.Volumes.Select(v => !File.Exists(v))];
+            for (int i = 0; i < fresh.Length; i++)
+                if (fresh[i]) DataDisk.Create(kernel, options.Volumes[i], SandboxDefaults.DiskSize, VolumeLabel);
+
+            network = new NetStack(new NetStackOptions { HostLoopback = true, Backend = options.NetworkBackend });
             foreach (string path in (string[])[options.DiskPath, .. options.Volumes]) disks.Add(new FileBlockDevice(path));
             machine = LinuxMachine.Create(new LinuxMachineOptions
             {
@@ -106,7 +112,7 @@ internal sealed class Sandbox : IAsyncDisposable
                 ConsoleCaptureLimit = 64 * 1024,
                 Log = options.Log,
             });
-            var sandbox = new Sandbox(machine, network, [.. disks]);
+            var sandbox = new Sandbox(machine, network, options.NetworkBackend, [.. disks]);
             await machine.StartAsync(cancellationToken);
             await sandbox.InstallAgentAsync(cancellationToken);
             // The volumes' disks, mounted in the machine (the container's init binds them into its root)
@@ -119,7 +125,8 @@ internal sealed class Sandbox : IAsyncDisposable
         {
             if (machine is not null) await machine.DisposeAsync();
             foreach (var disk in disks) disk.Dispose();
-            network.Dispose();
+            network?.Dispose();
+            options.NetworkBackend?.Dispose();
             throw;
         }
     }
@@ -155,11 +162,14 @@ internal sealed class Sandbox : IAsyncDisposable
         throw new ContainerException($"{what} failed ({(result.ExitCode is { } c ? $"exit code {c}" : $"signal {result.Status.Signal}")}){(detail.Length > 0 ? ": " + detail : "")}");
     }
 
-    /// <summary>Writes the container's hosts, hostname and resolv.conf.</summary>
-    public async Task SetupAsync(string hostname, IReadOnlyList<string> extraHosts, CancellationToken cancellationToken)
+    /// <summary>
+    /// Writes the container's hosts, hostname and resolv.conf; its <paramref name="address"/> (on its primary network)
+    /// is its hostname's in the hosts file, and the machine's too, on its loopback, so that the container can bind it.
+    /// </summary>
+    public async Task SetupAsync(string hostname, IReadOnlyList<string> extraHosts, string? address, CancellationToken cancellationToken)
     {
         string hosts = string.Concat(extraHosts.Select(h => h + "\n"));
-        ThrowIfFailed(await AgentAsync(["setup", hostname], Encoding.UTF8.GetBytes(hosts), cancellationToken), "setting the container up");
+        ThrowIfFailed(await AgentAsync(["setup", hostname, address ?? ""], Encoding.UTF8.GetBytes(hosts), cancellationToken), "setting the container up");
     }
 
     /// <summary>
@@ -372,6 +382,7 @@ internal sealed class Sandbox : IAsyncDisposable
         await _machine.DisposeAsync();
         foreach (var disk in _disks) disk.Dispose();
         _network.Dispose();
+        _backend?.Dispose();
     }
 }
 

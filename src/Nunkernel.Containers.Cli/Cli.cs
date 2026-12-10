@@ -35,7 +35,8 @@ internal static class Cli
             return 1;
         }
         catch (Exception e) when (e is ContainerNotFoundException or ContainerConflictException or ContainerException
-            or ContainerPathNotFoundException or VolumeNotFoundException or VolumeInUseException)
+            or ContainerPathNotFoundException or VolumeNotFoundException or VolumeInUseException
+            or NetworkNotFoundException or NetworkConflictException or NetworkInUseException or NetworkForbiddenException)
         {
             Error(e.Message);
             return 1;

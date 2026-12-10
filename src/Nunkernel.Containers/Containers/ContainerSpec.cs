@@ -70,7 +70,23 @@ public sealed record ContainerSpec
 
     /// <summary>Remove the container when its main process ends (<c>--rm</c>).</summary>
     public bool AutoRemove { get; init; }
+
+    /// <summary>
+    /// The network mode: null or <c>bridge</c> (Docker's default network), <c>none</c> (no network), or a network's name
+    /// or ID, its primary network. Null with <see cref="Networks"/> given: the first of them is.
+    /// </summary>
+    public string? NetworkMode { get; init; }
+
+    /// <summary>The networks it joins (at create), with the aliases other containers on each find it by.</summary>
+    public IReadOnlyList<ContainerNetworkAttachment> Networks { get; init; } = [];
 }
+
+/// <summary>A network a container joins: its name or ID, the container's aliases on it, and its address there (default: the next free one).</summary>
+public sealed record ContainerNetworkAttachment(string Network, IReadOnlyList<string>? Aliases = null, string? IPAddress = null);
+
+/// <summary>A network a container is on, as inspect shows it.</summary>
+/// <param name="DnsNames">The names it is found by on the network (none on <c>bridge</c>, which has no DNS).</param>
+public sealed record ContainerNetwork(string NetworkId, string Name, string IPAddress, int PrefixLength, string Gateway, IReadOnlyList<string> Aliases, IReadOnlyList<string> DnsNames);
 
 /// <summary>What a <see cref="ContainerMount"/> mounts.</summary>
 public enum ContainerMountType

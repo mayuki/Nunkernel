@@ -11,12 +11,16 @@ namespace Nunkernel.Containers.Sandboxes;
 
 // The sandbox helper's protocol, on a Unix socket per container. A client sends one request, a JSON line; the
 // helper answers with JSON lines (progress lines, then the result). After the result of attach and exec, both sides
-// send frames: Docker's 8-byte header (type, three zero bytes, length big-endian) and the data.
+// send frames: Docker's 8-byte header (type, three zero bytes, length big-endian) and the data. After the result of
+// connect, the bytes of a connection to the guest's port, as they are, each side half-closing its direction.
 
 internal sealed class HelperRequest
 {
-    /// <summary>start, attach, kill, stop, exec.</summary>
+    /// <summary>start, attach, kill, stop, exec, connect.</summary>
     [JsonPropertyName("op")] public string Op { get; set; } = "";
+
+    /// <summary>The guest's port (connect).</summary>
+    [JsonPropertyName("port")] public int Port { get; set; }
     [JsonPropertyName("signal")] public string? Signal { get; set; }
     [JsonPropertyName("timeout")] public double? TimeoutSeconds { get; set; }
     [JsonPropertyName("stdin")] public bool Stdin { get; set; }
@@ -30,7 +34,7 @@ internal sealed class HelperResponse
 {
     [JsonPropertyName("ok")] public bool Ok { get; set; }
 
-    /// <summary>conflict, notfound, image, container.</summary>
+    /// <summary>conflict, notfound, image, volume-in-use, refused (nothing listens on the port), container.</summary>
     [JsonPropertyName("kind")] public string? Kind { get; set; }
     [JsonPropertyName("error")] public string? Error { get; set; }
 
@@ -49,6 +53,7 @@ internal sealed class HelperResponse
             ContainerNotFoundException => "notfound",
             ImageNotFoundException => "image",
             VolumeInUseException => "volume-in-use",
+            GuestProcessException { Code: "ECONNREFUSED" } => "refused",
             _ => "container",
         },
         Error = e.Message,
@@ -60,6 +65,7 @@ internal sealed class HelperResponse
         "notfound" => new ContainerNotFoundException(Error ?? ""),
         "image" => new ImageNotFoundException(Error ?? ""),
         "volume-in-use" => new VolumeInUseException(Error ?? "the volume is in use"),
+        "refused" => new GuestProcessException("ECONNREFUSED", Error ?? "connection refused"),
         _ => new ContainerException(Error ?? "the sandbox helper failed"),
     };
 }

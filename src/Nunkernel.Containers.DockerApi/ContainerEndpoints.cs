@@ -55,7 +55,7 @@ internal static class ContainerEndpoints
             if (!filters.Accepts("status", s => s == DockerShapes.State(c.Status))) continue;
             if (!filters.Accepts("exited", e => c.Status == ContainerStatus.Exited && e == c.ExitCode.ToString(CultureInfo.InvariantCulture))) continue;
             if (!filters.Accepts("ancestor", a => DockerShapes.Familiar(c.Image) == DockerShapes.Familiar(a) || c.ImageId.StartsWith(a.StartsWith("sha256:", StringComparison.Ordinal) ? a : "sha256:" + a, StringComparison.Ordinal))) continue;
-            if (!filters.Accepts("network", n => n is "bridge" || n == DockerShapes.BridgeNetworkId)) continue;
+            if (!filters.Accepts("network", n => c.Networks.Any(x => x.Name == n || x.NetworkId.StartsWith(n, StringComparison.Ordinal)) || n == c.NetworkMode)) continue;
             if (!filters.Accepts("volume", v => c.Mounts.Any(m => m.Source == v || m.Target == v))) continue;
             rows.Add((c.Created, DockerShapes.ContainerSummary(c, engine)));
         }

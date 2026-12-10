@@ -6,6 +6,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Text.Json.Nodes;
 using DotNet.Testcontainers.Builders;
+using DotNet.Testcontainers.Configurations;
 using DotNet.Testcontainers.Containers;
 using Nunkernel.Containers.DockerApi;
 
@@ -78,10 +79,10 @@ public sealed class DockerApiFixture : IAsyncLifetime
         return new NetworkStream(socket, ownsSocket: true);
     }
 
-    /// <summary>An HTTP client of the API (version 1.47).</summary>
+    /// <summary>An HTTP client of the API (its version).</summary>
     public HttpClient CreateClient() => new(new SocketsHttpHandler { ConnectCallback = async (_, ct) => await ConnectAsync(ct) })
     {
-        BaseAddress = new Uri("http://docker/v1.47/"),
+        BaseAddress = new Uri($"http://docker/v{DockerApiServer.ApiVersion}/"),
         Timeout = TimeSpan.FromMinutes(2),
     };
 }
@@ -305,6 +306,7 @@ public sealed class DockerApiTests(DockerApiFixture fixture) : IClassFixture<Doc
         string labelled = await CreateAsync(new JsonObject { ["Image"] = Image, ["Cmd"] = new JsonArray("true"), ["Labels"] = new JsonObject { ["nunkernel.test"] = "reap" } });
         string kept = await CreateAsync(new JsonObject { ["Image"] = Image, ["Cmd"] = new JsonArray("true"), ["Labels"] = new JsonObject { ["nunkernel.test"] = "keep" } });
         await fixture.Engine.Volumes.CreateAsync("reaped", new Dictionary<string, string> { ["nunkernel.test"] = "reap" }, Token);
+        await fixture.Engine.Networks.CreateAsync("reaped-net", new NetworkCreateOptions { Labels = new Dictionary<string, string> { ["nunkernel.test"] = "reap" } }, Token);
         try
         {
             using (var client = new TcpClient())
@@ -320,6 +322,7 @@ public sealed class DockerApiTests(DockerApiFixture fixture) : IClassFixture<Doc
                 await Task.Delay(100, Token);
             Assert.Null(fixture.Engine.Containers.Find(labelled));
             Assert.Null(fixture.Engine.Volumes.Find("reaped"));
+            Assert.Null(fixture.Engine.Networks.Find("reaped-net"));
             Assert.NotNull(fixture.Engine.Containers.Find(kept));
             // It ended, and went (AutoRemove)
             Assert.Equal(404, (await SendAsync(HttpMethod.Get, $"containers/{reaper}/json")).Status);
@@ -329,6 +332,72 @@ public sealed class DockerApiTests(DockerApiFixture fixture) : IClassFixture<Doc
             await SendAsync(HttpMethod.Delete, $"containers/{kept}?force=1");
             await SendAsync(HttpMethod.Delete, $"containers/{reaper}?force=1");
         }
+    }
+
+    [Fact]
+    public async Task ConnectsTheContainersOfANetworkAsDockersEndpointsConfigSays()
+    {
+        await PullAsync();
+        var (status, created) = await SendAsync(HttpMethod.Post, "networks/create", new JsonObject
+        {
+            ["Name"] = "apinet",
+            ["Driver"] = "bridge",
+            ["Labels"] = new JsonObject { ["test"] = "network" },
+            ["IPAM"] = new JsonObject { ["Config"] = new JsonArray(new JsonObject { ["Subnet"] = "192.168.77.0/24" }) },
+        });
+        Assert.True(status == 201, created?.ToJsonString());
+        string networkId = created!["Id"]!.GetValue<string>();
+        Assert.Equal(409, (await SendAsync(HttpMethod.Post, "networks/create", new JsonObject { ["Name"] = "apinet" })).Status);
+
+        // As Testcontainers creates them: no NetworkMode, the network and aliases in NetworkingConfig
+        string server = await CreateAsync(new JsonObject
+        {
+            ["Image"] = Image,
+            ["Cmd"] = new JsonArray("sh", "-c", "exec nc -lk -p 7000 -e echo pong"),
+            ["NetworkingConfig"] = new JsonObject { ["EndpointsConfig"] = new JsonObject { ["apinet"] = new JsonObject { ["Aliases"] = new JsonArray("svc") } } },
+        });
+        string client = await CreateAsync(new JsonObject { ["Image"] = Image, ["Cmd"] = new JsonArray("sleep", "60"), ["HostConfig"] = new JsonObject { ["NetworkMode"] = "apinet" } });
+        try
+        {
+            Assert.Equal(204, (await SendAsync(HttpMethod.Post, $"containers/{server}/start")).Status);
+            Assert.Equal(204, (await SendAsync(HttpMethod.Post, $"containers/{client}/start")).Status);
+            var (_, inspect) = await SendAsync(HttpMethod.Get, $"containers/{server}/json");
+            Assert.Equal("apinet", inspect!["HostConfig"]!["NetworkMode"]!.GetValue<string>());
+            var endpoint = inspect["NetworkSettings"]!["Networks"]!["apinet"]!;
+            Assert.Equal("192.168.77.2", endpoint["IPAddress"]!.GetValue<string>());
+            Assert.Equal("192.168.77.1", endpoint["Gateway"]!.GetValue<string>());
+            Assert.Equal(networkId, endpoint["NetworkID"]!.GetValue<string>());
+            Assert.Equal("02:42:c0:a8:4d:02", endpoint["MacAddress"]!.GetValue<string>());
+            Assert.Contains("svc", endpoint["Aliases"]!.AsArray().Select(a => a!.GetValue<string>()));
+            // The default bridge's fields are empty off it
+            Assert.Equal("", inspect["NetworkSettings"]!["IPAddress"]!.GetValue<string>());
+
+            var (_, network) = await SendAsync(HttpMethod.Get, "networks/apinet");
+            Assert.Equal("192.168.77.0/24", network!["IPAM"]!["Config"]![0]!["Subnet"]!.GetValue<string>());
+            Assert.Equal("192.168.77.2/24", network["Containers"]![server]!["IPv4Address"]!.GetValue<string>());
+            var (_, listed) = await SendAsync(HttpMethod.Get, $"networks?filters={Uri.EscapeDataString("{\"label\":[\"test=network\"]}")}");
+            Assert.Equal(["apinet"], listed!.AsArray().Select(n => n!["Name"]!.GetValue<string>()));
+
+            var (_, exec) = await SendAsync(HttpMethod.Post, $"containers/{client}/exec", new JsonObject
+            {
+                ["Cmd"] = new JsonArray("sh", "-c", "sleep 1 | nc svc 7000"),
+                ["AttachStdout"] = true,
+                ["AttachStderr"] = true,
+            });
+            await using (var stream = await HijackAsync($"exec/{exec!["Id"]!.GetValue<string>()}/start", new JsonObject { ["Detach"] = false }))
+                Assert.Equal("pong\n", (await ReadFramesAsync(stream)).Stdout);
+
+            // In use while they run
+            Assert.Equal(403, (await SendAsync(HttpMethod.Delete, "networks/apinet")).Status);
+            Assert.Equal(403, (await SendAsync(HttpMethod.Delete, "networks/bridge")).Status);
+        }
+        finally
+        {
+            await SendAsync(HttpMethod.Delete, $"containers/{server}?force=1");
+            await SendAsync(HttpMethod.Delete, $"containers/{client}?force=1");
+        }
+        Assert.Equal(204, (await SendAsync(HttpMethod.Delete, $"networks/{networkId[..12]}")).Status);
+        Assert.Equal(404, (await SendAsync(HttpMethod.Get, "networks/apinet")).Status);
     }
 
     private async Task PullAsync()
@@ -343,7 +412,7 @@ public sealed class DockerApiTests(DockerApiFixture fixture) : IClassFixture<Doc
     {
         var stream = await fixture.ConnectAsync(Token);
         byte[] content = body is null ? [] : Encoding.UTF8.GetBytes(body.ToJsonString());
-        string head = $"POST /v1.47/{path} HTTP/1.1\r\nHost: docker\r\nUpgrade: tcp\r\nConnection: Upgrade\r\n"
+        string head = $"POST /v{DockerApiServer.ApiVersion}/{path} HTTP/1.1\r\nHost: docker\r\nUpgrade: tcp\r\nConnection: Upgrade\r\n"
             + (body is null ? "" : $"Content-Type: application/json\r\nContent-Length: {content.Length}\r\n") + "\r\n";
         await stream.WriteAsync(Encoding.ASCII.GetBytes(head), Token);
         await stream.WriteAsync(content, Token);
@@ -450,11 +519,39 @@ public sealed class TestcontainersTests(DockerApiFixture fixture) : IClassFixtur
     }
 
     [Fact]
+    public async Task ConnectsContainersOnANetworkByTheirAliases()
+    {
+        await using var network = new NetworkBuilder().WithDockerEndpoint(fixture.Endpoint).Build();
+        await network.CreateAsync(Token);
+        await using var server = Builder()
+            .WithNetwork(network)
+            .WithNetworkAliases("server")
+            .WithCommand("sh", "-c", "echo ready; exec nc -lk -p 7000 -e echo pong")
+            .WithWaitStrategy(Wait.ForUnixContainer().UntilMessageIsLogged("ready"))
+            .Build();
+        await using var client = Builder().WithNetwork(network).WithCommand("sleep", "60").Build();
+        await Task.WhenAll(server.StartAsync(Token), client.StartAsync(Token));
+
+        Assert.StartsWith("172.", server.IpAddress);
+        var result = await client.ExecAsync(["sh", "-c", $"sleep 1 | nc server 7000; sleep 1 | nc {server.IpAddress} 7000"], Token);
+        Assert.Equal("pong\npong\n", result.Stdout);
+
+        // The network goes with them (with their reaper's label, too)
+        string name = network.Name;
+        Assert.Contains(fixture.Engine.Networks.Get(name).Labels, l => l.Key == "org.testcontainers.resource-reaper-session");
+        await client.DisposeAsync();
+        await server.DisposeAsync();
+        await network.DisposeAsync();
+        Assert.Null(fixture.Engine.Networks.Find(name));
+    }
+
+    [Fact]
     public async Task ReportsTheExitCodeOfAContainerThatEnds()
     {
         await using var container = Builder()
             .WithCommand("sh", "-c", "echo bye; exit 4")
-            .WithWaitStrategy(Wait.ForUnixContainer().UntilMessageIsLogged("bye"))
+            // A container meant to end (Running, the default, fails once it has, whatever it logged)
+            .WithWaitStrategy(Wait.ForUnixContainer().UntilMessageIsLogged("bye", o => o.WithMode(WaitStrategyMode.OneShot)))
             .Build();
         await container.StartAsync(Token);
         Assert.Equal(4, await container.GetExitCodeAsync(Token));

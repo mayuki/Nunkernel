@@ -250,7 +250,7 @@ internal sealed class Reaper
             if (labels.Count == 0) continue; // a filter without labels would match everything
             bool Matches(IReadOnlyDictionary<string, string> l) => labels.All(f => DockerFilters.MatchesLabel(l, f));
 
-            int containers = 0, volumes = 0, images = 0;
+            int containers = 0, networks = 0, volumes = 0, images = 0;
             foreach (var container in engine.Containers.List(all: true).Where(c => Matches(c.Labels)))
             {
                 try
@@ -265,6 +265,19 @@ internal sealed class Reaper
                 }
             }
             foreach (var reaper in _registry.List().Where(r => r != this && Matches(r.Labels))) await reaper.ExitAsync(reap: false);
+            foreach (var network in engine.Networks.List().Where(n => n.Name != NetworkService.BridgeName && Matches(n.Labels)))
+            {
+                try
+                {
+                    await engine.Networks.RemoveAsync(network.Id);
+                    _state.Events.Publish("network", "destroy", network.Id, new Dictionary<string, string> { ["name"] = network.Name, ["type"] = network.Driver });
+                    networks++;
+                }
+                catch (Exception e) when (e is not OutOfMemoryException)
+                {
+                    Write($"level=ERROR msg=\"remove network\" id={network.ShortId} error=\"{e.Message}\"");
+                }
+            }
             foreach (var volume in engine.Volumes.List().Where(v => Matches(v.Labels)))
             {
                 try
@@ -290,7 +303,7 @@ internal sealed class Reaper
                     Write($"level=ERROR msg=\"remove image\" id={image.Id} error=\"{e.Message}\"");
                 }
             }
-            Write($"level=INFO msg=removed filter=\"{string.Join('&', filter.Select(f => $"{f.Key}={f.Value}"))}\" containers={containers} volumes={volumes} images={images}");
+            Write($"level=INFO msg=removed filter=\"{string.Join('&', filter.Select(f => $"{f.Key}={f.Value}"))}\" containers={containers} networks={networks} volumes={volumes} images={images}");
         }
     }
 
