@@ -36,7 +36,9 @@ run (the count says how much of a set of words is covered). `--lazy-flags` tests
 reader needs it, `--fpsr` compares FPSR too, `--shared` tests the engine as it is for a CPU among several (locked
 atomic instructions, exclusives as a compare-and-swap); `FUZZ_SIMD=1` draws words of the FP and SIMD class only,
 `FUZZ_SINGLE=1` one instruction a test, `FUZZ_BRIEF=1` prints a line per kind of difference, `FUZZ_SHOW=word` a
-test's registers, `FUZZ_TOP=n` (with `--words`) so many of the words not run as machine code, not 30.
+test's registers, `FUZZ_TOP=n` (with `--words`) so many of the words not run as machine code, not 30. With
+`NUNKERNEL_CPU_BACKEND=il`, `FUZZ_OWN=1` has the engine's own interpreter run each test (the first tier of blocks
+made as CIL, `CpuEngine.Interpreter.cs`), not a block: what it leaves to the caller's interpreter counts as handed back.
 
 The unit tests replay such runs without Unicorn (`tests/Nunkernel.GuestCpu.Test/GoldenTests.cs`), against digests
 recorded here. When the set of translated instructions changes, the tests drawn change with it; make the files again,

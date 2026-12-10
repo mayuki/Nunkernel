@@ -38,4 +38,23 @@ public class GoldenTests
             Assert.True(lines[i + 1] == digests[i],
                 $"tests {i * header["chunk"]} to {(i + 1) * header["chunk"] - 1} of seed {header["seed"]} give another result than when Unicorn agreed: run eng/a64x --fuzz {header["tests"]} --seed {header["seed"]}");
     }
+
+    /// <summary>
+    /// The first tier of blocks made as CIL, the engine's own interpreter of integer code, against the blocks that
+    /// Unicorn agreed with: the same tests, each run both ways from the same registers and data. (Beside Unicorn
+    /// itself: eng/a64x --fuzz with FUZZ_OWN=1.)
+    /// </summary>
+    [Theory]
+    [InlineData(20240611, false)]
+    [InlineData(977, true)]
+    public void TheEnginesInterpreterComputesWhatItsBlocksCompute(int seed, bool single)
+    {
+        Assert.SkipUnless(CpuEngine.IlSupported, "blocks as CIL need a 64-bit process that compiles dynamic code");
+        const long Tests = 150_000;
+        using var cases = new FuzzCases(seed, single: single, backend: CpuBackend.Il);
+        var (compared, differs) = cases.OwnAgainstBlocks(Tests);
+        Assert.True(differs is null, $"seed {seed}: {differs}");
+        // (random words are FP and SIMD instructions more often than code is: what it does not run itself, it leaves)
+        Assert.True(compared > Tests / 4, $"the engine's interpreter ran {compared:N0} of {Tests:N0} tests as far as the blocks");
+    }
 }

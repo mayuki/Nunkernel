@@ -29,6 +29,8 @@ internal sealed unsafe partial class Fuzz : IDisposable
     private long _tests, _native, _skipped, _handedBack, _bad, _instructions;
 
     private readonly bool _shared;
+    // (FUZZ_OWN=1: the tests' instructions by the engine's own interpreter, for blocks made as CIL)
+    private readonly bool _own = Environment.GetEnvironmentVariable("FUZZ_OWN") == "1";
 
     public Fuzz(int seed, uint[]? words, bool lazyFlags, bool fpsr, int[] mapped, bool shared = false)
     {
@@ -72,7 +74,7 @@ internal sealed unsafe partial class Fuzz : IDisposable
         byte* ours = _cases.Regs, start = _cases.Start, data = _cases.Memory + DataBase;
         uint* code = (uint*)(_cases.Memory + pc0);
         ulong* x = (ulong*)ours;
-        if (_cases.Run(e, pc0) is not var (exit, ran))
+        if (_cases.Run(e, pc0, _own ? n : 0) is not var (exit, ran))
         {
             _skipped++;
             NotNative(code[0]);

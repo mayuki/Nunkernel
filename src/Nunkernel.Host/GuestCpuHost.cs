@@ -57,7 +57,9 @@ internal sealed unsafe class GuestCpuHost : IDisposable
     // A budget from which a slice may end before it is used up (the kernel's slices are of 200,000 instructions; a
     // single step has a budget of one, and a profiler's period can be anything)
     private const long LongSlice = 4096;
-    private const int DefaultIlHot = 128; // (about what an interpreted run costs against a compile: 3 µs to 400)
+    // (blocks made as CIL: from 128 to 512 Node.js's session takes the same, a stretch being a tenth of a
+    // microsecond of the engine's interpreter, and the JIT's threads a sixth less at 256 than at 128, a third at 512)
+    private const int DefaultIlHot = 256;
     private const ulong PteV = 1, PteR = 2, PteW = 4, PteX = 8, PteU = 16, PteA = 64, PteD = 128, PpnMask = (1UL << 44) - 1;
 
     private readonly CpuEngineOptions _options;
@@ -87,8 +89,9 @@ internal sealed unsafe class GuestCpuHost : IDisposable
             PollInterrupts = severalCpus,
             // Where the engine makes no x64 code (an arm64 host), its blocks are CIL for the runtime's JIT
             Backend = CpuEngine.IsSupported ? defaults.Backend : CpuBackend.Il,
-            // (blocks made as CIL: kwemu interprets code until it has been reached so often, NUNKERNEL_CPU_IL_HOT;
-            // then its block is compiled in the background. 0: at once, before it runs)
+            // (blocks made as CIL: code is interpreted, by the engine itself where it can and else by kwemu, until
+            // it has been reached so often, NUNKERNEL_CPU_IL_HOT; then its block is compiled in the background.
+            // 0: at once, before it runs)
             IlHot = Env("NUNKERNEL_CPU_IL_HOT") is { } hot ? int.Parse(hot) : DefaultIlHot,
         };
     }
@@ -116,7 +119,8 @@ internal sealed unsafe class GuestCpuHost : IDisposable
                     foreach (var (word, n) in c.Untranslated) untranslated[word & ~0x1F03FFu] = untranslated.GetValueOrDefault(word & ~0x1F03FFu) + n;
             CpuEngineStatistics engine = default;
             foreach (Core c in cores) engine += c.Engine.Statistics;
-            return new(engine, cores.Sum(c => c.Runs), cores.Sum(c => c.Native), cores.Sum(c => c.Interpreted), cores.Sum(c => c.InterpreterCalls),
+            // (what the engine interpreted itself, CpuEngine.Interpreter.cs, it counted with what its code ran)
+            return new(engine, cores.Sum(c => c.Runs), cores.Sum(c => c.Native) - engine.OwnInstructions, cores.Sum(c => c.Interpreted), cores.Sum(c => c.InterpreterCalls),
                 [.. untranslated.Select(p => (Word: p.Key, Count: p.Value)).OrderByDescending(p => p.Count).Take(40)],
                 Stopwatch.GetElapsedTime(0, cores.Sum(c => c.EngineTicks)), Stopwatch.GetElapsedTime(0, cores.Sum(c => c.InterpreterTicks)),
                 Stopwatch.GetElapsedTime(0, cores.Sum(c => c.RunTicks)));

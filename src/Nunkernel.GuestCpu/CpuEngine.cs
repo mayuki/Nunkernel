@@ -139,10 +139,17 @@ public sealed class CpuEngineOptions
     public CpuBackend Backend { get; init; } = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_BACKEND") == "il" ? CpuBackend.Il : CpuBackend.Native;
     /// <summary>
     /// Blocks made as CIL: how often the code at a pc is reached before its block is made, which the runtime's JIT
-    /// then compiles in the background; until then, and while it compiles, the caller interprets it
-    /// (<see cref="CpuExit.Interpret"/>). 0: a block is made the first time, and compiled before it runs.
+    /// then compiles in the background; until then, and while it compiles, it is interpreted: by the engine itself
+    /// (<see cref="IlInterpret"/>), or by the caller (<see cref="CpuExit.Interpret"/>). 0: a block is made the first
+    /// time, and compiled before it runs. (65,534 at most: the counts are of 16 bits.)
     /// </summary>
     public int IlHot { get; init; }
+    /// <summary>
+    /// Blocks made as CIL, with <see cref="IlHot"/>: code that has no block's code yet is interpreted by the engine
+    /// itself where it is integer code, branches, loads and stores (CpuEngine.Interpreter.cs), and the caller's
+    /// only from the first instruction that is not (<c>NUNKERNEL_CPU_IL_INTERP=0</c>: all of it the caller's).
+    /// </summary>
+    public bool IlInterpret { get; init; } = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_IL_INTERP") != "0";
 }
 
 /// <summary>
@@ -179,7 +186,8 @@ public readonly record struct CpuEngineStatistics(
     long IndirectMisses, long TlbFills, long HandBacks, long Invalidated, long PageRefills, long CacheFlushes, long Flushes, long Faults, long StoresIntoCode,
     long Announced = 0, long PagesChecked = 0, long TwoPageAccesses = 0, long Switches = 0, long BroughtBack = 0, TimeSpan SwitchTime = default,
     long HostInstructions = 0, long RegisterMaps = 0, long MapChanges = 0, long IlBytes = 0, TimeSpan JitTime = default,
-    long IlCompiledLater = 0, long IlStretches = 0, TimeSpan InBlocks = default, long IlPromoted = 0, TimeSpan JitWait = default, long IlPendingHits = 0)
+    long IlCompiledLater = 0, long IlStretches = 0, TimeSpan InBlocks = default, long IlPromoted = 0, TimeSpan JitWait = default, long IlPendingHits = 0,
+    long OwnInstructions = 0, long OwnStretches = 0, long OwnLeftOver = 0)
 {
     /// <summary>The counters of two engines together.</summary>
     public static CpuEngineStatistics operator +(CpuEngineStatistics a, CpuEngineStatistics b) => new(
@@ -190,7 +198,8 @@ public readonly record struct CpuEngineStatistics(
         a.Switches + b.Switches, a.BroughtBack + b.BroughtBack, a.SwitchTime + b.SwitchTime, a.HostInstructions + b.HostInstructions,
         Math.Max(a.RegisterMaps, b.RegisterMaps), a.MapChanges + b.MapChanges, a.IlBytes + b.IlBytes, a.JitTime + b.JitTime,
         a.IlCompiledLater + b.IlCompiledLater, a.IlStretches + b.IlStretches, a.InBlocks + b.InBlocks, a.IlPromoted + b.IlPromoted,
-        a.JitWait > b.JitWait ? a.JitWait : b.JitWait, a.IlPendingHits + b.IlPendingHits); // (the JIT's threads are the process's: the same for every engine)
+        a.JitWait > b.JitWait ? a.JitWait : b.JitWait, a.IlPendingHits + b.IlPendingHits, // (the JIT's threads are the process's: the same for every engine)
+        a.OwnInstructions + b.OwnInstructions, a.OwnStretches + b.OwnStretches, a.OwnLeftOver + b.OwnLeftOver);
 }
 
 /// <summary>
@@ -285,7 +294,9 @@ public sealed unsafe partial class CpuEngine : IDisposable
         // engine looks a block up at every exit, and a page's own few are nearer than all of them together
         public readonly Dictionary<int, Block> ByPc = [];
         public Dictionary<int, Block>? Dead;
-        public Dictionary<int, int>? Heat; // (blocks made as CIL, CpuEngineOptions.IlHot) how often code not made yet was reached, by pc
+        // (blocks made as CIL, CpuEngineOptions.IlHot) how often code not made yet was reached, by instruction of the
+        // page; BlockThere where the page has a block (the engine's interpreter goes by it: CpuEngine.Interpreter.cs)
+        public ushort[]? Heat;
         public byte Life;           // for how many turns of its address space its slot comes back unasked (CpuEngine.Asked),
         public ushort AskedAt;      // and the turn in which it was asked for last
     }
@@ -495,6 +506,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         }
         _translator = new Translator(this);
         if (options.Backend == CpuBackend.Il) _il = new IlTranslator(this, _translator);
+        StartOwn();
         *(uint*)(_state + SMxcsrClean) = 0x1F80; // every exception masked, round to nearest, no flags
         new Span<byte>(_state + SJc, JcSize * JcEntry).Fill(0xFF);
         new Span<byte>(_state + STlbR, TlbSize * 32).Fill(0xFF);
@@ -526,7 +538,8 @@ public sealed unsafe partial class CpuEngine : IDisposable
     public CpuEngineStatistics Statistics => new(_translatedBlocks, _translatedInsns, A.P - _hotStart, ColdP - _coldStart,
         Stopwatch.GetElapsedTime(0, _translateTicks), _nativeExits, _linkExits, _indirectMisses, _tlbFills, _handBacks, _invalidated, _refills, _cacheFlushes, _flushes, _faults, _unprotected, _announcedPages, _checks, _twoPages,
         _switches, _broughtBack, Stopwatch.GetElapsedTime(0, _switchTicks), *(long*)(_state + SHost), _maps.Count, _mapChanges,
-        _il?.IlBytes ?? 0, Stopwatch.GetElapsedTime(0, _il?.JitTicks ?? 0), _ilInstalled, _ilStretches, Stopwatch.GetElapsedTime(0, BlockTicks), _ilPromoted, Stopwatch.GetElapsedTime(0, IlCompilerWaitTicks), _ilPendingHits);
+        _il?.IlBytes ?? 0, Stopwatch.GetElapsedTime(0, _il?.JitTicks ?? 0), _ilInstalled, _ilStretches, Stopwatch.GetElapsedTime(0, BlockTicks), _ilPromoted, Stopwatch.GetElapsedTime(0, IlCompilerWaitTicks), _ilPendingHits,
+        _ownInstructions, _ownStretches, _ownLeftOver);
 
     // ---- NZCV, as generated code keeps it when it is not in the host's flags ----
 
@@ -1199,7 +1212,11 @@ public sealed unsafe partial class CpuEngine : IDisposable
         _invalidated++;
         PageCode page = b.Page;
         page.Blocks.RemoveAt(index);
-        if (b.Owner is null) page.ByPc.Remove(Key(b.Pc, b.Form));
+        if (b.Owner is null)
+        {
+            page.ByPc.Remove(Key(b.Pc, b.Form));
+            if (b.Form == Form.Grouped && page.Heat is { } heat) heat[(int)(b.Pc >> 2) & 0x3FF] = 0;
+        }
         // (a region across pages goes with what it read of another page, and its shadows there with it)
         if (b.Owner is { Gone: false } owner && owner.Page.Blocks.IndexOf(owner) is int at and >= 0) Invalidate(owner, at);
         if (b.Shadows is { } shadows)
@@ -1289,7 +1306,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         if (page is null) return TranslateResult.NotExecutable;
         if (page.ByPc.TryGetValue(Key(pc), out Block? block))
         {
-            ExitCount = block.InterpCount; ExitWord = block.FirstWord;
+            ExitCount = CountOf(block); ExitWord = block.FirstWord;
             return block.Entry != 0 ? TranslateResult.Native : TranslateResult.Interpreted;
         }
         if (CacheFull)
@@ -1301,7 +1318,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         block = _il is not null && Opt.IlHot > 0 ? Heat(pc, page) : Make(pc, page, Form.Grouped);
         if (block.Entry == 0)
         {
-            ExitCount = block.InterpCount; ExitWord = block.FirstWord;
+            ExitCount = CountOf(block); ExitWord = block.FirstWord;
             return TranslateResult.Interpreted;
         }
         return TranslateResult.Native;
@@ -1347,6 +1364,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         // (made from something else than the page's snapshot holds: the page has changed, and its blocks need a look)
         if (page.Of.SnapshotValid && !Same(block, page.Of.Snapshot)) page.Of.SnapshotValid = false;
         page.ByPc.Add(Key(pc, form), block);
+        if (form == Form.Grouped && page.Heat is { } heat) heat[(int)(pc >> 2) & 0x3FF] = BlockThere;
         page.Blocks.Add(block);
         if (block.Entry == 0 && !block.Pending) return block;
         _translatedBlocks++;

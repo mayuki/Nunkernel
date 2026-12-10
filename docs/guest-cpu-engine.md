@@ -1102,13 +1102,15 @@ checks of code, the run loop and its ways out are the engine's own; what a block
   1.12, with the regions' CIL two to three times as long): library functions are in the regions of all their hot
   callers, at the JIT's price, which competes with the guest for the host's cores.
 - **Hot code only, compiled in the background** (`CpuEngineOptions.IlHot`, `NUNKERNEL_CPU_IL_HOT`; the kernel's
-  host has 128, a64x 0). Code that no block is made for is counted where the engine reaches it; till it has been
-  reached so often the engine leaves with `CpuExit.Interpret` for the stretch to the next jump, and kwemu
-  interprets it. Then the block is made: its CIL is emitted on the engine's thread (a few µs), the JIT
-  compiles it on a thread of its own, and the engine takes the code in at its next look-up, interpreting the
-  block meanwhile. 128 is about what interpreting a block costs (3 µs a way out to kwemu and back) against the JIT's
-  0.4 ms. The JIT has all the cores but one, one to four threads (`NUNKERNEL_CPU_IL_THREADS`), and takes first
-  the block that has been reached most while it waited (The first tier, below).
+  host has 256, a64x 0). Code that no block is made for is counted where the engine reaches it; till it has been
+  reached so often it is interpreted, a stretch at a time: by the engine itself where it is integer code (The
+  engine's own interpreter, below), and from the first instruction that is not by kwemu, for which the engine
+  leaves with `CpuExit.Interpret` and the stretch to the next jump. Then the block is made: its CIL is emitted on
+  the engine's thread (a few µs), the JIT compiles it on a thread of its own, and the engine takes the code in at
+  its next look-up, interpreting the block meanwhile. (The threshold was 128 while every stretch was a way out to
+  kwemu and back: 3 µs against the JIT's 0.4 ms.) The JIT has all the cores but one, one to four threads
+  (`NUNKERNEL_CPU_IL_THREADS`), and takes first the block that has been reached most while it waited (The first
+  tier, below).
 - What it has: the integer instructions; loads and stores of every kind, of FP and SIMD registers too; exclusives,
   CAS and LSE atomics, for several CPUs as the machine code has them (`Interlocked`'s compare-and-swaps and swaps,
   a store-exclusive a compare-and-swap against what its load-exclusive read, a load-acquire a volatile load and a
@@ -1236,6 +1238,7 @@ runs, ms:
 | regions of loops only (`IL_REGION_LOOPS=1`) | 44.5 | |
 | regions as a second tier | 42.8 | 160.8 |
 | and three threads of the JIT, now the default here | 38.9 | |
+| and the engine's own interpreter first, with a threshold of 256 (in turns with the line above, which then took 42.4 to 43.9 and 174.7) | 31.1–31.5 | 154.6 |
 
 - Every step prints the same on CIL as on the machine code. What first left Node.js and the SDK to the
   interpreter was cryptographic: OpenSSL's AES-GCM, SHA-1, SHA-256 and SHA-512 by A64's instructions for them and
@@ -1267,13 +1270,15 @@ that blocks call 10 %, the engine 7 %, its dictionaries 5.5 %, the CIL emitted 2
   what kwemu costs is the code it sees the first time and decodes, not the blocks it runs again. With one thread
   (`NUNKERNEL_CPU_IL_THREADS=1`, as on a host of two cores) Node.js took 52.5 and 56.4 s for 62.5 and 67.8 (34 M
   calls of the interpreter for 122 M), and the shell's first round awk 1.52 s for 1.89, the loop 0.56 for 0.78.
-- The stretch to a block's first jump is found once and kept in the upper half of its count (the classification of
-  its words each time was a percent of the samples).
+- The stretch to a block's first jump was found once and kept in the upper half of its count (the classification
+  of its words each time was a percent of the samples); it is found when kwemu is asked for one, which the
+  engine's own interpreter has made a twentieth as often.
 - A threshold of 32, 64 or 96 instead of 128 made no difference that the turns could tell (32 doubled the JIT's
   work and its queue: 247 ms a compile), nor did the queue in reverse order. kwemu's flushes for the guest's IC
   IVAU were 2,433 in the session: not why it decodes.
 - What is left of the first tier is kwemu's interpreter on code it sees the first time, and the engine's ways out
-  (6 M to link and 5 M indirect, most of them into code not compiled yet).
+  (6 M to link and 5 M indirect, most of them into code not compiled yet). The first is what the engine's own
+  interpreter took (below).
 
 **Shorter CIL.** What a block's CIL is (`IL_SIZES=1`, the shell's workloads): its instructions 53 %, 54 bytes
 each; the ways out of TLB misses 17 % (55 bytes each), the pairs' way of their own where the TLB has no entry for
@@ -1341,6 +1346,62 @@ stands out, and a DynamicMethod can turn off none of them but all at once.
 
 What is left is the JIT's own speed: each KB of CIL a third of a millisecond of a core, whatever is in it.
 
+**The engine's own interpreter** (`CpuEngine.Interpreter.cs`, 700 lines; `CpuEngineOptions.IlInterpret`, on with
+a threshold; `NUNKERNEL_CPU_IL_INTERP=0`: kwemu's alone, as before). kwemu's JIT has its interpreter beside it,
+and compiles 1,300 modules where the engine compiled 68,000 methods; the engine's first tier was the same
+interpreter, but reached by leaving the engine. In Node.js that was 10.0 s of `kw_run`'s 44.2: 211 M instructions
+in 16.8 M calls, 0.6 µs a call for 12.6 instructions, fifty times what they take. Of the stretches 93 % were
+integer code throughout (84 % of the instructions): arithmetic with an immediate 24 % of the instructions, with
+registers 17 %, branches 20 %, loads and stores 35 %, FP and SIMD with their loads and stores 2.8 %, exclusives
+and atomics 0.24 %, SVC and the system instructions 0.1 %. So what has no block's code yet the engine interprets
+itself:
+
+- **What it runs**: the integer instructions, branches, loads and stores by every addressing mode (pairs,
+  literals, of FP and SIMD registers too), hints, barriers, TPIDR_EL0 and SVC. Straight from the words, by a
+  switch on an instruction's class each time, with nothing decoded ahead or kept: what kwemu's interpreter costs
+  is decoding code it sees the first time, and code that runs a few times is all the first tier sees; there is
+  nothing to drop when code changes. It reads and writes the register file and NZCV as blocks leave them at their
+  ways out, looks into their TLB and fills it by the run loop's way (`FillTlb`, so a store into a page of code is
+  taken as a block's is), and gives a fault, a system call and the budget's end as blocks do, the budget to the
+  instruction.
+- **What it leaves**: FP and SIMD arithmetic, exclusives and atomics, the other system instructions, an access
+  that lies in two pages, and every encoding it does not know for sure. From such an instruction on the stretch
+  is kwemu's as before: 1.0 M calls in Node.js for 16.1 M, 0.85 s for 9.0.
+- **From stretch to stretch.** A stretch ends where a branch is taken, and the way round the run loop to the next
+  (the look-up of a block there, then of its count: two dictionaries) cost as much as the stretch, 0.11 µs each
+  (perf: the interpreter 6.8 % of the guest threads' samples, the dictionaries and the loop as much). The counts
+  are now an array of each page (`PageCode.Heat`: 16 bits an instruction, and a mark where the page has a block),
+  and where a branch leads on in the same page, to code that has no block and is not about to get one, the
+  interpreter counts the arrival itself and goes on, after a look for an interrupt and for another CPU's news,
+  as a block has at its start. The engine's time around its blocks went from 8.2 and 8.9 s to 7.5 and 8.5 (with
+  a threshold of 512, where it interprets twice as much, from 10.2 and 11.0 to 9.4 and 9.7).
+- **Node.js**, three sessions of each in turns: 31.1, 31.1 and 31.5 s, for 42.4, 43.9 and 43.3 with kwemu's
+  interpreter first and the threshold of then; `kw_run` 27.0 to 27.3 s for 38.6 to 39.9 (the engine 26.0 to 26.3
+  for 28.6 to 29.4, kwemu 0.85 for 8.8 to 9.2). The engine interprets 183 M instructions in 24.5 M stretches, 15 ns
+  an instruction, and leaves 1.0 M stretches to kwemu from an instruction that is not its own. `npm ls` took 10.8
+  to 11.2 s for 14.4 to 16.2, the three benchmarks 5.4 to 5.6 for 8.7 to 8.8, `node -e` 0.82 to 0.88 for 1.29 to
+  1.30; every step prints the same.
+- **The threshold.** A first tier at a fiftieth of the price lets code wait longer for its block. With 128, 256
+  and 512 Node.js took the same (`kw_run` 26.7 and 29.6 s, 28.6 and 30.1, 27.8 and 28.7, in turns; 1,024 a
+  tenth more), while the JIT's threads took 62 to 68 s, 53 to 58 and 44 for 63,600 methods, 49,300 and 35,000,
+  and a block waited 240 to 280 ms for the JIT, 35 to 70 and 14: the queue had grown with a guest that asks
+  sooner. The kernel's host has 256 now, a sixth less of the JIT's work and of the CIL (118 MB for 138) for the
+  same time; the shell's workloads took the same with each.
+- **The SDK script**, once each: 154.6 s for 174.7; `kw_run` 130.4 s for 166.8, of which kwemu 3.2 s (33 M
+  instructions in 1.7 M calls) for 27.2 (380 M in 38.0 M); the engine interprets 401 M instructions in 55.5 M
+  stretches itself; the JIT's threads took 125.5 s for 149.7, for 117,900 methods of 274 MB of CIL where they
+  were 166,200 of 317 MB. Every step prints the same.
+- **The shell's workloads** (four boots of each in turns, four rounds a boot): 11.6 to 11.8 s for 12.8, the first
+  round's loop 0.35 s for 0.40, sort 0.54 for 0.63, gzip 0.19 for 0.21, awk the same (its FP).
+- **Checked**: `eng/a64x --fuzz` with `FUZZ_OWN=1` has the interpreter run each test, not a block: 9.1 M tests
+  on x64 (13.3 M instructions; 2 M of them one instruction alone) and 320,000 on arm64 (qemu-user) without a
+  difference from Unicorn. The unit tests run 300,000 tests both ways from the same registers and data
+  (`GoldenTests`: what the interpreter runs as far as the block must leave the block's registers and data) and
+  the two tiers on small programs (`FirstTierTests`: all interpreted, hot and taken over by a block, calls, the
+  budget's end). The kernel's tests of the engine, whose bounds on the interpreted share blocks made as CIL did
+  not meet, pass on CIL. As an arm64 process (qemu-user), the base shell's smoke test leaves kwemu 0.13 M
+  instructions of 56 M, for 27 M of 89 M.
+
 **Under the kernel.** The five workloads of the base shell (`--distro none`), three rounds in one boot each, every
 configuration in the same hour; the third round, and the whole run (boot, the files the workloads use, three
 rounds), seconds:
@@ -1376,8 +1437,9 @@ rounds), seconds:
   the TLB's misses among them, and the JIT spills. The stores' share is mostly the samples' skid from the loads
   and look-ups before them. Kwemu's interpreter is 4.6 % of the samples, the ways out to it and back (the
   engine's loop, the host's, NZCV as four bits) 0.6 %: an interpreter reached without leaving the engine would
-  save less than a hundredth; and a threshold of 64 or 256 instead of 128 changed the session's time by nothing
-  measurable.
+  save less than a hundredth of these rounds (of a session with its first rounds it saved a twelfth: The
+  engine's own interpreter, above); and a threshold of 64 or 256 instead of 128 changed the session's time by
+  nothing measurable.
 - Guest registers as arguments (`NUNKERNEL_CPU_IL_ARGS`, a list of registers): SP, X0 and X1 (or X8) after the
   method's three arguments, in the host's registers from block to block, the argument the register within the
   method and stored on every way out. The JIT keeps them in its registers as asked, but the shell's workloads
@@ -1390,8 +1452,8 @@ rounds), seconds:
 
 **What follows.** RyuJIT makes good code of AArch64 seen directly: where code loops it is within a tenth or two of
 a translator written for the purpose, and a region of a loop's blocks can be faster. Its price makes it a second
-tier, for hot code, compiled in the background, which is how it runs here under the kernel; the first tier is
-kwemu's interpreter, a twentieth of the time. On x64 the engine's own translator is cheaper and its code as good or
+tier, for hot code, compiled in the background, which is how it runs here under the kernel; the first tier is an
+interpreter of integer code in the engine itself, with kwemu's behind it for what that leaves. On x64 the engine's own translator is cheaper and its code as good or
 better, so CIL is for the hosts it makes no code for: on arm64 this is an engine that runs where only kwemu runs
 now, and on x64 it says what such an engine would be. What would make it better there is what goes on in a block,
 where nine tenths of the time is; neither the machine code's groups of accesses nor registers stored on the ways
@@ -1407,7 +1469,8 @@ groups of accesses (`IL_GROUP_LEAST=n`, of n accesses at least, three by default
 `NUNKERNEL_CPU_IL_THREADS` the JIT's threads for blocks compiled in the background (by default all the cores but
 one, one to four), `IL_JIT_ORDER=fifo` their queue in the order asked for, `NUNKERNEL_CPU_IL_PROMOTE=n` the entries after which a block gets its region (0: regions with
 every block, as before), `NUNKERNEL_CPU_IL_UNOPT=1` blocks compiled without the JIT's optimizations until then,
-`IL_JIT_LOG=file` the bytes of CIL and the JIT's microseconds of every compile (written at the process's end), `IL_REGION_LOOPS=1` regions of loops only, `NUNKERNEL_CPU_IL_STRETCH=n` the least the interpreter runs of code not made yet (longer stretches
+`IL_JIT_LOG=file` the bytes of CIL and the JIT's microseconds of every compile (written at the process's end),
+`NUNKERNEL_CPU_IL_INTERP=0` all code without a block's code kwemu's to interpret (none of it the engine's own), `IL_REGION_LOOPS=1` regions of loops only, `NUNKERNEL_CPU_IL_STRETCH=n` the least the interpreter runs of code not made yet (longer stretches
 were not faster); `NUNKERNEL_CPU_TIMES=1` times `kw_run`, the engine, its blocks and kwemu's interpreter (`-v`
 prints them), and `IL_COUNT=1` has every method count its entries where the machine code counts its host
 instructions (`-v` prints the count as theirs).

@@ -51,37 +51,49 @@ public sealed unsafe partial class CpuEngine
     // (diagnostics: NUNKERNEL_CPU_IL_STRETCH=n has the interpreter run at least n instructions of code not made yet)
     private static readonly int s_stretch = int.TryParse(Environment.GetEnvironmentVariable("NUNKERNEL_CPU_IL_STRETCH"), out int n) ? n : 0;
 
+    /// <summary>In a page's counts (PageCode.Heat): a block of the page starts here.</summary>
+    private const ushort BlockThere = 0xFFFF;
+    private ushort _hotLess1; // (a count of BlockThere is past it too)
+
     /// <summary>
     /// Code at pc that no block has been made for: counted, and made once it has been reached so often (to be
     /// compiled in the background); until then a stretch for the interpreter, to the first jump.
     /// </summary>
     private Block Heat(ulong pc, PageCode page)
     {
-        int key = Key(pc);
-        // (the count in the low half; in the upper, the stretch to the first jump once it has been found)
-        ref int heat = ref CollectionsMarshal.GetValueRefOrAddDefault(page.Heat ??= [], key, out _);
-        if ((++heat & 0xFFFF) >= Opt.IlHot)
-        {
-            page.Heat.Remove(key);
-            return Make(pc, page, Form.Grouped);
-        }
+        ref ushort heat = ref (page.Heat ??= NewHeat(page))[(int)(pc >> 2) & 0x3FF];
+        if (heat >= _hotLess1) return Make(pc, page, Form.Grouped);
+        heat++;
         _ilStretches++;
-        byte* source = page.Source;
-        int n = heat >>> 16;
-        if (n == 0)
-        {
-            for (ulong p = pc, end = (pc | 0xFFF) + 1; p < end && n < Opt.MaxBlock; p += 4)
-            {
-                n++;
-                if ((_translator.ClassOf(*(uint*)(source + (p & 0xFFF))) & (Fc.Jump | Fc.End)) != 0) break;
-            }
-            heat |= n << 16;
-        }
         _notMade.Pc = pc;
-        _notMade.InterpCount = Math.Max(n, s_stretch);
-        _notMade.FirstWord = *(uint*)(source + (pc & 0xFFF));
+        _notMade.Page = page;
+        _notMade.InterpCount = 0; // (found when it is asked for: CountOf)
+        _notMade.FirstWord = *(uint*)(page.Source + (pc & 0xFFF));
         return _notMade;
     }
+
+    private static ushort[] NewHeat(PageCode page)
+    {
+        ushort[] heat = new ushort[0x400];
+        foreach (int key in page.ByPc.Keys)
+            if (key >> 10 == (int)Form.Grouped) heat[key & 0x3FF] = BlockThere;
+        return heat;
+    }
+
+    /// <summary>How many instructions from pc are a stretch for the interpreter: to the first jump, as a block's are.</summary>
+    private int StretchAt(byte* source, ulong pc)
+    {
+        int n = 0;
+        for (ulong p = pc, end = (pc | 0xFFF) + 1; p < end && n < Opt.MaxBlock; p += 4)
+        {
+            n++;
+            if ((_translator.ClassOf(*(uint*)(source + (p & 0xFFF))) & (Fc.Jump | Fc.End)) != 0) break;
+        }
+        return Math.Max(n, s_stretch);
+    }
+
+    /// <summary>How many instructions from a block's pc are the interpreter's, of a block without code.</summary>
+    private int CountOf(Block b) => b.InterpCount != 0 ? b.InterpCount : b.InterpCount = StretchAt(b.Page.Source, b.Pc);
 
     /// <summary>
     /// Whether a block of the page at pc is worth a place in another's region: always where blocks are made the first
@@ -90,8 +102,7 @@ public sealed unsafe partial class CpuEngine
     internal bool Warm(PageCode page, ulong pc)
     {
         if (Opt.IlHot <= 0) return true;
-        int key = Key(pc);
-        return page.ByPc.ContainsKey(key) || page.Heat is { } heat && heat.TryGetValue(key, out int n) && (n & 0xFFFF) >= Opt.IlHot / 4;
+        return page.ByPc.ContainsKey(Key(pc)) || page.Heat is { } heat && heat[(int)(pc >> 2) & 0x3FF] >= Opt.IlHot / 4;
     }
 
     // ---- the second tier: regions of what is entered most ----
@@ -211,7 +222,7 @@ public sealed unsafe partial class CpuEngine
     /// <summary>The way out for a block without code: the interpreter's for so many instructions.</summary>
     private CpuExit NotMade(Block b)
     {
-        ExitCount = b.InterpCount;
+        ExitCount = CountOf(b);
         ExitWord = b.FirstWord;
         if (b.Pending) { b.PendingHits++; _ilPendingHits++; return CpuExit.Interpret; }
         return b == _notMade ? CpuExit.Interpret : CpuExit.Unsupported;
@@ -263,7 +274,7 @@ public sealed unsafe partial class CpuEngine
         /// has code) as much as a block reached as often as makes one.
         /// </summary>
         private static int Priority(Block b) => b.Replaces is not null ? RegionPriority : b.PendingHits;
-        private const int RegionPriority = 128; // (the default IlHot)
+        private const int RegionPriority = 128;
 
         public static void Queue(Block b, Action compile)
         {
@@ -394,7 +405,12 @@ public sealed unsafe partial class CpuEngine
         {
             Block? block = LookupOrMake(pc);
             if (block is null) return CpuExit.NoBlock;
-            if (block.Entry == 0) return NotMade(block);
+            if (block.Entry == 0)
+            {
+                if (!RunOwn(block, x, ref budget, out CpuExit way)) return way;
+                if (Opt.NoChain) return CpuExit.Block;
+                continue;
+            }
             nint host = block.Entry;
         enter:
             *(int*)(_state + SRetDepth) = 0; // (no frame of a guest call is left: their return addresses go)
@@ -422,7 +438,11 @@ public sealed unsafe partial class CpuEngine
                             goto enter;
                         }
                         if (LookupOrMake(site.Target) is not { } target) return CpuExit.NoBlock;
-                        if (target.Entry == 0) return NotMade(target);
+                        if (target.Entry == 0)
+                        {
+                            if (!RunOwn(target, x, ref budget, out CpuExit way)) return way;
+                            continue;
+                        }
                         if (site.Across) *(uint*)(site.Cell + 8) = target.Page.Id;
                         Link(site.Cell, target);
                         host = target.Entry;
@@ -450,7 +470,11 @@ public sealed unsafe partial class CpuEngine
                             goto enter;
                         }
                         if (LookupOrMake(pc) is not { } target) return CpuExit.NoBlock;
-                        if (target.Entry == 0) return NotMade(target);
+                        if (target.Entry == 0)
+                        {
+                            if (!RunOwn(target, x, ref budget, out CpuExit way)) return way;
+                            continue;
+                        }
                         *(ulong*)entry = pc;
                         *(nint*)(entry + 8) = target.Entry;
                         *(uint*)(entry + 16) = target.Page.Id;

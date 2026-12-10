@@ -374,15 +374,31 @@ internal sealed unsafe class FuzzCases : IGuestPages, IDisposable
     /// instructions ran as machine code (the rest is the interpreter's: nothing of it has happened); null when the
     /// first instruction has no translation. NZCV is in <see cref="Regs"/> afterwards.
     /// </summary>
-    public (CpuExit Exit, int Ran)? Run(CpuEngine e, ulong pc)
+    /// <param name="own">Not 0: so many instructions by the engine's own interpreter (CpuEngine.Interpreter.cs), not as a block.</param>
+    /// <param name="again">On the registers of the test before (<see cref="Start"/>), not on new ones.</param>
+    public (CpuExit Exit, int Ran)? Run(CpuEngine e, ulong pc, int own = 0, bool again = false)
     {
-        RandomRegisters();
-        ((ulong*)Regs)[32] = pc;
-        Buffer.MemoryCopy(Regs, Start, RegsSize, RegsSize);
+        if (again) Buffer.MemoryCopy(Start, Regs, RegsSize, RegsSize);
+        else
+        {
+            RandomRegisters();
+            ((ulong*)Regs)[32] = pc;
+            Buffer.MemoryCopy(Regs, Start, RegsSize, RegsSize);
+        }
         e.Flags = CpuEngine.FlagsFromNzcv(*(uint*)(Regs + OffNzcv));
         e.Monitor = null;
-        if (e.Translate(pc) != TranslateResult.Native) return null;
         const long Budget = 1000;
+        if (own > 0)
+        {
+            long left = Budget;
+            CpuExit way = e.InterpretAlone(Regs, ref left, own);
+            // (for a test all of these are: this instruction has not run)
+            if (way is CpuExit.Fault or CpuExit.Unsupported or CpuExit.NoBlock) way = CpuExit.HandBack;
+            if (way is not (CpuExit.Block or CpuExit.HandBack)) throw new InvalidOperationException($"the engine's interpreter came back with {way} at {((ulong*)Regs)[32]:x}");
+            *(uint*)(Regs + OffNzcv) = CpuEngine.NzcvFromFlags(e.Flags);
+            return (way, (int)(Budget - left));
+        }
+        if (e.Translate(pc) != TranslateResult.Native) return null;
         long budget = Budget;
         CpuExit exit = e.Run(Regs, ref budget);
         if (exit == CpuExit.Fault) exit = CpuExit.HandBack; // (for a test both are: this instruction has not run)
@@ -421,6 +437,59 @@ internal sealed unsafe class FuzzCases : IGuestPages, IDisposable
             }
         }
         return digests;
+    }
+
+    /// <summary>
+    /// Runs count tests twice from the same registers and data: as a block, and by the engine's own interpreter
+    /// (CpuEngine.Interpreter.cs). Gives how many tests the interpreter ran as far as the block (the others have an
+    /// instruction that is not its own, which it leaves before anything of it has happened), and the first of these
+    /// that it left with other registers or other data than the block; null when there is none.
+    /// </summary>
+    public (long Compared, string? Differs) OwnAgainstBlocks(long count)
+    {
+        byte* data = Memory + DataBase;
+        byte* before = (byte*)NativeMemory.Alloc((nuint)DataSize), after = (byte*)NativeMemory.Alloc((nuint)DataSize), regs = (byte*)NativeMemory.Alloc(RegsSize);
+        try
+        {
+            long done = 0, compared = 0;
+            while (done < count)
+            {
+                using CpuEngine e = NewEngine(lazyFlags: false);
+                foreach (var (pc, n) in NewRound(e, count - done))
+                {
+                    done++;
+                    Buffer.MemoryCopy(data, before, DataSize, DataSize);
+                    if (Run(e, pc) is not var (exit, ran)) continue;
+                    Buffer.MemoryCopy(Regs, regs, RegsSize, RegsSize);
+                    Buffer.MemoryCopy(data, after, DataSize, DataSize);
+                    Buffer.MemoryCopy(before, data, DataSize, DataSize);
+                    var (ownExit, ownRan) = Run(e, pc, own: n, again: true)!.Value;
+                    if (ownRan == ran)
+                    {
+                        compared++;
+                        // (a block's FP instruction that goes to the interpreter after all may have left a flag in
+                        // FPSR, which is nothing the engine's interpreter writes)
+                        *(uint*)(Regs + OffFpsr) = *(uint*)(regs + OffFpsr);
+                        string? what = ownExit != exit ? $"came back with {ownExit}, the block with {exit}"
+                            : new ReadOnlySpan<byte>(Regs, RegsSize).CommonPrefixLength(new ReadOnlySpan<byte>(regs, RegsSize)) is var at and < RegsSize
+                                ? $"left other registers than the block (at byte {at} of the register file: {*(ulong*)(Regs + (at & ~7)):x} for {*(ulong*)(regs + (at & ~7)):x})"
+                            : !new ReadOnlySpan<byte>(data, (int)DataSize).SequenceEqual(new ReadOnlySpan<byte>(after, (int)DataSize)) ? "left other data than the block"
+                            : null;
+                        if (what is not null)
+                        {
+                            string words = string.Join(' ', Enumerable.Range(0, n).Select(i => (*(uint*)(Memory + pc + (ulong)i * 4)).ToString("x8")));
+                            return (compared, $"test {done - 1} at {pc:x} ({words}): after {ran} instructions the engine's interpreter {what}");
+                        }
+                    }
+                    Buffer.MemoryCopy(after, data, DataSize, DataSize);
+                }
+            }
+            return (compared, null);
+        }
+        finally
+        {
+            NativeMemory.Free(before); NativeMemory.Free(after); NativeMemory.Free(regs);
+        }
     }
 
     public void Dispose()
