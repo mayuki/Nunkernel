@@ -180,20 +180,34 @@ if (opts.Verbose && machine.Timings is { } t)
     Console.Error.WriteLine($"[host] parse {t.Parse.TotalMilliseconds:F0} ms, {(t.Precompiled ? "load the precompiled kernel" : "compile")} {t.Compile.TotalMilliseconds:F0} ms, instantiate {t.Instantiate.TotalMilliseconds:F0} ms");
 }
 
-var forwards = new List<PortForward>();
+var forwards = new List<IDisposable>();
 foreach (var spec in opts.Forwards)
 {
-    var parts = spec.Split(':');
+    bool udp = spec.EndsWith("/udp", StringComparison.OrdinalIgnoreCase);
+    var parts = (udp || spec.EndsWith("/tcp", StringComparison.OrdinalIgnoreCase) ? spec[..^4] : spec).Split(':');
     if (parts.Length != 2 || !int.TryParse(parts[0], out int hostPort) || !int.TryParse(parts[1], out int guestPort)
         || hostPort is < 1 or > 65535 || guestPort is < 1 or > 65535)
     {
-        Console.Error.WriteLine($"[host] --forward HOSTPORT:GUESTPORT (ports 1 to 65535), not {spec}");
+        Console.Error.WriteLine($"[host] --forward HOSTPORT:GUESTPORT[/udp] (ports 1 to 65535), not {spec}");
+        return 2;
+    }
+    if (udp && network is null)
+    {
+        Console.Error.WriteLine($"[host] --forward {spec}: UDP goes through the network (drop --no-net)");
         return 2;
     }
     try
     {
-        forwards.Add(machine.ForwardPort(hostPort, guestPort));
-        Console.Error.WriteLine($"[host] forwarding 127.0.0.1:{hostPort} to the guest's 127.0.0.1:{guestPort}");
+        if (udp)
+        {
+            forwards.Add(machine.ForwardUdpPort(hostPort, guestPort));
+            Console.Error.WriteLine($"[host] forwarding UDP 127.0.0.1:{hostPort} to the guest's port {guestPort} (from 10.0.2.2)");
+        }
+        else
+        {
+            forwards.Add(machine.ForwardPort(hostPort, guestPort));
+            Console.Error.WriteLine($"[host] forwarding 127.0.0.1:{hostPort} to the guest's 127.0.0.1:{guestPort}");
+        }
     }
     catch (System.Net.Sockets.SocketException ex)
     {
@@ -461,9 +475,10 @@ internal sealed record CliOptions
           --no-net           no network (by default a user-mode NAT of TCP and UDP over host sockets:
                              the guest is 10.0.2.15, the gateway 10.0.2.2 is the host's 127.0.0.1, DNS 10.0.2.3)
           --net-mtu N        the MTU handed out by DHCP
-          --forward HOSTPORT:GUESTPORT
+          --forward HOSTPORT:GUESTPORT[/udp]
                              forward the host's 127.0.0.1:HOSTPORT to the guest's 127.0.0.1:GUESTPORT (over vsock;
-                             repeatable)
+                             repeatable); with /udp, UDP datagrams to the guest's GUESTPORT, from 10.0.2.2 (through
+                             the network)
           --mount HOSTDIR:GUESTPATH[:ro]
                              mount a host directory in the guest (9p over vsock; repeatable)
           --input "TEXT"     type TEXT into the console (\n = Enter, ^C = Ctrl-C, {N} = wait N seconds)

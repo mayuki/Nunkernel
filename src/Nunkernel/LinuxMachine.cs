@@ -593,6 +593,19 @@ public sealed class LinuxMachine : IAsyncDisposable
         return new PortForward(this, new System.Net.IPEndPoint(bindAddress ?? System.Net.IPAddress.Loopback, hostPort), guestPort, _options.Log);
     }
 
+    /// <summary>
+    /// Listens for UDP on <paramref name="hostPort"/> (on 127.0.0.1 unless <paramref name="bindAddress"/> says otherwise;
+    /// 0 picks a free port) and forwards the datagrams to the guest's <paramref name="guestPort"/> on its network
+    /// (10.0.2.15), from the gateway: it needs <see cref="LinuxMachineOptions.Network"/> to be a
+    /// <see cref="Networking.NetStack"/> (see <see cref="Networking.UdpPortForward"/>).
+    /// </summary>
+    public Networking.UdpPortForward ForwardUdpPort(int hostPort, int guestPort, System.Net.IPAddress? bindAddress = null)
+    {
+        if (_options.Network is not Networking.NetStack stack)
+            throw new InvalidOperationException("UDP is forwarded through the machine's NetStack, and it has none");
+        return new Networking.UdpPortForward(stack, new System.Net.IPEndPoint(bindAddress ?? System.Net.IPAddress.Loopback, hostPort), guestPort, _options.Log);
+    }
+
     private readonly Lock _mountLock = new();
     private P9Server? _p9;
 

@@ -17,7 +17,7 @@ internal sealed class ContainerFlags
     public readonly Option<string?> DetachKeys = DetachKeysOption();
     public readonly Option<string[]> Env = new("--env", "-e") { Description = "Set an environment variable (K=V, or K to take the host's)" };
     public readonly Option<string[]> EnvFile = new("--env-file") { Description = "Read environment variables from a file" };
-    public readonly Option<string[]> Publish = new("--publish", "-p") { Description = "Publish a port: [IP:][HOSTPORT:]PORT[/tcp]; no host port picks a free one" };
+    public readonly Option<string[]> Publish = new("--publish", "-p") { Description = "Publish a port: [IP:][HOSTPORT:]PORT[/tcp|/udp]; no host port picks a free one" };
     public readonly Option<bool> PublishAll = new("--publish-all", "-P") { Description = "Publish every exposed port on a free host port" };
     public readonly Option<string[]> Volume = new("--volume", "-v") { Description = "Mount a volume (NAME:TARGET), a host directory or file (/PATH:TARGET), or a new anonymous volume (TARGET); :ro for read-only" };
     public readonly Option<string[]> Mount = new("--mount") { Description = "type=bind|volume|tmpfs,source=...,target=...[,readonly][,tmpfs-size=...]" };
@@ -150,7 +150,7 @@ internal sealed class ContainerFlags
             foreach (string exposed in config?.ExposedPorts?.Keys ?? [])
             {
                 var (port, protocol) = SplitProtocol(exposed);
-                if (protocol == "tcp" && !ports.Any(p => p.ContainerPort == port)) ports.Add(new PortBinding(port));
+                if (protocol is "tcp" or "udp" && !ports.Any(p => p.ContainerPort == port && p.Protocol == protocol)) ports.Add(new PortBinding(port, Protocol: protocol));
             }
         }
 
@@ -239,7 +239,7 @@ internal sealed class ContainerFlags
     internal static PortBinding ParsePort(string text)
     {
         var (rest, protocol) = SplitProtocolText(text);
-        if (protocol != "tcp") throw new NotSupportedException($"-p {text}: only TCP ports are published");
+        if (protocol is not ("tcp" or "udp")) throw new NotSupportedException($"-p {text}: only TCP and UDP ports are published");
         string? ip = null;
         if (rest.StartsWith('['))
         {
@@ -269,7 +269,7 @@ internal sealed class ContainerFlags
         if (!int.TryParse(container, out int containerPort) || containerPort is < 1 or > 65535) throw new FormatException($"invalid container port in {text}");
         int hostPort = 0;
         if (host is { Length: > 0 } && (!int.TryParse(host, out hostPort) || hostPort is < 0 or > 65535)) throw new FormatException($"invalid host port in {text}");
-        return new PortBinding(containerPort, hostPort, ip is { Length: > 0 } ? ip : null);
+        return new PortBinding(containerPort, hostPort, ip is { Length: > 0 } ? ip : null, protocol);
     }
 
     private static (string Address, string Protocol) SplitProtocolText(string text)
@@ -278,7 +278,7 @@ internal sealed class ContainerFlags
         return slash < 0 ? (text, "tcp") : (text[..slash], text[(slash + 1)..].ToLowerInvariant());
     }
 
-    private static (int Port, string Protocol) SplitProtocol(string exposed)
+    internal static (int Port, string Protocol) SplitProtocol(string exposed)
     {
         var (rest, protocol) = SplitProtocolText(exposed);
         return (int.Parse(rest, CultureInfo.InvariantCulture), protocol);
@@ -757,7 +757,7 @@ internal static class ContainerCommands
     public static Command Port()
     {
         var container = new Argument<string>("CONTAINER");
-        var port = new Argument<string?>("PORT") { Arity = ArgumentArity.ZeroOrOne, Description = "PORT[/tcp]" };
+        var port = new Argument<string?>("PORT") { Arity = ArgumentArity.ZeroOrOne, Description = "PORT[/tcp|/udp]" };
         var command = new Command("port", "List a container's published ports") { container, port };
         command.SetAction((parse, cancellationToken) => Cli.RunAsync(engine =>
         {
@@ -765,8 +765,8 @@ internal static class ContainerCommands
             var ports = info.Ports.AsEnumerable();
             if (parse.GetValue(port) is { } only)
             {
-                int number = int.Parse(only.Split('/')[0], CultureInfo.InvariantCulture);
-                ports = ports.Where(p => p.ContainerPort == number);
+                var (number, protocol) = ContainerFlags.SplitProtocol(only);
+                ports = ports.Where(p => p.ContainerPort == number && p.Protocol == protocol);
                 if (!ports.Any()) throw new ContainerException($"no public port '{only}' published for {info.Name}");
                 foreach (var p in ports) Console.WriteLine($"{p.HostIp}:{p.HostPort}");
                 return Task.FromResult(0);

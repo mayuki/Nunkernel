@@ -1,10 +1,12 @@
 using System.Diagnostics;
 using System.IO.Pipelines;
+using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Threading.Channels;
 using Nunkernel.Containers.Sandboxes;
+using Nunkernel.Networking;
 
 namespace Nunkernel.Containers;
 
@@ -336,6 +338,9 @@ internal sealed class HelperServer(string store, string id, ContainerEngine engi
                     case "connect":
                         await ConnectAsync(stream, gate, request.Port);
                         break;
+                    case "udp":
+                        await UdpAsync(stream, gate, request);
+                        break;
                     case "resize":
                         await _engine.Containers.ResizeAsync(id, new TerminalSize(request.Columns, request.Rows).Validate("terminal size"), CancellationToken.None);
                         await RespondAsync(stream, gate, HelperResponse.Success);
@@ -502,6 +507,40 @@ internal sealed class HelperServer(string store, string id, ContainerEngine engi
         if (first.IsFaulted) return;
         try { await (first == toGuest ? fromGuest : toGuest); }
         catch (Exception) { }
+    }
+
+    /// <summary>A UDP flow into the guest from another container (see <see cref="ContainerService.OpenPeerUdpAsync"/>).</summary>
+    private async Task UdpAsync(NetworkStream stream, SemaphoreSlim gate, HelperRequest request)
+    {
+        if (request.Port is < 1 or > 65535 || request.SourcePort is < 1 or > 65535
+            || !IPAddress.TryParse(request.SourceAddress, out var address) || address.AddressFamily != AddressFamily.InterNetwork)
+            throw new ContainerException("invalid udp request");
+        var running = _engine.Containers.GetRunning(id) ?? throw new ContainerConflictException($"container {id[..12]} is not running");
+        var queue = new DatagramQueue();
+        var flow = running.Sandbox.OpenInboundUdp(new IPEndPoint(address, request.SourcePort), request.Port, queue)
+            ?? throw new ContainerConflictException($"a UDP flow from {address}:{request.SourcePort} to port {request.Port} is open already");
+        try
+        {
+            await RespondAsync(stream, gate, HelperResponse.Success);
+            var toClient = Task.Run(async () =>
+            {
+                await foreach (byte[] data in queue.Reader.ReadAllAsync())
+                    await HelperFrames.WriteAsync(stream, gate, HelperFrames.Datagram, data);
+            });
+            var toGuest = Task.Run(async () =>
+            {
+                while (await HelperFrames.ReadAsync(stream) is var (type, data))
+                    if (type == HelperFrames.Datagram) flow.Send(data);
+            });
+            // Until the flow ends here (idle, or the machine stops) or the client closes it
+            await Task.WhenAny(toClient, toGuest);
+            _ = toClient.ContinueWith(t => t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            _ = toGuest.ContinueWith(t => t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+        }
+        finally
+        {
+            flow.Close();
+        }
     }
 
     private async Task ExecAsync(Stream stream, SemaphoreSlim gate, HelperRequest request)
@@ -712,6 +751,41 @@ internal static class HelperClient
             try { stream.Socket.Shutdown(SocketShutdown.Send); }
             catch (Exception e) when (e is SocketException or ObjectDisposedException) { }
         });
+    }
+
+    /// <summary>Opens a UDP flow into a port of the container's guest through its helper; its datagrams go to <paramref name="events"/>.</summary>
+    public static async Task<IPeerDatagrams> OpenUdpAsync(string socket, IPEndPoint source, int port, INetworkDatagramEvents events, CancellationToken cancellationToken)
+    {
+        var stream = await ConnectAsync(socket, cancellationToken);
+        var gate = new SemaphoreSlim(1, 1);
+        try
+        {
+            await SendAsync(stream, gate, new HelperRequest { Op = "udp", Port = port, SourceAddress = source.Address.ToString(), SourcePort = source.Port }, null, cancellationToken);
+        }
+        catch
+        {
+            await stream.DisposeAsync();
+            throw;
+        }
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                while (await HelperFrames.ReadAsync(stream) is var (type, data))
+                    if (type == HelperFrames.Datagram) events.OnMessage(data);
+            }
+            catch (Exception e) when (e is IOException or ObjectDisposedException or SocketException or InvalidDataException) { }
+            events.OnClose(null);
+        }, CancellationToken.None);
+        return new HelperPeerDatagrams(stream, gate);
+    }
+
+    private sealed class HelperPeerDatagrams(NetworkStream stream, SemaphoreSlim gate) : IPeerDatagrams
+    {
+        public ValueTask SendAsync(ReadOnlyMemory<byte> data, CancellationToken cancellationToken)
+            => new(HelperFrames.WriteAsync(stream, gate, HelperFrames.Datagram, data, cancellationToken));
+
+        public void Close() => stream.Dispose();
     }
 
     public static async Task<ContainerProcess> ExecAsync(string socket, HelperRequest request, CancellationToken cancellationToken)

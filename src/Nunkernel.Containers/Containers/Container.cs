@@ -75,9 +75,9 @@ public sealed class Container : IAsyncDisposable
 
     /// <summary>The host port a container port is published on, while the container runs.</summary>
     /// <exception cref="ContainerException">The port is not published.</exception>
-    public int GetHostPort(int containerPort)
-        => Info.Ports.FirstOrDefault(p => p.ContainerPort == containerPort)?.HostPort
-            ?? throw new ContainerException($"port {containerPort} of container {Name} is not published");
+    public int GetHostPort(int containerPort, string protocol = "tcp")
+        => Info.Ports.FirstOrDefault(p => p.ContainerPort == containerPort && p.Protocol.Equals(protocol, StringComparison.OrdinalIgnoreCase))?.HostPort
+            ?? throw new ContainerException($"port {containerPort}/{protocol} of container {Name} is not published");
 
     /// <summary>The log of the main process's output; with <paramref name="follow"/>, until the container stops (restarts included).</summary>
     public IAsyncEnumerable<ContainerLogEntry> GetLogsAsync(bool follow = false, CancellationToken cancellationToken = default)

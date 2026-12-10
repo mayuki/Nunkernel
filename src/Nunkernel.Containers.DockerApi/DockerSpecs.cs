@@ -50,7 +50,7 @@ public static class DockerSpecs
             foreach (string key in (config?.ExposedPorts?.Keys ?? []).Concat(exposed).Distinct())
             {
                 var (containerPort, protocol) = ParsePortKey(key);
-                if (protocol == "tcp" && !ports.Any(p => p.ContainerPort == containerPort)) ports.Add(new PortBinding(containerPort));
+                if (protocol is "tcp" or "udp" && !ports.Any(p => p.ContainerPort == containerPort && p.Protocol == protocol)) ports.Add(new PortBinding(containerPort, Protocol: protocol));
             }
         }
 

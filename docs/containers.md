@@ -48,8 +48,8 @@ guest, with the commands in [Reproducing](#reproducing).
   Aspire 17.0.1 under `aspire run` (milestone 5): Redis, PostgreSQL, nginx, a process on the host and containers
   that reach each other by their resource names, persistent containers across runs.
 - **What it costs.** Guest code is emulated: start-up and CPU-bound work take seconds where Docker takes
-  milliseconds (the numbers below). There is no `docker build` at first, no IPv6, no published UDP port, and bind
-  mounts go through 9p (files show as uid 1000, `chown` is ignored).
+  milliseconds (the numbers below). There is no `docker build` at first, no IPv6, and bind mounts go through 9p
+  (files show as uid 1000, `chown` is ignored).
 
 ## What was checked
 
@@ -383,8 +383,8 @@ as Docker Desktop and OrbStack map `host.docker.internal` (Aspire's projects lis
 
 **In: published ports.** `-p HOSTIP:HOSTPORT:PORT` is a `PortForward`: a host listener (127.0.0.1 or the given
 address; a free port when HOSTPORT is empty or 0, which is how Testcontainers and Aspire publish everything) whose
-connections go over vsock to the guest's 127.0.0.1:PORT (kwtty CONNECT). TCP only: published UDP needs a relay in
-the guest (later).
+connections go over vsock to the guest's 127.0.0.1:PORT (kwtty CONNECT). `-p ...:PORT/udp` is a `UdpPortForward`
+on the sandbox's `NetStack` (see As built in milestone 9): the guest's server gets the datagrams from the gateway.
 
 **Between containers.** Docker networks are the engine's: a network has an ID, a name, a subnet (172.18.0.0/16 and
 on), and members with an IP, a name and aliases. A sandbox's `NetStack` gets a `ContainerNetworkBackend` (an
@@ -397,9 +397,10 @@ on), and members with an IP, a name and aliases. A sandbox's `NetStack` gets a `
   TCP connection anyway, since the address is not on its subnet. Other addresses go to host sockets.
 
 So `postgres:5432` from one container reaches PostgreSQL in another with names and aliases, which is what Aspire
-(`<resource>.dev.internal`) and Testcontainers (network aliases) use. What it does not give: the container's own
+(`<resource>.dev.internal`) and Testcontainers (network aliases) use. UDP takes the same route without vsock: the
+backend opens a flow into the other container's `NetStack` (milestone 9). What it does not give: the container's own
 `eth0` says 10.0.2.15 while inspect says 172.18.0.N, so software that announces its own IP to its peers (Kafka's
-advertised listeners left to default, cluster protocols) or talks UDP to another container does not work yet.
+advertised listeners left to default, cluster protocols) does not work yet.
 `NetStack` with a configurable subnet (DHCP handing out the network IP, ARP answered for the peers) is the next
 step, and an Ethernet switch between the stacks the one after.
 
@@ -423,13 +424,39 @@ step, and an Ethernet switch between the stacks the one after.
   `LinuxMachine.ConnectGuestAsync` when the sandbox is in this process, otherwise the helper's `connect` request,
   which relays the bytes both ways with half-closes); any other address in a network's subnet is unreachable
   (refused at once, not a timeout); everything else goes to host sockets, unless the container is on `none` or
-  on internal networks only. UDP goes to the host and out only.
+  on internal networks only. UDP to a container on a shared network goes into its guest (milestone 9, below).
 - **Names** (the guest's DNS server, 10.0.2.3, asks the backend): the names, aliases and ID prefixes (12
   characters or more) of the running containers on the container's user-defined networks, without regard to case,
   as Docker's embedded DNS answers; on `bridge`, addresses only, as on Docker's default bridge.
   `host.docker.internal` and `gateway.docker.internal` answer 10.0.2.2; other names go to the host's resolver.
-- **Not yet:** the network address on `eth0` (above), UDP between containers, IPv6, `--network host` and
-  `container:`, `--dns` options, and `/etc/hosts` entries for networks connected after the start.
+- **Not yet:** the network address on `eth0` (above), IPv6, `--network host` and `container:`, `--dns` options,
+  and `/etc/hosts` entries for networks connected after the start.
+
+**As built in milestone 9: UDP** (`NetStack.OpenInboundUdp`, `UdpPortForward` in `Nunkernel.Host`;
+`Networks/PeerDatagrams.cs`, `ContainerNetworkBackend.OpenUdp`, the helper's `udp` request):
+
+- **Inbound flows.** A `NetStack` takes UDP from the host as well as giving it out: `OpenInboundUdp(source, port,
+  events)` is a flow whose datagrams reach the guest's port from `source` (as the guest sees it: the gateway, or an
+  address outside 10.0.2.0/24), and the guest's datagrams to that source go back to `events` before any route is
+  looked up. It lives with the guest's own flows: idle for 60 s it expires, and the oldest goes beyond 256 flows.
+  No relay runs in the guest, so its server sees a real source address and port (TCP, through vsock, sees
+  127.0.0.1).
+- **Published UDP ports** (`-p [IP:][HOSTPORT:]PORT/udp`, `PortBindings` `"PORT/udp"`, `PublishAllPorts` of an
+  image's `EXPOSE PORT/udp`): a host UDP socket per binding (`Sandbox.ForwardUdp`, in whichever process runs the
+  machine), and a flow for each client address and port, from 10.0.2.2 and a source port of its own, so answers go
+  back to the client that asked. Inspect, `ps`, `port` and the Engine API show `PORT/udp` as Docker does;
+  `Container.GetHostPort(port, "udp")` gives the host port.
+- **Between containers.** A datagram of the guest to the address of a running container on a shared network
+  (`ContainerNetworkBackend.OpenUdp`, given the guest's source port) becomes a flow into that container's
+  `NetStack`, from this container's address on the network and the guest's own port: the other guest sees
+  `172.18.0.N:PORT` as Docker would show it, and its answers come back on the flow. The other machine is reached as
+  TCP reaches it (`ContainerService.OpenPeerUdpAsync`): directly when it runs in this process, otherwise through its
+  helper's `udp` request, which carries one datagram per frame (type 3) both ways. A stack reports a flow's events
+  under its lock, so both directions are queued (`DatagramQueue`, 256 datagrams, then dropped as a full socket
+  buffer drops them) and no thread holding one stack's lock waits for another's. A container that is gone answers
+  with ICMP port unreachable; one that does not listen on the port gets the datagrams and drops them.
+- **Not yet:** broadcast and multicast between containers, and ICMP errors of the receiving guest (its port
+  unreachable) passed back to the sender.
 
 ### Volumes, bind mounts, files
 
@@ -722,7 +749,7 @@ what they would type for `docker`:
 
 ```text
 nunc pull IMAGE                      nunc images | rmi | image inspect | image prune
-nunc run [-d] [-it] [--rm] [--name N] [-e K=V] [-p [IP:]HOST:PORT] [-v SRC:DST[:ro]] [--network N]
+nunc run [-d] [-it] [--rm] [--name N] [-e K=V] [-p [IP:]HOST:PORT[/udp]] [-v SRC:DST[:ro]] [--network N]
          [--network-alias A] [--ip IP] [--entrypoint E] [-w DIR] [-u USER] [--memory M] [--cpus N]
          [--detach-keys K] [--restart P] [--health-cmd C] [--health-interval D] [--health-timeout D]
          [--health-retries N] [--health-start-period D] [--health-start-interval D] [--no-healthcheck] IMAGE [CMD...]
@@ -951,7 +978,11 @@ Docker shapes (inspect JSON, filters) in `Nunkernel.Containers.DockerApi` rather
    pull (or at the first start) and named by chain ID, one disk of them per machine, the overlay in the guest,
    garbage collection, the unpacked root kept for containers made before. A container's first start with
    `postgres:17-alpine` from 5.2–5.7 s to 1.4–1.5 s, its disk from 342 MB to 15 MB.
-9. **Later.** Stats, published UDP, `NetStack` subnets, anonymous volumes for an image's `VOLUME`s, crun or a
+9. **UDP** (done; see Networking, As built in milestone 9): inbound flows in `NetStack`, `UdpPortForward` and
+   `--forward .../udp`, published UDP ports (`-p .../udp`, the Engine API, `PublishAllPorts`), UDP between
+   containers on a network, in process and through helpers. Tested in process, through helpers, over the Engine
+   API, and by hand with `nunc` and the `docker` CLI (the receiver sees the sender's network address and port).
+10. **Later.** Stats, `NetStack` subnets, anonymous volumes for an image's `VOLUME`s, crun or a
    Native AOT agent, several containers in one machine, `docker build` (BuildKit in a sandbox, or a builder of our own for simple Dockerfiles), image save and
    load, push.
 

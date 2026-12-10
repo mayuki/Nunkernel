@@ -155,7 +155,7 @@ public sealed class ContainerPathNotFoundException(string path) : Exception($"no
 /// <param name="ContainerPort">The container's port.</param>
 /// <param name="HostPort">The host's port; 0 picks a free one.</param>
 /// <param name="HostIp">The host address to listen on; default: all (<c>0.0.0.0</c>, as Docker).</param>
-/// <param name="Protocol">Only <c>tcp</c>.</param>
+/// <param name="Protocol"><c>tcp</c> or <c>udp</c> (datagrams reach the container from its network's gateway).</param>
 public sealed record PortBinding(int ContainerPort, int HostPort = 0, string? HostIp = null, string Protocol = "tcp");
 
 /// <summary>The size of a terminal, in characters.</summary>

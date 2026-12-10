@@ -274,6 +274,86 @@ public sealed class NetStackTests : IDisposable
         Assert.Equal((1, 3, 3), (icmpProto, (int)icmp[0], (int)icmp[1]));
     }
 
+    [Fact]
+    public async Task InboundUdpReachesTheGuestAndItsAnswersGoBack()
+    {
+        var events = new RecordingEvents();
+        var source = new IPEndPoint(IPAddress.Parse("192.0.2.20"), 7000);
+        var flow = _stack.OpenInboundUdp(source, 53, events)!;
+        Assert.NotNull(flow);
+        Assert.Null(_stack.OpenInboundUdp(source, 53, new RecordingEvents()));
+
+        flow.Send("query"u8);
+        var (src, dst, proto, l4) = ParseIp(Next());
+        Assert.Equal((0xC0000214u, Guest, 17), (src, dst, proto));
+        Assert.Equal((7000, 53), (BinaryPrimitives.ReadUInt16BigEndian(l4), BinaryPrimitives.ReadUInt16BigEndian(l4.AsSpan(2))));
+        Assert.Equal("query", Encoding.ASCII.GetString(l4, 8, l4.Length - 8));
+
+        // The guest's answer goes to the opener, not to the backend
+        _stack.Send(Udp(Guest, 53, 0xC0000214, 7000, "answer"u8.ToArray()));
+        Assert.Equal("answer", Encoding.ASCII.GetString(Assert.Single(events.Messages)));
+        Assert.False(_backend.Flows.Reader.TryPeek(out _));
+
+        // Closed by its opener: no event, and the guest's next datagram to that address is a flow of its own
+        flow.Close();
+        _stack.Send(Udp(Guest, 53, 0xC0000214, 7000, "again"u8.ToArray()));
+        var own = await _backend.Flows.Reader.ReadAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(("192.0.2.20", 7000), (own.Host, own.Port));
+        Assert.False(events.Closed);
+        Assert.Throws<ArgumentException>(() => _stack.OpenInboundUdp(new IPEndPoint(IPAddress.Parse("10.0.2.15"), 1), 53, events));
+    }
+
+    [Fact]
+    public void InboundUdpFromTheGatewayIsAnsweredWithoutHostLoopback()
+    {
+        var events = new RecordingEvents();
+        var flow = _stack.OpenInboundUdp(new IPEndPoint(NetStack.GatewayAddress, 20001), 5000, events)!;
+        flow.Send("in"u8);
+        Assert.Equal((Gateway, Guest), ParseIp(Next()) is var (src, dst, _, _) ? (src, dst) : default);
+        _stack.Send(Udp(Guest, 5000, Gateway, 20001, "out"u8.ToArray()));
+        Assert.Equal("out", Encoding.ASCII.GetString(Assert.Single(events.Messages)));
+        Assert.False(_toGuest.TryTake(out _, TimeSpan.FromMilliseconds(100)), "the guest got an ICMP error");
+        // Dropped with the stack: OnClose
+        _stack.Dispose();
+        Assert.True(events.Closed);
+    }
+
+    [Fact]
+    public async Task UdpPortForwardGivesEachClientAFlowOfItsOwn()
+    {
+        using var forward = new UdpPortForward(_stack, new IPEndPoint(IPAddress.Loopback, 0), 9999);
+        using var first = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        using var second = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        var token = TestContext.Current.CancellationToken;
+        var ports = new List<int>();
+        foreach (var (client, text) in new[] { (first, "one"), (second, "two") })
+        {
+            await client.SendAsync(Encoding.ASCII.GetBytes(text), forward.LocalEndPoint, token);
+            var (src, dst, _, l4) = ParseIp(Next());
+            Assert.Equal((Gateway, Guest), (src, dst));
+            int sourcePort = BinaryPrimitives.ReadUInt16BigEndian(l4);
+            Assert.Equal(9999, BinaryPrimitives.ReadUInt16BigEndian(l4.AsSpan(2)));
+            Assert.Equal(text, Encoding.ASCII.GetString(l4, 8, l4.Length - 8));
+            ports.Add(sourcePort);
+            _stack.Send(Udp(Guest, 9999, Gateway, sourcePort, Encoding.ASCII.GetBytes(text + "!")));
+            var reply = await client.ReceiveAsync(token).AsTask().WaitAsync(TimeSpan.FromSeconds(10), token);
+            Assert.Equal(text + "!", Encoding.ASCII.GetString(reply.Buffer));
+            Assert.Equal(forward.LocalEndPoint, reply.RemoteEndPoint);
+        }
+        Assert.NotEqual(ports[0], ports[1]);
+        // The same client keeps its flow
+        await first.SendAsync("more"u8.ToArray(), forward.LocalEndPoint, token);
+        Assert.Equal(ports[0], BinaryPrimitives.ReadUInt16BigEndian(ParseIp(Next()).L4));
+    }
+
+    private sealed class RecordingEvents : INetworkDatagramEvents
+    {
+        public readonly List<byte[]> Messages = [];
+        public bool Closed;
+        public void OnMessage(ReadOnlySpan<byte> data) => Messages.Add(data.ToArray());
+        public void OnClose(Exception? error) => Closed = true;
+    }
+
     private sealed class FakeBackend : INetworkBackend
     {
         public readonly Dictionary<string, IPAddress[]> Hosts = [];

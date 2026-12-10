@@ -384,6 +384,46 @@ public sealed class DockerApiTests(DockerApiFixture fixture) : IClassFixture<Doc
         await SendAsync(HttpMethod.Delete, $"containers/{id}");
     }
 
+    [Fact]
+    public async Task PublishesUdpPortsAsDockerRunWithUdpDoes()
+    {
+        await PullAsync();
+        // docker run -d -p 127.0.0.1::9000/udp
+        string id = await CreateAsync(new JsonObject
+        {
+            ["Image"] = Image,
+            ["Cmd"] = new JsonArray("sh", "-c", "while true; do nc -u -l -p 9000 -e echo pong; done"),
+            ["ExposedPorts"] = new JsonObject { ["9000/udp"] = new JsonObject() },
+            ["HostConfig"] = new JsonObject
+            {
+                ["PortBindings"] = new JsonObject { ["9000/udp"] = new JsonArray(new JsonObject { ["HostIp"] = "127.0.0.1", ["HostPort"] = "" }) },
+            },
+        });
+        var (status, _) = await SendAsync(HttpMethod.Post, $"containers/{id}/start");
+        Assert.Equal(204, status);
+        var (_, inspect) = await SendAsync(HttpMethod.Get, $"containers/{id}/json");
+        var binding = inspect!["NetworkSettings"]!["Ports"]!["9000/udp"]![0]!;
+        Assert.Equal("127.0.0.1", binding["HostIp"]!.GetValue<string>());
+        int port = int.Parse(binding["HostPort"]!.GetValue<string>(), System.Globalization.CultureInfo.InvariantCulture);
+        var (_, list) = await SendAsync(HttpMethod.Get, $"containers/json?filters={Uri.EscapeDataString($$"""{"id":["{{id}}"]}""")}");
+        var summary = list!.AsArray().Single()!["Ports"]!.AsArray().Single()!;
+        Assert.Equal(("udp", 9000, port), (summary["Type"]!.GetValue<string>(), summary["PrivatePort"]!.GetValue<int>(), summary["PublicPort"]!.GetValue<int>()));
+
+        using var udp = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        string reply = "";
+        for (int attempt = 0; attempt < 60 && reply.Length == 0; attempt++)
+        {
+            await udp.SendAsync("ping"u8.ToArray(), new IPEndPoint(IPAddress.Loopback, port), Token);
+            using var wait = CancellationTokenSource.CreateLinkedTokenSource(Token);
+            wait.CancelAfter(TimeSpan.FromMilliseconds(500));
+            try { reply = Encoding.UTF8.GetString((await udp.ReceiveAsync(wait.Token)).Buffer); }
+            catch (OperationCanceledException) when (!Token.IsCancellationRequested) { }
+            catch (SocketException) { }
+        }
+        Assert.Equal("pong\n", reply);
+        await SendAsync(HttpMethod.Delete, $"containers/{id}?force=1");
+    }
+
     private async Task<JsonNode> WaitForInspectAsync(string id, Func<JsonNode, bool> condition)
     {
         var deadline = DateTime.UtcNow.AddSeconds(60);

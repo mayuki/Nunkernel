@@ -34,8 +34,9 @@ public sealed record NetStatistics(long FramesFromGuest, long FramesToGuest, lon
 ///   10.0.2.3      DNS server (A queries resolved by the backend)
 ///   10.0.2.15     the guest (handed out by DHCP)
 /// </code>
+/// UDP comes in too, on flows opened from the host (<see cref="OpenInboundUdp"/>, <see cref="UdpPortForward"/>).
 /// Not implemented: IPv6, IP fragments, ICMP other than echo to the gateway and DNS address, TCP options beyond MSS and
-/// window scale, inbound connections.
+/// window scale, inbound TCP connections (the machine's port forwards reach the guest over vsock).
 /// </summary>
 public sealed class NetStack : INetworkDevice
 {
@@ -137,6 +138,66 @@ public sealed class NetStack : INetworkDevice
     }
 
     internal static string IpString(uint ip) => $"{ip >> 24}.{(ip >> 16) & 255}.{(ip >> 8) & 255}.{ip & 255}";
+
+    /// <summary>The gateway's address (10.0.2.2), as the guest sees it.</summary>
+    public static IPAddress GatewayAddress { get; } = new(Bytes4(Gateway));
+
+    /// <summary>
+    /// Lets UDP in: datagrams sent on the returned socket reach the guest's <paramref name="guestPort"/> (on 10.0.2.15)
+    /// from <paramref name="source"/>, an IPv4 address and port as the guest sees them (the gateway, or an address
+    /// outside the guest's subnet), and the guest's datagrams to that source go to <paramref name="events"/> rather
+    /// than to the backend. The flow ends when the socket is closed (no events follow), or, as the guest's own flows
+    /// do, after a minute without datagrams or when the stack drops it for a newer one (<see
+    /// INetworkDatagramEvents.OnClose"/> with null). <paramref name="events"/> is called with the stack's lock held:
+    /// it must not block, nor call back into this stack.
+    /// </summary>
+    /// <returns>The flow, or null when the guest has a flow between that port and that source already (or the stack is closed).</returns>
+    public INetworkDatagramSocket? OpenInboundUdp(IPEndPoint source, int guestPort, INetworkDatagramEvents events)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        if (source.AddressFamily != AddressFamily.InterNetwork) throw new ArgumentException("an IPv4 address is needed", nameof(source));
+        if (guestPort is < 1 or > 65535) throw new ArgumentOutOfRangeException(nameof(guestPort));
+        uint ip = BinaryPrimitives.ReadUInt32BigEndian(source.Address.GetAddressBytes());
+        if (ip == Guest || ip == DnsServer || ip == 0xFFFFFFFF || ip >> 28 == 14 || ip >> 24 is 0 or 127)
+            throw new ArgumentException($"{source.Address} cannot be the source of datagrams to the guest", nameof(source));
+        lock (Gate)
+        {
+            if (_closed || _udp.ContainsKey((guestPort, ip, source.Port))) return null;
+            if (_udp.Count >= UdpMaxFlows) UdpClose(_udpOrder.First!.Value);
+            var relay = new InboundRelay(events);
+            var flow = new UdpFlow(this, guestPort, ip, source.Port) { Socket = relay };
+            _udpOpened++;
+            _udp[flow.Key] = _udpOrder.AddLast(flow);
+            _udpSweep ??= new Timer(_ => UdpExpire(), null, UdpIdle / 4, UdpIdle / 4);
+            return new InboundFlow(this, flow, relay);
+        }
+    }
+
+    // The guest's datagrams on an inbound flow: to whoever opened it
+    private sealed class InboundRelay(INetworkDatagramEvents events) : INetworkDatagramSocket
+    {
+        public bool Silent;
+        public void Send(ReadOnlySpan<byte> data) => events.OnMessage(data);
+        public void Close()
+        {
+            if (!Silent) events.OnClose(null);
+        }
+    }
+
+    // The opener's side of an inbound flow: datagrams to the guest
+    private sealed class InboundFlow(NetStack stack, UdpFlow flow, InboundRelay relay) : INetworkDatagramSocket
+    {
+        public void Send(ReadOnlySpan<byte> data) => flow.OnMessage(data);
+
+        public void Close()
+        {
+            lock (stack.Gate)
+            {
+                relay.Silent = true;
+                stack.UdpClose(flow);
+            }
+        }
+    }
 
     /// <summary>Where the backend should connect for a guest destination, or null for addresses that are never remote.</summary>
     internal string? BackendHost(uint ip)
@@ -330,14 +391,23 @@ public sealed class NetStack : INetworkDevice
         }
         if (dst == 0xFFFFFFFF || dst >> 28 == 14) return;
         var quote = f.AsSpan(14, l4 + 8 - 14).ToArray();
-        string? host = BackendHost(dst);
-        if (host is null)
-        {
-            IcmpUnreachable(quote, src, dst, 3);
-            return;
-        }
         var key = (sport, dst, dport);
-        UdpFlow? flow = _udp.TryGetValue(key, out var node) ? node.Value : UdpOpen(sport, dst, dport, host, quote);
+        UdpFlow? flow;
+        if (_udp.TryGetValue(key, out var node))
+        {
+            // The guest's flow, or one opened from the host (to the gateway too)
+            flow = node.Value;
+        }
+        else
+        {
+            string? host = BackendHost(dst);
+            if (host is null)
+            {
+                IcmpUnreachable(quote, src, dst, 3);
+                return;
+            }
+            flow = UdpOpen(sport, dst, dport, host, quote);
+        }
         if (flow is null) return;
         flow.Quote = quote;
         UdpTouch(flow);
@@ -349,7 +419,7 @@ public sealed class NetStack : INetworkDevice
         if (_udp.Count >= UdpMaxFlows) UdpClose(_udpOrder.First!.Value);
         var flow = new UdpFlow(this, gport, ip, port) { Quote = quote };
         _udpOpened++;
-        flow.Socket = Backend.OpenUdp(host, port, flow);
+        flow.Socket = Backend.OpenUdp(host, port, gport, flow);
         if (flow.Closed) return null;
         if (flow.Socket is null)
         {

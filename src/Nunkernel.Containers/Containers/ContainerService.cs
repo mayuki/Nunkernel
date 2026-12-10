@@ -7,6 +7,7 @@ using Nunkernel.Containers.Images;
 using Nunkernel.Containers.Internal;
 using Nunkernel.Containers.Sandboxes;
 using Nunkernel.Containers.Store;
+using Nunkernel.Networking;
 
 namespace Nunkernel.Containers;
 
@@ -73,10 +74,11 @@ public sealed partial class ContainerService
             throw new FormatException($"invalid container name \"{requested}\": only [a-zA-Z0-9][a-zA-Z0-9_.-] are allowed");
         foreach (var port in spec.Ports)
         {
-            if (!port.Protocol.Equals("tcp", StringComparison.OrdinalIgnoreCase))
-                throw new NotSupportedException($"{port.ContainerPort}/{port.Protocol}: only TCP ports are published");
+            if (port.Protocol.ToLowerInvariant() is not ("tcp" or "udp"))
+                throw new NotSupportedException($"{port.ContainerPort}/{port.Protocol}: only TCP and UDP ports are published");
             if (port.ContainerPort is < 1 or > 65535 || port.HostPort is < 0 or > 65535) throw new FormatException($"invalid port {port.ContainerPort}");
         }
+        var ports = spec.Ports.Select(p => p with { Protocol = p.Protocol.ToLowerInvariant() }).ToList();
         if (spec.Cpus is < 1 or > 16) throw new ArgumentOutOfRangeException(nameof(spec), "a container has 1 to 16 CPUs");
         var mounts = new List<MountRecord>();
         foreach (var mount in spec.Mounts)
@@ -149,8 +151,8 @@ public sealed partial class ContainerService
             if (!PortSpecPattern().IsMatch(normalized)) throw new FormatException($"invalid exposed port \"{port}\"");
             if (!exposed.Contains(normalized)) exposed.Add(normalized);
         }
-        foreach (var port in spec.Ports)
-            if (!exposed.Contains($"{port.ContainerPort}/tcp")) exposed.Add($"{port.ContainerPort}/tcp");
+        foreach (var port in ports)
+            if (!exposed.Contains($"{port.ContainerPort}/{port.Protocol}")) exposed.Add($"{port.ContainerPort}/{port.Protocol}");
 
         var record = new ContainerRecord
         {
@@ -177,7 +179,7 @@ public sealed partial class ContainerService
             },
             Host = new ContainerHostRecord
             {
-                Ports = [.. spec.Ports],
+                Ports = ports,
                 ExtraHosts = [.. spec.ExtraHosts],
                 MemoryMiB = spec.MemoryMiB ?? SandboxDefaults.MemoryMiB,
                 Cpus = spec.Cpus ?? 1,
@@ -412,6 +414,18 @@ public sealed partial class ContainerService
         return await HelperClient.ConnectPortAsync(HelperSocketOf(id)!, port, cancellationToken);
     }
 
+    /// <summary>
+    /// A UDP flow into a port of a container's guest from <paramref name="source"/> (another container's address on a
+    /// network and its port), wherever the container runs; null when that flow is open already.
+    /// </summary>
+    internal async Task<IPeerDatagrams?> OpenPeerUdpAsync(string id, IPEndPoint source, int port, INetworkDatagramEvents events, CancellationToken cancellationToken)
+    {
+        if (_running.TryGetValue(id, out var running))
+            return running.Sandbox.OpenInboundUdp(source, port, events) is { } flow ? new LocalPeerDatagrams(flow) : null;
+        string socket = HelperSocketOf(id) ?? throw new ContainerConflictException($"container {id[..12]} is restarting");
+        return await HelperClient.OpenUdpAsync(socket, source, port, events, cancellationToken);
+    }
+
     private static bool OwnerAlive(ContainerStateRecord state)
     {
         if (state.OwnerPid is not { } pid) return false;
@@ -579,8 +593,11 @@ public sealed partial class ContainerService
                 var address = binding.HostIp is { Length: > 0 } ip ? IPAddress.Parse(ip) : IPAddress.Any;
                 try
                 {
-                    var forward = sandbox.Forward(binding.HostPort, binding.ContainerPort, address);
-                    published.Add(new PublishedPort(binding.ContainerPort, "tcp", address.ToString(), forward.LocalEndPoint.Port));
+                    // TCP over vsock to the guest's loopback; UDP through its network stack, from the gateway
+                    int hostPort = binding.Protocol == "udp"
+                        ? sandbox.ForwardUdp(binding.HostPort, binding.ContainerPort, address).LocalEndPoint.Port
+                        : sandbox.Forward(binding.HostPort, binding.ContainerPort, address).LocalEndPoint.Port;
+                    published.Add(new PublishedPort(binding.ContainerPort, binding.Protocol, address.ToString(), hostPort));
                 }
                 catch (System.Net.Sockets.SocketException e)
                 {

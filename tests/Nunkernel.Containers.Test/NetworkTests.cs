@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Sockets;
 using System.Text;
 
 namespace Nunkernel.Containers.Test;
@@ -189,6 +191,68 @@ public abstract class NetworkTests(bool helper) : IAsyncLifetime
         await server.RemoveAsync(force: true, Token);
         Assert.Empty(_engine.Networks.Get("net1").Endpoints);
         await _engine.Networks.RemoveAsync("net1", Token);
+    }
+
+    [Fact]
+    public async Task ExchangeDatagramsOnTheirNetworkAndThroughPublishedUdpPorts()
+    {
+        await _engine.Networks.CreateAsync("net1", cancellationToken: Token);
+        // Answers each datagram's sender (BusyBox nc -u -l takes one sender, then starts over)
+        var server = await CreateAsync(new ContainerSpec
+        {
+            Image = Image,
+            Name = "userver",
+            Command = ["sh", "-c", "while true; do nc -u -l -p 9000 -e echo pong; done"],
+            Networks = [new ContainerNetworkAttachment("net1")],
+            Ports = [new PortBinding(9000, Protocol: "udp")],
+        });
+        await server.StartAsync(cancellationToken: Token);
+        var published = Assert.Single(server.Info.Ports);
+        Assert.Equal((9000, "udp"), (published.ContainerPort, published.Protocol));
+        int port = server.GetHostPort(9000, "udp");
+        Assert.Throws<ContainerException>(() => server.GetHostPort(9000));
+
+        // From the host, through the published port; two clients, each with its own flow
+        foreach (int client in (int[])[0, 1])
+        {
+            using var udp = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+            string reply = "";
+            for (int attempt = 0; attempt < 60 && reply.Length == 0; attempt++)
+            {
+                await udp.SendAsync("ping"u8.ToArray(), new IPEndPoint(IPAddress.Loopback, port), Token);
+                using var wait = CancellationTokenSource.CreateLinkedTokenSource(Token);
+                wait.CancelAfter(TimeSpan.FromMilliseconds(500));
+                try { reply = Encoding.UTF8.GetString((await udp.ReceiveAsync(wait.Token)).Buffer); }
+                catch (OperationCanceledException) when (!Token.IsCancellationRequested) { }
+                catch (SocketException) { }
+            }
+            Assert.Equal("pong\n", reply);
+        }
+
+        // From another container on the network, by name and address: the answer comes back to its port
+        var (exit, output) = await RunAsync(new ContainerSpec
+        {
+            Image = Image,
+            Command = ["sh", "-c", """
+                for to in userver 172.18.0.2; do
+                  for i in 1 2 3 4 5 6 7 8 9 10; do
+                    r=$(echo ping | nc -u -w 1 $to 9000)
+                    if [ -n "$r" ]; then echo "$to $r"; break; fi
+                  done
+                done
+                """],
+            NetworkMode = "net1",
+        });
+        Assert.Equal((0, "userver pong\n172.18.0.2 pong\n"), (exit, output));
+
+        // Not from the default bridge: the address is another network's
+        (exit, output) = await RunAsync(new ContainerSpec
+        {
+            Image = Image,
+            Command = ["sh", "-c", "r=$(echo ping | nc -u -w 2 172.18.0.2 9000 2>/dev/null); echo \"[$r]\""],
+        });
+        Assert.Equal((0, "[]\n"), (exit, output));
+        await server.RemoveAsync(force: true, Token);
     }
 
     [Fact]

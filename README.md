@@ -37,7 +37,8 @@ Milestones M0–M7 of the design document work, and the precompiled kernel of M8
 - **vsock**: the host end of virtio-vsock. On top of it, guest programs run from the host with their stdin, stdout,
   stderr and exit status (the guest's kwtty server), and TCP ports on the guest's loopback are reachable from the host
   (port forwarding).
-- **Network** (kwnet): a user-mode NAT of TCP and UDP over host sockets, with DHCP, DNS and ping to the gateway.
+- **Network** (kwnet): a user-mode NAT of TCP and UDP over host sockets, with DHCP, DNS and ping to the gateway; UDP
+  ports of the guest are reachable from the host too (UDP port forwarding).
 - **Host directories** in the guest: a 9P2000.L server over vsock, read-write or read-only.
 - **A graphics card** (virtio-gpu over kwvirtio, optional): the guest's stock `virtio_gpu` driver gets a card with one
   display, whose picture the host reads. On Windows (x64 and arm64) the card can do 3D: the guest's Mesa renders on
@@ -280,8 +281,8 @@ images are pulled (their linux/arm64 variants, from Docker Hub, ghcr.io, mcr.mic
 with the credentials of `docker login`) and kept in a store (`NUNKERNEL_CONTAINERS_DIR`, default
 `~/.local/share/nunkernel/containers`), each layer made an erofs image that every container's root shares (under
 an overlay), and containers run, each in a helper process of its own (so they outlive the command that starts
-them), with volumes, bind mounts and tmpfs, files copied in and out, networks on which
-containers reach each other by name, alias and address, terminals (`-it`), health checks and restart policies; the daemon serves the Docker Engine API to the `docker` CLI,
+them), with volumes, bind mounts and tmpfs, files copied in and out, published TCP and UDP ports, networks on which
+containers reach each other by name, alias and address (TCP and UDP), terminals (`-it`), health checks and restart policies; the daemon serves the Docker Engine API to the `docker` CLI,
 to Testcontainers and to Aspire:
 
 ```bash

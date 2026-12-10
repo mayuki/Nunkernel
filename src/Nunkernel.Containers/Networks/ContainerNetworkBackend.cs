@@ -8,7 +8,8 @@ namespace Nunkernel.Containers;
 /// A container's machine's transport (its <see cref="NetStack"/>'s backend): what the container reaches at an address
 /// and what its DNS answers. On a network of the store, a running member's address is that container's guest (its
 /// port reached through its machine, wherever that runs), the gateway is the host's loopback, other addresses of the
-/// subnet are unreachable, and the members' names and aliases resolve to their addresses (user networks). Anything
+/// subnet are unreachable, and the members' names and aliases resolve to their addresses (user networks). UDP to a
+/// member reaches its guest from this container's address on the network (<see cref="PeerDatagramFlow"/>). Anything
 /// else goes out through this machine's sockets, unless the container's networks are all internal (or it has none).
 /// </summary>
 internal sealed class ContainerNetworkBackend(ContainerService containers, NetworkService networks, string containerId, bool noNetwork) : INetworkBackend
@@ -19,13 +20,14 @@ internal sealed class ContainerNetworkBackend(ContainerService containers, Netwo
     private readonly SocketNetworkBackend _outside = new();
     private readonly Lock _lock = new();
     private readonly HashSet<StreamFlow> _flows = [];
+    private readonly HashSet<PeerDatagramFlow> _datagramFlows = [];
     private bool _disposed;
 
     private enum Route { Host, Peer, Unreachable, Outside }
 
     public INetworkConnection Connect(string host, int port, INetworkConnectionEvents events)
     {
-        var (route, peer) = RouteOf(host);
+        var (route, peer, _) = RouteOf(host);
         switch (route)
         {
             case Route.Host:
@@ -47,12 +49,32 @@ internal sealed class ContainerNetworkBackend(ContainerService containers, Netwo
     }
 
     public INetworkDatagramSocket? OpenUdp(string host, int port, INetworkDatagramEvents events)
-        => RouteOf(host).Route switch
+        => OpenUdp(host, port, 0, events);
+
+    public INetworkDatagramSocket? OpenUdp(string host, int port, int guestPort, INetworkDatagramEvents events)
+    {
+        var (route, peer, self) = RouteOf(host);
+        switch (route)
         {
-            Route.Host => _outside.OpenUdp("127.0.0.1", port, events),
-            Route.Outside => _outside.OpenUdp(host, port, events),
-            _ => null,  // no UDP between containers (yet): ICMP port unreachable
-        };
+            case Route.Host:
+                return _outside.OpenUdp("127.0.0.1", port, events);
+            case Route.Outside:
+                return _outside.OpenUdp(host, port, events);
+            case Route.Peer when guestPort is > 0 and <= 65535:
+                var flow = new PeerDatagramFlow(events, Forget);
+                lock (_lock)
+                {
+                    if (_disposed) throw new ObjectDisposedException(nameof(ContainerNetworkBackend));
+                    _datagramFlows.Add(flow);
+                }
+                // As the other guest sees it: from this container's address on the network, and the guest's own port
+                var source = new IPEndPoint(IPAddress.Parse(self!), guestPort);
+                flow.Start((far, cancellationToken) => containers.OpenPeerUdpAsync(peer!, source, port, far, cancellationToken));
+                return flow;
+            default:
+                return null;    // ICMP port unreachable
+        }
+    }
 
     public async Task<IPAddress[]> LookupAsync(string name, CancellationToken cancellationToken = default)
     {
@@ -78,12 +100,13 @@ internal sealed class ContainerNetworkBackend(ContainerService containers, Netwo
     // Outside addresses are reached unless every network is internal (or the container has none)
     private bool IsIsolated(IReadOnlyList<NetworkInfo> mine) => noNetwork || mine.Count > 0 && mine.All(n => n.Internal);
 
-    private (Route Route, string? Peer) RouteOf(string host)
+    /// <returns>How <paramref name="host"/> is reached; for a member of a network, its container and this one's address there.</returns>
+    private (Route Route, string? Peer, string? Self) RouteOf(string host)
     {
         if (!IPAddress.TryParse(host, out var address) || address.AddressFamily != AddressFamily.InterNetwork)
-            return (noNetwork ? Route.Unreachable : Route.Outside, null);
+            return (noNetwork ? Route.Unreachable : Route.Outside, null, null);
         // The machine's gateway reaches the backend as the host's loopback
-        if (IPAddress.IsLoopback(address)) return (Route.Host, null);
+        if (IPAddress.IsLoopback(address)) return (Route.Host, null, null);
         uint ip = NetworkService.ToUInt(address);
         var all = networks.List();
         foreach (var network in all)
@@ -91,13 +114,13 @@ internal sealed class ContainerNetworkBackend(ContainerService containers, Netwo
             var (net, mask) = NetworkService.ParseSubnet(network.Subnet);
             if ((ip & mask) != net) continue;
             // Another network's subnet: not routed from here
-            if (!network.Endpoints.Any(e => e.ContainerId == containerId)) return (Route.Unreachable, null);
-            if (host == network.Gateway) return (Route.Host, null);
+            if (network.Endpoints.FirstOrDefault(e => e.ContainerId == containerId) is not { } self) return (Route.Unreachable, null, null);
+            if (host == network.Gateway) return (Route.Host, null, null);
             return network.Endpoints.FirstOrDefault(e => e.IPAddress == host) is { } endpoint && containers.Peer(endpoint.ContainerId) is { Running: true }
-                ? (Route.Peer, endpoint.ContainerId)
-                : (Route.Unreachable, null);
+                ? (Route.Peer, endpoint.ContainerId, self.IPAddress)
+                : (Route.Unreachable, null, null);
         }
-        return IsIsolated([.. all.Where(n => n.Endpoints.Any(e => e.ContainerId == containerId))]) ? (Route.Unreachable, null) : (Route.Outside, null);
+        return IsIsolated([.. all.Where(n => n.Endpoints.Any(e => e.ContainerId == containerId))]) ? (Route.Unreachable, null, null) : (Route.Outside, null, null);
     }
 
     private void Forget(StreamFlow flow)
@@ -105,16 +128,25 @@ internal sealed class ContainerNetworkBackend(ContainerService containers, Netwo
         lock (_lock) _flows.Remove(flow);
     }
 
+    private void Forget(PeerDatagramFlow flow)
+    {
+        lock (_lock) _datagramFlows.Remove(flow);
+    }
+
     public void Dispose()
     {
         StreamFlow[] flows;
+        PeerDatagramFlow[] datagramFlows;
         lock (_lock)
         {
             _disposed = true;
             flows = [.. _flows];
             _flows.Clear();
+            datagramFlows = [.. _datagramFlows];
+            _datagramFlows.Clear();
         }
         foreach (var flow in flows) flow.Destroy();
+        foreach (var flow in datagramFlows) flow.Close();
         _outside.Dispose();
     }
 }

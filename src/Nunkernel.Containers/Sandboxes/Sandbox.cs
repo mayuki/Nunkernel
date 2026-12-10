@@ -67,6 +67,7 @@ internal sealed class Sandbox : IAsyncDisposable
     private readonly IBlockDevice[] _disks;
     private readonly (string Device, long[] Offsets)? _layers;
     private readonly List<PortForward> _forwards = [];
+    private readonly List<UdpPortForward> _udpForwards = [];
     private readonly List<GuestMount> _mounts = [];
 
     private Sandbox(LinuxMachine machine, NetStack network, INetworkBackend? backend, IBlockDevice[] disks, (string, long[])? layers)
@@ -351,6 +352,21 @@ internal sealed class Sandbox : IAsyncDisposable
         return forward;
     }
 
+    /// <summary>
+    /// A UDP flow into the guest's <paramref name="port"/> from <paramref name="source"/> (another container's address
+    /// on a network and its port, as the guest sees it); null when that flow is open already.
+    /// </summary>
+    public INetworkDatagramSocket? OpenInboundUdp(IPEndPoint source, int port, INetworkDatagramEvents events)
+        => _network.OpenInboundUdp(source, port, events);
+
+    /// <summary>Forwards a host UDP port to a UDP port of the container (0 picks a free one), through its machine's network stack.</summary>
+    public UdpPortForward ForwardUdp(int hostPort, int containerPort, IPAddress bindAddress)
+    {
+        var forward = _machine.ForwardUdpPort(hostPort, containerPort, bindAddress);
+        _udpForwards.Add(forward);
+        return forward;
+    }
+
     /// <summary>Starts the container's main process, on pipes or on a terminal of its own.</summary>
     public async Task<GuestProcess> StartAsync(string hostname, ExecSpec exec, GuestTerminal? terminal, CancellationToken cancellationToken)
     {
@@ -406,6 +422,8 @@ internal sealed class Sandbox : IAsyncDisposable
     {
         foreach (var forward in _forwards) forward.Dispose();
         _forwards.Clear();
+        foreach (var forward in _udpForwards) forward.Dispose();
+        _udpForwards.Clear();
         _mounts.Clear();
         await _machine.DisposeAsync();
         foreach (var disk in _disks) disk.Dispose();

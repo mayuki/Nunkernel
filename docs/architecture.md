@@ -498,7 +498,12 @@ zero-window probes, flow control both ways: the guest's window shrinks while the
 backend is paused while too much waits for the guest) and bridged to an `INetworkBackend` connection; UDP datagrams go
 through per-flow backend sockets that expire after 60 s idle. `SocketNetworkBackend` uses this machine's sockets and
 resolver: the guest reaches what this process can reach. ICMP echo to other hosts, IPv6, IP fragments and inbound
-connections are not supported (port forwarding goes through vsock instead).
+TCP connections are not supported (TCP port forwarding goes through vsock instead). UDP comes in on flows the host
+opens (`NetStack.OpenInboundUdp`): datagrams reach a port of the guest from a source the host picks (the gateway, or
+an address outside the subnet), and the guest's answers to that source come back to the host, not to the backend.
+`UdpPortForward` (`LinuxMachine.ForwardUdpPort`, `--forward HOSTPORT:GUESTPORT/udp`) is a host UDP socket that gives
+each client a flow of its own, from 10.0.2.2 and a port of its own (20000–59999); the flows expire as the guest's own
+do, after 60 s idle, and share their limit (256, the oldest dropped).
 
 ### Shared memory (kwshm)
 
