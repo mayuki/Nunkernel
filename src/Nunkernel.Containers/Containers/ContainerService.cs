@@ -37,6 +37,9 @@ public sealed partial class ContainerService
     private readonly StoreFile<ContainerNamesFile> _names;
     private readonly ConcurrentDictionary<string, RunningContainer> _running = new();
     private readonly ConcurrentDictionary<string, ContainerAttachment> _attached = new();
+    private readonly ConcurrentDictionary<string, PendingRestart> _restarts = new();
+    private readonly ConcurrentDictionary<string, TimeSpan> _backoff = new();
+    private volatile bool _shuttingDown;
 
     internal ContainerService(string storeDirectory, ImageService images, VolumeService volumes, NetworkService networks, ContainerEngineOptions options)
     {
@@ -98,6 +101,12 @@ public sealed partial class ContainerService
         }
         if (spec.MemoryMiB is < 128) throw new ArgumentOutOfRangeException(nameof(spec), "a container has at least 128 MiB of memory");
         spec.ConsoleSize?.Validate("console size");
+        var restartPolicy = (spec.RestartPolicy ?? ContainerRestartPolicy.No).Validate();
+        if (spec.AutoRemove && restartPolicy.Mode != ContainerRestartMode.No)
+            throw new FormatException("can't create 'AutoRemove' container with restart policy");
+        var imageHealthCheck = FromImage(config.Healthcheck);
+        var healthCheck = spec.HealthCheck is { } requestedCheck ? requestedCheck.Validate().Over(imageHealthCheck) : imageHealthCheck;
+        if (healthCheck is { Test: null or [] }) healthCheck = null;
         var (networkMode, joins) = PlanNetworks(spec);
 
         List<string> entrypoint, cmd;
@@ -156,6 +165,8 @@ public sealed partial class ContainerService
                 StopTimeoutSeconds = (int)(spec.StopTimeout ?? TimeSpan.FromSeconds(10)).TotalSeconds,
                 OpenStdin = spec.OpenStdin,
                 Tty = spec.Tty,
+                HealthCheck = healthCheck,
+                Shell = config.Shell is { Count: > 0 } shell ? [.. shell] : null,
             },
             Host = new ContainerHostRecord
             {
@@ -168,6 +179,7 @@ public sealed partial class ContainerService
                 Mounts = mounts,
                 NetworkMode = networkMode,
                 ConsoleSize = spec.Tty ? spec.ConsoleSize : null,
+                RestartPolicy = restartPolicy.Mode == ContainerRestartMode.No ? null : restartPolicy,
             },
             State = new ContainerStateRecord { Status = ContainerStatus.Created },
         };
@@ -236,6 +248,22 @@ public sealed partial class ContainerService
         return (joins[0].Network.Name, joins);
     }
 
+    /// <summary>An image's health check (durations in nanoseconds), as a container's.</summary>
+    private static ContainerHealthCheck? FromImage(HealthConfig? config)
+    {
+        if (config is null) return null;
+        static TimeSpan? Duration(long? nanoseconds) => nanoseconds is > 0 and var n ? TimeSpan.FromTicks(n / 100) : null;
+        return new ContainerHealthCheck
+        {
+            Test = config.Test is { Count: > 0 } test ? [.. test] : null,
+            Interval = Duration(config.Interval),
+            Timeout = Duration(config.Timeout),
+            StartPeriod = Duration(config.StartPeriod),
+            StartInterval = Duration(config.StartInterval),
+            Retries = config.Retries is > 0 ? config.Retries : null,
+        };
+    }
+
     private static int CopyInto(ContainerRecord from, ContainerRecord to)
     {
         to.Id = from.Id; to.Name = from.Name; to.Created = from.Created; to.Image = from.Image; to.ImageId = from.ImageId;
@@ -252,7 +280,7 @@ public sealed partial class ContainerService
         foreach (string dir in Directory.EnumerateDirectories(_directory))
         {
             var info = TryInspect(Path.GetFileName(dir), networks);
-            if (info is not null && (all || info.Status == ContainerStatus.Running)) result.Add(info);
+            if (info is not null && (all || info.Status is ContainerStatus.Running or ContainerStatus.Restarting)) result.Add(info);
         }
         return [.. result.OrderByDescending(c => c.Created)];
     }
@@ -287,14 +315,18 @@ public sealed partial class ContainerService
     internal async Task RemoveAsync(string id, bool force, bool removeVolumes, CancellationToken cancellationToken)
     {
         var info = Inspect(id);
-        if (info.Status == ContainerStatus.Running)
+        if (info.Status is ContainerStatus.Running or ContainerStatus.Restarting)
         {
             if (!force)
-                throw new ContainerConflictException($"cannot remove container \"/{info.Name}\": container is running: stop the container before attempting removal or force remove");
+                throw new ContainerConflictException($"cannot remove container \"/{info.Name}\": container is {(info.Status == ContainerStatus.Running ? "running" : "restarting")}: stop the container before attempting removal or force remove");
             try
             {
-                await KillAsync(id, "SIGKILL", cancellationToken);
-                await WaitAsync(id, cancellationToken);
+                if (info.Status == ContainerStatus.Restarting) await StopAsync(id, TimeSpan.Zero, cancellationToken);
+                if (Inspect(id).Status == ContainerStatus.Running)
+                {
+                    await KillAsync(id, "SIGKILL", cancellationToken);
+                    await WaitAsync(id, cancellationToken);
+                }
             }
             catch (ContainerNotFoundException)
             {
@@ -352,8 +384,8 @@ public sealed partial class ContainerService
         catch (System.Text.Json.JsonException) { return null; }
         if (record.Id.Length == 0) return null;
         networks ??= _networks.ListFor(id);
-        if (record.State.Status != ContainerStatus.Running) return new ContainerInfo(record, record.State.Status, null, networks);
-        if (_running.ContainsKey(id) || OwnerAlive(record.State)) return new ContainerInfo(record, ContainerStatus.Running, null, networks);
+        if (record.State.Status is not (ContainerStatus.Running or ContainerStatus.Restarting)) return new ContainerInfo(record, record.State.Status, null, networks);
+        if (_running.ContainsKey(id) || _restarts.ContainsKey(id) || OwnerAlive(record.State)) return new ContainerInfo(record, record.State.Status, null, networks);
         // The process that ran it ended (and its machine with it)
         return new ContainerInfo(record, ContainerStatus.Exited, $"the process that ran it (pid {record.State.OwnerPid}) ended", networks);
     }
@@ -390,13 +422,16 @@ public sealed partial class ContainerService
 
     internal RunningContainer? GetRunning(string id) => _running.GetValueOrDefault(id);
 
+    /// <summary>This process runs the container, or waits to restart it.</summary>
+    internal bool RunsHere(string id) => _running.ContainsKey(id) || _restarts.ContainsKey(id);
+
     /// <summary>The socket of the helper that runs a container, or null when this process runs it.</summary>
     /// <exception cref="ContainerConflictException">It is not running, or another process runs it without a helper.</exception>
     private string? HelperSocketOf(string id)
     {
-        if (_running.ContainsKey(id)) return null;
+        if (_running.ContainsKey(id) || _restarts.ContainsKey(id)) return null;
         var info = Inspect(id);
-        if (info.Status != ContainerStatus.Running) throw new ContainerConflictException($"container {info.Name} is not running");
+        if (info.Status is not (ContainerStatus.Running or ContainerStatus.Restarting)) throw new ContainerConflictException($"container {info.Name} is not running");
         return RecordFile(id).Read().State.Socket
             ?? throw new ContainerConflictException($"container {info.Name} runs in another process (pid {info.OwnerPid}) that does not serve it");
     }
@@ -411,6 +446,12 @@ public sealed partial class ContainerService
     /// <summary>The socket of a helper process, recorded in the state of the container it runs (set in the helper).</summary>
     internal string? HelperSocketPath { get; set; }
 
+    /// <summary>Where the output of a run started by the restart policy goes besides the log (set in the helper).</summary>
+    internal ContainerOutputHandler? RestartOutput { get; set; }
+
+    /// <summary>No restarts from now on (the engine is being disposed).</summary>
+    internal void ShutDown() => _shuttingDown = true;
+
     // ---- Lifecycle ----
 
     internal async Task StartAsync(string id, ContainerOutputHandler? output, CancellationToken cancellationToken)
@@ -422,6 +463,7 @@ public sealed partial class ContainerService
         }
         var info = Inspect(id);
         if (info.Status == ContainerStatus.Running) throw new ContainerConflictException($"container {info.Name} is already running");
+        if (info.Status == ContainerStatus.Restarting) throw new ContainerConflictException($"container {info.Name} is restarting (its restart policy starts it)");
         string socket = await HelperClient.LaunchAsync(helper, _store, id, _options, cancellationToken);
         // Attached before the start, so that no output is missed
         ContainerAttachment? attachment = output is not null || info.OpenStdin
@@ -441,10 +483,12 @@ public sealed partial class ContainerService
     }
 
     /// <summary>Starts a container in this process (its machine is this process's).</summary>
-    internal async Task StartHereAsync(string id, ContainerOutputHandler? output, CancellationToken cancellationToken)
+    /// <param name="byPolicy">A restart by its restart policy (which keeps the restart count), not a start by hand.</param>
+    internal async Task StartHereAsync(string id, ContainerOutputHandler? output, CancellationToken cancellationToken, bool byPolicy = false)
     {
         var info = Inspect(id);
         if (info.Status == ContainerStatus.Running) throw new ContainerConflictException($"container {info.Name} is already running");
+        if (info.Status == ContainerStatus.Restarting && !byPolicy) throw new ContainerConflictException($"container {info.Name} is restarting (its restart policy starts it)");
         var record = RecordFile(id).Read();
         var image = _images.Find(record.ImageId) ?? throw new ImageNotFoundException(record.ImageId);
 
@@ -504,20 +548,31 @@ public sealed partial class ContainerService
 
             var running = new RunningContainer(sandbox, main, log, output) { Locks = locks };
             _running[id] = running;
-            await RecordFile(id).UpdateAsync(r =>
+            var startedAt = DateTimeOffset.UtcNow;
+            var previousHealth = await RecordFile(id).UpdateAsync(r =>
             {
+                var health = r.State.Health;
                 r.State = new ContainerStateRecord
                 {
                     Status = ContainerStatus.Running,
-                    StartedAt = DateTimeOffset.UtcNow,
+                    StartedAt = startedAt,
                     OwnerPid = Environment.ProcessId,
                     OwnerStart = ProcessStart,
                     Ports = published,
-                    RestartCount = r.State.RestartCount,
+                    // A start by hand starts the count again, as Docker's
+                    RestartCount = byPolicy ? r.State.RestartCount : 0,
                     Socket = HelperSocketPath,
+                    Health = health,
                 };
-                return 0;
+                return health;
             }, cancellationToken);
+            if (record.Config.HealthCheck is { IsEnabled: true } check)
+            {
+                running.Health = new HealthMonitor(check, record.Config.Shell, previousHealth, startedAt,
+                    (command, token) => StartGuestExecAsync(id, command, null, token),
+                    change => RecordFile(id).UpdateAsync(r => { r.State.Health = change(r.State.Health); return 0; }));
+                await running.Health.StartAsync();
+            }
             running.Completion = RunAsync(id, running);
         }
         catch
@@ -729,6 +784,7 @@ public sealed partial class ContainerService
             exit = new ContainerExitStatus(255);
             error = e.Message;
         }
+        if (running.Health is { } health) await health.StopAsync();
         try { await Task.WhenAll(stdout, stderr).WaitAsync(TimeSpan.FromSeconds(5)); }
         catch (Exception) { }
         running.Log.Dispose();
@@ -747,22 +803,219 @@ public sealed partial class ContainerService
         {
             foreach (var held in running.Locks) held.Dispose();
         }
-        await RecordFile(id).UpdateAsync(r =>
+        // Its restart policy (as it is now: an update may have changed it) says whether it starts again
+        PendingRestart? restart = null;
+        TimeSpan delay = default;
+        if (!running.ExitOnNext && !_shuttingDown && File.Exists(RecordPath(id)) && ShouldRestart(RecordFile(id).Read(), exit, error))
         {
-            r.State.Status = ContainerStatus.Exited;
-            r.State.ExitCode = exit.ExitCode;
-            r.State.Error = error;
-            r.State.FinishedAt = DateTimeOffset.UtcNow;
-            r.State.OwnerPid = null;
-            r.State.OwnerStart = null;
-            r.State.Ports = [];
-            r.State.Socket = null;
-            return 0;
-        });
+            // 100 ms, doubled for each restart in a row up to a minute; from 100 ms again after a run of 10 s
+            var ran = DateTimeOffset.UtcNow - running.StartedAt;
+            var previous = ran >= TimeSpan.FromSeconds(10) ? TimeSpan.Zero : _backoff.GetValueOrDefault(id);
+            delay = previous == TimeSpan.Zero ? TimeSpan.FromMilliseconds(100) : TimeSpan.FromTicks(Math.Min(previous.Ticks * 2, TimeSpan.TicksPerMinute));
+            _backoff[id] = delay;
+            restart = new PendingRestart();
+            _restarts[id] = restart;
+        }
+        else
+        {
+            _backoff.TryRemove(id, out _);
+        }
+        try
+        {
+            await RecordFile(id).UpdateAsync(r =>
+            {
+                r.State.Status = restart is null ? ContainerStatus.Exited : ContainerStatus.Restarting;
+                r.State.ExitCode = exit.ExitCode;
+                r.State.Error = error;
+                r.State.FinishedAt = DateTimeOffset.UtcNow;
+                r.State.Ports = [];
+                if (restart is null)
+                {
+                    r.State.OwnerPid = null;
+                    r.State.OwnerStart = null;
+                    r.State.Socket = null;
+                }
+                else
+                {
+                    r.State.RestartCount++;
+                }
+                return 0;
+            });
+        }
+        catch (Exception) when (restart is not null)
+        {
+            _restarts.TryRemove(id, out _);
+            restart = null;
+        }
         _running.TryRemove(id, out _);
+        if (restart is not null)
+        {
+            _ = RestartLaterAsync(id, restart, delay);
+            return exit;
+        }
         // A forced removal may have deleted it meanwhile
         if (TryInspect(id) is { AutoRemove: true } finished) await DeleteAsync(id, finished.Name, removeVolumes: true);
         return exit;
+    }
+
+    /// <summary>Docker's restart policies: whether a container whose main process ended starts again.</summary>
+    private static bool ShouldRestart(ContainerRecord record, ContainerExitStatus exit, string? error)
+    {
+        var policy = record.Host.RestartPolicy ?? ContainerRestartPolicy.No;
+        return policy.Mode switch
+        {
+            ContainerRestartMode.Always => true,
+            ContainerRestartMode.UnlessStopped => !record.State.ManuallyStopped,
+            ContainerRestartMode.OnFailure => (exit.ExitCode != 0 || error is not null)
+                && (policy.MaximumRetryCount == 0 || record.State.RestartCount < policy.MaximumRetryCount),
+            _ => false,
+        };
+    }
+
+    /// <summary>A restart by the restart policy, after its delay, unless it is called off (a stop) meanwhile.</summary>
+    private async Task RestartLaterAsync(string id, PendingRestart restart, TimeSpan delay)
+    {
+        bool started = false;
+        try
+        {
+            await Task.Delay(delay, restart.Cancellation.Token);
+            if (_shuttingDown) throw new OperationCanceledException();
+            await StartHereAsync(id, RestartOutput, CancellationToken.None, byPolicy: true);
+            started = true;
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception e)
+        {
+            // It cannot start (a port taken, an image removed): it stays exited, with the reason
+            try
+            {
+                if (File.Exists(RecordPath(id)))
+                    await RecordFile(id).UpdateAsync(r =>
+                    {
+                        r.State.Status = ContainerStatus.Exited;
+                        r.State.Error = $"restarting it failed: {e.Message}";
+                        r.State.OwnerPid = null;
+                        r.State.OwnerStart = null;
+                        r.State.Socket = null;
+                        return 0;
+                    });
+            }
+            catch (Exception) { }
+        }
+        finally
+        {
+            _restarts.TryRemove(KeyValuePair.Create(id, restart));
+            restart.Done.TrySetResult(started);
+        }
+    }
+
+    /// <summary>
+    /// Calls off the restart this process waits to make: true when it was called off (the container is then exited),
+    /// false when there was none or it has started meanwhile.
+    /// </summary>
+    private async Task<bool> CancelRestartAsync(string id)
+    {
+        if (!_restarts.TryGetValue(id, out var restart)) return false;
+        await restart.Cancellation.CancelAsync();
+        if (await restart.Done.Task) return false;
+        if (File.Exists(RecordPath(id)))
+            await RecordFile(id).UpdateAsync(r =>
+            {
+                if (r.State.Status == ContainerStatus.Restarting)
+                {
+                    r.State.Status = ContainerStatus.Exited;
+                    r.State.OwnerPid = null;
+                    r.State.OwnerStart = null;
+                    r.State.Socket = null;
+                }
+                r.State.ManuallyStopped = true;
+                return 0;
+            });
+        _backoff.TryRemove(id, out _);
+        return true;
+    }
+
+    /// <summary>Calls off the restarts this process waits to make (the engine is being disposed).</summary>
+    internal async Task CancelRestartsAsync()
+    {
+        foreach (string id in _restarts.Keys) await CancelRestartAsync(id);
+    }
+
+    /// <summary>
+    /// Waits for the restart this process is to make of a container: true once it runs here again (whether the
+    /// restart has come or comes later), false when it does not (none was due, it was called off, or it failed).
+    /// </summary>
+    internal async Task<bool> WaitForRestartAsync(string id)
+    {
+        if (_restarts.TryGetValue(id, out var restart)) await restart.Done.Task;
+        return RunsHere(id);
+    }
+
+    /// <summary>
+    /// Starts the containers whose restart policy brings them back when Docker's daemon starts: <c>always</c>,
+    /// <c>unless-stopped</c> unless they were stopped by hand, and <c>on-failure</c> after a failure with retries
+    /// left. A container that does not start is left as it is.
+    /// </summary>
+    /// <returns>The containers it started.</returns>
+    public async Task<IReadOnlyList<Container>> StartByRestartPolicyAsync(CancellationToken cancellationToken = default)
+    {
+        var started = new List<Container>();
+        foreach (var info in List(all: true))
+        {
+            if (info.Status != ContainerStatus.Exited) continue;
+            var policy = info.RestartPolicy;
+            bool wanted = policy.Mode switch
+            {
+                ContainerRestartMode.Always => true,
+                ContainerRestartMode.UnlessStopped => !info.ManuallyStopped,
+                ContainerRestartMode.OnFailure => (info.ExitCode != 0 || info.Error is not null) && !info.ManuallyStopped
+                    && (policy.MaximumRetryCount == 0 || info.RestartCount < policy.MaximumRetryCount),
+                _ => false,
+            };
+            if (!wanted) continue;
+            var container = new Container(this, info.Id);
+            try
+            {
+                await container.StartAsync(cancellationToken: cancellationToken);
+                started.Add(container);
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                _options.Log?.Invoke($"container {info.Name} was not started by its restart policy: {e.Message}");
+            }
+        }
+        return started;
+    }
+
+    /// <summary>Changes a container's restart policy (<c>docker update --restart</c>); a running one's next end follows it.</summary>
+    internal Task UpdateRestartPolicyAsync(string id, ContainerRestartPolicy policy, CancellationToken cancellationToken)
+    {
+        policy.Validate();
+        return RecordFile(id).UpdateAsync(r =>
+        {
+            if (r.Host.AutoRemove && policy.Mode != ContainerRestartMode.No)
+                throw new FormatException("Restart policy cannot be updated because AutoRemove is enabled for the container");
+            r.Host.RestartPolicy = policy.Mode == ContainerRestartMode.No ? null : policy;
+            return 0;
+        }, cancellationToken);
+    }
+
+    /// <summary>A stop or kill by hand: <c>unless-stopped</c> keeps it stopped when the daemon starts.</summary>
+    private async Task MarkStoppedAsync(string id, RunningContainer? running, bool exitOnNext)
+    {
+        if (running is not null && exitOnNext) running.ExitOnNext = true;
+        try { await RecordFile(id).UpdateAsync(r => { r.State.ManuallyStopped = true; return 0; }); }
+        catch (Exception e) when (e is IOException or System.Text.Json.JsonException) { }
+    }
+
+    /// <summary>A signal's name without <c>SIG</c> (<c>9</c> and <c>SIGKILL</c> are <c>KILL</c>), to compare signals.</summary>
+    private static string SignalName(string signal)
+    {
+        string name = signal.TrimStart('-').ToUpperInvariant();
+        if (name.StartsWith("SIG", StringComparison.Ordinal)) name = name[3..];
+        return name switch { "1" => "HUP", "2" => "INT", "3" => "QUIT", "9" => "KILL", "10" => "USR1", "12" => "USR2", "15" => "TERM", _ => name };
     }
 
     private static async Task PumpAsync(Stream source, ContainerStream stream, RunningContainer running)
@@ -780,10 +1033,15 @@ public sealed partial class ContainerService
         }
     }
 
+    /// <summary>Waits for the end of the main process's run (one that its restart policy follows with another included).</summary>
     internal async Task<ContainerExitStatus> WaitAsync(string id, CancellationToken cancellationToken)
     {
         if (_running.TryGetValue(id, out var running) && running.Completion is { } completion)
             return await completion.WaitAsync(cancellationToken);
+        // Restarting here: the end of the next run
+        if (_restarts.TryGetValue(id, out var restart) && await restart.Done.Task.WaitAsync(cancellationToken)
+            && _running.TryGetValue(id, out var again) && again.Completion is { } next)
+            return await next.WaitAsync(cancellationToken);
         if (_attached.TryGetValue(id, out var attachment) && await attachment.ExitedOrDetached.WaitAsync(cancellationToken) is { } exit)
         {
             if (_attached.TryRemove(KeyValuePair.Create(id, attachment))) await attachment.DisposeAsync();
@@ -791,25 +1049,34 @@ public sealed partial class ContainerService
             for (int i = 0; i < 40 && TryInspect(id)?.Status == ContainerStatus.Running; i++) await Task.Delay(50, cancellationToken);
             return exit;
         }
-        while (true)
+        // Another process runs it: until it is no longer running, or a run of it ended (and it restarts)
+        DateTimeOffset? finished = null;
+        for (bool first = true; ; first = false)
         {
             var info = TryInspect(id);
             if (info is null) throw new ContainerNotFoundException(id);
-            if (info.Status != ContainerStatus.Running) return new ContainerExitStatus(info.Status == ContainerStatus.Created ? 0 : info.ExitCode);
+            if (info.Status is not (ContainerStatus.Running or ContainerStatus.Restarting)) return new ContainerExitStatus(info.Status == ContainerStatus.Created ? 0 : info.ExitCode);
+            if (first) finished = info.FinishedAt;
+            else if (info.FinishedAt != finished) return new ContainerExitStatus(info.ExitCode);
             await Task.Delay(250, cancellationToken);
         }
     }
 
     internal async Task StopAsync(string id, TimeSpan? timeout, CancellationToken cancellationToken)
     {
-        if (Inspect(id) is { Status: not ContainerStatus.Running }) return;
+        if (Inspect(id) is { Status: not (ContainerStatus.Running or ContainerStatus.Restarting) }) return;
         if (HelperSocketOf(id) is { } socket)
         {
             await HelperClient.RequestAsync(socket, new HelperRequest { Op = "stop", TimeoutSeconds = timeout?.TotalSeconds }, null, cancellationToken);
-            await WaitAsync(id, cancellationToken);
+            // Until it is exited (a stop ends its restarts)
+            while (TryInspect(id) is { Status: ContainerStatus.Running or ContainerStatus.Restarting })
+                await WaitAsync(id, cancellationToken);
             return;
         }
+        // A restart that was to come is called off; one that has started is stopped
+        if (await CancelRestartAsync(id) || !_running.ContainsKey(id)) return;
         var running = RequireRunningHere(id);
+        await MarkStoppedAsync(id, running, exitOnNext: true);
         var record = RecordFile(id).Read();
         var wait = timeout ?? TimeSpan.FromSeconds(record.Config.StopTimeoutSeconds);
         try { await running.Sandbox.SignalAsync(record.Config.StopSignal, cancellationToken); }
@@ -821,14 +1088,18 @@ public sealed partial class ContainerService
 
     internal async Task KillAsync(string id, string signal, CancellationToken cancellationToken)
     {
+        if (Inspect(id) is { Status: ContainerStatus.Restarting } restarting)
+            throw new ContainerConflictException($"container {restarting.Name} is restarting, wait until the container is running");
         if (HelperSocketOf(id) is { } socket)
         {
             await HelperClient.RequestAsync(socket, new HelperRequest { Op = "kill", Signal = signal }, null, cancellationToken);
             return;
         }
         var running = RequireRunningHere(id);
+        bool kill = SignalName(signal) == "KILL";
+        // SIGKILL or the stop signal ends the restarts, as Docker's kill does; any signal by hand counts as a stop for unless-stopped
+        await MarkStoppedAsync(id, running, exitOnNext: kill || SignalName(signal) == SignalName(RecordFile(id).Read().Config.StopSignal));
         await running.Sandbox.SignalAsync(signal, cancellationToken);
-        bool kill = signal.TrimStart('-').ToUpperInvariant() is "KILL" or "SIGKILL" or "9";
         // SIGKILL that does not end it in a few seconds: the machine is powered off
         if (kill && !await ExitsWithinAsync(running, TimeSpan.FromSeconds(5), cancellationToken))
             await running.Sandbox.Machine.StopAsync();
@@ -986,9 +1257,25 @@ internal sealed class RunningContainer(Sandbox sandbox, GuestProcess main, Conta
     public GuestProcess Main { get; } = main;
     public ContainerLog Log { get; } = log;
     public Task<ContainerExitStatus>? Completion { get; set; }
+    public DateTimeOffset StartedAt { get; } = DateTimeOffset.UtcNow;
+
+    /// <summary>Its health checks, if it has them.</summary>
+    public HealthMonitor? Health { get; set; }
+
+    /// <summary>It was stopped (or killed) by hand: its restart policy does not start it again when this run ends.</summary>
+    public volatile bool ExitOnNext;
 
     /// <summary>The disks' locks, held while the machine has them.</summary>
     public List<FileStream> Locks { get; init; } = [];
+}
+
+/// <summary>A restart a process is to make, by a container's restart policy.</summary>
+internal sealed class PendingRestart
+{
+    public CancellationTokenSource Cancellation { get; } = new();
+
+    /// <summary>True once the container runs again; false when the restart was called off or failed.</summary>
+    public TaskCompletionSource<bool> Done { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 }
 
 /// <summary>A stream that disposes what produces it (an exec's process) with it.</summary>

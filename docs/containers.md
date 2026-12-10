@@ -3,10 +3,10 @@
 This document is the research and the design for running OCI (Docker) images on Nunkernel: pulling an image,
 running it as a container, and connecting that to the ecosystem through a Docker-compatible API, so that
 [Aspire](https://aspire.dev) and [Testcontainers for .NET](https://dotnet.testcontainers.org) can use Nunkernel in
-place of Docker. Milestones 1 to 6 and the terminals of milestone 7 are built (see [Milestones](#milestones)):
-images, containers in helper processes, volumes and files, the Engine API daemon, networks, machines that are taken
-apart when they end (their kernel kept for the next one), and terminals (`run -it`, `attach`, `exec -it`), and the
-`docker` CLI, Testcontainers and Aspire run against it; each part has an *As built* note below. What is marked *verified* was run in this repository's
+place of Docker. Milestones 1 to 6 and the terminals, health checks and restart policies of milestone 7 are built
+(see [Milestones](#milestones)): images, containers in helper processes, volumes and files, the Engine API daemon,
+networks, machines that are taken apart when they end (their kernel kept for the next one), terminals (`run -it`,
+`attach`, `exec -it`), health checks and restart policies, and the `docker` CLI, Testcontainers and Aspire run against it; each part has an *As built* note below. What is marked *verified* was run in this repository's
 guest, with the commands in [Reproducing](#reproducing).
 
 ## In short
@@ -427,6 +427,37 @@ raises Docker's events (container `create`, `start`, `die` with `exitCode`, `sto
 image events), which `/events` streams with filters. A `HEALTHCHECK` (image or request) runs from the host as an
 exec on its interval and sets `State.Health`.
 
+**As built in milestone 7** (`Containers/ContainerHealth.cs`, `ContainerService`):
+
+- **Health checks.** `ContainerSpec.HealthCheck` over the image's `Healthcheck` (Docker's merge: the request's
+  fields, the image's for those it leaves unset; `ContainerHealthCheck.None` for `--no-healthcheck`), checked as
+  Docker checks it (`CMD`, `CMD-SHELL` in the image's `Shell` or `/bin/sh -c`, `NONE`; durations of 1 ms or more,
+  retries not negative). The process that runs the container (the in-process engine, or its helper) runs the check
+  as an exec, with the container's user, environment and working directory, first after one interval, then on each
+  interval (the start interval in the start period): exit code 0 passes, anything else fails, and a check that takes
+  longer than the timeout is killed and fails with exit code -1 and Docker's `Health check exceeded timeout (30s)`.
+  The health is Docker's: `starting` from the start (the log of the runs before kept), `healthy` at a pass,
+  `unhealthy` once `Retries` checks have failed in a row, failures in the start period not counted while it is
+  still starting, the last five checks with their first 4096 bytes of output, and `unhealthy` once the container
+  stops. It is in the container's record (`ContainerInfo.Health`), so every engine on the store sees it;
+  `Container.WaitUntilHealthyAsync` waits for `healthy`.
+- **Restart policies.** `ContainerSpec.RestartPolicy`: `no`, `always`, `on-failure[:N]`, `unless-stopped`, Docker's
+  checks and messages (`can't create 'AutoRemove' container with restart policy`; a retry count only with
+  `on-failure`). When the main process ends, the process that ran it reads the policy (as it is then, so `docker
+  update --restart` applies to a running container) and, if it restarts, records the container as `Restarting`
+  (`RestartCount` up by one), waits Docker's delay (100 ms, doubled for each restart in a row up to a minute, from
+  100 ms again once a run lasted 10 s) and starts it again in the same process: a helper process stays for the
+  restarts and makes them with the kernel it has loaded (milestone 6), and an attachment ends at each end as
+  Docker's does (`docker run` returns at the first). A stop, or a kill with SIGKILL or the stop signal, ends the
+  restarts until the next start by hand (which sets `RestartCount` to 0); any stop or kill by hand marks the
+  container stopped for `unless-stopped`. A stop while it waits to restart calls the restart off. As in Docker, a
+  restarting container counts as running for `ps`, `rm` (refused without force), `start` (304) and `prune`, and
+  `kill` and `exec` answer `is restarting, wait until the container is running`.
+  `ContainerService.StartByRestartPolicyAsync` starts what Docker's daemon starts when it comes up (`always`;
+  `unless-stopped` not stopped by hand; `on-failure` after a failure with retries left), and `nunc daemon` calls it
+  as it starts (`DockerApiOptions.StartContainersByRestartPolicy`), which brings such containers back after their
+  helpers ended with the host. A helper that ends on its own (a crash) is not restarted until then.
+
 ### Processes
 
 A guest bug in a machine on a guarded memory ends the whole process (architecture.md, Guarded memory), and the
@@ -458,9 +489,9 @@ measurements above show that a process keeps about 85 MiB for every machine it h
   five times in one process (`ContainerEngine` in process, the precompiled kernel) took 1.1 s for the first and
   0.7–0.85 s for each of the others from create to exit, and the process grew by 3 MiB a container, where it took
   1.6–2.2 s for each after the first and grew by 115 MiB a container (710 MiB after the fifth). A helper process
-  runs one container and ends with it (a restart is a new helper), so the daemon's containers gain nothing from it
-  yet; helpers that stay for the next container, a warm one kept ready, would take the kernel as the in-process
-  mode does (later).
+  runs one container and ends with it (a restart by hand is a new helper; one by the restart policy stays in the
+  helper and takes its kernel), so the daemon's containers gain little from it yet; helpers that stay for the next
+  container, a warm one kept ready, would take the kernel as the in-process mode does (milestone 7c).
   Measured with machines of `kw.root=base`, 256 MiB, the saved kernel assembly, one after another:
 
   | | Before | After |
@@ -533,8 +564,8 @@ the foreground; `nunc context` prints the `DOCKER_HOST` line and the `docker con
   `Tty` (a terminal since milestone 7, below), `OpenStdin`, `StopSignal`, `StopTimeout`, `Volumes`
   (anonymous volumes); `HostConfig.PortBindings` (`HostPort: ""` a free port, a range its first port),
   `PublishAllPorts`, `Binds`, `Mounts`, `Tmpfs`, `Memory` (raised to 128 MiB with a warning), `NanoCpus` and
-  `CpuCount`, `ExtraHosts`, `AutoRemove`. `Privileged`, `RestartPolicy` and `Healthcheck` are ignored for now
-  (`NetworkMode` and `NetworkingConfig` were until milestone 5). A start gives the clients that attached before it (`docker run` attaches,
+  `CpuCount`, `ExtraHosts`, `AutoRemove`. `Privileged` is ignored (`NetworkMode` and `NetworkingConfig` were
+  until milestone 5, `RestartPolicy` and `Healthcheck` until milestone 7). A start gives the clients that attached before it (`docker run` attaches,
   waits, then starts) the output from the first byte. `wait` has Docker's three conditions: `removed` (what
   `docker run --rm` uses) waits for the removal and reports the last run's exit code. `archive` HEAD, GET and PUT
   with `X-Docker-Container-Path-Stat` (Go's `FileMode` bits); a PUT to `/` with absolute entry names, as
@@ -590,6 +621,17 @@ the foreground; `nunc context` prints the `DOCKER_HOST` line and the `docker con
 - **Tested** with the `docker` CLI 29 on a pseudo-terminal: `run -it` (the size, `TERM`, a resize of the window,
   Ctrl-C), `attach` and its detach keys, `exec -it` with a resize, and `DockerApiTests` (raw attach, resize, detach
   keys, an exec's `ConsoleSize` and resize).
+- **Health checks and restart policies** (see Logs, events, health, As built). Create's `Healthcheck` (durations in
+  nanoseconds) and `HostConfig.RestartPolicy`; inspect's `Config.Healthcheck`, `State.Health` (`Status`,
+  `FailingStreak`, `Log` with `Start`, `End`, `ExitCode`, `Output`), `HostConfig.RestartPolicy`, `RestartCount`, and
+  `State.Status` `restarting` with `Running` and `Restarting` true, as Docker reports it; `ps`'s `Up 5 minutes
+  (healthy)`, `(health: starting)`, `(unhealthy)`, `Restarting (1) 2 seconds ago` and its `health` filter. Events:
+  `health_status: healthy` and `health_status: unhealthy` at each change, and `die` then `start` for each restart
+  (the record keeps the health's last changes, numbered, and a run is followed by when it started, so a change or a
+  run that comes and goes between two looks is still told, in order). `POST
+  /containers/{id}/update` changes the restart policy (`docker update --restart`) and refuses any other change (the
+  zeros the CLI sends for the resources it was not given are not changes). Tested with `DockerApiTests` and
+  Testcontainers' `UntilContainerIsHealthy`.
 
 ### The CLI
 
@@ -600,8 +642,10 @@ what they would type for `docker`:
 nunc pull IMAGE                      nunc images | rmi | image inspect | image prune
 nunc run [-d] [-it] [--rm] [--name N] [-e K=V] [-p [IP:]HOST:PORT] [-v SRC:DST[:ro]] [--network N]
          [--network-alias A] [--ip IP] [--entrypoint E] [-w DIR] [-u USER] [--memory M] [--cpus N]
-         [--detach-keys K] IMAGE [CMD...]
+         [--detach-keys K] [--restart P] [--health-cmd C] [--health-interval D] [--health-timeout D]
+         [--health-retries N] [--health-start-period D] [--health-start-interval D] [--no-healthcheck] IMAGE [CMD...]
 nunc create | start [-ai] | stop | kill | restart | rm | ps | logs [-f] | exec [-it] | attach | inspect | port | cp | top | wait
+nunc update --restart P
 nunc network create | ls | inspect | connect | disconnect | rm | prune
 nunc volume create | ls | inspect | rm | prune
 nunc system info | df | prune         nunc daemon [--socket PATH] [--tcp [ADDR:]PORT] [-D]    nunc context
@@ -770,10 +814,10 @@ Docker shapes (inspect JSON, filters) in `Nunkernel.Containers.DockerApi` rather
 
 | Project | Contents | State |
 |---|---|---|
-| `src/Nunkernel.Containers` | The engine: image references, registry client, store, layer conversion, sandboxes, networks, volumes | images (milestone 1): `ContainerEngine`, `ImageService`, `RegistryClient`, `DockerConfigCredentials`; containers (milestone 2): `ContainerService`, `Container`, `ContainerSpec`, `ContainerProcess`, `Sandbox` and the shell agent; helper processes (2b): `ContainerSandboxHelper`, `SandboxHelperCommand`; storage (3): `VolumeService`, `ContainerMount`, `Container.CopyToAsync`/`CopyFromAsync`/`StatPathAsync`, `DataDisk`; networks (5): `NetworkService`, `ContainerNetworkBackend`, `ContainerSpec.NetworkMode`/`Networks`, the helper's `connect`; terminals (7): `ContainerSpec.Tty`/`ConsoleSize`, `TerminalSize`, `ContainerExecOptions.Tty`/`ConsoleSize`, `Container.ResizeAsync`, `ContainerProcess.IsTerminal`/`ResizeAsync`, the helper's `resize` |
-| `src/Nunkernel.Containers.Cli` | `nunc`, the Docker-like CLI (System.CommandLine) | images: `pull`, `images`, `rmi`, `tag`, `image ...`; containers: `run [-d]`, `create`, `start [-a]`, `stop`, `kill`, `restart`, `rm`, `ps`, `logs`, `exec`, `attach`, `port`, `wait`, `inspect`, `container ...`, with each container in a helper process (`nunc __sandbox`); storage: `-v`, `--mount`, `--tmpfs`, `volume create`/`ls`/`inspect`/`rm`/`prune`, `cp`; `daemon`, `context`, `system info`/`df`/`prune`; networks: `network create`/`ls`/`inspect`/`connect`/`disconnect`/`rm`/`prune`, `--network`, `--network-alias`, `--ip`; terminals (7): `-t`, `--detach-keys`, raw mode and window sizes (`ConsoleTerminal`, `TerminalAttachment`) |
-| `src/Nunkernel.Containers.DockerApi` | The Engine API daemon (its own HTTP/1.1 server, no ASP.NET Core) | milestone 4: `DockerApiServer`, `DockerApiOptions`, `DockerShapes` (Docker's JSON for images, containers, volumes; the CLI's `inspect` uses it), `DockerSpecs` (create bodies and `-v` binds to specs), the endpoints, the Ryuk emulation; milestone 5: the network endpoints and events, API 1.48; milestone 7: terminals, the resize endpoints, `DetachKeys` |
-| `tests/Nunkernel.Containers.Test` | Unit tests, and tests that boot sandboxes (skipped without the kernel) | references, credentials, pulls against a registry in memory; containers of an image made from the guest's own BusyBox (layers, whiteouts, users, environment, ports, exec, stop, restart, tmpfs, bind mounts, volumes, copying files), in process and in helper processes reached by other engines; networks (names, aliases, addresses, the bridge, the gateway, `none`) in process and in helper processes; terminals (sizes, `TERM`, resizes, input, Ctrl-C) in process, in helper processes and over the Engine API; the Engine API with raw requests and with Testcontainers |
+| `src/Nunkernel.Containers` | The engine: image references, registry client, store, layer conversion, sandboxes, networks, volumes | health checks and restart policies (7): `ContainerHealthCheck`, `ContainerHealth`, `ContainerRestartPolicy`, `ContainerStatus.Restarting`, `Container.WaitUntilHealthyAsync`/`UpdateRestartPolicyAsync`, `ContainerService.StartByRestartPolicyAsync`, `HealthMonitor`; images (milestone 1): `ContainerEngine`, `ImageService`, `RegistryClient`, `DockerConfigCredentials`; containers (milestone 2): `ContainerService`, `Container`, `ContainerSpec`, `ContainerProcess`, `Sandbox` and the shell agent; helper processes (2b): `ContainerSandboxHelper`, `SandboxHelperCommand`; storage (3): `VolumeService`, `ContainerMount`, `Container.CopyToAsync`/`CopyFromAsync`/`StatPathAsync`, `DataDisk`; networks (5): `NetworkService`, `ContainerNetworkBackend`, `ContainerSpec.NetworkMode`/`Networks`, the helper's `connect`; terminals (7): `ContainerSpec.Tty`/`ConsoleSize`, `TerminalSize`, `ContainerExecOptions.Tty`/`ConsoleSize`, `Container.ResizeAsync`, `ContainerProcess.IsTerminal`/`ResizeAsync`, the helper's `resize` |
+| `src/Nunkernel.Containers.Cli` | `nunc`, the Docker-like CLI (System.CommandLine) | images: `pull`, `images`, `rmi`, `tag`, `image ...`; containers: `run [-d]`, `create`, `start [-a]`, `stop`, `kill`, `restart`, `rm`, `ps`, `logs`, `exec`, `attach`, `port`, `wait`, `inspect`, `container ...`, with each container in a helper process (`nunc __sandbox`); storage: `-v`, `--mount`, `--tmpfs`, `volume create`/`ls`/`inspect`/`rm`/`prune`, `cp`; `daemon`, `context`, `system info`/`df`/`prune`; networks: `network create`/`ls`/`inspect`/`connect`/`disconnect`/`rm`/`prune`, `--network`, `--network-alias`, `--ip`; terminals (7): `-t`, `--detach-keys`, raw mode and window sizes (`ConsoleTerminal`, `TerminalAttachment`); `--restart`, `--health-*`, `--no-healthcheck`, `update --restart`, health in `ps` |
+| `src/Nunkernel.Containers.DockerApi` | The Engine API daemon (its own HTTP/1.1 server, no ASP.NET Core) | milestone 4: `DockerApiServer`, `DockerApiOptions`, `DockerShapes` (Docker's JSON for images, containers, volumes; the CLI's `inspect` uses it), `DockerSpecs` (create bodies and `-v` binds to specs), the endpoints, the Ryuk emulation; milestone 5: the network endpoints and events, API 1.48; milestone 7: terminals, the resize endpoints, `DetachKeys`; health and restart policies in create, inspect, `ps` and events, `update`, the start by restart policy (`DockerApiOptions.StartContainersByRestartPolicy`) |
+| `tests/Nunkernel.Containers.Test` | Unit tests, and tests that boot sandboxes (skipped without the kernel) | references, credentials, pulls against a registry in memory; containers of an image made from the guest's own BusyBox (layers, whiteouts, users, environment, ports, exec, stop, restart, tmpfs, bind mounts, volumes, copying files), in process and in helper processes reached by other engines; networks (names, aliases, addresses, the bridge, the gateway, `none`) in process and in helper processes; terminals (sizes, `TERM`, resizes, input, Ctrl-C) in process, in helper processes and over the Engine API; health checks and restart policies (Docker's rules without a machine, then in process, in helper processes, over the Engine API and with Testcontainers); the Engine API with raw requests and with Testcontainers |
 | `samples/Nunkernel.Containers.AspireCheck` | An Aspire AppHost that checks itself against the daemon (not in the solution: it needs the Aspire CLI and the `docker` CLI) | milestone 5 |
 
 ## Milestones
@@ -813,8 +857,11 @@ Docker shapes (inspect JSON, filters) in `Nunkernel.Containers.DockerApi` rather
      kwtty's pseudo-terminals for containers and execs, sizes and resizes, `TERM`, detach keys, `nunc run -it`,
      `start -ai`, `attach` and `exec -it` in raw mode. Tested in process, through helpers, over the Engine API, and by
      hand with `nunc` and the `docker` CLI on a pseudo-terminal.
-   - **7b. Health checks and restart policies**: `HEALTHCHECK` (image or request) as execs from the host,
-     `State.Health`, `health_status` events; `RestartPolicy` `always`, `on-failure[:N]`, `unless-stopped`.
+   - **7b. Health checks and restart policies** (done; see Logs, events, health, As built, and the daemon's Added in
+     milestone 7): `HEALTHCHECK` (image or request) as execs in the process that runs the container,
+     `State.Health`, `health_status` events, `ps`'s health; `RestartPolicy` `always`, `on-failure[:N]`,
+     `unless-stopped` with Docker's delays, restarts in the helper, `docker update --restart`, the start of such
+     containers when the daemon starts.
    - **7c. Warm helpers**: helper processes that stay for the next container (taking the kernel as the in-process
      mode does) and one kept ready by the daemon.
 8. **Later.** Stats, published UDP, `NetStack` subnets, layers as erofs (the erofs writer, `CompositeBlockDevice`,

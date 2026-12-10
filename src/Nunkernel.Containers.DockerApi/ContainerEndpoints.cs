@@ -33,7 +33,7 @@ internal static class ContainerEndpoints
         router.Map("POST", "/containers/{id}/pause", c => throw new NotSupportedException("pausing containers is not supported yet"));
         router.Map("POST", "/containers/{id}/unpause", c => throw new NotSupportedException("pausing containers is not supported yet"));
         router.Map("POST", "/containers/{id}/rename", c => throw new NotSupportedException("renaming containers is not supported yet"));
-        router.Map("POST", "/containers/{id}/update", c => throw new NotSupportedException("updating containers is not supported yet"));
+        router.Map("POST", "/containers/{id}/update", UpdateAsync);
     }
 
     private static Container Get(ApiContext context) => context.Engine.Containers.Get(context.Route("id"));
@@ -57,6 +57,7 @@ internal static class ContainerEndpoints
             if (!filters.Accepts("ancestor", a => DockerShapes.Familiar(c.Image) == DockerShapes.Familiar(a) || c.ImageId.StartsWith(a.StartsWith("sha256:", StringComparison.Ordinal) ? a : "sha256:" + a, StringComparison.Ordinal))) continue;
             if (!filters.Accepts("network", n => c.Networks.Any(x => x.Name == n || x.NetworkId.StartsWith(n, StringComparison.Ordinal)) || n == c.NetworkMode)) continue;
             if (!filters.Accepts("volume", v => c.Mounts.Any(m => m.Source == v || m.Target == v))) continue;
+            if (!filters.Accepts("health", h => h == DockerShapes.HealthStatus(c.Health))) continue;
             rows.Add((c.Created, DockerShapes.ContainerSummary(c, engine)));
         }
         foreach (var reaper in context.State.Reapers.List())
@@ -118,7 +119,7 @@ internal static class ContainerEndpoints
             return;
         }
         var container = Get(context);
-        if (container.Info.Status == ContainerStatus.Running)
+        if (container.Info.Status is ContainerStatus.Running or ContainerStatus.Restarting)
         {
             await context.NoContentAsync(304);
             return;
@@ -151,26 +152,130 @@ internal static class ContainerEndpoints
         Watch(state, container, info, pending);
     }
 
-    // The container's end, as events (die, then destroy for --rm) and to the clients attached before it started
-    private static void Watch(ApiState state, Container container, ContainerInfo info, List<PendingAttach> attached)
+    /// <summary>
+    /// Watches a running container: each end of its main process as <c>die</c> (and <c>start</c> when its restart
+    /// policy starts it again), the end of the clients attached before it started, <c>destroy</c> for <c>--rm</c>,
+    /// and its health as <c>health_status</c>. <see cref="ApiState.Watches"/> has the run going on's end.
+    /// </summary>
+    internal static void Watch(ApiState state, Container container, ContainerInfo info, List<PendingAttach> attached)
     {
-        var watch = Task.Run(async () =>
+        var run = new TaskCompletionSource<ContainerExitStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+        state.Watches[container.Id] = run.Task;
+        _ = Task.Run(async () =>
         {
-            ContainerExitStatus exit;
-            try { exit = await container.WaitAsync(CancellationToken.None); }
-            catch (ContainerNotFoundException) { exit = new ContainerExitStatus(state.ExitCodes.GetValueOrDefault(container.Id)); }
-            state.ExitCodes[container.Id] = exit.ExitCode;
-            state.Events.Publish("container", "die", container.Id, EventHub.ContainerAttributes(info, exit.ExitCode));
-            foreach (var attach in attached) attach.Complete();
+            using var stop = new CancellationTokenSource();
+            var healthSeen = new HealthSeen(container.Info.Health);
+            var health = info.HealthCheck is { IsEnabled: true } ? WatchHealthAsync(state, container, info, healthSeen, stop.Token) : Task.CompletedTask;
+            // A run is known by when it started: one that the restart policy starts and that ends between two looks
+            // is still seen
+            var startedAt = info.StartedAt;
+            try
+            {
+                for (bool first = true; ; first = false)
+                {
+                    ContainerExitStatus exit;
+                    try { exit = first ? await container.WaitAsync(CancellationToken.None) : await RunEndAsync(container, startedAt); }
+                    catch (ContainerNotFoundException) { exit = new ContainerExitStatus(state.ExitCodes.GetValueOrDefault(container.Id)); }
+                    catch (Exception) { exit = new ContainerExitStatus(255); }
+                    state.ExitCodes[container.Id] = exit.ExitCode;
+                    // The changes of health in the run, before its end
+                    if (info.HealthCheck is { IsEnabled: true }) PublishHealth(state, container, info, healthSeen);
+                    state.Events.Publish("container", "die", container.Id, EventHub.ContainerAttributes(info, exit.ExitCode));
+                    foreach (var attach in attached) attach.Complete();
+                    attached = [];
+                    if (await NextRunAsync(container, startedAt) is { } next)
+                    {
+                        // The next run's end, before this one's is told (a next-exit wait then waits for it)
+                        var nextRun = new TaskCompletionSource<ContainerExitStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+                        state.Watches[container.Id] = nextRun.Task;
+                        run.TrySetResult(exit);
+                        run = nextRun;
+                        startedAt = next;
+                        state.Events.Publish("container", "start", container.Id, EventHub.ContainerAttributes(info));
+                        continue;
+                    }
+                    run.TrySetResult(exit);
+                    break;
+                }
+            }
+            finally
+            {
+                await stop.CancelAsync();
+                await health;
+            }
             if (info.AutoRemove)
             {
                 for (int i = 0; i < 100 && state.Engine.Containers.Find(container.Id) is not null; i++) await Task.Delay(100);
                 if (state.Engine.Containers.Find(container.Id) is null)
                     state.Events.Publish("container", "destroy", container.Id, EventHub.ContainerAttributes(info));
             }
-            return exit;
         });
-        state.Watches[container.Id] = watch;
+    }
+
+    // The end of the run that started at startedAt (or of the last, when others have come and gone since)
+    private static async Task<ContainerExitStatus> RunEndAsync(Container container, DateTimeOffset? startedAt)
+    {
+        while (true)
+        {
+            var info = container.Info;
+            if (info.StartedAt != startedAt || info.Status != ContainerStatus.Running && info.FinishedAt >= startedAt)
+                return new ContainerExitStatus(info.ExitCode);
+            await Task.Delay(100);
+        }
+    }
+
+    // After the end of the run that started at startedAt: when the restart policy started the next (which may have
+    // ended since), or null when it does not start one
+    private static async Task<DateTimeOffset?> NextRunAsync(Container container, DateTimeOffset? startedAt)
+    {
+        while (true)
+        {
+            ContainerInfo info;
+            try { info = container.Info; }
+            catch (ContainerNotFoundException) { return null; }
+            if (info.StartedAt is { } started && started != startedAt) return started;
+            if (info.Status != ContainerStatus.Restarting) return null;
+            await Task.Delay(100);
+        }
+    }
+
+    // Each change of health found by the checks (healthy or unhealthy) as health_status
+    private static async Task WatchHealthAsync(ApiState state, Container container, ContainerInfo info, HealthSeen seen, CancellationToken cancellationToken)
+    {
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                PublishHealth(state, container, info, seen);
+                await Task.Delay(250, cancellationToken);
+            }
+            catch (OperationCanceledException) { return; }
+            catch (ContainerNotFoundException) { return; }
+        }
+    }
+
+    // The changes since the last look (the record keeps the last five, so those that came and went between two
+    // looks are told too)
+    private static void PublishHealth(ApiState state, Container container, ContainerInfo info, HealthSeen seen)
+    {
+        ContainerHealth? health;
+        try { health = container.Info.Health; }
+        catch (ContainerNotFoundException) { return; }
+        if (health is null) return;
+        lock (seen)
+        {
+            foreach (var change in health.Changes.Where(c => c.Number > seen.Told))
+            {
+                state.Events.Publish("container", $"health_status: {DockerShapes.HealthStatus(health with { Status = change.Status })}", container.Id, EventHub.ContainerAttributes(info));
+                seen.Told = change.Number;
+            }
+        }
+    }
+
+    // Which changes of health have been told (those before the watch started are not)
+    private sealed class HealthSeen(ContainerHealth? health)
+    {
+        public int Told { get; set; } = health?.Changes.LastOrDefault()?.Number ?? 0;
     }
 
     private static async Task StopAsync(ApiContext context)
@@ -184,7 +289,7 @@ internal static class ContainerEndpoints
         }
         var container = Get(context);
         var info = container.Info;
-        if (info.Status != ContainerStatus.Running)
+        if (info.Status is not (ContainerStatus.Running or ContainerStatus.Restarting))
         {
             await context.NoContentAsync(304);
             return;
@@ -195,6 +300,13 @@ internal static class ContainerEndpoints
 
     private static async Task StopContainerAsync(ApiContext context, Container container, ContainerInfo info)
     {
+        if (info.Status == ContainerStatus.Restarting)
+        {
+            // Its restart called off (or the run it has started meanwhile stopped)
+            await container.StopAsync(info.StopTimeout, CancellationToken.None);
+            context.State.Events.Publish("container", "stop", container.Id, EventHub.ContainerAttributes(info));
+            return;
+        }
         long? seconds = context.QueryLong("t") ?? context.QueryLong("timeout");
         TimeSpan timeout = seconds is { } s ? s < 0 ? TimeSpan.FromDays(1) : TimeSpan.FromSeconds(s) : info.StopTimeout;
         string signal = context.Query("signal") is { Length: > 0 } given ? given : info.StopSignal;
@@ -225,7 +337,7 @@ internal static class ContainerEndpoints
         if (FindReaper(context) is not null) throw new NotSupportedException("the reaper cannot be restarted");
         var container = Get(context);
         var info = container.Info;
-        if (info.Status == ContainerStatus.Running) await StopContainerAsync(context, container, info);
+        if (info.Status is ContainerStatus.Running or ContainerStatus.Restarting) await StopContainerAsync(context, container, info);
         await StartContainerAsync(context.State, container);
         context.State.Events.Publish("container", "restart", container.Id, EventHub.ContainerAttributes(info));
         await context.NoContentAsync();
@@ -243,6 +355,7 @@ internal static class ContainerEndpoints
         }
         var container = Get(context);
         var info = container.Info;
+        if (info.Status == ContainerStatus.Restarting) throw new DockerApiException(409, $"Container {container.Id} is restarting, wait until the container is running");
         if (info.Status != ContainerStatus.Running) throw new DockerApiException(409, $"Container {container.Id} is not running");
         await container.KillAsync(signal, CancellationToken.None);
         context.State.Events.Publish("container", "kill", container.Id, new Dictionary<string, string>(EventHub.ContainerAttributes(info)) { ["signal"] = signal });
@@ -282,7 +395,7 @@ internal static class ContainerEndpoints
         try
         {
             var info = container.Info;
-            if (info.Status != ContainerStatus.Running) return info.Status == ContainerStatus.Exited ? info.ExitCode : 0;
+            if (info.Status is not (ContainerStatus.Running or ContainerStatus.Restarting)) return info.Status == ContainerStatus.Exited ? info.ExitCode : 0;
             return await WaitForExitAsync(state, container, cancellationToken);
         }
         catch (ContainerNotFoundException)
@@ -354,13 +467,34 @@ internal static class ContainerEndpoints
         }
         var container = Get(context);
         var info = container.Info;
-        if (info.Status == ContainerStatus.Running && !force)
-            throw new DockerApiException(409, $"You cannot remove a running container {container.Id}. Stop the container before attempting removal or force remove");
+        if (info.Status is ContainerStatus.Running or ContainerStatus.Restarting && !force)
+            throw new DockerApiException(409, $"You cannot remove a {(info.Status == ContainerStatus.Running ? "running" : "restarting")} container {container.Id}. Stop the container before attempting removal or force remove");
         await context.Engine.Containers.RemoveAsync(container.Id, force, CancellationToken.None, context.QueryBool("v"));
         context.State.Watches.TryRemove(container.Id, out _);
         foreach (var exec in context.State.Execs.Values.Where(e => e.ContainerId == container.Id).ToList()) context.State.Execs.TryRemove(exec.Id, out _);
         context.State.Events.Publish("container", "destroy", container.Id, EventHub.ContainerAttributes(info));
         await context.NoContentAsync();
+    }
+
+    // docker update: the restart policy; the resources a machine has cannot change while it runs
+    private static async Task UpdateAsync(ApiContext context)
+    {
+        var body = await context.ReadJsonAsync();
+        if (FindReaper(context) is not null) throw new NotSupportedException("the reaper cannot be updated");
+        var container = Get(context);
+        var warnings = new JsonArray();
+        foreach (var (key, value) in body)
+        {
+            if (key.Equals("RestartPolicy", StringComparison.OrdinalIgnoreCase)) continue;
+            // The docker CLI sends every resource, zero when not given
+            bool zero = value is null || value is JsonValue v && (v.TryGetValue(out long n) && n == 0 || v.TryGetValue(out string? s) && s.Length == 0 || v.TryGetValue(out bool b) && !b)
+                || value is JsonArray { Count: 0 } || value is JsonObject { Count: 0 };
+            if (!zero) throw new NotSupportedException($"updating {key} is not supported: only the restart policy can be updated");
+        }
+        if (DockerSpecs.ParseRestartPolicy(Json.Obj(body, "RestartPolicy")) is { } policy && Json.Str(Json.Obj(body, "RestartPolicy"), "Name") is { Length: > 0 })
+            await container.UpdateRestartPolicyAsync(policy, CancellationToken.None);
+        context.State.Events.Publish("container", "update", container.Id, EventHub.ContainerAttributes(container.Info));
+        await context.JsonAsync(new JsonObject { ["Warnings"] = warnings });
     }
 
     private static async Task LogsAsync(ApiContext context)
@@ -620,7 +754,7 @@ internal static class ContainerEndpoints
         var filters = context.Filters().Only("label", "label!", "until");
         long? until = SystemEndpoints.ParseNanos(filters.Get("until").FirstOrDefault());
         var deleted = new JsonArray();
-        foreach (var c in context.Engine.Containers.List(all: true).Where(c => c.Status != ContainerStatus.Running))
+        foreach (var c in context.Engine.Containers.List(all: true).Where(c => c.Status is not (ContainerStatus.Running or ContainerStatus.Restarting)))
         {
             if (!filters.MatchesLabels(c.Labels)) continue;
             if (until is { } end && Nanos(c.Created) > end) continue;

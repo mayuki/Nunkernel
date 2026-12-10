@@ -35,6 +35,12 @@ public sealed record DockerApiOptions
 
     /// <summary>Where the server's own messages go (connections that fail, the reaper); default: nowhere.</summary>
     public Action<string>? Log { get; init; }
+
+    /// <summary>
+    /// Start the stopped containers whose restart policy brings them back when Docker's daemon starts (<c>always</c>,
+    /// <c>unless-stopped</c> unless stopped by hand), as dockerd does; default true.
+    /// </summary>
+    public bool StartContainersByRestartPolicy { get; init; } = true;
 }
 
 /// <summary>
@@ -119,7 +125,35 @@ public sealed class DockerApiServer : IAsyncDisposable
         var server = new DockerApiServer(engine, options, endpoints, socketPath);
         foreach (var listener in listeners) server._http.Listen(listener);
         if (!string.IsNullOrEmpty(pipe) && OperatingSystem.IsWindows()) server._http.ListenNamedPipe(pipe);
+        if (options.StartContainersByRestartPolicy) server.RestartsDone = server.StartByRestartPolicyAsync();
         return server;
+    }
+
+    /// <summary>
+    /// The start of the containers whose restart policy brings them back when the daemon starts
+    /// (<see cref="DockerApiOptions.StartContainersByRestartPolicy"/>), in the background; their names.
+    /// </summary>
+    public Task<IReadOnlyList<string>> RestartsDone { get; private set; } = Task.FromResult<IReadOnlyList<string>>([]);
+
+    private async Task<IReadOnlyList<string>> StartByRestartPolicyAsync()
+    {
+        await Task.Yield();
+        var names = new List<string>();
+        try
+        {
+            foreach (var container in await _state.Engine.Containers.StartByRestartPolicyAsync())
+            {
+                var info = container.Info;
+                names.Add(info.Name);
+                _state.Events.Publish("container", "start", container.Id, EventHub.ContainerAttributes(info));
+                ContainerEndpoints.Watch(_state, container, info, []);
+            }
+        }
+        catch (Exception e)
+        {
+            _state.Options.Log?.Invoke($"starting containers by their restart policies: {e.Message}");
+        }
+        return names;
     }
 
     private static async Task<Socket> BindUnixSocketAsync(string path, CancellationToken cancellationToken)

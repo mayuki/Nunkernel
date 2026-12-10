@@ -128,8 +128,68 @@ public static class DockerSpecs
             MemoryMiB = memory,
             Cpus = cpus,
             AutoRemove = Json.Bool(host, "AutoRemove"),
+            RestartPolicy = ParseRestartPolicy(Json.Obj(host, "RestartPolicy")),
+            HealthCheck = ParseHealthcheck(Json.Obj(body, "Healthcheck")),
             NetworkMode = Json.Str(host, "NetworkMode") is { Length: > 0 } mode ? mode : null,
             Networks = networks,
+        };
+    }
+
+    /// <summary>A duration as Go writes one, as the <c>docker</c> CLI's flags take it: <c>30s</c>, <c>1m30s</c>, <c>500ms</c>, <c>1.5h</c>.</summary>
+    /// <exception cref="FormatException">It is not one.</exception>
+    public static TimeSpan ParseDuration(string text)
+    {
+        if (text == "0") return TimeSpan.Zero;
+        var span = text.AsSpan();
+        bool negative = span.StartsWith("-");
+        if (negative || span.StartsWith("+")) span = span[1..];
+        if (span.IsEmpty) throw new FormatException($"invalid duration \"{text}\"");
+        double ticks = 0;
+        while (!span.IsEmpty)
+        {
+            int number = 0;
+            while (number < span.Length && (char.IsAsciiDigit(span[number]) || span[number] == '.')) number++;
+            int unit = number;
+            while (unit < span.Length && !char.IsAsciiDigit(span[unit]) && span[unit] != '.') unit++;
+            if (number == 0 || unit == number || !double.TryParse(span[..number], NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out double value))
+                throw new FormatException($"invalid duration \"{text}\"");
+            ticks += value * (span[number..unit] switch
+            {
+                "ns" => 0.01,
+                "us" or "µs" or "μs" => 10,
+                "ms" => TimeSpan.TicksPerMillisecond,
+                "s" => TimeSpan.TicksPerSecond,
+                "m" => TimeSpan.TicksPerMinute,
+                "h" => TimeSpan.TicksPerHour,
+                _ => throw new FormatException($"invalid duration \"{text}\": unknown unit \"{span[number..unit]}\""),
+            });
+            span = span[unit..];
+        }
+        return TimeSpan.FromTicks((long)(negative ? -ticks : ticks));
+    }
+
+    /// <summary>Docker's <c>RestartPolicy</c> (<c>Name</c>, <c>MaximumRetryCount</c>); null when absent.</summary>
+    public static ContainerRestartPolicy? ParseRestartPolicy(JsonObject? policy)
+        => policy is null ? null : ContainerRestartPolicy.FromName(Json.Str(policy, "Name"), (int)(Json.Long(policy, "MaximumRetryCount") ?? 0));
+
+    /// <summary>Docker's <c>Healthcheck</c> (durations in nanoseconds; zero: the image's); null when absent.</summary>
+    public static ContainerHealthCheck? ParseHealthcheck(JsonObject? check)
+    {
+        if (check is null) return null;
+        static TimeSpan? Duration(JsonObject o, string name) => Json.Long(o, name) switch
+        {
+            null or 0 => null,
+            < 0 => throw new FormatException($"{name} in Healthcheck cannot be negative"),
+            var n => TimeSpan.FromTicks(n.Value / 100),
+        };
+        return new ContainerHealthCheck
+        {
+            Test = Json.Strings(check, "Test") is { Count: > 0 } test ? test : null,
+            Interval = Duration(check, "Interval"),
+            Timeout = Duration(check, "Timeout"),
+            StartPeriod = Duration(check, "StartPeriod"),
+            StartInterval = Duration(check, "StartInterval"),
+            Retries = Json.Long(check, "Retries") is { } retries and not 0 ? (int)retries : null,
         };
     }
 

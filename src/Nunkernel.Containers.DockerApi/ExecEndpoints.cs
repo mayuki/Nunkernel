@@ -25,7 +25,7 @@ internal static class ExecEndpoints
         var body = await context.ReadJsonAsync();
         var container = context.Engine.Containers.Get(context.Route("id"));
         var info = container.Info;
-        if (info.Status != ContainerStatus.Running) throw new DockerApiException(409, $"Container {info.Id} is not running");
+        if (info.Status != ContainerStatus.Running) throw new DockerApiException(409, info.Status == ContainerStatus.Restarting ? $"Container {info.Id} is restarting, wait until the container is running" : $"Container {info.Id} is not running");
         var command = Json.Strings(body, "Cmd") ?? [];
         if (command.Count == 0) throw new DockerApiException(400, "No exec command specified");
         var env = new Dictionary<string, string>();
@@ -70,7 +70,7 @@ internal static class ExecEndpoints
         ContainerProcess process;
         try
         {
-            if (info.Status != ContainerStatus.Running) throw new DockerApiException(409, $"Container {info.Id} is not running");
+            if (info.Status != ContainerStatus.Running) throw new DockerApiException(409, info.Status == ContainerStatus.Restarting ? $"Container {info.Id} is restarting, wait until the container is running" : $"Container {info.Id} is not running");
             process = await container.StartExecAsync(exec.Command, new ContainerExecOptions
             {
                 Environment = exec.Environment.Count > 0 ? exec.Environment : null,

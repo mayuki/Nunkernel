@@ -86,7 +86,7 @@ internal static class DaemonCommands
             Console.WriteLine($"Store: {engine.StoreDirectory}");
             Console.WriteLine($"Containers: {containers.Count}");
             Console.WriteLine($" Running: {containers.Count(c => c.Status == ContainerStatus.Running)}");
-            Console.WriteLine($" Stopped: {containers.Count(c => c.Status != ContainerStatus.Running)}");
+            Console.WriteLine($" Stopped: {containers.Count(c => c.Status is not (ContainerStatus.Running or ContainerStatus.Restarting))}");
             Console.WriteLine($"Images: {engine.Images.List().Count}");
             Console.WriteLine($"Volumes: {engine.Volumes.List().Count}");
             Console.WriteLine($"Platform: linux/arm64, each container in a Linux machine of its own");
@@ -154,7 +154,7 @@ internal static class DaemonCommands
                 {(withVolumes ? "  - all anonymous volumes not used by at least one container\n" : "")}  - all {(allImages ? "images without at least one container associated to them" : "dangling images")}
                 """)) return 0;
             var removedContainers = new List<string>();
-            foreach (var c in engine.Containers.List(all: true).Where(c => c.Status != ContainerStatus.Running))
+            foreach (var c in engine.Containers.List(all: true).Where(c => c.Status is not (ContainerStatus.Running or ContainerStatus.Restarting)))
             {
                 try
                 {

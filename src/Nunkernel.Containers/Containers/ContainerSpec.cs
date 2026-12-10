@@ -74,8 +74,17 @@ public sealed record ContainerSpec
     /// <summary>Run the guest's code on the host's own engine (<see cref="LinuxMachineOptions.EnableGuestCpu"/>); default: the engine's.</summary>
     public bool? GuestCpu { get; init; }
 
-    /// <summary>Remove the container when its main process ends (<c>--rm</c>).</summary>
+    /// <summary>Remove the container when its main process ends (<c>--rm</c>; not with a <see cref="RestartPolicy"/>).</summary>
     public bool AutoRemove { get; init; }
+
+    /// <summary>When the container is started again after its main process ends; default never.</summary>
+    public ContainerRestartPolicy? RestartPolicy { get; init; }
+
+    /// <summary>
+    /// The health check, over the image's (fields left null are the image's); <see cref="ContainerHealthCheck.None"/>
+    /// for none; default: the image's.
+    /// </summary>
+    public ContainerHealthCheck? HealthCheck { get; init; }
 
     /// <summary>
     /// The network mode: null or <c>bridge</c> (Docker's default network), <c>none</c> (no network), or a network's name
@@ -207,6 +216,9 @@ public enum ContainerStatus
     Created,
     Running,
     Exited,
+
+    /// <summary>Its main process ended and its restart policy starts it again (after a delay).</summary>
+    Restarting,
 }
 
 /// <summary>A published port and where it is published.</summary>

@@ -39,7 +39,7 @@ public sealed class Container : IAsyncDisposable
     public Task<ContainerAttachment> AttachAsync(ContainerOutputHandler? output, bool standardInput = false, CancellationToken cancellationToken = default)
         => _service.AttachAsync(Id, output, standardInput, cancellationToken);
 
-    /// <summary>Waits for the main process to end.</summary>
+    /// <summary>Waits for the main process to end (the run going on, or the next one while it is restarting).</summary>
     public Task<ContainerExitStatus> WaitAsync(CancellationToken cancellationToken = default) => _service.WaitAsync(Id, cancellationToken);
 
     /// <summary>Sends the stop signal, then SIGKILL after <paramref name="timeout"/> (default: the container's, 10 s), and waits for the end.</summary>
@@ -79,9 +79,32 @@ public sealed class Container : IAsyncDisposable
         => Info.Ports.FirstOrDefault(p => p.ContainerPort == containerPort)?.HostPort
             ?? throw new ContainerException($"port {containerPort} of container {Name} is not published");
 
-    /// <summary>The log of the main process's output; with <paramref name="follow"/>, until the container stops.</summary>
+    /// <summary>The log of the main process's output; with <paramref name="follow"/>, until the container stops (restarts included).</summary>
     public IAsyncEnumerable<ContainerLogEntry> GetLogsAsync(bool follow = false, CancellationToken cancellationToken = default)
-        => ContainerLog.ReadAsync(_service.LogPath(Id), follow, () => File.Exists(_service.LogPath(Id)) && _service.Find(Id)?.Info.Status == ContainerStatus.Running, cancellationToken);
+        => ContainerLog.ReadAsync(_service.LogPath(Id), follow,
+            () => File.Exists(_service.LogPath(Id)) && _service.Find(Id)?.Info.Status is ContainerStatus.Running or ContainerStatus.Restarting, cancellationToken);
+
+    /// <summary>Changes the restart policy (<c>docker update --restart</c>); a running container's next end follows the new one.</summary>
+    public Task UpdateRestartPolicyAsync(ContainerRestartPolicy policy, CancellationToken cancellationToken = default)
+        => _service.UpdateRestartPolicyAsync(Id, policy, cancellationToken);
+
+    /// <summary>
+    /// Waits until the health checks find the container healthy. An unhealthy container may become healthy again, as
+    /// in Docker: give the token a deadline.
+    /// </summary>
+    /// <exception cref="ContainerException">It has no health check, or it is not running.</exception>
+    public async Task WaitUntilHealthyAsync(CancellationToken cancellationToken = default)
+    {
+        while (true)
+        {
+            var info = Info;
+            if (info.HealthCheck is not { IsEnabled: true }) throw new ContainerException($"container {info.Name} has no health check");
+            if (info.Status is not (ContainerStatus.Running or ContainerStatus.Restarting))
+                throw new ContainerException($"container {info.Name} is not running");
+            if (info is { Status: ContainerStatus.Running, Health.Status: ContainerHealthStatus.Healthy }) return;
+            await Task.Delay(200, cancellationToken);
+        }
+    }
 
     /// <summary>Removes the container and its disk (a running one only with <paramref name="force"/>), and with <paramref name="removeVolumes"/> its anonymous volumes.</summary>
     public Task RemoveAsync(bool force = false, CancellationToken cancellationToken = default, bool removeVolumes = false)
@@ -107,10 +130,12 @@ public sealed class Container : IAsyncDisposable
     /// <summary>Kills the container if this process runs its machine (it cannot outlive this process); one in a helper process goes on.</summary>
     public async ValueTask DisposeAsync()
     {
-        if (_service.GetRunning(Id) is not null)
+        if (!_service.RunsHere(Id)) return;
+        try
         {
-            try { await KillAsync(); }
-            catch (Exception e) when (e is ContainerException or ContainerConflictException or GuestProcessException) { }
+            if (_service.GetRunning(Id) is not null) await KillAsync();
+            else await StopAsync(TimeSpan.Zero);    // waiting to restart: not any more
         }
+        catch (Exception e) when (e is ContainerException or ContainerConflictException or GuestProcessException) { }
     }
 }

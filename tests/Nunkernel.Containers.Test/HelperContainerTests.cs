@@ -30,7 +30,12 @@ public sealed class HelperContainerTests : IAsyncLifetime
             // No helper outlives the test
             foreach (var container in _engine.Containers.List())
             {
-                try { await _engine.Containers.Get(container.Id).KillAsync(cancellationToken: CancellationToken.None); }
+                try
+                {
+                    var running = _engine.Containers.Get(container.Id);
+                    if (container.Status == ContainerStatus.Restarting) await running.StopAsync(TimeSpan.Zero, CancellationToken.None);
+                    else await running.KillAsync(cancellationToken: CancellationToken.None);
+                }
                 catch (Exception) { }
             }
             await _engine.DisposeAsync();
@@ -68,6 +73,46 @@ public sealed class HelperContainerTests : IAsyncLifetime
         Assert.Equal(ContainerStatus.Exited, info.Status);
         Assert.Equal(4, info.ExitCode);
         Assert.NotEqual(Environment.ProcessId, info.OwnerPid ?? 0);
+    }
+
+    [Fact]
+    public async Task RestartsAndChecksHealthInItsHelper()
+    {
+        var container = await CreateAsync(new ContainerSpec
+        {
+            Image = Image,
+            Command = ["sh", "-c", "echo run; sleep 1; exit 2"],
+            RestartPolicy = ContainerRestartPolicy.Always,
+            HealthCheck = new ContainerHealthCheck { Test = ["CMD", "true"], Interval = TimeSpan.FromMilliseconds(200) },
+        });
+        await container.StartAsync(cancellationToken: Token);
+        int helperPid = container.Info.OwnerPid!.Value;
+        Assert.Equal(2, (await container.WaitAsync(Token)).ExitCode);
+
+        // Another process sees it restarted by the same helper, and healthy
+        await using var other = await OpenAsync(helper: false);
+        var seen = other.Containers.Get(container.Id);
+        var deadline = DateTime.UtcNow.AddSeconds(60);
+        while (seen.Info is not { Status: ContainerStatus.Running, RestartCount: >= 1, Health.Status: ContainerHealthStatus.Healthy })
+        {
+            Assert.True(DateTime.UtcNow < deadline, "not restarted and healthy");
+            await Task.Delay(50, Token);
+        }
+        Assert.Equal(helperPid, seen.Info.OwnerPid);
+        // A wait from another process ends at the end of the run going on
+        Assert.Equal(2, (await seen.WaitAsync(Token).WaitAsync(TimeSpan.FromSeconds(60), Token)).ExitCode);
+
+        // A stop from there ends the restarts, and the helper with them
+        await seen.StopAsync(TimeSpan.Zero, Token);
+        Assert.Equal(ContainerStatus.Exited, seen.Info.Status);
+        using var helper = TryGetProcess(helperPid);
+        if (helper is not null) await helper.WaitForExitAsync(Token).WaitAsync(TimeSpan.FromSeconds(30), Token);
+    }
+
+    private static Process? TryGetProcess(int pid)
+    {
+        try { return Process.GetProcessById(pid); }
+        catch (ArgumentException) { return null; }
     }
 
     [Fact]

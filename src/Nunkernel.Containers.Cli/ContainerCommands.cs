@@ -33,7 +33,14 @@ internal sealed class ContainerFlags
     public readonly Option<string[]> Label = new("--label", "-l") { Description = "Set a label (K=V)" };
     public readonly Option<string?> Memory = new("--memory", "-m") { Description = "The container's memory (its machine's), e.g. 512m or 2g (default 1g)" };
     public readonly Option<double?> Cpus = new("--cpus") { Description = "The container's CPUs (its machine's; rounded up, at most 16)" };
-    public readonly Option<string?> Restart = new("--restart") { Description = "Only no (restart policies: milestone 7)" };
+    public readonly Option<string?> Restart = RestartOption();
+    public readonly Option<string?> HealthCmd = new("--health-cmd") { Description = "A command (for /bin/sh -c) that checks the container's health" };
+    public readonly Option<string?> HealthInterval = new("--health-interval") { Description = "The time between two checks (ms|s|m|h; default 30s)" };
+    public readonly Option<string?> HealthTimeout = new("--health-timeout") { Description = "How long a check may take (default 30s)" };
+    public readonly Option<int?> HealthRetries = new("--health-retries") { Description = "Failed checks in a row that make it unhealthy (default 3)" };
+    public readonly Option<string?> HealthStartPeriod = new("--health-start-period") { Description = "How long after the start failed checks do not count (default 0s)" };
+    public readonly Option<string?> HealthStartInterval = new("--health-start-interval") { Description = "The time between two checks in the start period (default 5s)" };
+    public readonly Option<bool> NoHealthcheck = new("--no-healthcheck") { Description = "No health check, not even the image's" };
     public readonly Option<string?> StopSignal = new("--stop-signal") { Description = "The signal that stops the container" };
     public readonly Option<int?> StopTimeout = new("--stop-timeout") { Description = "Seconds between the stop signal and SIGKILL" };
     public readonly Option<string?> Platform = new("--platform") { Description = "Only linux/arm64 runs (the guest is aarch64)" };
@@ -52,7 +59,8 @@ internal sealed class ContainerFlags
             command.Options.Add(DetachKeys);
         }
         foreach (Option option in (Option[])[Name, Interactive, Tty, Env, EnvFile, Publish, PublishAll, Volume, Mount, Tmpfs, Network,
-            NetworkAlias, Ip, Hostname, AddHost, Entrypoint, Workdir, User, Label, Memory, Cpus, Restart, StopSignal, StopTimeout, Platform, Pull, CpuNative])
+            NetworkAlias, Ip, Hostname, AddHost, Entrypoint, Workdir, User, Label, Memory, Cpus, Restart, HealthCmd, HealthInterval,
+            HealthTimeout, HealthRetries, HealthStartPeriod, HealthStartInterval, NoHealthcheck, StopSignal, StopTimeout, Platform, Pull, CpuNative])
             command.Options.Add(option);
         command.Arguments.Add(Image);
         command.Arguments.Add(Command);
@@ -124,8 +132,9 @@ internal sealed class ContainerFlags
             if (networks.Count > 1) throw new FormatException("container cannot be connected to multiple networks with one of the networks in private (none) mode");
             networks.Clear();
         }
-        if (parse.GetValue(Restart) is { } restart && restart != "no")
-            throw new NotSupportedException($"--restart {restart}: restart policies come with milestone 7 (docs/containers.md)");
+        var restartPolicy = parse.GetValue(Restart) is { Length: > 0 } restart ? ContainerRestartPolicy.Parse(restart) : null;
+        if (restartPolicy is { Mode: not ContainerRestartMode.No } && parse.GetValue(Remove))
+            throw new FormatException("Conflicting options: --restart and --rm");
 
         string image = parse.GetValue(Image)!;
         var environment = new Dictionary<string, string>();
@@ -181,9 +190,38 @@ internal sealed class ContainerFlags
             Cpus = parse.GetValue(Cpus) is { } cpus ? (int)Math.Ceiling(cpus) : null,
             GuestCpu = parse.GetValue(CpuNative) ? true : null,
             AutoRemove = parse.GetValue(Remove),
+            RestartPolicy = restartPolicy,
+            HealthCheck = HealthCheckOf(parse),
             NetworkMode = networkMode,
             Networks = networks,
         };
+    }
+
+    /// <summary>Docker's <c>--restart</c>.</summary>
+    public static Option<string?> RestartOption() => new("--restart") { Description = "Restart policy: no (default), always, on-failure[:N], unless-stopped" };
+
+    // --health-*: over the image's health check; --no-healthcheck: none
+    private ContainerHealthCheck? HealthCheckOf(ParseResult parse)
+    {
+        TimeSpan? Duration(Option<string?> option)
+        {
+            if (parse.GetValue(option) is not { } text) return null;
+            var value = DockerSpecs.ParseDuration(text);
+            return value < TimeSpan.Zero ? throw new FormatException($"{option.Name} cannot be negative") : value;
+        }
+        var check = new ContainerHealthCheck
+        {
+            Test = parse.GetValue(HealthCmd) is { Length: > 0 } command ? ["CMD-SHELL", command] : null,
+            Interval = Duration(HealthInterval),
+            Timeout = Duration(HealthTimeout),
+            StartPeriod = Duration(HealthStartPeriod),
+            StartInterval = Duration(HealthStartInterval),
+            Retries = parse.GetValue(HealthRetries) is { } retries ? retries < 0 ? throw new FormatException("--health-retries cannot be negative") : retries : null,
+        };
+        bool any = check != new ContainerHealthCheck();
+        if (parse.GetValue(NoHealthcheck))
+            return any ? throw new FormatException("--no-healthcheck conflicts with --health-* options") : ContainerHealthCheck.None;
+        return any ? check : null;
     }
 
     /// <summary>Docker's <c>--detach-keys</c>: the keys that end an attachment to a terminal.</summary>
@@ -310,7 +348,7 @@ internal static class ContainerCommands
             if (!parse.GetValue(attach))
                 return await ForEachAsync(engine, names, async container =>
                 {
-                    if (container.Info.Status != ContainerStatus.Running) await StartAsync(container, cancellationToken);
+                    if (container.Info.Status is not (ContainerStatus.Running or ContainerStatus.Restarting)) await StartAsync(container, cancellationToken);
                 });
             if (names.Length != 1) throw new NotSupportedException("start -a: one container at a time");
             var target = engine.Containers.Get(names[0]);
@@ -573,7 +611,7 @@ internal static class ContainerCommands
         {
             var filters = Filters.Parse(parse.GetValue(filter), "label", "until");
             if (!parse.GetValue(force) && !Cli.Confirm("WARNING! This will remove all stopped containers.")) return 0;
-            IEnumerable<ContainerInfo> stopped = engine.Containers.List(all: true).Where(c => c.Status != ContainerStatus.Running);
+            IEnumerable<ContainerInfo> stopped = engine.Containers.List(all: true).Where(c => c.Status is not (ContainerStatus.Running or ContainerStatus.Restarting));
             if (filters.TryGet("label", out var labels)) stopped = stopped.Where(c => labels.All(l => Filters.MatchesLabel(c.Labels, l)));
             if (filters.TryGet("until", out var until)) stopped = stopped.Where(c => until.All(u => c.Created < ParseTime(u)));
             var removed = new List<string>();
@@ -735,6 +773,20 @@ internal static class ContainerCommands
             }
             foreach (var p in ports) Console.WriteLine($"{p.ContainerPort}/{p.Protocol} -> {p.HostIp}:{p.HostPort}");
             return Task.FromResult(0);
+        }, cancellationToken));
+        return command;
+    }
+
+    public static Command Update()
+    {
+        var containers = new Argument<string[]>("CONTAINER") { Arity = ArgumentArity.OneOrMore };
+        var restart = ContainerFlags.RestartOption();
+        var command = new Command("update", "Change containers' restart policy (a machine's resources stay as they are)") { containers, restart };
+        command.SetAction((parse, cancellationToken) => Cli.RunAsync(engine =>
+        {
+            if (parse.GetValue(restart) is not { Length: > 0 } text) throw new FormatException("nothing to update: --restart POLICY");
+            var policy = ContainerRestartPolicy.Parse(text);
+            return ForEachAsync(engine, parse.GetValue(containers)!, container => container.UpdateRestartPolicyAsync(policy, cancellationToken));
         }, cancellationToken));
         return command;
     }

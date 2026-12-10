@@ -57,7 +57,12 @@ public sealed class DockerApiFixture : IAsyncLifetime
             // No helper outlives the tests
             foreach (var container in Engine.Containers.List())
             {
-                try { await Engine.Containers.Get(container.Id).KillAsync(cancellationToken: CancellationToken.None); }
+                try
+                {
+                    var running = Engine.Containers.Get(container.Id);
+                    if (container.Status == ContainerStatus.Restarting) await running.StopAsync(TimeSpan.Zero, CancellationToken.None);
+                    else await running.KillAsync(cancellationToken: CancellationToken.None);
+                }
                 catch (Exception) { }
             }
             await Engine.DisposeAsync();
@@ -306,6 +311,89 @@ public sealed class DockerApiTests(DockerApiFixture fixture) : IClassFixture<Doc
     }
 
     /// <summary>Reads a raw stream (a terminal's) into <paramref name="text"/> until it has <paramref name="expected"/>.</summary>
+    [Fact]
+    public async Task ReportsHealthAndRestartsAsDockerDoes()
+    {
+        await PullAsync();
+        var (status, error) = await SendAsync(HttpMethod.Post, "containers/create", new JsonObject
+        {
+            ["Image"] = Image,
+            ["Cmd"] = new JsonArray("true"),
+            ["HostConfig"] = new JsonObject { ["AutoRemove"] = true, ["RestartPolicy"] = new JsonObject { ["Name"] = "always" } },
+        });
+        Assert.Equal(400, status);
+        Assert.Contains("restart policy", error!["message"]!.GetValue<string>());
+
+        long since = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 1;
+        string id = await CreateAsync(new JsonObject
+        {
+            ["Image"] = Image,
+            ["Cmd"] = new JsonArray("sh", "-c", "while [ ! -f /tmp/stop ]; do sleep 0.1; done; exit 2"),
+            ["Healthcheck"] = new JsonObject { ["Test"] = new JsonArray("CMD-SHELL", "test -f /tmp/ok"), ["Interval"] = 200_000_000L, ["Retries"] = 1 },
+            ["HostConfig"] = new JsonObject { ["RestartPolicy"] = new JsonObject { ["Name"] = "on-failure", ["MaximumRetryCount"] = 1 } },
+        });
+        var (_, inspect) = await SendAsync(HttpMethod.Get, $"containers/{id}/json");
+        Assert.Equal("on-failure", inspect!["HostConfig"]!["RestartPolicy"]!["Name"]!.GetValue<string>());
+        Assert.Equal(1, inspect["HostConfig"]!["RestartPolicy"]!["MaximumRetryCount"]!.GetValue<int>());
+        Assert.Equal(200_000_000L, inspect["Config"]!["Healthcheck"]!["Interval"]!.GetValue<long>());
+        Assert.Equal("CMD-SHELL", inspect["Config"]!["Healthcheck"]!["Test"]![0]!.GetValue<string>());
+
+        (status, _) = await SendAsync(HttpMethod.Post, $"containers/{id}/start");
+        Assert.Equal(204, status);
+        inspect = await WaitForInspectAsync(id, i => i["State"]!["Health"]?["Status"]?.GetValue<string>() == "unhealthy");
+        Assert.Equal(1, inspect["State"]!["Health"]!["Log"]![0]!["ExitCode"]!.GetValue<int>());
+        var container = fixture.Engine.Containers.Get(id);
+        await container.ExecAsync(["sh", "-c", "echo > /tmp/ok"], cancellationToken: Token);
+        await WaitForInspectAsync(id, i => i["State"]!["Health"]?["Status"]?.GetValue<string>() == "healthy");
+        var (_, healthy) = await SendAsync(HttpMethod.Get, "containers/json?filters=" + Uri.EscapeDataString("{\"health\":[\"healthy\"]}"));
+        var row = Assert.Single(healthy!.AsArray(), c => c!["Id"]!.GetValue<string>() == id)!;
+        Assert.EndsWith("(healthy)", row["Status"]!.GetValue<string>());
+
+        // It ends with 2: restarted once (on-failure:1), it ends again, and stays exited
+        await container.ExecAsync(["sh", "-c", "echo > /tmp/stop"], cancellationToken: Token);
+        inspect = await WaitForInspectAsync(id, i => i["State"]!["Status"]!.GetValue<string>() == "exited");
+        Assert.Equal(1, inspect["RestartCount"]!.GetValue<int>());
+        Assert.Equal(2, inspect["State"]!["ExitCode"]!.GetValue<int>());
+        Assert.Equal("unhealthy", inspect["State"]!["Health"]!["Status"]!.GetValue<string>());
+
+        long until = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 1;
+        using var events = await _client.GetAsync($"events?since={since}&until={until}&filters={Uri.EscapeDataString($"{{\"container\":[\"{id}\"]}}")}", Token);
+        var actions = (await events.Content.ReadAsStringAsync(Token)).Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => JsonNode.Parse(line)!["Action"]!.GetValue<string>()).ToList();
+        string[] expected = ["create", "start", "health_status: unhealthy", "health_status: healthy", "die", "start", "die"];
+        int at = 0;
+        foreach (string action in actions) if (at < expected.Length && action == expected[at]) at++;
+        Assert.True(at == expected.Length, string.Join(", ", actions));
+
+        // docker update --restart: the zeros the CLI sends for the resources are not changes
+        var (updateStatus, updated) = await SendAsync(HttpMethod.Post, $"containers/{id}/update", new JsonObject
+        {
+            ["RestartPolicy"] = new JsonObject { ["Name"] = "unless-stopped", ["MaximumRetryCount"] = 0 },
+            ["CpuShares"] = 0,
+            ["Memory"] = 0,
+            ["Devices"] = null,
+        });
+        Assert.Equal(200, updateStatus);
+        Assert.Empty(updated!["Warnings"]!.AsArray());
+        (_, inspect) = await SendAsync(HttpMethod.Get, $"containers/{id}/json");
+        Assert.Equal("unless-stopped", inspect!["HostConfig"]!["RestartPolicy"]!["Name"]!.GetValue<string>());
+        (updateStatus, _) = await SendAsync(HttpMethod.Post, $"containers/{id}/update", new JsonObject { ["Memory"] = 1L << 30 });
+        Assert.Equal(501, updateStatus);
+        await SendAsync(HttpMethod.Delete, $"containers/{id}");
+    }
+
+    private async Task<JsonNode> WaitForInspectAsync(string id, Func<JsonNode, bool> condition)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(60);
+        while (true)
+        {
+            var (_, inspect) = await SendAsync(HttpMethod.Get, $"containers/{id}/json");
+            if (condition(inspect!)) return inspect!;
+            Assert.True(DateTime.UtcNow < deadline, inspect!.ToJsonString());
+            await Task.Delay(100, Token);
+        }
+    }
+
     private static async Task ReadUntilAsync(Stream stream, StringBuilder text, string expected)
     {
         byte[] buffer = new byte[4096];
@@ -602,6 +690,22 @@ public sealed class TestcontainersTests(DockerApiFixture fixture) : IClassFixtur
         await container.StopAsync(Token);
         await container.DisposeAsync();
         Assert.Null(fixture.Engine.Containers.Find(id));
+    }
+
+    [Fact]
+    public async Task WaitsUntilTheContainerIsHealthy()
+    {
+        await using var container = Builder()
+            .WithCommand("sh", "-c", "echo > /tmp/ready; exec sleep 60")
+            .WithCreateParameterModifier(parameters => parameters.Healthcheck = new Docker.DotNet.Models.HealthcheckConfig
+            {
+                Test = ["CMD-SHELL", "test -f /tmp/ready"],
+                Interval = TimeSpan.FromMilliseconds(200),
+            })
+            .WithWaitStrategy(Wait.ForUnixContainer().UntilContainerIsHealthy())
+            .Build();
+        await container.StartAsync(Token);
+        Assert.Equal(ContainerHealthStatus.Healthy, fixture.Engine.Containers.Get(container.Id).Info.Health!.Status);
     }
 
     [Fact]

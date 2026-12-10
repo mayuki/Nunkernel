@@ -228,6 +228,113 @@ public sealed class ContainerTests : IAsyncLifetime
         Assert.Empty(container.Info.Ports);
     }
 
+    /// <summary>Polls until <paramref name="probe"/> gives a value.</summary>
+    private static async Task<T> WaitForAsync<T>(Func<T?> probe, TimeSpan? timeout = null) where T : class
+    {
+        var deadline = DateTime.UtcNow + (timeout ?? TimeSpan.FromSeconds(60));
+        while (true)
+        {
+            if (probe() is { } value) return value;
+            Assert.True(DateTime.UtcNow < deadline, "timed out");
+            await Task.Delay(20, Token);
+        }
+    }
+
+    private static async Task<string> LogTextAsync(Container container)
+    {
+        var text = new StringBuilder();
+        await foreach (var entry in container.GetLogsAsync(cancellationToken: Token)) text.Append(entry.Text);
+        return text.ToString();
+    }
+
+    [Fact]
+    public async Task ChecksItsHealthAsDockerDoes()
+    {
+        await using var container = await CreateAsync(new ContainerSpec
+        {
+            Image = Image,
+            Command = ["sleep", "1000"],
+            HealthCheck = new ContainerHealthCheck
+            {
+                Test = ["CMD-SHELL", "echo checked; [ -f /tmp/slow ] && sleep 5; test -f /tmp/ok"],
+                Interval = TimeSpan.FromMilliseconds(200),
+                Timeout = TimeSpan.FromSeconds(1),
+                Retries = 2,
+            },
+        });
+        Assert.Equal("CMD-SHELL", container.Info.HealthCheck!.Test![0]);
+        Assert.Null(container.Info.Health);
+        await container.StartAsync(cancellationToken: Token);
+        Assert.Equal(ContainerHealthStatus.Starting, container.Info.Health!.Status);
+
+        // Two failed checks in a row: unhealthy
+        var unhealthy = await WaitForAsync(() => container.Info.Health is { Status: ContainerHealthStatus.Unhealthy } h ? h : null);
+        Assert.True(unhealthy.FailingStreak >= 2);
+        Assert.All(unhealthy.Log, probe => Assert.Equal((1, "checked\n"), (probe.ExitCode, probe.Output)));
+
+        // One that passes: healthy
+        await container.ExecAsync(["sh", "-c", "echo > /tmp/ok"], cancellationToken: Token);
+        await container.WaitUntilHealthyAsync(Token).WaitAsync(TimeSpan.FromSeconds(60), Token);
+        Assert.Equal(0, container.Info.Health!.FailingStreak);
+        Assert.InRange(container.Info.Health.Log.Count, 1, HealthMonitor.MaxLogEntries);
+
+        // One that takes too long fails
+        await container.ExecAsync(["sh", "-c", "echo > /tmp/slow"], cancellationToken: Token);
+        var slow = await WaitForAsync(() => container.Info.Health!.Log.LastOrDefault(p => p.ExitCode == -1));
+        Assert.Equal("Health check exceeded timeout (1s)", slow.Output);
+
+        // Stopped: unhealthy, as Docker reports it, with its log
+        await container.StopAsync(TimeSpan.Zero, Token);
+        Assert.Equal(ContainerHealthStatus.Unhealthy, container.Info.Health!.Status);
+        Assert.NotEmpty(container.Info.Health.Log);
+    }
+
+    [Fact]
+    public async Task RestartsByItsRestartPolicy()
+    {
+        // on-failure:2: two restarts, then it stays exited
+        await using var failing = await CreateAsync(new ContainerSpec { Image = Image, Command = ["sh", "-c", "echo run; exit 3"], RestartPolicy = ContainerRestartPolicy.OnFailure(2) });
+        await failing.StartAsync(cancellationToken: Token);
+        Assert.Equal(3, (await failing.WaitAsync(Token)).ExitCode);
+        var done = await WaitForAsync(() => failing.Info is { Status: ContainerStatus.Exited } info ? info : null);
+        Assert.Equal((2, 3), (done.RestartCount, done.ExitCode));
+        Assert.Equal(3, (await LogTextAsync(failing)).Split("run").Length - 1);
+
+        // always: until it is stopped by hand, here while it waits to restart
+        await using var always = await CreateAsync(new ContainerSpec { Image = Image, Command = ["sh", "-c", "echo run"], RestartPolicy = ContainerRestartPolicy.Always });
+        await always.StartAsync(cancellationToken: Token);
+        await WaitForAsync(() => always.Info is { Status: ContainerStatus.Restarting, RestartCount: >= 2 } info ? info : null);
+        Assert.Contains(always.Id, _engine.Containers.List().Select(c => c.Id));
+        await Assert.ThrowsAsync<ContainerConflictException>(() => always.RemoveAsync(cancellationToken: Token));
+        await always.StopAsync(cancellationToken: Token);
+        var stopped = always.Info;
+        Assert.Equal(ContainerStatus.Exited, stopped.Status);
+        Assert.True(stopped.ManuallyStopped);
+        await Task.Delay(1500, Token);
+        Assert.Equal((ContainerStatus.Exited, stopped.RestartCount), (always.Info.Status, always.Info.RestartCount));
+
+        // As Docker's daemon does when it starts: always comes back (its count from 0), unless-stopped stopped by hand
+        // does not, nor on-failure without retries left
+        await using var unlessStopped = await CreateAsync(new ContainerSpec { Image = Image, Command = ["sleep", "1000"], RestartPolicy = ContainerRestartPolicy.UnlessStopped });
+        await unlessStopped.StartAsync(cancellationToken: Token);
+        await unlessStopped.StopAsync(TimeSpan.Zero, Token);
+        var started = await _engine.Containers.StartByRestartPolicyAsync(Token);
+        Assert.Equal([always.Id], started.Select(c => c.Id));
+        Assert.InRange(always.Info.RestartCount, 0, 1);
+        Assert.False(always.Info.ManuallyStopped);
+        Assert.Equal(ContainerStatus.Exited, unlessStopped.Info.Status);
+        await always.StopAsync(TimeSpan.Zero, Token);
+
+        // A policy set after create (docker update) applies at the next end
+        await using var updated = await CreateAsync("sh", "-c", "echo run; exit 1");
+        await updated.UpdateRestartPolicyAsync(ContainerRestartPolicy.OnFailure(1), Token);
+        Assert.Equal(ContainerRestartPolicy.OnFailure(1), updated.Info.RestartPolicy);
+        await updated.StartAsync(cancellationToken: Token);
+        Assert.Equal(1, (await WaitForAsync(() => updated.Info is { Status: ContainerStatus.Exited, RestartCount: 1 } info ? info : null)).ExitCode);
+
+        await Assert.ThrowsAsync<FormatException>(() => CreateAsync(new ContainerSpec { Image = Image, Command = ["true"], AutoRemove = true, RestartPolicy = ContainerRestartPolicy.Always }));
+    }
+
     [Fact]
     public async Task StopsWithTheStopSignalThenSigkill()
     {

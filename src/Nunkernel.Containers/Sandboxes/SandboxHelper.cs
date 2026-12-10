@@ -30,7 +30,7 @@ public sealed record SandboxHelperCommand(string FileName, IReadOnlyList<string>
 /// <summary>
 /// A container's helper process: it runs the container's machine, so that the container outlives the process that
 /// started it, and serves its control socket (start, attach, stop, kill, exec) to the engines of any process. It ends
-/// when the container stops.
+/// when the container stops (and its restart policy does not start it again: the helper makes the restarts).
 /// </summary>
 public static class ContainerSandboxHelper
 {
@@ -123,6 +123,7 @@ internal sealed class HelperServer(string store, string id, string? kernel, bool
                 PrecompileProgress = p => _progress?.Invoke(p),
             }, cancellationToken);
             _engine.Containers.HelperSocketPath = socketPath;
+            _engine.Containers.RestartOutput = Broadcast;
 
             Directory.CreateDirectory(Path.GetDirectoryName(socketPath)!);
             if (File.Exists(socketPath)) File.Delete(socketPath);
@@ -258,26 +259,32 @@ internal sealed class HelperServer(string store, string id, string? kernel, bool
         await RespondAsync(stream, gate, HelperResponse.Success);
     }
 
-    // Once the container stops: the attached clients get its exit status, then the helper ends
+    // At each end of the main process the attached clients get its exit status; the helper ends with the container,
+    // once its restart policy does not start it again
     private async Task WatchAsync()
     {
-        ContainerExitStatus exit;
-        try { exit = await _engine.Containers.WaitAsync(id, CancellationToken.None); }
-        catch (Exception) { exit = new ContainerExitStatus(255); }
-        byte[] status = JsonSerializer.SerializeToUtf8Bytes(new HelperExit { ExitCode = exit.ExitCode, Signal = exit.Signal }, HelperJson.Default.HelperExit);
-        Task[] handlers;
-        lock (_lock)
+        while (true)
         {
-            _exited = true;
-            foreach (var attacher in _attachers)
+            ContainerExitStatus exit;
+            try { exit = await _engine.Containers.WaitAsync(id, CancellationToken.None); }
+            catch (Exception) { exit = new ContainerExitStatus(255); }
+            byte[] status = JsonSerializer.SerializeToUtf8Bytes(new HelperExit { ExitCode = exit.ExitCode, Signal = exit.Signal }, HelperJson.Default.HelperExit);
+            Task[] handlers;
+            lock (_lock)
             {
-                attacher.Output.Writer.TryWrite((HelperFrames.Exit, status));
-                attacher.Output.Writer.TryComplete();
+                _exited = true;
+                foreach (var attacher in _attachers)
+                {
+                    attacher.Output.Writer.TryWrite((HelperFrames.Exit, status));
+                    attacher.Output.Writer.TryComplete();
+                }
+                handlers = [.. _attachers.Select(a => a.Writing)];
             }
-            handlers = [.. _attachers.Select(a => a.Writing)];
+            try { await Task.WhenAll(handlers).WaitAsync(TimeSpan.FromSeconds(5)); }
+            catch (Exception) { }
+            if (!await _engine.Containers.WaitForRestartAsync(id)) break;
+            lock (_lock) _exited = false;    // clients attach to the new run
         }
-        try { await Task.WhenAll(handlers).WaitAsync(TimeSpan.FromSeconds(5)); }
-        catch (Exception) { }
         _done.TrySetResult(0);
     }
 

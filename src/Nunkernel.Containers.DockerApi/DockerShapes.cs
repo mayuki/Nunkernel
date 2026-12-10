@@ -61,6 +61,7 @@ public static class DockerShapes
     public static JsonObject ContainerInspect(ContainerInfo c, ContainerEngine? engine = null)
     {
         bool running = c.Status == ContainerStatus.Running;
+        bool restarting = c.Status == ContainerStatus.Restarting;
         var exposed = new JsonObject();
         foreach (string port in c.ExposedPorts) exposed[port] = new JsonObject();
         var bindings = new JsonObject();
@@ -81,9 +82,10 @@ public static class DockerShapes
             ["State"] = new JsonObject
             {
                 ["Status"] = State(c.Status),
-                ["Running"] = running,
+                // Docker counts a restarting container as running
+                ["Running"] = running || restarting,
                 ["Paused"] = false,
-                ["Restarting"] = false,
+                ["Restarting"] = restarting,
                 ["OOMKilled"] = false,
                 ["Dead"] = false,
                 ["Pid"] = running ? c.OwnerPid ?? 0 : 0,
@@ -91,6 +93,7 @@ public static class DockerShapes
                 ["Error"] = c.Error ?? "",
                 ["StartedAt"] = Time(c.StartedAt),
                 ["FinishedAt"] = Time(c.FinishedAt),
+                ["Health"] = c.Health is { } health ? Health(health) : null,
             },
             ["Image"] = c.ImageId,
             ["ResolvConfPath"] = "",
@@ -98,7 +101,7 @@ public static class DockerShapes
             ["HostsPath"] = "",
             ["LogPath"] = "",
             ["Name"] = "/" + c.Name,
-            ["RestartCount"] = 0,
+            ["RestartCount"] = c.RestartCount,
             ["Driver"] = "nunkernel",
             ["Platform"] = "linux",
             ["MountLabel"] = "",
@@ -109,7 +112,7 @@ public static class DockerShapes
             {
                 ["NetworkMode"] = c.NetworkMode,
                 ["PortBindings"] = bindings,
-                ["RestartPolicy"] = new JsonObject { ["Name"] = "no", ["MaximumRetryCount"] = 0 },
+                ["RestartPolicy"] = new JsonObject { ["Name"] = c.RestartPolicy.Name, ["MaximumRetryCount"] = c.RestartPolicy.MaximumRetryCount },
                 ["AutoRemove"] = c.AutoRemove,
                 ["ConsoleSize"] = new JsonArray(c.ConsoleSize?.Rows ?? 0, c.ConsoleSize?.Columns ?? 0),
                 ["Memory"] = (long)c.MemoryMiB * 1024 * 1024,
@@ -143,6 +146,7 @@ public static class DockerShapes
                 ["Labels"] = Map(c.Labels),
                 ["StopSignal"] = c.StopSignal,
                 ["StopTimeout"] = (int)c.StopTimeout.TotalSeconds,
+                ["Healthcheck"] = c.HealthCheck is { } check ? Healthcheck(check) : null,
             },
             ["NetworkSettings"] = new JsonObject
             {
@@ -284,21 +288,70 @@ public static class DockerShapes
         ["Scope"] = "local",
     };
 
-    /// <summary>Docker's six container states.</summary>
+    /// <summary>Docker's container states (those of them a container here has).</summary>
     public static string State(ContainerStatus status) => status switch
     {
         ContainerStatus.Running => "running",
         ContainerStatus.Exited => "exited",
+        ContainerStatus.Restarting => "restarting",
         _ => "created",
     };
 
-    /// <summary>What <c>docker ps</c> says of a container's state: <c>Up 5 minutes</c>, <c>Exited (0) 2 hours ago</c>, <c>Created</c>.</summary>
+    /// <summary>
+    /// What <c>docker ps</c> says of a container's state: <c>Up 5 minutes (healthy)</c>, <c>Restarting (1) 2 seconds
+    /// ago</c>, <c>Exited (0) 2 hours ago</c>, <c>Created</c>.
+    /// </summary>
     public static string StatusText(ContainerInfo c) => c.Status switch
     {
-        ContainerStatus.Running => $"Up {HumanDuration(DateTimeOffset.UtcNow - (c.StartedAt ?? c.Created))}",
+        ContainerStatus.Running => $"Up {HumanDuration(DateTimeOffset.UtcNow - (c.StartedAt ?? c.Created))}{HealthText(c.Health)}",
+        ContainerStatus.Restarting => $"Restarting ({c.ExitCode}) {HumanDuration(DateTimeOffset.UtcNow - (c.FinishedAt ?? c.Created))} ago",
         ContainerStatus.Exited => $"Exited ({c.ExitCode}) {HumanDuration(DateTimeOffset.UtcNow - (c.FinishedAt ?? c.Created))} ago",
         _ => "Created",
     };
+
+    private static string HealthText(ContainerHealth? health) => health?.Status switch
+    {
+        ContainerHealthStatus.Starting => " (health: starting)",
+        ContainerHealthStatus.Healthy => " (healthy)",
+        ContainerHealthStatus.Unhealthy => " (unhealthy)",
+        _ => "",
+    };
+
+    /// <summary>Docker's name of a health status: <c>starting</c>, <c>healthy</c>, <c>unhealthy</c>; <c>none</c> without a health check.</summary>
+    public static string HealthStatus(ContainerHealth? health) => health?.Status switch
+    {
+        ContainerHealthStatus.Starting => "starting",
+        ContainerHealthStatus.Healthy => "healthy",
+        ContainerHealthStatus.Unhealthy => "unhealthy",
+        _ => "none",
+    };
+
+    /// <summary><c>State.Health</c>.</summary>
+    public static JsonObject Health(ContainerHealth health) => new()
+    {
+        ["Status"] = HealthStatus(health),
+        ["FailingStreak"] = health.FailingStreak,
+        ["Log"] = new JsonArray([.. health.Log.Select(p => (JsonNode)new JsonObject
+        {
+            ["Start"] = Time(p.Start),
+            ["End"] = Time(p.End),
+            ["ExitCode"] = p.ExitCode,
+            ["Output"] = p.Output,
+        })]),
+    };
+
+    /// <summary><c>Config.Healthcheck</c> (durations in nanoseconds; zero: Docker's default).</summary>
+    public static JsonObject Healthcheck(ContainerHealthCheck check)
+    {
+        static long Nanos(TimeSpan? value) => (value ?? TimeSpan.Zero).Ticks * 100;
+        var json = new JsonObject { ["Test"] = Strings(check.Test ?? []) };
+        if (check.Interval is not null) json["Interval"] = Nanos(check.Interval);
+        if (check.Timeout is not null) json["Timeout"] = Nanos(check.Timeout);
+        if (check.StartPeriod is not null) json["StartPeriod"] = Nanos(check.StartPeriod);
+        if (check.StartInterval is not null) json["StartInterval"] = Nanos(check.StartInterval);
+        if (check.Retries is not null) json["Retries"] = check.Retries;
+        return json;
+    }
 
     /// <summary>A duration as Docker says it (Go's <c>units.HumanDuration</c>).</summary>
     public static string HumanDuration(TimeSpan span)

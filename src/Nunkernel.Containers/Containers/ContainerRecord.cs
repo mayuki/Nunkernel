@@ -30,6 +30,12 @@ internal sealed class ContainerConfigRecord
     [JsonPropertyName("openStdin")] public bool OpenStdin { get; set; }
     [JsonPropertyName("tty")] public bool Tty { get; set; }
 
+    /// <summary>The health check, the request's over the image's (null: none; <c>NONE</c> as given).</summary>
+    [JsonPropertyName("healthCheck")] public ContainerHealthCheck? HealthCheck { get; set; }
+
+    /// <summary>The image's shell for a <c>CMD-SHELL</c> health check (null: <c>/bin/sh -c</c>).</summary>
+    [JsonPropertyName("shell")] public List<string>? Shell { get; set; }
+
     /// <summary>The main process's program and arguments: the entrypoint, then the command.</summary>
     [JsonIgnore] public IReadOnlyList<string> Args => [.. Entrypoint, .. Cmd];
 }
@@ -49,6 +55,9 @@ internal sealed class ContainerHostRecord
 
     /// <summary>The terminal's size when the main process starts (a container with a terminal).</summary>
     [JsonPropertyName("consoleSize")] public TerminalSize? ConsoleSize { get; set; }
+
+    /// <summary>The restart policy (null: none).</summary>
+    [JsonPropertyName("restartPolicy")] public ContainerRestartPolicy? RestartPolicy { get; set; }
 }
 
 internal sealed class MountRecord
@@ -72,7 +81,14 @@ internal sealed class ContainerStateRecord
     [JsonPropertyName("error")] public string? Error { get; set; }
     [JsonPropertyName("startedAt")] public DateTimeOffset? StartedAt { get; set; }
     [JsonPropertyName("finishedAt")] public DateTimeOffset? FinishedAt { get; set; }
+    /// <summary>The restarts by its restart policy since it was last started by hand.</summary>
     [JsonPropertyName("restartCount")] public int RestartCount { get; set; }
+
+    /// <summary>It was stopped (or killed) by hand since its last start: <c>unless-stopped</c> leaves it so.</summary>
+    [JsonPropertyName("manuallyStopped")] public bool ManuallyStopped { get; set; }
+
+    /// <summary>What its health checks found (kept after it stops, as Docker's).</summary>
+    [JsonPropertyName("health")] public ContainerHealth? Health { get; set; }
 
     /// <summary>The host process that runs the container's machine, and when it started (so a reused PID is not taken for it).</summary>
     [JsonPropertyName("ownerPid")] public int? OwnerPid { get; set; }
@@ -124,6 +140,11 @@ public sealed class ContainerInfo
         MemoryMiB = record.Host.MemoryMiB;
         Cpus = record.Host.Cpus;
         AutoRemove = record.Host.AutoRemove;
+        RestartPolicy = record.Host.RestartPolicy ?? ContainerRestartPolicy.No;
+        HealthCheck = record.Config.HealthCheck;
+        Health = record.Config.HealthCheck is { IsEnabled: true } ? record.State.Health : null;
+        RestartCount = record.State.RestartCount;
+        ManuallyStopped = record.State.ManuallyStopped;
         Mounts = [.. record.Host.Mounts.Select(m => new ContainerMount(m.Type, m.Source, m.Target, m.ReadOnly, m.TmpfsOptions))];
         Status = status;
         ExitCode = record.State.ExitCode;
@@ -131,7 +152,7 @@ public sealed class ContainerInfo
         StartedAt = record.State.StartedAt;
         FinishedAt = record.State.FinishedAt;
         Ports = status == ContainerStatus.Running ? [.. record.State.Ports] : [];
-        OwnerPid = status == ContainerStatus.Running ? record.State.OwnerPid : null;
+        OwnerPid = status is ContainerStatus.Running or ContainerStatus.Restarting ? record.State.OwnerPid : null;
         NetworkMode = record.Host.NetworkMode ?? NetworkService.BridgeName;
         var joined = new List<ContainerNetwork>();
         foreach (var network in networks)
@@ -176,6 +197,21 @@ public sealed class ContainerInfo
     public int MemoryMiB { get; }
     public int Cpus { get; }
     public bool AutoRemove { get; }
+
+    /// <summary>When it is started again after its main process ends.</summary>
+    public ContainerRestartPolicy RestartPolicy { get; }
+
+    /// <summary>The restarts by its restart policy since it was last started by hand.</summary>
+    public int RestartCount { get; }
+
+    /// <summary>It was stopped or killed by hand since its last start.</summary>
+    public bool ManuallyStopped { get; }
+
+    /// <summary>Its health check (the request's over the image's), if it has one; <c>NONE</c> when it was turned off.</summary>
+    public ContainerHealthCheck? HealthCheck { get; }
+
+    /// <summary>What its health checks found, once it has started with one; null without one.</summary>
+    public ContainerHealth? Health { get; }
     public IReadOnlyList<ContainerMount> Mounts { get; }
     public ContainerStatus Status { get; }
 
@@ -188,7 +224,7 @@ public sealed class ContainerInfo
     /// <summary>Where its ports are published, while it runs.</summary>
     public IReadOnlyList<PublishedPort> Ports { get; }
 
-    /// <summary>The host process that runs it, while it runs.</summary>
+    /// <summary>The host process that runs it, while it runs (or waits to restart it).</summary>
     public int? OwnerPid { get; }
 
     /// <summary><c>bridge</c>, <c>none</c>, or its primary network's name.</summary>

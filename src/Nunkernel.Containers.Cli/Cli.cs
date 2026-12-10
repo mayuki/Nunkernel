@@ -137,7 +137,14 @@ internal static class CliRows
         command = full || command.Length <= 20 ? $"\"{command}\"" : $"\"{command[..19]}…\"";
         string status = c.Status switch
         {
-            ContainerStatus.Running => $"Up {Output.Duration(DateTimeOffset.UtcNow - (c.StartedAt ?? c.Created))}",
+            ContainerStatus.Running => $"Up {Output.Duration(DateTimeOffset.UtcNow - (c.StartedAt ?? c.Created))}" + c.Health?.Status switch
+            {
+                ContainerHealthStatus.Starting => " (health: starting)",
+                ContainerHealthStatus.Healthy => " (healthy)",
+                ContainerHealthStatus.Unhealthy => " (unhealthy)",
+                _ => "",
+            },
+            ContainerStatus.Restarting => $"Restarting ({c.ExitCode}) {Output.Ago(c.FinishedAt ?? c.Created)}",
             ContainerStatus.Exited => $"Exited ({c.ExitCode}) {Output.Ago(c.FinishedAt ?? c.Created)}",
             _ => "Created",
         };

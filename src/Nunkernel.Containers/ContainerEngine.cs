@@ -138,7 +138,9 @@ public sealed class ContainerEngine : IAsyncDisposable
     /// <summary>Kills the containers this process runs (their machines cannot outlive it); those in helper processes go on.</summary>
     public async ValueTask DisposeAsync()
     {
+        Containers.ShutDown();
         await Containers.DetachAllAsync();
+        await Containers.CancelRestartsAsync();
         foreach (var container in Containers.List().Where(c => Containers.GetRunning(c.Id) is not null))
             await Containers.Get(container.Id).DisposeAsync();
     }

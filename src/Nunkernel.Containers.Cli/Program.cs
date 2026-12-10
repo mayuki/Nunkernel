@@ -16,7 +16,7 @@ var root = new RootCommand("Run OCI (Docker) images on Nunkernel: linux/arm64 co
     Commands.Pull(), Commands.Images(), Commands.Rmi(), Commands.Tag(), Commands.Image(), Commands.Container(),
     Commands.Run(), Commands.Create(), Commands.Start(), Commands.Stop(), Commands.Kill(), Commands.Restart(),
     Commands.Rm(), Commands.Ps(), Commands.Logs(), Commands.Exec(), Commands.Attach(), Commands.Inspect(), Commands.Port(),
-    Commands.Cp(), Commands.Top(), Commands.Wait(),
+    Commands.Cp(), Commands.Top(), Commands.Wait(), Commands.Update(),
     Commands.Network(), Commands.Volume(), Commands.System(),
     Commands.Daemon(), Commands.Context(), Commands.Version(),
 };
@@ -66,7 +66,7 @@ namespace Nunkernel.Containers.Cli
             ContainerCommands.Kill(), ContainerCommands.Restart(), ContainerCommands.Rm(), ContainerCommands.Ps("ls"),
             ContainerCommands.Logs(), ContainerCommands.Exec(), ContainerCommands.Attach(),
             ImageCommands.InspectCommand("inspect", "container"), ContainerCommands.Port(), ContainerCommands.Wait(),
-            StorageCommands.Cp(),
+            ContainerCommands.Update(), StorageCommands.Cp(),
             ContainerCommands.Prune(),
         };
 
@@ -93,6 +93,7 @@ namespace Nunkernel.Containers.Cli
         public static Command Top() => new Command("top", "Show a container's processes") { new Argument<string>("CONTAINER") }.NotYet(Processes);
 
         public static Command Wait() => ContainerCommands.Wait();
+        public static Command Update() => ContainerCommands.Update();
 
         public static Command Network() => NetworkCommands.Network();
 
