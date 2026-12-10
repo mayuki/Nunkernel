@@ -146,6 +146,23 @@ public sealed class VsockHost
         return connection;
     }
 
+    /// <summary>
+    /// A restore, before the kernel runs: takes over a connection the snapshot kept, with its counters. The restored
+    /// kernel keeps it (<see cref="VsockDevice.KeepConnections"/>) and resets every other.
+    /// </summary>
+    /// <exception cref="VsockException">ECONNABORTED (the kernel exited) or EADDRINUSE (the connection exists).</exception>
+    internal VsockConnection Adopt(VsockConnectionSnapshot saved)
+    {
+        lock (Gate)
+        {
+            if (_down is not null) throw new VsockException("ECONNABORTED", _down);
+            var c = new VsockConnection(this, saved.LocalPort, saved.RemotePort, VsockConnection.ConnState.Established);
+            if (!_connections.TryAdd(c.Key, c)) throw new VsockException("EADDRINUSE", $"vsock connection {saved.LocalPort}:{saved.RemotePort} exists");
+            c.LoadLocked(saved);
+            return c;
+        }
+    }
+
     private void Refuse(in VsockHeader h)
     {
         if (h.Op == VsockHeader.OpRst) return;

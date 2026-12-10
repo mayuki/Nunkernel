@@ -8,11 +8,13 @@ namespace Nunkernel.Devices;
 /// A file system offered to the guest under a made-up attach name (fs1, fs2, ...). The first connection that attaches
 /// to it owns it; another gets EBUSY.
 /// </summary>
-internal sealed class P9Export(string name, IP9FileSystem fileSystem, bool readOnly)
+internal sealed class P9Export(string name, IP9FileSystem fileSystem, bool readOnly, string? guestPath = null)
 {
     public string Name { get; } = name;
     public IP9FileSystem FileSystem { get; } = fileSystem;
     public bool ReadOnly { get; } = readOnly;
+    /// <summary>Where the guest mounts it (LinuxMachine.MountAsync), which a snapshot keeps; null for an export of another kind.</summary>
+    public string? GuestPath { get; } = guestPath;
     public bool Attached { get; set; }
     public bool Removed { get; set; }
     public VsockConnection? Connection { get; set; }
@@ -29,6 +31,13 @@ internal sealed class P9Export(string name, IP9FileSystem fileSystem, bool readO
 /// after the request it names was answered. A fid holds the path it was walked to; once the guest removes that path or
 /// a directory above it (unlink, rmdir, the target of a rename), the fid's path operations answer ESTALE, so the guest
 /// cannot replace a kept directory with a symlink and reach out of the export through the fid.
+/// <para>
+/// Snapshots (upstream js/core/9p.ts and mounts.ts): at a snapshot's consistent point a quiet session (every request
+/// answered, nothing on the way) is saved as its fids, their paths and how their files were opened, with its vsock
+/// connection's counters. A restore takes the connection over (<see cref="VsockHost.Adopt"/>), the restored kernel
+/// keeps its socket, and the files are opened again by path; one that cannot be, or that the guest had unlinked while
+/// it was open, answers ESTALE.
+/// </para>
 /// </remarks>
 internal sealed class P9Server : IDisposable
 {
@@ -49,6 +58,8 @@ internal sealed class P9Server : IDisposable
     private readonly Action<string> _log;
     private readonly Lock _lock = new();
     private readonly Dictionary<string, P9Export> _exports = [];
+    // The connection serving each attached export
+    private readonly Dictionary<string, Link> _links = [];
     private int _next = 1;
 
     public P9Server(VsockHost vsock, Action<string> log)
@@ -57,11 +68,11 @@ internal sealed class P9Server : IDisposable
         _listener = vsock.Listen(Port, connection => _ = ServeAsync(connection));
     }
 
-    public P9Export Add(IP9FileSystem fileSystem, bool readOnly)
+    public P9Export Add(IP9FileSystem fileSystem, bool readOnly, string? guestPath = null)
     {
         lock (_lock)
         {
-            var e = new P9Export($"fs{_next++}", fileSystem, readOnly);
+            var e = new P9Export($"fs{_next++}", fileSystem, readOnly, guestPath);
             _exports[e.Name] = e;
             return e;
         }
@@ -88,10 +99,19 @@ internal sealed class P9Server : IDisposable
 
     // ---- Connections ----
 
-    private async Task ServeAsync(VsockConnection connection)
+    /// <summary>A connection being served: its session once attached, and the bytes of the guest's requests answered.</summary>
+    private sealed class Link(VsockConnection connection)
     {
-        Session? session = null;
-        int msize = MaxMessage;
+        public readonly VsockConnection Connection = connection;
+        public Session? Session;
+        public int MessageSize = MaxMessage;
+        /// <summary>Bytes of requests answered (wrapping, as the connection counts what it received).</summary>
+        public uint Handled;
+    }
+
+    private async Task ServeAsync(VsockConnection connection, Link? restored = null)
+    {
+        var link = restored ?? new Link(connection);
         var pending = new byte[MaxMessage * 2];
         int length = 0;
         try
@@ -111,11 +131,12 @@ internal sealed class P9Server : IDisposable
                     var frame = pending.AsSpan(at, size).ToArray();
                     at += size;
                     long served = HostProfile.Now();
-                    byte[]? reply = Dispatch(connection, ref session, ref msize, frame);
+                    byte[]? reply = Dispatch(link, frame);
                     long written = HostProfile.Now();
                     if (HostProfile.Enabled) HostProfile.P9Served(frame[4], served, written, reply?.Length ?? 0);
                     if (reply is not null) await connection.WriteAsync(reply).ConfigureAwait(false);
                     if (HostProfile.Enabled) HostProfile.P9Written(written);
+                    Volatile.Write(ref link.Handled, link.Handled + (uint)size);
                 }
                 if (at > 0)
                 {
@@ -130,30 +151,37 @@ internal sealed class P9Server : IDisposable
         }
         catch (Exception ex)
         {
-            _log($"[9p] {session?.Export.Name ?? "connection"}: {ex.Message}; resetting");
+            _log($"[9p] {link.Session?.Export.Name ?? "connection"}: {ex.Message}; resetting");
             connection.Reset();
         }
         finally
         {
             connection.Close();
-            session?.Destroy();
-            if (session is not null) session.Export.Attached = false;
+            if (link.Session is { } session)
+            {
+                session.Destroy();
+                session.Export.Attached = false;
+                lock (_lock)
+                {
+                    if (_links.TryGetValue(session.Export.Name, out var l) && l == link) _links.Remove(session.Export.Name);
+                }
+            }
         }
     }
 
-    private byte[]? Dispatch(VsockConnection connection, ref Session? session, ref int msize, byte[] frame)
+    private byte[]? Dispatch(Link link, byte[] frame)
     {
         byte type = frame[4];
         ushort tag = BinaryPrimitives.ReadUInt16LittleEndian(frame.AsSpan(5));
         if (type == Tflush) return new Writer().Finish((byte)(Tflush + 1), tag); // requests run in order: the old one was answered
-        if (session is null)
+        if (link.Session is null)
         {
             if (type == Tversion)
             {
                 var r = new Reader(frame);
-                msize = (int)Math.Clamp(r.U32(), 4096u, MaxMessage);
+                link.MessageSize = (int)Math.Clamp(r.U32(), 4096u, MaxMessage);
                 string version = r.Str();
-                return new Writer().U32((uint)msize).Str(version.StartsWith(Version, StringComparison.Ordinal) ? Version : "unknown").Finish(Tversion + 1, tag);
+                return new Writer().U32((uint)link.MessageSize).Str(version.StartsWith(Version, StringComparison.Ordinal) ? Version : "unknown").Finish(Tversion + 1, tag);
             }
             if (type != Tattach) return Error(tag, type == Tauth ? Errno.EOPNOTSUPP : Errno.EBADF);
             // The first attach binds the connection to the file system it names
@@ -183,12 +211,79 @@ internal sealed class P9Server : IDisposable
                     _log($"[9p] {export.Name}: attach from a second connection refused");
                     return Error(tag, Errno.EBUSY);
                 }
-                export.Connection = connection;
+                export.Connection = link.Connection;
                 export.Attached = true;
+                link.Session = new Session(export, link.MessageSize, _log);
+                _links[export.Name] = link;
             }
-            session = new Session(export, msize, _log);
         }
-        return session.Handle(type, tag, frame);
+        return link.Session.Handle(type, tag, frame);
+    }
+
+    // ---- Snapshots ----
+
+    /// <summary>
+    /// At a snapshot's consistent point: why the mounts cannot be saved now (one being mounted, a request in flight),
+    /// or null. Every guest task is parked, so a quiet session stays quiet.
+    /// </summary>
+    public string? SnapshotBlocker()
+    {
+        foreach (var (export, link) in Mounts())
+        {
+            string what = export.GuestPath ?? export.Name;
+            if (export.GuestPath is null) return $"{what} is not a mount";
+            if (link?.Session is null) return $"{what} is being mounted";
+            if (link.Connection.SnapshotBlocker(Volatile.Read(ref link.Handled)) is { } why) return $"the mount at {what}: {why}";
+        }
+        return null;
+    }
+
+    /// <summary>Exports are mounted, or being mounted.</summary>
+    public bool HasExports => Mounts().Count > 0;
+
+    /// <summary>The exports mounted or being mounted; not those whose connection ended (unmounted in the guest).</summary>
+    private List<(P9Export Export, Link? Link)> Mounts()
+    {
+        lock (_lock)
+        {
+            return [.. _exports.Values.OrderBy(e => e.Name, StringComparer.Ordinal)
+                .Select(e => (e, _links.GetValueOrDefault(e.Name)))
+                .Where(m => m.Item2 is not null || m.e.Connection is null)];
+        }
+    }
+
+    /// <summary>At a snapshot's consistent point (<see cref="SnapshotBlocker"/> was null): each mount's session and connection.</summary>
+    public IReadOnlyList<MountSnapshot> Save()
+        => [.. Mounts().Select(m => new MountSnapshot(m.Export.GuestPath!, (m.Export.FileSystem as HostDirectoryFileSystem)?.Root ?? "", m.Export.ReadOnly)
+        {
+            Export = m.Export.Name,
+            Connection = m.Link!.Connection.SaveState(),
+            MessageSize = m.Link.Session!.MessageSize,
+            Fids = m.Link.Session.Save(),
+        })];
+
+    /// <summary>
+    /// A restore, before the kernel runs: serves <paramref name="fileSystem"/> as the saved mount on
+    /// <paramref name="connection"/>, the connection <see cref="VsockHost.Adopt"/> took over, with the saved fids.
+    /// </summary>
+    public P9Export Restore(MountSnapshot saved, IP9FileSystem fileSystem, VsockConnection connection)
+    {
+        var export = new P9Export(saved.Export, fileSystem, saved.ReadOnly, saved.GuestPath) { Connection = connection, Attached = true };
+        var session = Session.Restore(export, Math.Clamp(saved.MessageSize, 4096, MaxMessage), saved.Fids, _log);
+        var link = new Link(connection) { Session = session, MessageSize = session.MessageSize, Handled = saved.Connection.RxCnt };
+        lock (_lock)
+        {
+            if (!_exports.TryAdd(export.Name, export))
+            {
+                session.Destroy();
+                throw new InvalidOperationException($"9p: export {export.Name} exists");
+            }
+            _links[export.Name] = link;
+            if (export.Name.StartsWith("fs", StringComparison.Ordinal) && int.TryParse(export.Name.AsSpan(2), System.Globalization.CultureInfo.InvariantCulture, out int n))
+                _next = Math.Max(_next, n + 1);
+        }
+        _ = ServeAsync(connection, link);
+        return export;
     }
 
     private static byte[] Error(ushort tag, int errno) => new Writer().U32((uint)errno).Finish(Rlerror, tag);
@@ -276,6 +371,8 @@ internal sealed class P9Server : IDisposable
         public required string Path;
         public required P9FileType Type;
         public IP9File? File;
+        /// <summary>How <see cref="File"/> was opened (a restore opens it again so).</summary>
+        public bool OpenRead, OpenWrite;
         /// <summary>The guest removed or replaced this path or a directory above it: path operations answer ESTALE.</summary>
         public bool PathGone;
         /// <summary>The listing taken at readdir offset 0 (with . and ..).</summary>
@@ -298,6 +395,54 @@ internal sealed class P9Server : IDisposable
         private IP9FileSystem Fs => export.FileSystem;
 
         public P9Export Export => export;
+
+        public int MessageSize => _msize;
+
+        /// <summary>The fids, as a snapshot keeps them (at its consistent point: nothing in flight).</summary>
+        public IReadOnlyList<P9FidSnapshot> Save()
+            => [.. _fids.OrderBy(p => p.Key).Select(p => new P9FidSnapshot(p.Key, p.Value.Path, p.Value.Type)
+            {
+                Open = p.Value.File is not null,
+                Read = p.Value.OpenRead,
+                Write = p.Value.OpenWrite,
+                // Unlinked or replaced while open: the restored host has no handle to it
+                Orphan = p.Value.File is not null && (p.Value.PathGone || p.Value.File is StaleFile),
+                Gone = p.Value.PathGone,
+                Listing = p.Value.Listing is { } l ? [.. l] : null,
+            })];
+
+        /// <summary>
+        /// A restore: the saved fids, with open files opened again by path. A file that is gone or is no longer a
+        /// file, one the guest had unlinked while open, or one that does not open, leaves its fid stale (ESTALE).
+        /// </summary>
+        public static Session Restore(P9Export export, int msize, IReadOnlyList<P9FidSnapshot> saved, Action<string> log)
+        {
+            var session = new Session(export, msize, log);
+            foreach (var s in saved)
+            {
+                var f = new Fid { Path = s.Path, Type = s.Type, PathGone = s.Gone, Listing = s.Listing is { } l ? [.. l] : null };
+                if (s.Open)
+                {
+                    (f.OpenRead, f.OpenWrite) = (s.Read, s.Write);
+                    f.File = s.Orphan ? new StaleFile(s.Path, "it was unlinked before the snapshot") : Reopen(export, s);
+                }
+                session._fids[s.Fid] = f;
+            }
+            return session;
+        }
+
+        private static IP9File Reopen(P9Export export, P9FidSnapshot s)
+        {
+            try
+            {
+                if (export.FileSystem.GetAttr(s.Path).Type != P9FileType.File) return new StaleFile(s.Path, "it is no longer a file");
+                return export.FileSystem.Open(s.Path, s.Read, s.Write && !export.ReadOnly, truncate: false);
+            }
+            catch (Exception ex) when (ex is P9Exception or IOException or UnauthorizedAccessException)
+            {
+                return new StaleFile(s.Path, ex.Message);
+            }
+        }
 
         public void Destroy()
         {
@@ -512,6 +657,7 @@ internal sealed class P9Server : IDisposable
                         var file = Fs.Open(f.Path, read, write, truncate);
                         f.File?.Dispose();
                         f.File = file;
+                        (f.OpenRead, f.OpenWrite) = (read, write);
                         if (truncate) a = file.GetAttr();
                     }
                     f.Listing = null;
@@ -538,6 +684,7 @@ internal sealed class P9Server : IDisposable
                     }
                     f.File?.Dispose();
                     f.File = file;
+                    (f.OpenRead, f.OpenWrite) = (true, true); // created or opened for reading and writing
                     f.Path = path;
                     f.Type = P9FileType.File;
                     return new Writer().Qid(QidOf(path, file.GetAttr())).U32(0);
@@ -731,4 +878,32 @@ internal sealed class P9Server : IDisposable
             _fids[n] = f;
         }
     }
+}
+
+/// <summary>A fid as a snapshot keeps it (upstream P9FidSnapshot).</summary>
+internal sealed record P9FidSnapshot(uint Fid, string Path, P9FileType Type)
+{
+    /// <summary>An open regular file, and how it was opened.</summary>
+    public bool Open { get; init; }
+    public bool Read { get; init; }
+    public bool Write { get; init; }
+    /// <summary>The guest unlinked or replaced it while open: ESTALE after a restore.</summary>
+    public bool Orphan { get; init; }
+    /// <summary>The guest removed or replaced its path or a directory above it: its path operations answer ESTALE.</summary>
+    public bool Gone { get; init; }
+    /// <summary>A directory listing being read.</summary>
+    public IReadOnlyList<(string Name, P9FileType Type)>? Listing { get; init; }
+}
+
+/// <summary>A file open before a snapshot that a restore could not open again: every operation answers ESTALE.</summary>
+internal sealed class StaleFile(string path, string why) : IP9File
+{
+    private P9Exception Stale() => new(Errno.ESTALE, $"{path}: the file open before the snapshot cannot be opened again ({why})");
+    public bool CanWrite => true;
+    public int Read(long offset, Span<byte> buffer) => throw Stale();
+    public int Write(long offset, ReadOnlySpan<byte> data) => throw Stale();
+    public P9Attr GetAttr() => throw Stale();
+    public void SetSize(long size) => throw Stale();
+    public void Flush() => throw Stale();
+    public void Dispose() { }
 }

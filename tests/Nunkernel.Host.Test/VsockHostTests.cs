@@ -162,4 +162,53 @@ public class VsockHostTests
         Assert.Equal("ECONNABORTED", ex.Code);
         await Assert.ThrowsAsync<VsockException>(() => guest.Host.ConnectAsync(GuestPort, cancellationToken: TestContext.Current.CancellationToken));
     }
+
+    [Fact]
+    public async Task ASnapshotKeepsAQuietConnectionAndARestoreTakesItOver()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var (guest, connection, hostPort) = await ConnectedAsync();
+        guest.Send(hostPort, VsockHeader.OpRw, payload: "ping"u8.ToArray());
+        // Data the reader has not handled, or not read: not quiet
+        Assert.Equal("a request in flight", connection.SnapshotBlocker(0));
+        var buffer = new byte[16];
+        Assert.Equal(4, await connection.ReadAsync(buffer, ct));
+        Assert.Equal("a request in flight", connection.SnapshotBlocker(0));
+        Assert.Null(connection.SnapshotBlocker(4));
+        await connection.WriteAsync("pong!"u8.ToArray(), ct);
+        guest.Next();
+        var saved = connection.SaveState();
+        Assert.Equal((hostPort, GuestPort, 4u, 5u), (saved.LocalPort, saved.RemotePort, saved.RxCnt, saved.TxCnt));
+
+        // Another host (the restored machine's) goes on with the counters where they were
+        var restored = new FakeGuest();
+        var adopted = restored.Host.Adopt(saved);
+        Assert.Throws<VsockException>(() => restored.Host.Adopt(saved));
+        restored.Send(hostPort, VsockHeader.OpRw, fwdCnt: 5, payload: "again"u8.ToArray());
+        Assert.Equal(5, await adopted.ReadAsync(buffer, ct));
+        Assert.Equal("again", Encoding.ASCII.GetString(buffer, 0, 5));
+        await adopted.WriteAsync("ok"u8.ToArray(), ct);
+        var (h, payload) = restored.Next();
+        Assert.Equal(VsockHeader.OpRw, h.Op);
+        Assert.Equal((hostPort, GuestPort), (h.SrcPort, h.DstPort));
+        Assert.Equal(9u, h.FwdCnt); // the 4 bytes before the snapshot and the 5 after
+        Assert.Equal("ok", Encoding.ASCII.GetString(payload));
+
+        // A connection being shut down is not kept
+        adopted.ShutdownSend();
+        Assert.Equal("a shutdown on the way", adopted.SnapshotBlocker(9));
+    }
+
+    [Fact]
+    public void ARestoredKernelKeepsOnlyTheConnectionsTheHostTookOver()
+    {
+        var device = new VsockDevice(true, () => throw new InvalidOperationException(), _ => { });
+        Assert.Equal(0, device.Keep(1725, 564));
+        device.KeepConnections([(1725u, 564u)]);
+        Assert.Equal(1, device.Keep(1725, 564));
+        Assert.Equal(0, device.Keep(1726, 564));
+        Assert.False(device.HasQueued);
+        device.Deliver([1, 2, 3]);
+        Assert.True(device.HasQueued);
+    }
 }

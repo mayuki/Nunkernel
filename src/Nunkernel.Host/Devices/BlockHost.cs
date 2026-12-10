@@ -43,6 +43,15 @@ internal sealed class BlockHost
 
     public int InFlight => Volatile.Read(ref _inflight);
 
+    /// <summary>Requests in flight, or completed and not reaped yet, which a snapshot would lose.</summary>
+    public bool Busy
+    {
+        get
+        {
+            lock (_lock) return Volatile.Read(ref _inflight) > 0 || _done.Count > 0;
+        }
+    }
+
     /// <summary>wasm_driver_block_info(dev, info): size u64 @0, flags u32 @8, block size u32 @12.</summary>
     public int Info(int dev, long info)
     {
@@ -105,9 +114,13 @@ internal sealed class BlockHost
     private async Task CompleteLater(ValueTask<int> pending, long req)
     {
         int status = await pending.ConfigureAwait(false);
-        Interlocked.Decrement(ref _inflight);
         _memory().WriteU32((ulong)req + ReqStatus, (uint)status);
-        lock (_lock) _done.Enqueue(req);
+        // Queued and no longer in flight at once, as Busy sees it
+        lock (_lock)
+        {
+            _done.Enqueue(req);
+            Interlocked.Decrement(ref _inflight);
+        }
         _raiseIrq(Irq);
     }
 

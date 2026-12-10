@@ -1,3 +1,4 @@
+using Nunkernel.Host;
 using Nunkernel.Runtime.Execution;
 
 namespace Nunkernel.Devices;
@@ -18,6 +19,11 @@ internal sealed class VsockDevice
     private readonly Lock _lock = new();
     private readonly Queue<byte[]> _toGuest = new();
     private bool _closed;
+    // The connections (guest port, host port) a restored kernel keeps
+    private HashSet<(uint Guest, uint Host)> _keep = [];
+    // The kernel's driver started (Init), with the guest's CID and the largest packet it takes: what a snapshot keeps
+    private bool _started;
+    private uint _guestCid, _rxMax;
 
     public VsockDevice(bool enabled, Func<LinearMemory> memory, Action<int> raiseIrq)
     {
@@ -58,8 +64,20 @@ internal sealed class VsockDevice
     public int Init(int guestCid, int rxMax)
     {
         if (!_enabled) return -ENODEV;
+        (_started, _guestCid, _rxMax) = (true, (uint)guestCid, (uint)rxMax);
         Ready?.Invoke((uint)guestCid, (uint)rxMax);
         return 0;
+    }
+
+    /// <summary>What a snapshot keeps: the driver's start (the restored kernel does not start it again); null without the device.</summary>
+    public VsockSnapshot? SaveState() => _enabled ? new VsockSnapshot(_started, _guestCid, _rxMax) : null;
+
+    /// <summary>A restored kernel's driver started in the snapshot: tell the host's end, as its start did.</summary>
+    public void RestoreState(VsockSnapshot state)
+    {
+        if (!_enabled || !state.Started) return;
+        (_started, _guestCid, _rxMax) = (true, state.GuestCid, state.RxMax);
+        Ready?.Invoke(state.GuestCid, state.RxMax);
     }
 
     public int Send(long header, long data, int length)
@@ -73,8 +91,26 @@ internal sealed class VsockDevice
         return 0;
     }
 
-    /// <summary>Only a restored snapshot keeps connections; without snapshots every connection is reset.</summary>
-    public int Keep(int guestPort, int hostPort) => 0;
+    /// <summary>
+    /// After a restore the kernel resets every connected socket except those the host keeps (its park restore notifier
+    /// asks): the mounts' (<see cref="KeepConnections"/>), whose host ends the restored host took over.
+    /// </summary>
+    public int Keep(int guestPort, int hostPort)
+    {
+        lock (_lock) return _keep.Contains(((uint)guestPort, (uint)hostPort)) ? 1 : 0;
+    }
+
+    /// <summary>A restore, before the kernel runs: the connections (guest port, host port) the kernel keeps.</summary>
+    public void KeepConnections(IEnumerable<(uint Guest, uint Host)> connections)
+    {
+        lock (_lock) _keep = [.. connections];
+    }
+
+    /// <summary>Packets wait for the guest (at a snapshot's consistent point: a kept connection would lose them).</summary>
+    public bool HasQueued
+    {
+        get { lock (_lock) return _toGuest.Count > 0; }
+    }
 
     public int RxLength()
     {

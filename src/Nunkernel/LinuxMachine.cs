@@ -170,6 +170,26 @@ public sealed record LinuxMachineOptions
     /// so does a process that cannot reserve the address space.
     /// </summary>
     public bool GuardedMemory { get; init; } = true;
+    /// <summary>
+    /// Resume this snapshot (<see cref="LinuxMachine.SnapshotAsync"/>) instead of booting. It needs the same kernel, the
+    /// same disks unchanged (<see cref="DistroImage"/>, <see cref="Disks"/> and <see cref="DataDiskPath"/> as they were;
+    /// <see cref="KernelSnapshot.DistroDisk"/> names the distro image) and the same devices (<see cref="EnableVsock"/>,
+    /// <see cref="Network"/> with the same MAC, <see cref="EnableShm"/>; no <see cref="Gpu"/>), and runs on the
+    /// snapshot's CPUs: <see cref="Cpus"/>, <see cref="MemoryMiB"/>, <see cref="CommandLine"/>,
+    /// <see cref="ExtraCommandLine"/> and <see cref="Initrd"/> do not apply. <see cref="LinuxMachine.StartAsync"/> fails
+    /// with a <see cref="SnapshotException"/> naming what does not match. Mounts survive, given their directories again
+    /// (<see cref="RestoreMounts"/>); programs and port forwards of the old machine do not (their vsock connections are
+    /// reset in the guest), nor do the guest's TCP connections.
+    /// </summary>
+    public KernelSnapshot? Restore { get; init; }
+    /// <summary>
+    /// With <see cref="Restore"/>: the host directory for each mount the snapshot has (<see cref="VsockSnapshot.Mounts"/>),
+    /// by guest path and read-only as it was. Each continues where it was, with the guest's open files opened again by
+    /// path, and is in <see cref="LinuxMachine.Mounts"/> once the machine started. A restore without one for each mount of
+    /// the snapshot, or with one for a path the snapshot has nothing mounted at, is refused (<see cref="LinuxMachine.MountAsync"/>
+    /// mounts more).
+    /// </summary>
+    public IReadOnlyList<HostMount> RestoreMounts { get; init; } = [];
 }
 
 /// <summary>Statistics of the running kernel.</summary>
@@ -211,7 +231,9 @@ public sealed class LinuxMachine : IAsyncDisposable
         _options = options;
         KernelPath = kernelPath;
         byte[] kernel = File.ReadAllBytes(kernelPath);
-        if (options.Cpus > 1)
+        // A restored machine runs on the snapshot's CPUs (each task is held on the CPU it ran on)
+        int cpus = options.Restore?.Cpus ?? options.Cpus;
+        if (cpus > 1)
         {
             // The SMP kernel of the bundle: its kernel patched, with the bundle's initramfs, command line and data disk
             if (KernelPatch.SmpKernelFromBundle(kernel) is { } smp)
@@ -233,13 +255,15 @@ public sealed class LinuxMachine : IAsyncDisposable
         {
             if (options.DistroImage is { } distro)
             {
-                var image = new FileBlockDevice(distro, readOnly: true);
+                var image = new FileBlockDevice(distro, readOnly: true) { SnapshotKind = "distro" };
                 _ownedDisks.Add(image);
                 disks.Add(image);
             }
             disks.AddRange(options.Disks);
             if (options.DataDiskPath is { } data)
             {
+                if (!File.Exists(data) && options.Restore is not null)
+                    throw new SnapshotException($"snapshot: the data disk {data} does not exist");
                 if (!File.Exists(data))
                 {
                     var template = KernelHost.GetBundledDataDiskTemplate(module)
@@ -260,7 +284,7 @@ public sealed class LinuxMachine : IAsyncDisposable
         _host = new KernelHost(module, new KernelOptions
         {
             MemoryMiB = options.MemoryMiB,
-            Cpus = options.Cpus,
+            Cpus = cpus,
             CommandLine = options.CommandLine,
             ExtraCommandLine = options.ExtraCommandLine,
             Initrd = options.Initrd,
@@ -284,6 +308,8 @@ public sealed class LinuxMachine : IAsyncDisposable
             JitCompilerThreads = options.JitCompilerThreads,
             PlaceTasks = options.PlaceTasks,
             GuardedMemory = options.GuardedMemory,
+            Restore = options.Restore,
+            RestoreMounts = options.RestoreMounts,
         });
     }
 
@@ -419,6 +445,15 @@ public sealed class LinuxMachine : IAsyncDisposable
             throw;
         }
 
+        if (_host.RestoredMounts.Count > 0)
+        {
+            var server = _host.FileServer;
+            lock (_mountLock)
+            {
+                foreach (var export in _host.RestoredMounts)
+                    _mounts.Add(new GuestMount(this, server, export, ((HostDirectoryFileSystem)export.FileSystem).Root, export.GuestPath!));
+            }
+        }
         lock (_lock)
         {
             if (_state == LinuxMachineState.Starting) _state = LinuxMachineState.Running;
@@ -426,6 +461,23 @@ public sealed class LinuxMachine : IAsyncDisposable
         StateChanged?.Invoke(this, LinuxMachineState.Running);
         _ = exited.ContinueWith(t => Complete(t.Result), CancellationToken.None,
             TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+    }
+
+    /// <summary>
+    /// Saves the running machine (<see cref="KernelHost.SnapshotAsync"/>): the kernel parks every task and the host
+    /// copies the guest's memory and seals the disks at the point where all the guest's state is in memory. Without
+    /// <see cref="SnapshotOptions.Stop"/> or <see cref="SnapshotOptions.Commit"/> the machine runs on, and its next write
+    /// to a disk makes the snapshot unrestorable with that disk; with either, it stops after the snapshot
+    /// (<see cref="LinuxMachineState.Stopped"/>). <see cref="KernelSnapshot.SaveAsync"/> writes it to a file, and
+    /// <see cref="LinuxMachineOptions.Restore"/> resumes it in a new machine.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The machine is not running, or a snapshot is in progress.</exception>
+    /// <exception cref="NotSupportedException">The machine cannot be in a snapshot (a graphics card, or a kernel without kw_resume).</exception>
+    /// <exception cref="SnapshotException">The snapshot failed (a disk that cannot be in one, a task that did not park, I/O in flight); the machine runs on.</exception>
+    public Task<KernelSnapshot> SnapshotAsync(SnapshotOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        if (State != LinuxMachineState.Running) throw new InvalidOperationException($"snapshot: the machine is {State}");
+        return _host.SnapshotAsync(options, cancellationToken);
     }
 
     /// <summary>Stops the kernel and waits for it to end (the guest does not shut down cleanly).</summary>
@@ -540,7 +592,18 @@ public sealed class LinuxMachine : IAsyncDisposable
     }
 
     private readonly Lock _mountLock = new();
-    private P9Server? _p9;
+    private readonly List<GuestMount> _mounts = [];
+
+    /// <summary>The host directories mounted in the guest: by <see cref="MountAsync"/>, and those a restore continued (<see cref="LinuxMachineOptions.RestoreMounts"/>).</summary>
+    public IReadOnlyList<GuestMount> Mounts
+    {
+        get { lock (_mountLock) return [.. _mounts]; }
+    }
+
+    internal void Unmounted(GuestMount mount)
+    {
+        lock (_mountLock) _mounts.Remove(mount);
+    }
 
     /// <summary>
     /// Mounts the host directory <paramref name="hostDirectory"/> at <paramref name="guestPath"/> in the guest (9P2000.L
@@ -551,11 +614,10 @@ public sealed class LinuxMachine : IAsyncDisposable
     public async Task<GuestMount> MountAsync(string hostDirectory, string guestPath, bool readOnly = false, CancellationToken cancellationToken = default)
     {
         if (!guestPath.StartsWith('/') || guestPath.Contains('\0')) throw new ArgumentException($"bad guest path {guestPath}", nameof(guestPath));
-        var vsock = RequireVsock();
+        RequireVsock();
         var fileSystem = new HostDirectoryFileSystem(hostDirectory);
-        P9Server server;
-        lock (_mountLock) server = _p9 ??= new P9Server(vsock, _options.Log ?? (_ => { }));
-        var export = server.Add(fileSystem, readOnly);
+        var server = _host.FileServer;
+        var export = server.Add(fileSystem, readOnly, guestPath);
         try
         {
             string[] args = readOnly ? ["9p", export.Name, guestPath, "ro"] : ["9p", export.Name, guestPath];
@@ -577,7 +639,9 @@ public sealed class LinuxMachine : IAsyncDisposable
             server.Remove(export);
             throw;
         }
-        return new GuestMount(this, server, export, fileSystem.Root, guestPath);
+        var mount = new GuestMount(this, server, export, fileSystem.Root, guestPath);
+        lock (_mountLock) _mounts.Add(mount);
+        return mount;
     }
 
     /// <summary>Runs a guest program to completion and collects its output and exit status.</summary>

@@ -45,9 +45,10 @@ internal sealed class SecondaryCpu
     /// Starts the CPU's first thread, which instantiates <paramref name="kernel"/> (once it is compiled) and enters the
     /// kernel with the CPU's idle task. The kernel waits for the CPU to come online itself.
     /// </summary>
-    public void Start(Task<CompiledModule> kernel, long initFlag)
+    /// <param name="resume">The kernel was restored from a snapshot: the CPU's idle task goes on from where it was (kw_secondary_resume), without the bring-up.</param>
+    public void Start(Task<CompiledModule> kernel, long initFlag, bool resume = false)
     {
-        var thread = new Thread(() => Run(kernel, initFlag), Math.Max(_options.TaskStackSize, 64 * 1024 * 1024))
+        var thread = new Thread(() => Run(kernel, initFlag, resume), Math.Max(_options.TaskStackSize, 64 * 1024 * 1024))
         {
             IsBackground = true,
             Name = $"kernel CPU {Number}",
@@ -55,7 +56,7 @@ internal sealed class SecondaryCpu
         thread.Start();
     }
 
-    private void Run(Task<CompiledModule> kernel, long initFlag)
+    private void Run(Task<CompiledModule> kernel, long initFlag, bool resume)
     {
         try
         {
@@ -83,8 +84,14 @@ internal sealed class SecondaryCpu
             Volatile.Write(ref _tasks, new TaskSwitcher(instance.GetFunction<Action<long, long>>("ret_from_fork"), _host.OnTrap, _host.Fatal,
                 _options.TaskStackSize, _options.PlaceTasks));
             if (_host.Result is not null) return;
-            instance.GetFunction<Action<long>>("kw_secondary_entry")(_idle);
-            _host.Fatal($"CPU {Number}: kw_secondary_entry returned");
+            string entry = resume ? "kw_secondary_resume" : "kw_secondary_entry";
+            if (!instance.HasExport(entry))
+            {
+                _host.Fatal($"CPU {Number}: the kernel has no {entry}");
+                return;
+            }
+            instance.GetFunction<Action<long>>(entry)(_idle);
+            _host.Fatal($"CPU {Number}: {entry} returned");
         }
         catch (StackDroppedException)
         {
