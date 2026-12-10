@@ -75,6 +75,8 @@ Not supported yet: host commands run by the guest, pty sessions over vsock, soun
 the memory64 kernel, guest programs, port forwards and connections across a snapshot's restore; the Windows clipboard and input methods for GUI apps. The 3D of the graphics card is
 built for Windows on arm64 as for x64, but has only run on x64.
 See [docs/architecture.md](docs/architecture.md).
+Character devices that the host adds to the guest (`/dev/NAME`) and serves in C# (`ManagedDevice`: open, read,
+write, ioctl, poll) are designed, not built: [docs/managed-devices.md](docs/managed-devices.md).
 
 ## Requirements
 

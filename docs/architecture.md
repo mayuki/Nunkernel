@@ -1693,6 +1693,9 @@ Performance:
 Features:
 
 - Host commands (programs of the host that the guest runs, vsock port 1020) and pty sessions (an interactive shell over vsock).
+- Managed devices: character devices of the guest (`/dev/NAME`) served by C# objects of the host, through a virtio
+  device of our own on kwvirtio and a driver for it in the guest kernel (kwcdev); designed in
+  [managed-devices.md](managed-devices.md).
 - GUI apps: the Windows clipboard (the relay announces its selection cache), input methods (text-input), primary
   selection, xdg-activation, drag and drop; showing the apps' pixels without copying them.
 - GL apps: the readback at each commit is what there is to gain next (see Wayland desktop). In steps: read only the
