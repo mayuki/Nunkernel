@@ -22,7 +22,9 @@ SOFTWARE.
 
 -------------------------------------------------------------------------------
 
-This license covers Nunkernel's own code only. The kernel in kernel/ (the
-upstream unkernel kernel and its translation to CIL) is GPL-2.0, and parts of
+This license covers Nunkernel's own code only, which is the kernel's host.
+The kernel in kernel/ (the upstream unkernel kernel and its translation to
+CIL) is GPL-2.0, its CPU for guest code in kernel/cpu (Nunkernel's engine,
+a part of the kernel) is GPL-2.0-or-later, and parts of
 the host are ports of upstream unkernel's MIT-licensed JavaScript SDK, under
 the notice reproduced in THIRD-PARTY.md. See THIRD-PARTY.md.

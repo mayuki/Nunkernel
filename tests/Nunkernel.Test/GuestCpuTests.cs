@@ -12,9 +12,20 @@ public class GuestCpuTests
 
     // With NUNKERNEL_CPU_HOST=arm64 on another host the engine's code runs on an emulated CPU, at a hundredth of
     // the speed: the tests are the same, and are given the time
-    private static readonly int Slow = Nunkernel.GuestCpu.CpuEngine.DefaultHost != System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture ? 10 : 1;
+    // (the kernel side's own switch, read as it reads it: the tests have no reference to its assembly either)
+    private static readonly int Slow = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_HOST") switch
+    {
+        "arm64" => System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture != System.Runtime.InteropServices.Architecture.Arm64,
+        "x64" => System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture != System.Runtime.InteropServices.Architecture.X64,
+        _ => false,
+    } ? 10 : 1;
 
     private static TimeSpan Minutes(int minutes) => TimeSpan.FromMinutes(minutes * Slow);
+
+    // What ran outside the blocks because the blocks do not hold it: instructions without a translation, hand-backs,
+    // the ends of slices, and anything left to kwemu. (The first tier of the CIL back end, an interpreter for code
+    // whose block is not made yet, is not among them: "instructionsInterpreted" has both.)
+    private static long NotInBlocks(IReadOnlyDictionary<string, long> cpu) => cpu["instructionsNotInBlocks"] + cpu["instructionsByKwemu"];
 
     // Floating point, integer arithmetic, string processing and pipes (the workload of JitTests)
     private static readonly string Workload = BootedMachine.Script("""
@@ -23,13 +34,13 @@ public class GuestCpuTests
         seq 1 5000 | sed 's/\(.\)\(.\)/\2\1/' | sort | uniq -c | sort -rn | head -3 | md5sum
         """);
 
-    private static async Task<(string Output, Host.GuestCpuStatistics? Cpu)> RunAsync(bool engine)
+    private static async Task<(string Output, IReadOnlyDictionary<string, long>? Cpu)> RunAsync(bool engine)
     {
         await using var m = BootedMachine.CreateOrSkip(o => o with { EnableJit = false, EnableGuestCpu = engine });
         await m.StartAsync(Token);
         var r = await m.ExecuteAsync("sh", ["-c", Workload], new GuestProcessOptions { Timeout = Minutes(3) }, Token);
         Assert.Equal(0, r.ExitCode);
-        return (r.StandardOutput, m.GuestCpuStatistics);
+        return (r.StandardOutput, m.GuestCpuCounters);
     }
 
     [Fact]
@@ -38,10 +49,10 @@ public class GuestCpuTests
         var translated = await RunAsync(engine: true);
         Assert.SkipWhen(translated.Cpu is null, "no guest CPU engine on this host");
         var cpu = translated.Cpu!;
-        Assert.True(cpu.Engine.Blocks > 0, "no block was translated");
-        Assert.True(cpu.NativeInstructions > 100_000_000, $"only {cpu.NativeInstructions:N0} instructions ran as machine code");
+        Assert.True(cpu["blocks"] > 0, "no block was translated");
+        Assert.True(cpu["instructionsInBlocks"] > 100_000_000, $"only {cpu["instructionsInBlocks"]:N0} instructions ran as machine code");
         // What the engine has no translation for is rare in such programs: the interpreter's share stays small
-        Assert.True(cpu.Interpreted * 100 < cpu.NativeInstructions, $"{cpu.Interpreted:N0} instructions were the interpreter's, of {cpu.NativeInstructions:N0}");
+        Assert.True(NotInBlocks(cpu) * 100 < cpu["instructionsInBlocks"], $"{NotInBlocks(cpu):N0} instructions ran outside the blocks, of {cpu["instructionsInBlocks"]:N0}");
         Assert.StartsWith("421.208834342082 1.782438e+05\n", translated.Output);
 
         var interpreted = await RunAsync(engine: false);
@@ -63,14 +74,14 @@ public class GuestCpuTests
     [Fact]
     public async Task SeveralCpusRunMachineCodeAndComputeWhatOneComputes()
     {
-        async Task<(string Output, Host.GuestCpuStatistics? Cpu, int Cpus)> RunAsync(int cpus)
+        async Task<(string Output, IReadOnlyDictionary<string, long>? Cpu, int Cpus)> RunAsync(int cpus)
         {
             await using var m = BootedMachine.CreateOrSkip(o => o with { EnableJit = false, EnableGuestCpu = true, Cpus = cpus });
             await m.StartAsync(Token);
             var options = new GuestProcessOptions { Timeout = Minutes(3), ConnectTimeout = Minutes(3) };
             var r = await m.ExecuteAsync("sh", ["-c", Together], options, Token);
             Assert.Equal(0, r.ExitCode);
-            return (r.StandardOutput, m.GuestCpuStatistics, m.CpusStarted);
+            return (r.StandardOutput, m.GuestCpuCounters, m.CpusStarted);
         }
 
         var two = await RunAsync(2);
@@ -78,8 +89,8 @@ public class GuestCpuTests
         Assert.SkipWhen(two.Cpus == 1, "the kernel file carries no SMP kernel");
         Assert.StartsWith("2\n", two.Output);
         var cpu = two.Cpu!;
-        Assert.True(cpu.NativeInstructions > 100_000_000, $"only {cpu.NativeInstructions:N0} instructions ran as machine code");
-        Assert.True(cpu.Interpreted * 100 < cpu.NativeInstructions, $"{cpu.Interpreted:N0} instructions were the interpreter's, of {cpu.NativeInstructions:N0}");
+        Assert.True(cpu["instructionsInBlocks"] > 100_000_000, $"only {cpu["instructionsInBlocks"]:N0} instructions ran as machine code");
+        Assert.True(NotInBlocks(cpu) * 100 < cpu["instructionsInBlocks"], $"{NotInBlocks(cpu):N0} instructions ran outside the blocks, of {cpu["instructionsInBlocks"]:N0}");
 
         var one = await RunAsync(1);
         Assert.StartsWith("1\n", one.Output);
@@ -112,7 +123,7 @@ public class GuestCpuTests
             KernelPath = kernel!, DistroImage = debian, MemoryMiB = 1024, Network = network, EnableGuestCpu = true, Cpus = cpus,
         });
         await machine.StartAsync(Token);
-        Assert.SkipWhen(machine.GuestCpuStatistics is null, "no guest CPU engine on this host");
+        Assert.SkipWhen(machine.GuestCpuCounters is null, "no guest CPU engine on this host");
         Assert.SkipWhen(cpus > 1 && machine.Cpus == 1, "the kernel file carries no SMP kernel");
         await machine.MountAsync(apps!, DebianDotNetMachine.GuestApps, readOnly: true, Token);
 
@@ -124,7 +135,7 @@ public class GuestCpuTests
         foreach (string check in new[] { "runtime", "threads", "tasks", "gc", "pinvoke", "exceptions", "codegen", "simd", "crypto", "files", "process", "sockets" })
             Assert.Contains($"ok   {check} ", r.StandardOutput);
         Assert.EndsWith("0 failure(s)\n", r.StandardOutput);
-        var cpu = machine.GuestCpuStatistics!;
-        Assert.True(cpu.Interpreted * 20 < cpu.NativeInstructions, $"{cpu.Interpreted:N0} instructions were the interpreter's, of {cpu.NativeInstructions:N0}");
+        var cpu = machine.GuestCpuCounters!;
+        Assert.True(NotInBlocks(cpu) * 20 < cpu["instructionsInBlocks"], $"{NotInBlocks(cpu):N0} instructions ran outside the blocks, of {cpu["instructionsInBlocks"]:N0}");
     }
 }

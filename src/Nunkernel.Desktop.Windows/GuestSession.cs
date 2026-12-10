@@ -147,14 +147,8 @@ internal sealed class GuestSession(CompositorHost host) : IAsyncDisposable
         await _cts.CancelAsync().ConfigureAwait(false);
         _listener?.Dispose();
         // What the engine did, for the log (the CLI's -v says the same at its end)
-        if (_machine?.GuestCpuStatistics is { } cpu)
-        {
-            var e = cpu.Engine;
-            Log?.Invoke($"[host] cpu: {cpu.NativeInstructions:N0} instructions as machine code, {cpu.Interpreted:N0} interpreted in {cpu.InterpreterCalls:N0} calls; " +
-                $"{e.Blocks:N0} blocks of {e.Instructions:N0} instructions translated in {e.TranslateTime.TotalMilliseconds:F0} ms, {(e.CodeBytes + e.StubBytes) / (1024 * 1024):N0} MiB of code; " +
-                $"{e.NativeExits:N0} exits from machine code ({e.LinkExits:N0} to link, {e.IndirectMisses:N0} indirect, {e.TlbFills:N0} TLB fills, {e.HandBacks:N0} handed back); " +
-                $"{e.Switches:N0} changes of the address space ({e.BroughtBack:N0} entries brought back in {e.SwitchTime.TotalMilliseconds:F0} ms)");
-        }
+        if (_machine?.GuestCpuReport is { } cpu)
+            foreach (string line in cpu) Log?.Invoke(line);
         if (_machine is not null) await _machine.DisposeAsync().ConfigureAwait(false);
         _network?.Dispose();
         _cts.Dispose();

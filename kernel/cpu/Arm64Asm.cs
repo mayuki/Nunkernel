@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Mayuki Sawatari
 using System.Numerics;
 
 namespace Nunkernel.GuestCpu;

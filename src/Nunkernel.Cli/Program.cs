@@ -362,41 +362,15 @@ static void PrintStatistics(LinuxMachine machine, Stopwatch sw)
     var j = machine.JitStatistics;
     // (a kernel whose kwemu never asked for the JIT it was offered ran on the interpreter alone)
     Console.Error.WriteLine($"[host] guest code: {machine.GuestCodeRunner}"
-        + (j.Enabled && !j.Requested && machine.GuestCpuStatistics is null ? ", which the kernel never asked for: kwemu's interpreter ran it" : ""));
+        + (j.Enabled && !j.Requested && machine.GuestCpuCounters is null ? ", which the kernel never asked for: kwemu's interpreter ran it" : ""));
     if (j.Requested)
         Console.Error.WriteLine($"[host] jit: {j.Compiled} compiled ({j.Bytes / 1024} KiB of Wasm, {j.ILBytes / 1024} KiB of IL, {j.Split} split into {j.SplitRegions} regions, {j.Recompiled} recompiled, {j.Unoptimized} unoptimized, {j.Chained} chained, {j.Simd} with SIMD, {j.RegistersInMemory} registers in memory, {j.CompileMilliseconds:F0} ms in the background, max {j.MaxCompileMilliseconds:F1} ms), " +
             $"{j.Live} live (max {j.MaxLive}), {j.Freed} freed, {j.Discarded} discarded, {j.Unloaded} unloaded, {j.Failed} failed");
     if (j.NativeCompiled + j.NativeFallbacks > 0)
         Console.Error.WriteLine($"[host] jit: {j.NativeCompiled} compiled to machine code ({j.NativeCodeBytes / 1024} KiB, {j.NativeMilliseconds:F0} ms, max {j.MaxNativeMilliseconds:F2} ms), {j.NativeFallbacks} to CIL, {j.Promoted} promoted to CIL");
-    if (machine.GuestCpuStatistics is { } c)
-    {
-        var e = c.Engine;
-        long all = c.NativeInstructions + c.Interpreted;
-        Console.Error.WriteLine($"[host] cpu: {c.NativeInstructions:N0} instructions as machine code, {c.Interpreted:N0} interpreted ({100.0 * c.Interpreted / Math.Max(1, all):F2}%) in {c.InterpreterCalls:N0} calls; {c.Runs:N0} runs, {e.NativeExits:N0} exits from machine code ({e.LinkExits:N0} to link, {e.IndirectMisses:N0} indirect, {e.TlbFills:N0} TLB fills, {e.Faults:N0} faults, {e.HandBacks:N0} handed back, {e.TwoPageAccesses:N0} accesses in two pages)");
-        Console.Error.WriteLine(c.KwemuCalls.Sum() == 0 ? "[host] cpu: kwemu's run loop was not called"
-            : "[host] cpu: kwemu's run loop called " + string.Join(", ", c.KwemuCalls.Select((n, k) => (n, k)).Where(p => p.n != 0).Select(p => $"{p.n:N0} times for {GuestCpuStatistics.KwemuReasons[p.k]}")));
-        if (c.InRun > TimeSpan.Zero)
-            Console.Error.WriteLine($"[host] cpu: {c.InRun.TotalMilliseconds:F0} ms in kw_run, of which {c.InEngine.TotalMilliseconds:F0} ms in the engine ({e.InBlocks.TotalMilliseconds:F0} in blocks made as CIL) and {c.InInterpreter.TotalMilliseconds:F0} ms in kwemu's interpreter for it");
-        if (e.IlBytes > 0)
-            Console.Error.WriteLine($"[host] cpu: blocks as CIL: {e.IlBytes / 1024:N0} KiB of CIL, the JIT's part {e.JitTime.TotalMilliseconds:F0} ms; {e.IlCompiledLater:N0} compiled in the background (waiting for the JIT {e.JitWait.TotalMilliseconds / Math.Max(1, e.IlCompiledLater + e.IlPromoted):F1} ms each), {e.IlPromoted:N0} promoted to regions, {e.IlStretches:N0} stretches interpreted before their code was made and {e.IlPendingHits:N0} before it was compiled");
-        if (e.OwnStretches > 0)
-            Console.Error.WriteLine($"[host] cpu: the engine's own interpreter: {e.OwnInstructions:N0} instructions in {e.OwnStretches:N0} stretches, {e.OwnLeftOver:N0} of them left to kwemu's from an instruction that is not its own");
-        Console.Error.WriteLine($"[host] cpu: {e.Blocks:N0} blocks of {e.Instructions:N0} instructions translated in {e.TranslateTime.TotalMilliseconds:F0} ms, {e.CodeBytes / 1024:N0} KiB of code and {e.StubBytes / 1024:N0} KiB of stubs; {e.Invalidated:N0} blocks invalidated, {e.StoresIntoCode:N0} pages of code stored into, {e.PageRefills:N0} page slots filled ({e.PagesChecked:N0} pages checked block by block), {e.Flushes:N0} flushes of the mappings, {e.CacheFlushes} of the code; {e.Switches:N0} changes of the address space ({e.BroughtBack:N0} entries brought back in {e.SwitchTime.TotalMilliseconds:F0} ms){(e.Announced > 0 ? $"; {e.Announced:N0} pages checked for other CPUs' new code" : "")}");
-        if (e.MapChanges != 0)
-            Console.Error.WriteLine($"[host] cpu: {e.RegisterMaps} register maps, changed {e.MapChanges:N0} times for an address space");
-        if (e.Veneers != 0)
-            Console.Error.WriteLine($"[host] cpu: {e.Veneers:N0} veneers, for jumps to blocks that a branch does not reach");
-        if (e.HostInstructions != 0)
-            Console.Error.WriteLine($"[host] cpu: {e.HostInstructions:N0} host instructions in the blocks' own code, {(double)e.HostInstructions / Math.Max(1, c.NativeInstructions):F4} a guest instruction (NUNKERNEL_CPU_COUNT)");
-        if (e.HostInstructionsOf is { } of)
-            Console.Error.WriteLine("[host] cpu: of them, a guest instruction: " + string.Join(", ", of.Select((n, k) => $"{Nunkernel.GuestCpu.CpuEngineStatistics.KindNames[k]} {(double)n / Math.Max(1, c.NativeInstructions):F3}")));
-        if (e.UnalignedLooks != 0)
-            Console.Error.WriteLine($"[host] cpu: {e.UnalignedLooks:N0} accesses that were not at a multiple of their size, each six instructions that are not counted above");
-        if (e.CodeFlushes != 0)
-            Console.Error.WriteLine($"[host] cpu: the instruction cache told of new code {e.CodeFlushes:N0} times, in {e.CodeFlushTime.TotalMilliseconds:F0} ms");
-        if (c.Untranslated.Count > 0)
-            Console.Error.WriteLine("[host] cpu: untranslated instructions (word with its register fields cleared, times): " + string.Join(", ", c.Untranslated.Select(u => $"{u.Word:x8} {u.Count:N0}")));
-    }
+    // (what the kernel's CPU reports of itself, as its side words it)
+    if (machine.GuestCpuReport is { } cpuLines)
+        foreach (string line in cpuLines) Console.Error.WriteLine(line);
 }
 
 static Action<KernelPrecompileProgress> PrecompileProgress()

@@ -1653,7 +1653,7 @@ of varying size compiled first made no measurable difference).
 
 Performance:
 
-- The guest CPU engine (`--cpu-native`, `Nunkernel.GuestCpu`): AArch64 translated straight to the host's machine
+- The guest CPU engine (`--cpu-native`, `kernel/cpu`): AArch64 translated straight to the host's machine
   code, in place of kwemu's Wasm modules and of nearly all its interpreter runs. It is there for x64 Linux (and for
   x64 Windows, run under Wine and not yet on a Windows machine; for arm64 hosts a first stage of a back end that
   copies most instructions, run on emulated CPUs and on Windows on Arm), with an engine for every guest CPU, 3 to 4 times as fast as the default on the .NET SDK workload, on Node.js and on

@@ -11,6 +11,6 @@
     <Compile Include="..\..\tests\Nunkernel.GuestCpu.Test\FuzzCases.cs" Link="FuzzCases.cs" />
   </ItemGroup>
   <ItemGroup>
-    <ProjectReference Include="..\..\src\Nunkernel.GuestCpu\Nunkernel.GuestCpu.csproj" />
+    <ProjectReference Include="..\..\kernel\cpu\Nunkernel.Kernel.Cpu.csproj" />
   </ItemGroup>
 </Project>

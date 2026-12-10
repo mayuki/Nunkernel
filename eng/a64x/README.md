@@ -1,6 +1,6 @@
 # a64x: a harness for the guest CPU engine
 
-`src/Nunkernel.GuestCpu` translates AArch64 user code to the host's machine code, x64 or arm64
+`kernel/cpu` translates AArch64 user code to the host's machine code, x64 or arm64
 ([docs/guest-cpu-engine.md](../../docs/guest-cpu-engine.md)).
 This program runs that engine without a kernel: on static, freestanding AArch64 programs whose system calls are
 `write`, `clock_gettime` and `exit`, to measure it, and beside Unicorn, to check it. It began as the prototype of
@@ -70,7 +70,7 @@ FUZZ_SIMD=1 dotnet bin/Release/net10.0/a64x.dll --fuzz 100000 --seed 2002 --fpsr
 ## The arm64 back end without an arm64 machine
 
 `--host arm64` has the engine make arm64 code on an x64 machine and run it on an emulated CPU: Unicorn again, given
-the process's memory at its own addresses (`src/Nunkernel.GuestCpu/Arm64Emulated.cs`). Every option above applies,
+the process's memory at its own addresses (`kernel/cpu/Arm64Emulated.cs`). Every option above applies,
 at a hundredth of the speed, and `NUNKERNEL_CPU_HOST=arm64` does the same for anything else that makes an engine
 (the CLI with `--cpu-native`, the unit tests). The arm64 back end's golden files are recorded so:
 

@@ -3,7 +3,13 @@
   <ItemGroup>
     <ProjectReference Include="..\Nunkernel.Runtime\Nunkernel.Runtime.csproj" />
     <ProjectReference Include="..\Nunkernel.Runtime.Native\Nunkernel.Runtime.Native.csproj" />
-    <ProjectReference Include="..\Nunkernel.GuestCpu\Nunkernel.GuestCpu.csproj" />
+  </ItemGroup>
+
+  <!-- The kernel's own CPU for guest code (kernel/cpu, GPL-2.0-or-later) is a part of the kernel and no reference
+       of the host's: it is built with the host and laid beside the application, where the host finds it by name
+       (KernelSideCpu) -->
+  <ItemGroup>
+    <ProjectReference Include="..\..\kernel\cpu\Nunkernel.Kernel.Cpu.csproj" ReferenceOutputAssembly="false" OutputItemType="Content" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <!-- Guest GL's native libraries, once fetched (eng/fetch-virglrenderer.*): beside the application, where the

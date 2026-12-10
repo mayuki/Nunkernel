@@ -103,10 +103,10 @@ public sealed record LinuxMachineOptions
     /// </summary>
     public bool EnableJitSimd { get; init; } = true;
     /// <summary>
-    /// Run the guest's code on the host's own engine instead of kwemu's JIT (experimental, off by default): AArch64
-    /// translated straight to machine code, kwemu's interpreter for what has no translation. See
-    /// <see cref="KernelOptions.EnableGuestCpu"/>; x64 with AVX2 only (Linux and Windows), ignored elsewhere. The kernel runs
-    /// rewritten for it (<see cref="KernelCpuHooks"/>), so its saved assembly is not used.
+    /// Run the guest's code on the kernel's own CPU engine instead of kwemu's JIT (experimental, off by default):
+    /// AArch64 translated straight to machine code or to CIL, and interpreted where it is not. See
+    /// <see cref="KernelOptions.EnableGuestCpu"/>. The kernel's side brings the engine and rewrites the kernel for
+    /// it (kernel/cpu), so the kernel's saved assembly is not used.
     /// </summary>
     public bool EnableGuestCpu { get; init; }
     /// <summary>
@@ -364,8 +364,15 @@ public sealed class LinuxMachine : IAsyncDisposable
     /// </summary>
     public string GuestCodeRunner => _host.GuestCodeRunner;
 
-    /// <summary>Counters of the guest CPU engine, or null when kwemu runs the guest's code (<see cref="LinuxMachineOptions.EnableGuestCpu"/>).</summary>
-    public GuestCpuStatistics? GuestCpuStatistics => _host.GuestCpuStatistics;
+    /// <summary>
+    /// What the kernel's own CPU engine counts, by the names its side gives them ("instructions", "blocks",
+    /// "kwemuCalls", ...: kernel/cpu), or null when kwemu runs the guest's code
+    /// (<see cref="LinuxMachineOptions.EnableGuestCpu"/>).
+    /// </summary>
+    public IReadOnlyDictionary<string, long>? GuestCpuCounters => _host.GuestCpuCounters;
+
+    /// <summary>What the kernel's own CPU engine did, as its side words it for a log; null when kwemu runs the guest's code.</summary>
+    public IReadOnlyList<string>? GuestCpuReport => _host.GuestCpuReport;
 
     /// <summary>The guest's CPUs: one unless the kernel is an SMP kernel (<see cref="LinuxMachineOptions.Cpus"/>).</summary>
     public int Cpus => _host.Cpus;
@@ -547,7 +554,7 @@ public sealed class LinuxMachine : IAsyncDisposable
             // The kernel is rewritten for the guest CPU engine only where there is an engine: a rewritten kernel
             // without one has nothing behind its calls, and the guest's first instruction is then one that nothing
             // runs (KernelHost says why there is none).
-            bool smp = (options.Restore?.Cpus ?? options.Cpus) > 1, cpu = options.EnableGuestCpu && GuestCpuHost.IsSupported;
+            bool smp = (options.Restore?.Cpus ?? options.Cpus) > 1, cpu = options.EnableGuestCpu && KernelSideCpu.IsSupported;
             string key = $"{file.FullName}|{file.Length}|{file.LastWriteTimeUtc.Ticks}|smp={smp}|cpu={cpu}";
             lock (s_lock)
             {
@@ -576,8 +583,8 @@ public sealed class LinuxMachine : IAsyncDisposable
             }
             if (cpu)
             {
-                // The host's engine for guest code is reached from functions of the kernel that are rewritten for it
-                if (KernelCpuHooks.Rewrite(kernel, out string? reason) is { } rewritten) kernel = rewritten;
+                // The kernel's own CPU engine is reached from functions of the kernel that its side rewrites for it
+                if (KernelSideCpu.Prepare(kernel, out string? reason) is { } rewritten) kernel = rewritten;
                 else logs.Add($"[host] the guest CPU engine cannot be put into {path}: {reason}");
             }
             return new ParsedKernel(WasmModule.Parse(kernel), patched, [.. traces], [.. logs]);

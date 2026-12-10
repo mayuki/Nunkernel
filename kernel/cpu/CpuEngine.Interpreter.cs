@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Mayuki Sawatari
 using System.Buffers.Binary;
 using System.Numerics;
 using System.Runtime.CompilerServices;
@@ -51,6 +53,7 @@ public sealed unsafe partial class CpuEngine
     private long _tlbIndexMask;
     private Left _left;
     private long _ownInstructions, _ownStretches, _ownLeftOver;
+    private long _ownStepped; // (of them, those that blocks do not hold: not the first tier's)
     private int _ownMore; // (the stretches of the last call after its first)
 
     private void StartOwn()
@@ -145,6 +148,7 @@ public sealed unsafe partial class CpuEngine
         int ran = Interpret(x, page.Source, (int)Math.Min(Math.Min(budget, count), int.MaxValue), null, out Left left);
         budget -= ran;
         _ownInstructions += ran;
+        _ownStepped += ran;
         _ownStretches++;
         switch (left)
         {

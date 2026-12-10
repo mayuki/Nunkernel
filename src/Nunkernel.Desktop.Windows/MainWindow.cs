@@ -225,8 +225,8 @@ internal sealed class MainWindow : Window
         var j = machine.JitStatistics;
         string line = FormattableString.Invariant($"cpus={machine.Cpus} taskSwitches={s.TaskSwitches} idles={s.Idles} jitCompiled={j.Compiled} jitCompileMs={j.CompileMilliseconds:F0} jitLive={j.Live} jitFreed={j.Freed}");
         // (with --cpu-native: the engine's, and no JIT of kwemu's to count)
-        if (machine.GuestCpuStatistics is { } c)
-            line += FormattableString.Invariant($" cpuNative={c.NativeInstructions} cpuInterpreted={c.Interpreted} cpuBlocks={c.Engine.Blocks} cpuTranslateMs={c.Engine.TranslateTime.TotalMilliseconds:F0} cpuExits={c.Engine.NativeExits} cpuTlbFills={c.Engine.TlbFills} cpuSwitches={c.Engine.Switches}");
+        if (machine.GuestCpuCounters is { } c)
+            line += FormattableString.Invariant($" cpuNative={c["instructionsInBlocks"]} cpuInterpreted={c["instructionsInterpreted"]} cpuBlocks={c["blocks"]} cpuTranslateMs={c["translateMilliseconds"]} cpuExits={c["exits"]} cpuTlbFills={c["tlbFills"]} cpuSwitches={c["addressSpaceChanges"]}");
         if (machine.Gpu is not { } gpu) return line;
         var g = gpu.Statistics;
         return line + FormattableString.Invariant($" gpuCommands={g.Commands} gpuErrors={g.Errors} gpuSubmits={g.Submits} gpuSubmitBytes={g.SubmitBytes} gpuFences={g.Fences} gpuReadbacks={g.Readbacks}");

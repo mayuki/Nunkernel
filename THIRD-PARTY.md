@@ -6,11 +6,12 @@ downloads, and under which license each is.
 
 | Where | What | License |
 |---|---|---|
-| `src/`, `tests/`, `eng/`, `docs/`, the build files | Nunkernel's own code, except as below | MIT ([LICENSE](LICENSE)) |
+| `src/`, `tests/`, `eng/`, `docs/`, the build files | Nunkernel's own code, except as below: the host, the runtime the kernel's CIL runs on, the tools | MIT ([LICENSE](LICENSE)) |
 | `src/Nunkernel.Host`, `src/Nunkernel` (the parts listed [below](#ports-of-unkernels-javascript-sdk)) | Ports of upstream unkernel's JavaScript SDK to C# | MIT: Nunkernel's and unkernel's notices ([below](#ports-of-unkernels-javascript-sdk)) |
 | `kernel/unkernel.wasm` | The upstream unkernel kernel, built from source with Nunkernel's patches to kwemu | GPL-2.0-only as a whole ([kernel/COPYING](kernel/COPYING)) |
 | `kernel/unkernel.cil.dll`, `kernel/unkernel.smp.cil.dll` | `kernel/unkernel.wasm`, and the SMP kernel it carries as a patch, compiled to CIL by Nunkernel's compiler | GPL-2.0-only, as the kernels they are translated from |
 | `kernel/patches/` | Nunkernel's changes to unkernel's kwemu and to the step of its build that lowers the kernel, as patches | GPL-2.0-or-later, as the files of unkernel they change |
+| `kernel/cpu/` | The kernel's CPU for guest code: Nunkernel's engine in kwemu's place (docs/guest-cpu-engine.md), built as `Nunkernel.Kernel.Cpu.dll` | GPL-2.0-or-later ([kernel/COPYING](kernel/COPYING)): a part of the kernel, © Mayuki Sawatari |
 | `upstream/manifest.json` | The upstream commit and release the kernel is built from, and hashes | Facts about upstream; MIT as the rest |
 | `eng/a64x/bench/kb.c` | Micro-benchmarks for the translator prototype; four of its kernels are from upstream unkernel's `test/guest/kbench.c` and one from `test/guest/a64/bench.c` | GPL-2.0-or-later, as the files they come from |
 
@@ -64,12 +65,18 @@ The host speaks to the kernel's drivers (`arch/wasm`, `drivers/block/kwblk.c`, `
 GPL upstream; Nunkernel implements the interfaces and copies none of their code. The comments name them as the other
 end of each interface.
 
-`src/Nunkernel.GuestCpu`, the engine that runs the guest's code (docs/guest-cpu-engine.md), is the other end of
-kwemu's contract with the kernel (upstream's `include/kw_emu.h`, GPL): the register file, the events and the page
-tables are as that header describes them. Its translators, its interpreter of the whole instruction set and its
-floating-point arithmetic are written from the architecture's description (the Arm ARM); none of kwemu's code was
-read for them or copied. What the guest's CPU says of itself (the values of the ID registers, the counter) is what
-kwemu's says, found by running a program in a guest that reads them.
+`kernel/cpu`, the engine that runs the guest's code (docs/guest-cpu-engine.md), is a part of the kernel and not of
+its host: it stands where kwemu stands in the kernel, answers kwemu's contract with the kernel (upstream's
+`include/kw_emu.h`) and reads the kernel's structures, and it is under the kernel's license, GPL-2.0-or-later
+(each of its files says so). The host (MIT) has no reference to its assembly: it finds it by name beside the
+application and gives it what a host gives (the kernel's module, memory, an import). The engine's unit tests
+(`tests/Nunkernel.GuestCpu.Test`) and its harness (`eng/a64x`) are Nunkernel's own code under MIT, and programs
+that are linked with the engine.
+
+The engine's translators, its interpreter of the whole instruction set and its floating-point arithmetic are
+written from the architecture's description (the Arm ARM); none of kwemu's code was read for them or copied. What
+the guest's CPU says of itself (the values of the ID registers, the counter) is what kwemu's says, found by
+running a program in a guest that reads them.
 
 `src/Nunkernel.Wayland` is the other end of the guest's Wayland relay, wlandr from wland
 (<https://github.com/pithings/wland>): it implements the link protocol wland documents (`protocol/STREAM.md`, MIT, ©

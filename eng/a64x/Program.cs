@@ -3,7 +3,7 @@ using System.Runtime.InteropServices;
 using A64x;
 using Nunkernel.GuestCpu;
 
-// a64x: the guest CPU engine (src/Nunkernel.GuestCpu) on its own, to time it and to check it against another
+// a64x: the guest CPU engine (kernel/cpu) on its own, to time it and to check it against another
 // emulator (docs/guest-cpu-engine.md). It runs a static, freestanding AArch64 ELF whose only system calls are write,
 // clock_gettime and exit (bench/kb.c, bench/gen-cold.py), in a flat memory. Linux x64 only.
 //   a64x [options] program [arguments]

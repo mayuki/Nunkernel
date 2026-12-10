@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Mayuki Sawatari
 using static Nunkernel.GuestCpu.Arm64Asm;
 
 namespace Nunkernel.GuestCpu;

@@ -1,11 +1,11 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Mayuki Sawatari
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using Nunkernel.GuestCpu;
-using Nunkernel.Runtime.Execution;
 
-namespace Nunkernel.Host;
+namespace Nunkernel.GuestCpu;
 
-/// <summary>Counters of the guest CPU engine (<see cref="KernelOptions.EnableGuestCpu"/>).</summary>
+/// <summary>Counters of the kernel's CPU for guest code (<see cref="KernelCpu"/>).</summary>
 /// <param name="Engine">The engine's own: blocks, code, exits.</param>
 /// <param name="Runs">Calls of kwemu's run loop that the host took.</param>
 /// <param name="NativeInstructions">Guest instructions that ran as machine code.</param>
@@ -28,21 +28,33 @@ public sealed record GuestCpuStatistics(
 }
 
 /// <summary>
-/// The guest's CPU on the host's side (docs/guest-cpu-engine.md): where the kernel calls kwemu's run loop, the host
-/// runs the guest's code on its engine (<see cref="CpuEngine"/>), which has every instruction of the guest's CPU
-/// (its blocks, and its own interpreter behind them), and makes every event the kernel sees as kwemu's contract
-/// (upstream include/kw_emu.h) has them. kwemu's own run loop is not called.
+/// The kernel's CPU for guest code (docs/guest-cpu-engine.md): kwemu's contract with the kernel (upstream
+/// include/kw_emu.h) answered by the engine (<see cref="CpuEngine"/>). Where the kernel calls kwemu's run loop, the
+/// guest's code runs on the engine, which has every instruction of the guest's CPU (its blocks, and its own
+/// interpreter behind them), and every event the kernel sees is made here as the contract has them. kwemu's own run
+/// loop is not called.
 /// </summary>
 /// <remarks>
+/// <para>
+/// This is a part of the kernel, not of its host: it reads the kernel's structures (<c>struct kw_cpu</c>,
+/// <c>struct kw_regs</c>, the page tables) and stands where kwemu stands in it, and it is under the kernel's
+/// license. A host has no reference to this assembly. It finds <see cref="KernelCpu"/> by name beside the kernel,
+/// hands it the kernel's module before that is compiled (<see cref="Prepare"/>), each instance's memory
+/// (<see cref="Seat.Attach"/>) and the one import that the prepared kernel's functions call
+/// (<see cref="Import"/>, <see cref="Seat.Hook"/>), and prints what it reports. Everything a host uses is public
+/// and of types of the runtime's own, so that it can be found and called without this assembly's types.
+/// </para>
+/// <para>
 /// NUNKERNEL_CPU_KWEMU=1 has it as it was before the engine had an interpreter for everything, to compare: kwemu
 /// itself, the body of that loop, is then called for what the engine's blocks do not have (an instruction without
 /// a translation, one that hands itself back, an interrupt, the end of a short slice) and makes those events.
-/// </remarks>
-/// <remarks>
+/// </para>
+/// <para>
 /// The kernel's Wasm is rewritten for it (<see cref="KernelCpuHooks"/>). The engine reads the guest's page tables
 /// itself, as kwemu does (the Sv48 layout of include/kw_emu.h: it never writes an entry, and where an entry lacks a
-/// bit the access is kwemu's, which raises the fault), and drops what it knows at the kernel's flushes. Code is
+/// bit the access is a fault, which the kernel answers), and drops what it knows at the kernel's flushes. Code is
 /// translated the first time it is reached; kwemu's own JIT is off.
+/// </para>
 /// <para>
 /// What is weaker than kwemu: a store into code takes effect when the code's page is next entered from another
 /// page, at the next IC IVAU of the code or at a flush of its mapping, not at the next instruction: as on hardware,
@@ -61,7 +73,7 @@ public sealed record GuestCpuStatistics(
 /// for the end of a slice. The kernel has every CPU flush its own TLB, which is the hook of that CPU.
 /// </para>
 /// </remarks>
-internal sealed unsafe class GuestCpuHost : IDisposable
+public sealed unsafe class KernelCpu : IDisposable
 {
     private const int EventBudget = 0, EventSyscall = 1, EventFault = 2, EventIllegal = 3, EventBreakpoint = 4, EventMisaligned = 5, EventInterrupt = 6;
     private const int AccessRead = 0, AccessWrite = 1, AccessExec = 2;
@@ -83,7 +95,7 @@ internal sealed unsafe class GuestCpuHost : IDisposable
     private volatile Core[] _cores = [];
 
     /// <param name="severalCpus">The kernel may start more CPUs than one: their engines are peers.</param>
-    public GuestCpuHost(bool severalCpus = false)
+    public KernelCpu(bool severalCpus = false)
     {
         // (NUNKERNEL_CPU_CACHE_MB: the size of a CPU's code cache; NUNKERNEL_CPU_MAP, _TLB, _GROUPS: the guest
         // registers held in host registers, as 31,8,9,...; the TLB's entries; 0 for no access groups: to try others)
@@ -121,11 +133,51 @@ internal sealed unsafe class GuestCpuHost : IDisposable
     /// </summary>
     public static bool IsSupported => CpuEngine.IsSupported || CpuEngine.IlSupported || CpuEngine.AloneSupported;
 
+    /// <summary>
+    /// The import of the kernel that its prepared functions call (<see cref="Prepare"/>): a host binds it to the
+    /// <see cref="Seat.Hook"/> of the instance's seat. (An import the kernel has already, kwemu's for its JIT,
+    /// which is off: see <see cref="KernelCpuHooks"/>.)
+    /// </summary>
+    public const string Import = "kw_host_jit_compile";
+
+    /// <summary>
+    /// The exports of a prepared kernel that are kwemu's own run loop, (cpu, regs) -> event, and its flush of a
+    /// CPU's TLBs, (cpu): what <see cref="Seat.Attach"/> takes, for NUNKERNEL_CPU_KWEMU=1.
+    /// </summary>
+    public const string RunExport = KernelCpuHooks.RunExport, FlushExport = KernelCpuHooks.FlushExport;
+
+    /// <summary>
+    /// The kernel's module with the functions of kwemu's contract that run guest code and flush its TLBs rewritten
+    /// to come here (<see cref="KernelCpuHooks.Rewrite"/>), for a host to compile in the kernel's place; null, and
+    /// why, where the module does not have them as this expects.
+    /// </summary>
+    public static byte[]? Prepare(byte[] kernel, out string? reason) => KernelCpuHooks.Rewrite(kernel, out reason);
+
+    /// <summary>Whether a module is a prepared kernel (<see cref="Prepare"/>): by its exports' names.</summary>
+    public static bool IsPrepared(IEnumerable<string> exports) => exports.Contains(RunExport);
+
     /// <summary>Whether the engine's blocks are CIL for the runtime's JIT here (<see cref="CpuBackend.Il"/>), and not machine code of its own.</summary>
     public bool MakesCil => _options.Backend == CpuBackend.Il;
 
     /// <summary>Whether the engine makes no blocks here and interprets everything (<see cref="CpuBackend.None"/>).</summary>
     public bool Interprets => _options.Backend == CpuBackend.None;
+
+    /// <summary>What a host's log should say of this CPU when it starts, a line each.</summary>
+    public string[] Notes
+    {
+        get
+        {
+            List<string> notes = [];
+            if (MakesCil) notes.Add("the guest CPU engine makes its blocks as CIL for the runtime's JIT");
+            if (Interprets) notes.Add("the guest CPU engine makes no blocks: it interprets the guest's code");
+            if (ReturnsAreChecked) notes.Add("this process has a shadow stack: the guest CPU engine makes the guest's calls and returns jumps");
+            return [.. notes];
+        }
+    }
+
+    /// <summary>Why a process cannot have this CPU (<see cref="IsSupported"/> false), for a host's log.</summary>
+    public static string Unsupported
+        => $"the guest CPU engine needs a 64-bit process, and this one is {RuntimeInformation.ProcessArchitecture} on {RuntimeInformation.OSDescription}";
 
     /// <summary>
     /// The engine in a few words, for a log: the instruction set of the code it makes, and whether an emulated CPU
@@ -164,6 +216,78 @@ internal sealed unsafe class GuestCpuHost : IDisposable
     }
 
     /// <summary>
+    /// The counters by name, as numbers a host can show or a test can read without this assembly's types
+    /// (<see cref="Statistics"/> has them all): times in milliseconds, sizes in bytes. Of "instructions", those of
+    /// "instructionsInBlocks" ran as blocks' code and those of "instructionsInterpreted" in the engine's interpreter;
+    /// of the latter, "instructionsNotInBlocks" are what blocks do not hold (the rest is the first tier of the CIL
+    /// back end: code whose block is not made yet).
+    /// </summary>
+    public IReadOnlyDictionary<string, long> Counters
+    {
+        get
+        {
+            GuestCpuStatistics c = Statistics;
+            CpuEngineStatistics e = c.Engine;
+            return new Dictionary<string, long>
+            {
+                ["instructions"] = c.NativeInstructions + e.OwnInstructions,
+                ["instructionsInBlocks"] = c.NativeInstructions,
+                ["instructionsInterpreted"] = e.OwnInstructions,
+                ["instructionsNotInBlocks"] = e.OwnStepped,
+                ["instructionsByKwemu"] = c.Interpreted,
+                ["kwemuCalls"] = c.KwemuCalls.Sum(),
+                ["runs"] = c.Runs,
+                ["blocks"] = e.Blocks,
+                ["blockInstructions"] = e.Instructions,
+                ["translateMilliseconds"] = (long)e.TranslateTime.TotalMilliseconds,
+                ["codeBytes"] = e.CodeBytes + e.StubBytes,
+                ["exits"] = e.NativeExits,
+                ["linkExits"] = e.LinkExits,
+                ["indirectMisses"] = e.IndirectMisses,
+                ["tlbFills"] = e.TlbFills,
+                ["faults"] = e.Faults,
+                ["handBacks"] = e.HandBacks,
+                ["addressSpaceChanges"] = e.Switches,
+                ["entriesBroughtBack"] = e.BroughtBack,
+            };
+        }
+    }
+
+    /// <summary>What the CPU did, as lines for a host's log (the CLI's <c>-v</c>).</summary>
+    public string[] Report()
+    {
+        GuestCpuStatistics c = Statistics;
+        CpuEngineStatistics e = c.Engine;
+        long all = c.NativeInstructions + c.Interpreted;
+        List<string> lines = [];
+        lines.Add($"[host] cpu: {c.NativeInstructions:N0} instructions as machine code, {c.Interpreted:N0} interpreted ({100.0 * c.Interpreted / Math.Max(1, all):F2}%) in {c.InterpreterCalls:N0} calls; {c.Runs:N0} runs, {e.NativeExits:N0} exits from machine code ({e.LinkExits:N0} to link, {e.IndirectMisses:N0} indirect, {e.TlbFills:N0} TLB fills, {e.Faults:N0} faults, {e.HandBacks:N0} handed back, {e.TwoPageAccesses:N0} accesses in two pages)");
+        lines.Add(c.KwemuCalls.Sum() == 0 ? "[host] cpu: kwemu's run loop was not called"
+            : "[host] cpu: kwemu's run loop called " + string.Join(", ", c.KwemuCalls.Select((n, k) => (n, k)).Where(p => p.n != 0).Select(p => $"{p.n:N0} times for {GuestCpuStatistics.KwemuReasons[p.k]}")));
+        if (c.InRun > TimeSpan.Zero)
+            lines.Add($"[host] cpu: {c.InRun.TotalMilliseconds:F0} ms in kw_run, of which {c.InEngine.TotalMilliseconds:F0} ms in the engine ({e.InBlocks.TotalMilliseconds:F0} in blocks made as CIL) and {c.InInterpreter.TotalMilliseconds:F0} ms in kwemu's interpreter for it");
+        if (e.IlBytes > 0)
+            lines.Add($"[host] cpu: blocks as CIL: {e.IlBytes / 1024:N0} KiB of CIL, the JIT's part {e.JitTime.TotalMilliseconds:F0} ms; {e.IlCompiledLater:N0} compiled in the background (waiting for the JIT {e.JitWait.TotalMilliseconds / Math.Max(1, e.IlCompiledLater + e.IlPromoted):F1} ms each), {e.IlPromoted:N0} promoted to regions, {e.IlStretches:N0} stretches interpreted before their code was made and {e.IlPendingHits:N0} before it was compiled");
+        if (e.OwnStretches > 0)
+            lines.Add($"[host] cpu: the engine's own interpreter: {e.OwnInstructions:N0} instructions in {e.OwnStretches:N0} stretches, {e.OwnLeftOver:N0} of them left to kwemu's from an instruction that is not its own");
+        lines.Add($"[host] cpu: {e.Blocks:N0} blocks of {e.Instructions:N0} instructions translated in {e.TranslateTime.TotalMilliseconds:F0} ms, {e.CodeBytes / 1024:N0} KiB of code and {e.StubBytes / 1024:N0} KiB of stubs; {e.Invalidated:N0} blocks invalidated, {e.StoresIntoCode:N0} pages of code stored into, {e.PageRefills:N0} page slots filled ({e.PagesChecked:N0} pages checked block by block), {e.Flushes:N0} flushes of the mappings, {e.CacheFlushes} of the code; {e.Switches:N0} changes of the address space ({e.BroughtBack:N0} entries brought back in {e.SwitchTime.TotalMilliseconds:F0} ms){(e.Announced > 0 ? $"; {e.Announced:N0} pages checked for other CPUs' new code" : "")}");
+        if (e.MapChanges != 0)
+            lines.Add($"[host] cpu: {e.RegisterMaps} register maps, changed {e.MapChanges:N0} times for an address space");
+        if (e.Veneers != 0)
+            lines.Add($"[host] cpu: {e.Veneers:N0} veneers, for jumps to blocks that a branch does not reach");
+        if (e.HostInstructions != 0)
+            lines.Add($"[host] cpu: {e.HostInstructions:N0} host instructions in the blocks' own code, {(double)e.HostInstructions / Math.Max(1, c.NativeInstructions):F4} a guest instruction (NUNKERNEL_CPU_COUNT)");
+        if (e.HostInstructionsOf is { } of)
+            lines.Add("[host] cpu: of them, a guest instruction: " + string.Join(", ", of.Select((n, k) => $"{CpuEngineStatistics.KindNames[k]} {(double)n / Math.Max(1, c.NativeInstructions):F3}")));
+        if (e.UnalignedLooks != 0)
+            lines.Add($"[host] cpu: {e.UnalignedLooks:N0} accesses that were not at a multiple of their size, each six instructions that are not counted above");
+        if (e.CodeFlushes != 0)
+            lines.Add($"[host] cpu: the instruction cache told of new code {e.CodeFlushes:N0} times, in {e.CodeFlushTime.TotalMilliseconds:F0} ms");
+        if (c.Untranslated.Count > 0)
+            lines.Add("[host] cpu: untranslated instructions (word with its register fields cleared, times): " + string.Join(", ", c.Untranslated.Select(u => $"{u.Word:x8} {u.Count:N0}")));
+        return [.. lines];
+    }
+
+    /// <summary>
     /// Diagnostics (NUNKERNEL_CPU_UNTRANSLATED=file): every instruction word that began a run of untranslated
     /// instructions and how many times, a line each, for a disassembler to sum by instruction.
     /// </summary>
@@ -188,23 +312,26 @@ internal sealed unsafe class GuestCpuHost : IDisposable
     /// </summary>
     public sealed class Seat
     {
-        private readonly GuestCpuHost _host;
+        private readonly KernelCpu _host;
         private Core[] _cores = [];
         private Core? _last;
-        internal Func<long, long, int> Interpret = null!;
-        internal Action<long> FlushKwemu = null!;
+        internal Func<long, long, int>? Interpret;
+        internal Action<long>? FlushKwemu;
         internal byte* Mem;
         internal ulong MemSize;
 
-        internal Seat(GuestCpuHost host) => _host = host;
+        internal Seat(KernelCpu host) => _host = host;
 
-        /// <summary>The instantiated kernel: its memory, kwemu's own run loop and its flush.</summary>
-        public void Attach(WasmInstance instance)
+        /// <summary>
+        /// The instantiated kernel: its memory, and its exports of kwemu's own run loop and flush
+        /// (<see cref="RunExport"/>, <see cref="FlushExport"/>), which are called only with NUNKERNEL_CPU_KWEMU=1.
+        /// </summary>
+        public void Attach(nint memory, ulong size, Func<long, long, int>? kwemuRun, Action<long>? kwemuFlush)
         {
-            Mem = instance.Memory.Pointer;
-            MemSize = instance.Memory.Size;
-            Interpret = instance.GetFunction<Func<long, long, int>>(KernelCpuHooks.RunExport);
-            FlushKwemu = instance.GetFunction<Action<long>>(KernelCpuHooks.FlushExport);
+            Mem = (byte*)memory;
+            MemSize = size;
+            Interpret = kwemuRun;
+            FlushKwemu = kwemuFlush;
         }
 
         /// <summary>A call from a rewritten function of the kernel (through kw_host_jit_compile): a is the CPU.</summary>
@@ -249,13 +376,15 @@ internal sealed unsafe class GuestCpuHost : IDisposable
 
     public void Dispose()
     {
+        // (NUNKERNEL_CPU_UNTRANSLATED=file: what the engine's blocks did not run, before the engines go)
+        if (Environment.GetEnvironmentVariable("NUNKERNEL_CPU_UNTRANSLATED") is { Length: > 0 } untranslated && _cores.Length > 0) WriteUntranslated(untranslated);
         foreach (Core c in _cores) c.Engine.Dispose();
     }
 
     /// <summary>One guest CPU: its engine, and what the engine knows of that CPU's address space.</summary>
     private sealed class Core : IGuestPages
     {
-        public readonly GuestCpuHost Host;
+        public readonly KernelCpu Host;
         public readonly Seat Seat;
         public readonly long Address;
         public readonly CpuEngine Engine;
@@ -269,7 +398,7 @@ internal sealed unsafe class GuestCpuHost : IDisposable
         private ulong _physBase, _pgd = ulong.MaxValue;
         private bool _flushingKwemu;
 
-        public Core(GuestCpuHost host, Seat seat, long address)
+        public Core(KernelCpu host, Seat seat, long address)
         {
             Host = host; Seat = seat; Address = address;
             _mem = seat.Mem; _memSize = seat.MemSize;
@@ -326,10 +455,10 @@ internal sealed unsafe class GuestCpuHost : IDisposable
             if (Engine.TakeCodeAnnounced())
             {
                 _flushingKwemu = true; // (the flush calls the host like any other, and this one is not the kernel's)
-                Seat.FlushKwemu(Address);
+                Seat.FlushKwemu?.Invoke(Address);
                 _flushingKwemu = false;
             }
-            return Seat.Interpret(Address, regsAddress);
+            return (Seat.Interpret ?? throw new InvalidOperationException("the kernel's own run loop of kwemu was asked for and is not there"))(Address, regsAddress);
         }
 
         // (diagnostics: NUNKERNEL_CPU_TIMES=1 times the engine, the interpreter's calls for it, and kw_run as a whole)

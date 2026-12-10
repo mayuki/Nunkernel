@@ -1,24 +1,29 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Mayuki Sawatari
 using System.Text;
 
-namespace Nunkernel.Host;
+namespace Nunkernel.GuestCpu;
 
 /// <summary>
-/// Puts the host behind the kernel's guest CPU without building the kernel again: the functions of kwemu's contract
+/// Puts the engine behind the kernel's guest CPU without building the kernel again: the functions of kwemu's contract
 /// with the kernel (upstream include/kw_emu.h) that run guest code and flush its TLBs are functions of the kernel's
-/// Wasm, found by name, and their bodies are rewritten to tell the host first.
+/// Wasm, found by name, and their bodies are rewritten to call this side (<see cref="KernelCpu"/>) first.
 /// </summary>
 /// <remarks>
 /// <list type="bullet">
-/// <item>kwemu's run loop (<c>.La64.tier.run</c>, or <c>kw_run</c> where the build keeps it) becomes a call of the
-/// host, and its body is kept as one more function, exported as <see cref="RunExport"/>: the host runs what it has
-/// native code for and calls kwemu's interpreter for the rest (<see cref="GuestCpuHost"/>).</item>
+/// <item>kwemu's run loop (<c>.La64.tier.run</c>, or <c>kw_run</c> where the build keeps it) becomes a call of
+/// <see cref="KernelCpu"/>, and its body is kept as one more function, exported as <see cref="RunExport"/>: the engine
+/// runs the guest's code, and kwemu's loop is called only where the engine is told to leave it a part
+/// (NUNKERNEL_CPU_KWEMU=1).</item>
 /// <item><c>kw_set_pgd</c>, <c>kw_flush_tlb_all</c> (or the <c>Cpu.flushAll</c> it is inlined to) and
-/// <c>kw_flush_tlb_range</c> call the host, with their CPU, and go on as before. The flush of everything is also
-/// exported (<see cref="FlushExport"/>): the host calls it where kwemu must forget what it decoded.</item>
+/// <c>kw_flush_tlb_range</c> call <see cref="KernelCpu"/>, with their CPU, and go on as before. The flush of
+/// everything is also exported (<see cref="FlushExport"/>): it is called where kwemu must forget what it decoded.</item>
 /// </list>
-/// The host is reached through an import the kernel has already, <c>kw_host_jit_compile</c>, with a slot number that
-/// kwemu never uses: its JIT is off when the host runs guest code, so the import is free, and nothing else in the
-/// module moves (a new import would renumber every function).
+/// The calls go through an import the kernel has already, <c>kw_host_jit_compile</c>, with a slot number that kwemu
+/// never uses: its JIT is off when the engine runs guest code, so the import is free, and nothing else in the module
+/// moves (a new import would renumber every function). The host binds that import to
+/// <see cref="KernelCpu.Seat.Hook"/> and does nothing else with it: until the kernel is built with this assembly in
+/// it, an import is the one way from the kernel's code to its own CPU.
 /// </remarks>
 public static class KernelCpuHooks
 {

@@ -6,10 +6,27 @@
 | `unkernel.cil.dll` | `unkernel.wasm` compiled to CIL by Nunkernel's compiler (`KernelAssembly.SaveAsync`, for a guarded memory, the functions too large for the JIT split) | GPL-2.0-only |
 | `unkernel.smp.cil.dll` | The SMP kernel that `unkernel.wasm` carries as a patch (its custom section `unkernel.kernel.smp.kwpatch`, applied by `KernelPatch`), compiled to CIL the same way | GPL-2.0-only |
 | `patches/` | Nunkernel's changes to unkernel's sources, as patches to the pinned commit | GPL-2.0-or-later, as the files of unkernel they change |
+| `cpu/` | The kernel's CPU for guest code, in source: Nunkernel's engine, which stands in kwemu's place when a machine asks for it (`--cpu-native`), built as `Nunkernel.Kernel.Cpu.dll` | GPL-2.0-or-later |
 | `COPYING` | The text of the GNU General Public License, version 2 | |
 
 The binaries are covered by the GNU General Public License, version 2 ([COPYING](COPYING)). See
 [../THIRD-PARTY.md](../THIRD-PARTY.md) for what they contain.
+
+## The kernel's CPU (`cpu/`)
+
+kwemu is the kernel's emulator of the guest's CPU, linked into `unkernel.wasm`. `cpu/` is another for the same
+place: an engine that answers kwemu's contract with the kernel (`include/kw_emu.h` upstream: `kw_run` and the
+flushes; the register file, the events, the page tables) by translating the guest's AArch64 code to the host's
+machine code or to CIL, and by an interpreter of its own for the rest
+([../docs/guest-cpu-engine.md](../docs/guest-cpu-engine.md)). It is a part of the kernel, written by Nunkernel's
+author from the architecture's description and kwemu's interface, with none of kwemu's code, and is under
+GPL-2.0-or-later like kwemu.
+
+It is not in `unkernel.wasm` or in the kernel's saved assemblies yet. It is built from `cpu/` as an assembly of
+its own, `Nunkernel.Kernel.Cpu.dll`, which lies beside the application; the kernel is rewritten when it is loaded
+so that the contract's functions come to it (`cpu/KernelCpuHooks.cs`), through an import that the host binds
+without knowing what is behind it. Making the two one (the kernel's CIL and its CPU's in one assembly, with the
+kernel built without kwemu) is what is left to do.
 
 ## What is changed, and why
 

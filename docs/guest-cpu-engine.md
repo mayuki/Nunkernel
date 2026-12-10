@@ -4,9 +4,10 @@ Guest code (.NET, Node.js, a browser: programs that bring a JIT and a virtual ma
 under kwemu, and tuning kwemu's interpreter, its JIT and the host's compiler for it had not changed that much
 (`dotnet-guest-performance.md` on the branches `claude/stoic-feynman-o5ngnw` and `claude/festive-davinci-6ox5zv`,
 "the performance branch" below). This document is the study of whether a rewritten interpreter or another emulator
-could, with effort and difficulty left out of the question, and the account of what was then built: **an engine on
-the host's side that translates the guest's AArch64 code straight to x64 machine code** (`src/Nunkernel.GuestCpu`,
-`--cpu-native`), with kwemu left in place for what the engine does not run.
+could, with effort and difficulty left out of the question, and the account of what was then built: **an engine
+that translates the guest's AArch64 code straight to x64 machine code** (`kernel/cpu`, `--cpu-native`), first on
+the host's side with kwemu left in place for what the engine does not run, and now a part of the kernel that runs
+everything itself (The engine alone, below).
 
 ## In short
 
@@ -74,9 +75,9 @@ the host's side that translates the guest's AArch64 code straight to x64 machine
 ## The engine as built
 
 ```text
-kernel (Wasm → CIL)                               host (C#)
+kernel (Wasm → CIL)                               the kernel's CPU (kernel/cpu, C#)
   user_mode_loop()
-    └─ kw_run(cpu, regs) ──► tier.run, rewritten ─► GuestCpuHost.Run: machine code for regs.pc? made if not
+    └─ kw_run(cpu, regs) ──► tier.run, rewritten ─► KernelCpu.Run:    machine code for regs.pc? made if not
          ▲                                            │
          │                                            ▼
          │                                  blocks of machine code, jumping to one another, until
@@ -159,7 +160,7 @@ kwemu's:
   monitor of LDXR and STXR is the engine's own, closed wherever the kernel clears kwemu's. For several, below.
 - Saturating instructions set FPSR.QC themselves.
 
-What is weaker than kwemu, and said in `GuestCpuHost`: a store into code takes effect when the code's page is
+What is weaker than kwemu, and said in `KernelCpu`: a store into code takes effect when the code's page is
 next entered from another page, at the next IC IVAU of it or at a flush of its mapping, not at the next
 instruction: as on hardware, which asks for the IC IVAU. NZCV in an event's registers is what the guest's code can
 still read (flags that the code sets again before it reads them may be older ones). A slice of 4,096
@@ -169,7 +170,7 @@ left one instruction at a time; the budget that is left and the count of instruc
 set option that kwemu has switched off is not switched off in the engine.
 
 **Several CPUs.** An SMP kernel is an instance of the kernel per CPU on one memory, each in threads of its own, and
-each CPU has an engine of its own here, with its own code, TLBs and slots (`GuestCpuHost.Seat`,
+each CPU has an engine of its own here, with its own code, TLBs and slots (`KernelCpu.Seat`,
 `CpuEnginePeers`); nothing of an engine is shared, so nothing in generated code is locked. What changes in the
 code of such an engine:
 
@@ -1166,7 +1167,7 @@ checks of code, the run loop and its ways out are the engine's own; what a block
 **Without x64.** An engine whose blocks are CIL makes no machine code of its own: no code cache, no stubs, its state
 from `NativeMemory`, so it needs only a 64-bit runtime that compiles dynamic methods (`CpuEngine.IlSupported`).
 UMULH and SMULH are `Math.BigMul`'s there (the host's own on arm64), and among several CPUs every barrier is one
-there (x64 keeps the order of loads and of stores by itself, arm64 does not). Where the engine makes no x64 code, `GuestCpuHost` makes its
+there (x64 keeps the order of loads and of stores by itself, arm64 does not). Where the engine makes no x64 code, `KernelCpu` makes its
 blocks as CIL, so `--cpu-native` has an engine on arm64 (Windows on Arm, macOS) too. Run here on .NET for
 linux-arm64 under qemu-user (with `DOTNET_TieredCompilation=0` and `DOTNET_EnableWriteXorExecute=0`: with the
 runtime's tiering, qemu-user ran stale code of methods that the runtime had patched, and failed in the runtime's own
@@ -1663,6 +1664,19 @@ two 64-bit registers and STXP of two, with several CPUs, are atomic among themse
 store between their compare and their store: the runtime has no instruction for 128 bits. A slice ends exactly
 at its budget now, as kwemu's does. A fault's address is some byte of the page that is not there, as the
 contract says, and need not be the byte kwemu names.
+
+**A part of the kernel.** The engine stands where kwemu stands in the kernel and reads the kernel's structures:
+it is the kernel's, not the host's, and is under the kernel's license (GPL-2.0-or-later, as kwemu and its
+contract are). Its sources are in `kernel/cpu`: the engine, and with it what was the host's glue (`KernelCpu`: the
+CPU's structure, the page tables' walk, the events; `KernelCpuHooks`: the kernel's functions rewritten to come
+here). The host has no reference to its assembly (`Nunkernel.Kernel.Cpu.dll`). It finds the type by name
+(`KernelSideCpu` in Nunkernel.Host: already in the process, or in that file beside the application), hands it the
+kernel's module before that is compiled, each instance's memory and the one import the rewritten functions call,
+and shows what it reports: counters by name (`LinuxMachine.GuestCpuCounters`) and the lines of `-v`
+(`GuestCpuReport`), which are the kernel side's own words. Nothing of the engine's types is in the host's.
+What is left is to make it one with the kernel's own assembly (the kernel's CIL and the engine's in one file, the
+kernel's functions calling the engine's directly and not through an import that the host binds): the assembly is
+written to be found either way, and takes nothing of the host's.
 
 **What is left of kwemu.** Its code is in the kernel's file. Its run loop and its JIT do not run; `kw_cpu_init` (which clears the 32 MiB of a CPU's structure), `kw_set_isa` and the flushes of its
 TLBs do, each of the flushes after the engine's own. Without them the kernel must be built with the contract's

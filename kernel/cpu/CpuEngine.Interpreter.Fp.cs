@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Mayuki Sawatari
 namespace Nunkernel.GuestCpu;
 
 // The interpreter's scalar floating point (CpuEngine.Interpreter.Rare.cs): the instructions' fields here, their
