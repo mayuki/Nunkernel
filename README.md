@@ -71,7 +71,8 @@ Milestones M0–M7 of the design document work, and the precompiled kernel of M8
   disk written since the snapshot.
 - A public API, `LinuxMachine`.
 
-Not supported yet: host commands run by the guest, pty sessions over vsock, sound and the other devices,
+Not supported yet: host commands run by the guest (C# methods as guest programs: designed in
+[docs/host-commands.md](docs/host-commands.md)), pty sessions over vsock, sound and the other devices,
 the memory64 kernel, guest programs, port forwards and connections across a snapshot's restore; the Windows clipboard and input methods for GUI apps. The 3D of the graphics card is
 built for Windows on arm64 as for x64, but has only run on x64.
 See [docs/architecture.md](docs/architecture.md).
@@ -397,7 +398,7 @@ var ping = await redis.ExecAsync(["redis-cli", "ping"]);
 | `tests/guest` | .NET programs for the guest (runtime checks, an ASP.NET Core app), built into `artifacts/guest` |
 | `kernel/` | The kernel (`unkernel.wasm`: upstream's, built with the patches in `patches/`) and its CIL (`unkernel.cil.dll`, and `unkernel.smp.cil.dll` for several CPUs), GPL-2.0, with where their source is (`SOURCE.md`) |
 | `upstream/manifest.json` | The upstream commit and release the kernel is built from, and hashes |
-| `eng/` | Scripts that build and update the kernel, build the Native AOT guest program, fetch the guest SDK and fetch virglrenderer |
+| `eng/` | Scripts that build and update the kernel, build the Native AOT guest program, fetch the guest SDK and fetch virglrenderer; spikes (`host-commands-spike.cs`, the checks behind docs/host-commands.md) |
 
 ## Tests
 
