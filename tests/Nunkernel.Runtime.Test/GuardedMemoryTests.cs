@@ -227,35 +227,4 @@ public class GuardedMemoryTests
         Assert.Equal(100 * 99 / 2, m.GetFunction<Func<int, long>>("f")(100));
         Assert.Equal(99ul, m.Memory.ReadU64(8 * 99));
     }
-
-    [Fact]
-    public void AModuleLinkedToAGuardedHostAccessesItsMemoryUnchecked()
-    {
-        RequireGuards();
-        ValType[] i64x4 = [ValType.I64, ValType.I64, ValType.I64, ValType.I64];
-        WasmInstance Host(bool guarded)
-        {
-            var b = new WasmModuleBuilder().Memory(1).Table(2);
-            b.Elements(1, b.Function(i64x4, I64, c => c.I64(-1)));
-            b.Export("load64", b.Function(I32, I64, c => c.Get(0).Load(Op.I64Load)));
-            return Instantiate(b, guarded: guarded);
-        }
-        // f(x, a, ...) = mem[a + 8] after mem[a] = x and mem[a + 8] = mem[a] * 2
-        var jit = new WasmModuleBuilder().ImportMemory("env", "memory", 0).ImportTable("env", "table", 0);
-        jit.Export("f", jit.Function(i64x4, I64, c => c
-            .Get(1).Op(Op.I32WrapI64).Get(0).Store(Op.I64Store)
-            .Get(1).Op(Op.I32WrapI64).Get(1).Op(Op.I32WrapI64).Load(Op.I64Load).I64(2).Op(Op.I64Mul).Store(Op.I64Store, offset: 8)
-            .Get(1).Op(Op.I32WrapI64).Load(Op.I64Load, offset: 8)));
-        var module = WasmModule.Parse(jit.Build());
-
-        var host = Host(guarded: true);
-        var linked = WasmCompiler.CompileLinked(module, host.Compiled, "f");
-        var f = linked.Function.CreateDelegate<Func<long, long, long, long, long>>();
-        Assert.Equal(42, f(21, 65520, 0, 0));
-        Assert.Equal(42, host.GetFunction<Func<int, long>>("load64")(65528));
-
-        // The same module against a host that checks is larger: every access carries its check
-        var checkedLinked = WasmCompiler.CompileLinked(module, Host(guarded: false).Compiled, "f");
-        Assert.True(linked.ILSize < checkedLinked.ILSize, $"{linked.ILSize} >= {checkedLinked.ILSize}");
-    }
 }

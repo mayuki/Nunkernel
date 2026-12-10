@@ -1742,8 +1742,9 @@ was compiled at every start, a second or two. Without the kernel side's assembly
 to CIL) and `Nunkernel.Runtime.Native` (the spike that compiled them to x64), their options and tests; on the
 kernel's side `KernelCpuHooks` and every path of `KernelCpu` that called kwemu's run loop; and the six patches to
 kwemu in `kernel/patches`. A kernel that has kwemu in it (upstream's own) is refused by the host, which says why.
-What stays in `Nunkernel.Runtime` of the work for kwemu's modules is the compiler's own (modules linked to another
-module's memory, locals that mirror memory, tail calls, dispatch loops), with its tests.
+Of the compiler (`Nunkernel.Runtime`), what was for kwemu's modules alone is gone too: modules linked to another
+module's memory and table, locals that mirror memory and address bases. Tail calls, SIMD and dispatch loops, which
+are WebAssembly's own or serve any module, stay with their tests.
 
 **Checks.** The script builds the same file twice, byte for byte. (While the script could still build the kernel
 with kwemu, it gave the kernel the repository had before but for 172 bytes: the revision of the patched linker in

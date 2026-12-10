@@ -9,8 +9,6 @@ namespace Nunkernel.Runtime.Compilation;
 internal sealed class CompilationContext
 {
     public required WasmModule Module { get; init; }
-    // The fields are a module's own (FieldBuilders), or, for a module linked to another one (a JIT module),
-    // that module's created fields: then both share the memory and the table.
     public required FieldInfo MemField { get; init; }
     public required FieldInfo MemSizeField { get; init; }
     public required FieldInfo[] MemLimitFields { get; init; } // index: log2(size)
@@ -26,28 +24,12 @@ internal sealed class CompilationContext
     public required int[] CanonicalTypeIds { get; init; }
     /// <summary>How huge functions are split into several methods; null: never.</summary>
     public FunctionSplitOptions? Split { get; init; }
-    /// <summary>
-    /// With <see cref="Split"/>: estimate the IL of every function (a linked module reports it). Otherwise only of
-    /// those large enough to reach the threshold: a kernel has thousands of small ones.
-    /// </summary>
-    public bool EstimateAll { get; init; }
     /// <summary>The memory has guard pages behind it: accesses are not bounds-checked.</summary>
     public bool GuardedMemory { get; init; }
     /// <summary>The module's memory is a shared one (the threads proposal): only such a memory can be waited on.</summary>
     public bool SharedMemory => _sharedMemory ??=
         Module.Imports.FirstOrDefault(i => i.Memory is not null)?.Memory!.Limits.Shared ?? (Module.Memories.Count > 0 && Module.Memories[0].Limits.Shared);
     private bool? _sharedMemory;
-    /// <summary>
-    /// On a guarded memory: compute base + parameter once per method for the parameters that loads and stores are
-    /// addressed through (kwemu's modules; see FunctionCompiler.Scan).
-    /// </summary>
-    public bool HoistAddresses { get; init; }
-    /// <summary>
-    /// With <see cref="HoistAddresses"/>: locals that mirror memory at such a parameter's address are compiled as
-    /// that memory (see FunctionCompiler.PlanHomes).
-    /// </summary>
-    public bool RegisterHomes { get; init; }
-
     public static Type ClrType(ValType t) => WasmClrTypes.ClrType(t);
     public static Type ReturnType(FuncType type) => WasmClrTypes.ReturnType(type);
     public static Type[] ParamTypes(FuncType type) => WasmClrTypes.ParamTypes(type);

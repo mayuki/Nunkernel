@@ -65,9 +65,6 @@ internal sealed partial class FunctionCompiler
     /// <summary>The integer compares, for a branch that tests one directly.</summary>
     private enum Cond { None, Eqz, Eq, Ne, LtS, LtU, GtS, GtU, LeS, LeU, GeS, GeU }
 
-    /// <summary>The tail calls compiled (return_call and return_call_indirect).</summary>
-    public int TailCalls { get; private set; }
-
     public FunctionCompiler(CompilationContext ctx, MethodBuilder method, FuncType type, FunctionBody body, string name)
     {
         _ctx = ctx;
@@ -78,11 +75,10 @@ internal sealed partial class FunctionCompiler
         _name = name;
         _paramCount = type.Params.Length;
         _localTypes = [.. type.Params, .. body.Locals];
-        // kwemu's functions declare every guest register and scratch value and use a part of them
+        // (a function may declare many more locals than it uses)
         _locals = new LocalBuilder?[body.Locals.Length];
         Scan();
         if (_usesMemory) EmitMemoryBase();
-        EmitAddressBases();
     }
 
     /// <summary>The IL local of a Wasm local that is not a parameter.</summary>
@@ -102,7 +98,6 @@ internal sealed partial class FunctionCompiler
             // The region methods take the flags of this one
             _method.SetImplementationFlags(_method.MethodImplementationFlags | MethodImplAttributes.AggressiveOptimization);
         }
-        PlanHomes();
         var code = _body.Code.Span;
         var reader = new InstructionReader(code);
         // Diagnostics: NUNKERNEL_ILMAP (a regex of function names) and NUNKERNEL_ILMAP_DIR write, for each IL offset where
@@ -112,7 +107,6 @@ internal sealed partial class FunctionCompiler
         {
             ilMap?.Append(System.Globalization.CultureInfo.InvariantCulture, $"{_il.ILOffset:x} {_body.CodeOffset + ins.Offset:x}\n");
             if (ins.Offset <= _skipUntil) continue; // inside a region compiled into a method of its own
-            if (IsOmitted(ins.Offset)) continue;    // a load or store of a local that stays in memory
             _nextOpcode = reader.EndOfCode ? -1 : code[reader.Position];
             _nextOffset = reader.Position;
             try
@@ -231,7 +225,6 @@ internal sealed partial class FunctionCompiler
 
     private void HandleElse()
     {
-        EndStretch();
         var c = _ctrl[^1];
         if (c.Kind != CtrlKind.If) throw new WasmCompileException($"{_name}: else without if");
         if (!_unreachable)
@@ -249,7 +242,6 @@ internal sealed partial class FunctionCompiler
 
     private void HandleEnd()
     {
-        EndStretch();
         var c = _ctrl[^1];
         if (c.Kind == CtrlKind.Function)
         {
@@ -396,7 +388,7 @@ internal sealed partial class FunctionCompiler
         {
             case 0x02 when _headLocal < 0 && ins.BlockType == -64:
                 break;
-            case 0x20 when _headLocal < 0 && !IsSkipped(ins.Offset):
+            case 0x20 when _headLocal < 0:
                 _headLocal = (int)ins.Imm;
                 break;
             case 0xA7 when _headLocal >= 0 && _localTypes[_headLocal] == ValType.I64 && _nextOpcode == 0x0E:
@@ -414,7 +406,7 @@ internal sealed partial class FunctionCompiler
 
     /// <summary>
     /// br_table. <paramref name="dispatchLoop"/>: the table is the first thing the body of that loop does, on a local:
-    /// a state machine (kwemu's regions, with a target per member). The loop keeps the labels of the table's
+    /// a state machine, with a target per state. The loop keeps the labels of the table's
     /// targets, so that a branch to the loop right after a constant is assigned to the local can go to the target
     /// itself (<see cref="EmitDispatchedBranch"/>).
     /// </summary>
@@ -492,10 +484,6 @@ internal sealed partial class FunctionCompiler
         {
             EmitLoadArgument(index);
         }
-        else if (IsInMemory(index, out int parameter, out int offset))
-        {
-            EmitLoadHome(index, parameter, offset);
-        }
         else
         {
             _il.Emit(OpCodes.Ldloc, Local(index));
@@ -526,10 +514,6 @@ internal sealed partial class FunctionCompiler
             if (index <= 255) _il.Emit(OpCodes.Starg_S, (byte)index);
             else _il.Emit(OpCodes.Starg, (short)index);
         }
-        else if (IsInMemory(index, out int parameter, out int offset))
-        {
-            EmitStoreHome(index, parameter, offset);
-        }
         else
         {
             _il.Emit(OpCodes.Stloc, Local(index));
@@ -559,42 +543,6 @@ internal sealed partial class FunctionCompiler
             if (ins.Opcode is >= 0x28 and <= 0x3E || IsSimdAccess(in ins) || IsAtomicAccess(in ins)) return true;
         }
         return false;
-    }
-
-    /// <summary>
-    /// At the method's entry: base + parameter, for every parameter whose loads and stores use that instead of forming
-    /// the address each time (<see cref="Scan"/>). <paramref name="map"/>: a region method's own copies of the locals.
-    /// </summary>
-    private void EmitAddressBases(LocalBuilder?[]? map = null)
-    {
-        if (_hoisted is null) return;
-        _addressBases = new LocalBuilder?[_hoisted.Length];
-        for (int p = 0; p < _hoisted.Length; p++)
-        {
-            if (!_hoisted[p] || (map is not null && map[p] is null)) continue;
-            _addressBases[p] = _il.DeclareLocal(typeof(nint));
-            _il.Emit(OpCodes.Ldloc, _memBase!);
-            if (map is not null) _il.Emit(OpCodes.Ldloc, map[p]!);
-            else EmitLoadLocal(p);
-            if (_localTypes[p] == ValType.I64) _il.Emit(OpCodes.Conv_U4); // i32.wrap_i64
-            _il.Emit(OpCodes.Conv_U);
-            _il.Emit(OpCodes.Add);
-            _il.Emit(OpCodes.Stloc, _addressBases[p]!);
-        }
-    }
-
-    /// <summary>The parameter whose address base the load or store at <paramref name="offset"/> uses, or -1.</summary>
-    private int AddressBaseOf(int offset)
-    {
-        int mark = _marks is null ? 0 : _marks[_codeOffset + offset];
-        return mark is > 0 and < SkipMark ? mark - 1 : -1;
-    }
-
-    /// <summary>Pushes the pointer of an access relative to a parameter's address base.</summary>
-    private void EmitBasedAddress(int parameter, long offset)
-    {
-        _il.Emit(OpCodes.Ldloc, _addressBases![parameter]!);
-        EmitOffset(offset);
     }
 
     private void EmitOffset(long offset)
@@ -662,9 +610,7 @@ internal sealed partial class FunctionCompiler
     private void EmitLoad(in Instruction ins, int size, OpCode load, OpCode? convert, ValType result)
     {
         Pop(ValType.I32);
-        // The address is on the stack, or it is relative to a parameter's address base (then nothing was pushed)
-        if (AddressBaseOf(ins.Offset) is >= 0 and var parameter) EmitBasedAddress(parameter, ins.Imm);
-        else EmitAddress(ins.Imm, size);
+        EmitAddress(ins.Imm, size);
         _il.Emit(load);
         if (convert is { } c) _il.Emit(c);
         Push(result);
@@ -676,8 +622,7 @@ internal sealed partial class FunctionCompiler
         Pop(ValType.I32);
         var tmp = Temp(valueType, 0);
         _il.Emit(OpCodes.Stloc, tmp);
-        if (AddressBaseOf(ins.Offset) is >= 0 and var parameter) EmitBasedAddress(parameter, ins.Imm);
-        else EmitAddress(ins.Imm, size);
+        EmitAddress(ins.Imm, size);
         _il.Emit(OpCodes.Ldloc, tmp);
         if (convert is { } c) _il.Emit(c);
         _il.Emit(store);
@@ -903,7 +848,6 @@ internal sealed partial class FunctionCompiler
             case 0x03: // loop
                 {
                     var c = PushCtrl(CtrlKind.Loop, ins.BlockType);
-                    EndStretch(); // branches come back here
                     c.Label = _il.DefineLabel();
                     _il.MarkLabel(c.Label);
                     if (c.Params.Length == 0)
@@ -945,11 +889,9 @@ internal sealed partial class FunctionCompiler
                 break;
             case 0x10: // call
                 EmitCall((int)ins.Imm);
-                EndStretch(); // the callee may have written what this code stored
                 break;
             case 0x11: // call_indirect
                 EmitCallIndirect((int)ins.Imm, (int)ins.Imm2, tail: false);
-                EndStretch();
                 break;
             case 0x12: // return_call
                 EmitReturnCall((int)ins.Imm);
@@ -983,7 +925,7 @@ internal sealed partial class FunctionCompiler
                 }
             case 0x20: // local.get
                 // Nothing to push when the value is only the address of a load or store that uses the parameter's address base
-                if (!IsSkipped(ins.Offset)) EmitLoadLocal((int)ins.Imm);
+                EmitLoadLocal((int)ins.Imm);
                 Push(_localTypes[ins.Imm]);
                 break;
             case 0x21: // local.set
@@ -1172,8 +1114,7 @@ internal sealed partial class FunctionCompiler
 
             // conversions
             case 0xA7: // i32.wrap_i64
-                if (IsSkipped(ins.Offset)) { Pop(I64); Push(I32); }
-                else Convert(I64, I32, OpCodes.Conv_I4);
+                Convert(I64, I32, OpCodes.Conv_I4);
                 break;
             case 0xA8: UnaryCall(F32, I32, CompilationContext.Op("I32TruncF32S")); break;
             case 0xA9: UnaryCall(F32, I32, CompilationContext.Op("I32TruncF32U")); break;
@@ -1275,7 +1216,6 @@ internal sealed partial class FunctionCompiler
     /// </summary>
     private void EmitTailCallArguments(FuncType callee)
     {
-        TailCalls++;
         // The split planner keeps tail calls in the function itself (PlanSplit): a region method has its own frame
         if (_outline is not null) throw new WasmCompileException($"{_name}: a tail call in a region split off the function");
         EmitStackAdjust(0, callee.Params);

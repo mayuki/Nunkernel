@@ -39,7 +39,7 @@ public sealed unsafe class WasmInstance
 
     public WasmModule Module => _compiled.Module;
 
-    /// <summary>The compiled module (modules linked to this instance are compiled against it).</summary>
+    /// <summary>The compiled module.</summary>
     public CompiledModule Compiled => _compiled;
 
     /// <summary>The function table (call_indirect calls its entry points with calli); entries may be replaced.</summary>

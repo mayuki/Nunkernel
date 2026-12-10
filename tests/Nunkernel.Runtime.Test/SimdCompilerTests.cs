@@ -90,74 +90,9 @@ public class SimdCompilerTests
         AssertTrap(() => load(-16), "out of bounds");
     }
 
-    // ---- Linked modules: address bases and registers in memory ----
-
-    private const int X = 1024, Cpu = 4096, FirstLocal = 4;
-
-    private static WasmInstance Host()
-    {
-        Assert.SkipUnless(LinearMemory.IsGuardSupported, "address space cannot be reserved here");
-        return Instantiate(new WasmModuleBuilder().Memory(1).Table(4), guarded: true);
-    }
-
-    private static WasmModule Module(Action<Code> body)
-    {
-        var b = new WasmModuleBuilder().ImportMemory("env", "memory", 0).ImportTable("env", "table", 0);
-        b.Export("f", b.Function(KwemuLikeModule.Signature, I64, body, [.. Enumerable.Repeat(ValType.I64, 4), ValType.V128]));
-        return WasmModule.Parse(b.Build());
-    }
-
-    private static (long Result, byte[] Memory) Run(WasmInstance host, LinkedModule module, int seed)
-    {
-        var bytes = new byte[256];
-        new Random(seed).NextBytes(bytes);
-        host.Memory.Write(X, bytes);
-        long result = module.Function.CreateDelegate<Func<long, long, long, long, long>>()(X, Cpu, 0, 0);
-        return (result, host.Memory.GetSpan(X, 256).ToArray());
-    }
-
-    private static Code LoadRegister(Code c, int r) => c.Get(0).Op(Op.I32WrapI64).Load(Op.I64Load, offset: 8 * r).Set(FirstLocal + r);
-
-    /// <summary>
-    /// Vector loads and stores through x, kwemu's register file (the guest's vector registers): addressed through
-    /// x's address base like the scalar ones, and a vector store over the home of a register held in a local keeps
-    /// that register out of memory (its home is not its own).
-    /// </summary>
-    [Fact]
-    public void VectorAccessesThroughTheRegisterFileUseItsAddressBase()
-    {
-        var host = Host();
-        // r0 and r1 loaded; v = load(x + 64) + load(x + 80), stored over r0 and r1's homes (x + 0); result r0 + r1
-        var module = Module(c =>
-        {
-            LoadRegister(c, 0);
-            LoadRegister(c, 1);
-            c.Get(0).Op(Op.I32WrapI64).Simd(V128Load).Data([0, 64])
-             .Get(0).Op(Op.I32WrapI64).Simd(V128Load).Data([0, 80])
-             .Simd(I32x4Add).Set(8);
-            c.Get(0).Op(Op.I32WrapI64).Get(8).Simd(V128Store).Data([0, 0]);
-            c.Get(4).Get(5).Op(Op.I64Add);
-        });
-        var plain = WasmCompiler.CompileLinked(module, host.Compiled, "f");
-        var homes = WasmCompiler.CompileLinked(module, host.Compiled, "f", registerHomes: true);
-        Assert.Equal(0, homes.RegistersInMemory);
-        var expected = Run(host, plain, 3);
-        Assert.Equal(expected, Run(host, homes, 3), (a, b) => a.Result == b.Result && a.Memory.AsSpan().SequenceEqual(b.Memory));
-
-        // And what it computes
-        var bytes = new byte[256];
-        new Random(3).NextBytes(bytes);
-        var r = BitConverter.ToInt64(bytes, 0) + BitConverter.ToInt64(bytes, 8);
-        Assert.Equal(r, expected.Result);
-        var sum = Vector128.Create(bytes.AsSpan(64, 16)).AsUInt32() + Vector128.Create(bytes.AsSpan(80, 16)).AsUInt32();
-        var sumBytes = new byte[16];
-        sum.AsByte().CopyTo(sumBytes);
-        Assert.Equal(sumBytes, expected.Memory.AsSpan(0, 16).ToArray());
-    }
-
     /// <summary>
     /// The instructions a kernel's crypto and compression code is made of are calls of Vector128's own APIs: a helper
-    /// stays a call in a method with as many locals as kwemu's large modules have.
+    /// stays a call in a method with as many locals as a large function can have.
     /// </summary>
     [Fact]
     public void FrequentInstructionsAreVectorApis()

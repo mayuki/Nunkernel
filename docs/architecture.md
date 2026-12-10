@@ -117,7 +117,7 @@ WACS and the other existing compilers were not evaluated. They remain candidates
   with 1,100 more locals too). The process-wide `DOTNET_JitMaxLocalsToTrack` is read only from the environment, not
   from runtimeconfig.json. Immediates are constants in the IL (a lane
   index, the two halves of a `v128.const` or of a shuffle's indices), which the JIT folds. The scalar rotations
-  call `BitOperations` for the same reason. Loads and stores form their address as the scalar ones do (through a parameter's address base too); a
+  call `BitOperations` for the same reason. Loads and stores form their address as the scalar ones do; a
   checked 16-byte access compares `ea + 8` with `MemLimit8`. The relaxed instructions take one of the results
   their specification allows, always the same: the strict instruction's, and fused multiply-adds. Every
   instruction is checked against V8's results (`SimdConformanceTests`: 410 functions, one per instruction, lane,
@@ -135,8 +135,7 @@ such checks either: it reserves the address space a 32-bit access can reach and 
 A 32-bit index plus a 32-bit offset plus the bytes accessed stays inside the reservation, so an unchecked access can
 never touch anything else: out of bounds, it faults. A module compiled with `WasmCompilerOptions.GuardedMemory` forms
 its addresses that way and can only be instantiated on such a memory (a saved assembly records the mode in a literal
-field of `Wasm.State`; `WasmInstance.Instantiate` refuses a memory without guards); modules linked to it
-(`CompileLinked`) follow it.
+field of `Wasm.State`; `WasmInstance.Instantiate` refuses a memory without guards).
 
 The price is how a bug shows: a fault in generated code is an access violation, which the runtime does not let
 managed code catch, so the process ends there ("Fatal error. System.AccessViolationException", with the stack) instead
@@ -609,10 +608,12 @@ Until the kernel was built without kwemu, the host served kwemu's JIT here (M6: 
 modules that kwemu made of hot guest code to CIL and installed them in the kernel's function table, with chaining
 by tail calls, SIMD, the guest's registers kept in kwemu's register file, and a spike of a compiler straight to
 x64, `Nunkernel.Runtime.Native`). That code is gone with kwemu; the history of the repository and
-[dotnet-guest-performance.md](dotnet-guest-performance.md) have it and what it measured. What it left in
-`Nunkernel.Runtime` is the compiler's own: modules linked to another module's memory and table
-(`WasmCompiler.CompileLinked`), locals that mirror memory (register homes), tail calls, dispatch loops and the
-splitting of functions past the JIT's limits, each with its tests.
+[dotnet-guest-performance.md](dotnet-guest-performance.md) have it and what it measured. The compiler's parts that
+were for kwemu's modules alone went with it: modules linked to another module's memory and table
+(`WasmCompiler.CompileLinked`), locals that mirror memory (register homes) and address bases kept for a parameter.
+What `Nunkernel.Runtime` keeps of that work is WebAssembly's own or the kernel's too: tail calls, SIMD, dispatch
+loops and the splitting of functions past the JIT's limits. Where the sections below (Performance, Next steps)
+speak of the first three, they speak of what is gone.
 
 ## Several CPUs (the SMP kernel)
 
@@ -994,18 +995,8 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
   function of another type, from the module and from a module linked to it. State machines (a loop over a `br_table`): constant and computed transitions against a
   model, a constant outside the table, code at the loop's head that every pass must run, and that the IL has no branch back to the
   table from a constant transition. Compact IL: integer compares fused with `if` and `br_if` in every branch position and shifts
-  by constants, against the plain forms. Functions of the shape and size of kwemu's largest regions (`KwemuLikeModule`): the planner's
-  estimate against the measured IL, splitting at the limits and compiling again when the estimate was too low; locals declared at first
-  use and addresses relative to a parameter (in stores with any straight-line value, in regions, above 2 GiB, not for a parameter
-  that is assigned). Registers in the register file: functions compiled with their registers in locals and in
-  memory compute the same, results and memory (hand-written ones, and random regions with kwemu's prologue, exit and
-  helper calls); a register keeps its local when a member uses it often, when it is not written back before a call
-  or on some way out, when it is used after a call without being loaded again or read before it is loaded, when its
-  memory is accessed otherwise or is another local's too, and near the JIT's limits; a register read after it was
-  written costs one instruction, and is loaded again after an `if`, an `else`, a block that a branch leaves, a loop's
-  start and a call; and the planner's estimate changes by exactly what the change emits and leaves out. Tail calls: five million in a row in constant stack space (direct, indirect, between linked
-  modules through the host's table, and in a function that is split), the table's type check, operands left below the arguments. Guarded memories: the reservation's layout (from `/proc/self/maps` on Linux), accesses up to the
-  last byte and above 2 GiB, saved and linked modules, and split regions; `NUNKERNEL_TEST_GUARDED=1` runs the whole suite on code compiled
+  by constants, against the plain forms. Tail calls: five million in a row in constant stack space (direct, indirect, and in a function that is split), the table's type check, operands left below the arguments. Guarded memories: the reservation's layout (from `/proc/self/maps` on Linux), accesses up to the
+  last byte and above 2 GiB, saved modules, and split regions; `NUNKERNEL_TEST_GUARDED=1` runs the whole suite on code compiled
   without bounds checks (and `NUNKERNEL_TEST_SPLIT=1` or `seq` with every function split).
 - `tests/Nunkernel.Host.Test` checks that a round robin of tasks never runs two tasks at once, that stopped and re-forked tasks unwind their
   stacks, and fatal errors; that the thread of a dead task or of a dropped stack (a re-forked task's, or one the kernel moved to another CPU) runs the next new task, that only so many idle threads

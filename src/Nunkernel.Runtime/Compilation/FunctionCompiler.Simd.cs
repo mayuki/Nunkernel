@@ -20,13 +20,6 @@ internal sealed partial class FunctionCompiler
     private static bool IsSimdAccess(in Instruction ins)
         => ins.IsSimd && SimdInstructions.GetImmediate(ins.SimdOpcode) is SimdImmediate.Memory or SimdImmediate.MemoryLane;
 
-    /// <summary>
-    /// Whether a SIMD load or store takes its address from under <paramref name="above"/> operands pushed after it:
-    /// a load from the top, a store and a lane load or store from under their vector.
-    /// </summary>
-    private static bool IsSimdAddress(in Instruction ins, int above)
-        => IsSimdAccess(in ins) && SimdInstructions.Get(ins.SimdOpcode).Params.Length - 1 == above;
-
     private void EmitSimd(in Instruction ins)
     {
         int sub = ins.SimdOpcode;
@@ -66,8 +59,7 @@ internal sealed partial class FunctionCompiler
                         _il.Emit(OpCodes.Stloc, vector);
                     }
                     Pop(ValType.I32);
-                    if (AddressBaseOf(ins.Offset) is >= 0 and var parameter) EmitBasedAddress(parameter, ins.Imm);
-                    else EmitAddress(ins.Imm, SimdInstructions.AccessSize(sub));
+                    EmitAddress(ins.Imm, SimdInstructions.AccessSize(sub));
                     if (SimdAccessDirect(sub))
                     {
                         EmitSimdAccessDirect(sub, vector, ins.Lane);
@@ -86,7 +78,7 @@ internal sealed partial class FunctionCompiler
     /// What <see cref="EmitSimd"/> emits for <paramref name="ins"/>, in the units of <see cref="Cost"/>, and false for
     /// an instruction that is no SIMD instruction.
     /// </summary>
-    private static bool AddSimdCost(ref Cost cost, in Instruction ins, bool guarded, byte mark)
+    private static bool AddSimdCost(ref Cost cost, in Instruction ins, bool guarded)
     {
         if (!ins.IsSimd) return false;
         int sub = ins.SimdOpcode;
@@ -116,8 +108,7 @@ internal sealed partial class FunctionCompiler
             case SimdImmediate.None: cost.Add(5, 1); break;
             case SimdImmediate.Lane: cost.Add(6, 2); break;
             case SimdImmediate.Bytes16: cost.Add(23, 3); break;
-            // Through a parameter's address base, on a guarded memory, checked (as Cost.Add counts the scalar ones)
-            case var _ when mark != 0: cost.Add(7 + offset + lane + (vector ? 4 : 0), 2 + offsetInstructions + lane + (vector ? 2 : 0), 0, 1 + (vector ? 2 : 0)); break;
+            // On a guarded memory, checked (as Cost.Add counts the scalar ones)
             case var _ when guarded: cost.Add(9 + offset + lane + (vector ? 4 : 0), 4 + offsetInstructions + lane + (vector ? 2 : 0), 0, 1 + (vector ? 2 : 0)); break;
             default: cost.Add(41 + offset + lane + (vector ? 4 : 0), 17 + offsetInstructions + lane + (vector ? 2 : 0), 2, 4 + (vector ? 2 : 0)); break;
         }
