@@ -1,0 +1,113 @@
+#!/bin/busybox sh
+# Nunkernel's container agent: what the host runs over kwtty, as root on the base initramfs, to make and run a
+# container in this machine (docs/containers.md, The guest agent). /data is the container's disk; the root is
+# unpacked in /data/rootfs.
+#
+#   agent setup HOSTNAME          hosts, hostname and resolv.conf for the container (extra hosts lines on stdin)
+#   agent ready IMAGE-ID          exits 0 when the root is unpacked from that image
+#   agent whiteouts               "d PATH" removes PATH, "o DIR" empties DIR, "r PATH" removes a whiteout file (stdin)
+#   agent unpack                  unpacks a layer's tar from stdin over the root
+#   agent mark IMAGE-ID           records that the root is unpacked from that image
+#   agent start HOSTNAME EXEC...  the container's main process: new namespaces, then init
+#   agent init HOSTNAME EXEC...   (in the new namespaces) mounts, moves the root onto /, runs exec.sh in it
+#   agent exec PID EXEC...        a process in the namespaces and root of the container whose init is PID
+#   agent children PID            the children of PID (the container's init is the start process's child)
+#   agent signal SIGNAL PID       sends a signal
+#
+# EXEC is what exec.sh takes: WORKDIR USER N ENV1..ENVN -- COMMAND ARGS...
+bb=/bin/busybox
+R=/data/rootfs
+K=/run/kw-ctr
+
+case $1 in
+setup)
+	$bb mkdir -p $K "$R"
+	echo "$2" > $K/hostname
+	printf '127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n10.0.2.15\t%s\n' "$2" > $K/hosts
+	$bb cat >> $K/hosts
+	echo "nameserver 10.0.2.3" > $K/resolv.conf
+	;;
+ready)
+	[ -f /data/kw-image ] && [ "$($bb cat /data/kw-image)" = "$2" ]
+	;;
+whiteouts)
+	cd "$R" || exit 1
+	while IFS= read -r line; do
+		p=./${line#? }
+		case $line in
+		"d "* | "r "*) $bb rm -rf -- "$p" ;;
+		"o "*)
+			if [ -d "$p" ] && [ ! -L "$p" ]; then
+				for f in "$p"/* "$p"/.[!.]* "$p"/..?*; do
+					if [ -e "$f" ] || [ -L "$f" ]; then $bb rm -rf -- "$f"; fi
+				done
+			fi
+			;;
+		esac
+	done
+	;;
+unpack)
+	$bb mkdir -p "$R" && exec $bb tar -x -f - -C "$R"
+	;;
+mark)
+	$bb rm -f /data/kw-image && $bb sync && echo "$2" > /data/kw-image && $bb sync
+	;;
+start)
+	shift
+	exec $bb unshare -m -u -i -p -f $bb sh $K/agent init "$@"
+	;;
+init)
+	h=$2
+	shift 2
+	$bb mount --make-rprivate /
+	$bb hostname "$h"
+	cd "$R" || exit 125
+	for d in proc sys dev tmp etc; do [ -d "$d" ] || $bb mkdir -p "$d"; done
+	$bb mount -t proc -o nosuid,nodev,noexec proc proc
+	$bb mount -t sysfs -o ro,nosuid,nodev,noexec sysfs sys
+	$bb mount -t tmpfs -o nosuid,mode=755,size=65536k tmpfs dev
+	$bb mknod -m 666 dev/null c 1 3
+	$bb mknod -m 666 dev/zero c 1 5
+	$bb mknod -m 666 dev/full c 1 7
+	$bb mknod -m 666 dev/random c 1 8
+	$bb mknod -m 666 dev/urandom c 1 9
+	$bb mknod -m 666 dev/tty c 5 0
+	$bb mkdir -p dev/pts dev/shm dev/mqueue
+	$bb mount -t devpts -o newinstance,ptmxmode=0666,mode=620,gid=5,nosuid,noexec devpts dev/pts 2>/dev/null
+	$bb ln -s pts/ptmx dev/ptmx
+	$bb mount -t tmpfs -o nosuid,nodev,noexec,mode=1777,size=65536k shm dev/shm
+	$bb mount -t mqueue -o nosuid,nodev,noexec mqueue dev/mqueue 2>/dev/null
+	$bb ln -s /proc/self/fd dev/fd
+	$bb ln -s /proc/self/fd/0 dev/stdin
+	$bb ln -s /proc/self/fd/1 dev/stdout
+	$bb ln -s /proc/self/fd/2 dev/stderr
+	# The busybox the agent runs in the container's root (it is static), and the script it runs there
+	$bb mkdir -p dev/.kw
+	$bb cp $bb dev/.kw/busybox
+	$bb cp $K/exec.sh dev/.kw/exec.sh
+	for f in hosts hostname resolv.conf; do
+		[ -L etc/$f ] && $bb rm -f etc/$f
+		[ -e etc/$f ] || : > etc/$f
+		$bb mount --bind $K/$f etc/$f
+	done
+	ulimit -n 1048576 2>/dev/null || ulimit -n 524288 2>/dev/null
+	$bb mount --rbind "$R" "$R"
+	cd "$R" && $bb mount --move . / || exit 125
+	exec $bb chroot . /dev/.kw/busybox sh /dev/.kw/exec.sh "$@"
+	;;
+exec)
+	pid=$2
+	shift 2
+	cd / && exec $bb nsenter -t "$pid" -m -u -i -p -r -- /dev/.kw/busybox sh /dev/.kw/exec.sh "$@"
+	;;
+children)
+	$bb cat /proc/$2/task/$2/children 2>/dev/null
+	;;
+signal)
+	exec $bb kill -s "$2" "$3"
+	;;
+*)
+	echo "agent: unknown command $1" >&2
+	exit 2
+	;;
+esac

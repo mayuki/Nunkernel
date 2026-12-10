@@ -1,0 +1,148 @@
+using System.Text.Json.Serialization;
+
+namespace Nunkernel.Containers;
+
+/// <summary>A container as the store keeps it (<c>containers/ID/container.json</c>).</summary>
+internal sealed class ContainerRecord
+{
+    [JsonPropertyName("id")] public string Id { get; set; } = "";
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("created")] public DateTimeOffset Created { get; set; }
+    [JsonPropertyName("image")] public string Image { get; set; } = "";
+    [JsonPropertyName("imageId")] public string ImageId { get; set; } = "";
+    [JsonPropertyName("config")] public ContainerConfigRecord Config { get; set; } = new();
+    [JsonPropertyName("host")] public ContainerHostRecord Host { get; set; } = new();
+    [JsonPropertyName("state")] public ContainerStateRecord State { get; set; } = new();
+}
+
+internal sealed class ContainerConfigRecord
+{
+    [JsonPropertyName("entrypoint")] public List<string> Entrypoint { get; set; } = [];
+    [JsonPropertyName("cmd")] public List<string> Cmd { get; set; } = [];
+    [JsonPropertyName("env")] public List<string> Env { get; set; } = [];
+    [JsonPropertyName("workingDir")] public string WorkingDir { get; set; } = "/";
+    [JsonPropertyName("user")] public string User { get; set; } = "";
+    [JsonPropertyName("hostname")] public string Hostname { get; set; } = "";
+    [JsonPropertyName("labels")] public Dictionary<string, string> Labels { get; set; } = [];
+    [JsonPropertyName("exposedPorts")] public List<string> ExposedPorts { get; set; } = [];
+    [JsonPropertyName("stopSignal")] public string StopSignal { get; set; } = "SIGTERM";
+    [JsonPropertyName("stopTimeout")] public int StopTimeoutSeconds { get; set; } = 10;
+    [JsonPropertyName("openStdin")] public bool OpenStdin { get; set; }
+
+    /// <summary>The main process's program and arguments: the entrypoint, then the command.</summary>
+    [JsonIgnore] public IReadOnlyList<string> Args => [.. Entrypoint, .. Cmd];
+}
+
+internal sealed class ContainerHostRecord
+{
+    [JsonPropertyName("ports")] public List<PortBinding> Ports { get; set; } = [];
+    [JsonPropertyName("extraHosts")] public List<string> ExtraHosts { get; set; } = [];
+    [JsonPropertyName("memoryMiB")] public int MemoryMiB { get; set; }
+    [JsonPropertyName("cpus")] public int Cpus { get; set; } = 1;
+    [JsonPropertyName("guestCpu")] public bool GuestCpu { get; set; }
+    [JsonPropertyName("autoRemove")] public bool AutoRemove { get; set; }
+}
+
+internal sealed class ContainerStateRecord
+{
+    [JsonPropertyName("status")] public ContainerStatus Status { get; set; }
+    [JsonPropertyName("exitCode")] public int ExitCode { get; set; }
+    [JsonPropertyName("error")] public string? Error { get; set; }
+    [JsonPropertyName("startedAt")] public DateTimeOffset? StartedAt { get; set; }
+    [JsonPropertyName("finishedAt")] public DateTimeOffset? FinishedAt { get; set; }
+    [JsonPropertyName("restartCount")] public int RestartCount { get; set; }
+
+    /// <summary>The host process that runs the container's machine, and when it started (so a reused PID is not taken for it).</summary>
+    [JsonPropertyName("ownerPid")] public int? OwnerPid { get; set; }
+    [JsonPropertyName("ownerStart")] public long? OwnerStart { get; set; }
+
+    /// <summary>Where the ports are published while it runs.</summary>
+    [JsonPropertyName("ports")] public List<PublishedPort> Ports { get; set; } = [];
+}
+
+/// <summary>The names of the containers, for finding them and keeping names unique (<c>containers/names.json</c>).</summary>
+internal sealed class ContainerNamesFile
+{
+    [JsonPropertyName("names")] public Dictionary<string, string> Names { get; set; } = [];
+}
+
+[JsonSourceGenerationOptions(DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull, WriteIndented = true,
+    UseStringEnumConverter = true, PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
+[JsonSerializable(typeof(ContainerRecord))]
+[JsonSerializable(typeof(ContainerNamesFile))]
+internal sealed partial class ContainerJson : JsonSerializerContext;
+
+/// <summary>A container's state and config at a moment.</summary>
+public sealed class ContainerInfo
+{
+    internal ContainerInfo(ContainerRecord record, ContainerStatus status, string? error)
+    {
+        Id = record.Id;
+        Name = record.Name;
+        Created = record.Created;
+        Image = record.Image;
+        ImageId = record.ImageId;
+        Entrypoint = [.. record.Config.Entrypoint];
+        Command = [.. record.Config.Cmd];
+        Environment = [.. record.Config.Env];
+        WorkingDirectory = record.Config.WorkingDir;
+        User = record.Config.User;
+        Hostname = record.Config.Hostname;
+        Labels = new Dictionary<string, string>(record.Config.Labels);
+        ExposedPorts = [.. record.Config.ExposedPorts];
+        StopSignal = record.Config.StopSignal;
+        StopTimeout = TimeSpan.FromSeconds(record.Config.StopTimeoutSeconds);
+        OpenStdin = record.Config.OpenStdin;
+        PortBindings = [.. record.Host.Ports];
+        MemoryMiB = record.Host.MemoryMiB;
+        Cpus = record.Host.Cpus;
+        AutoRemove = record.Host.AutoRemove;
+        Status = status;
+        ExitCode = record.State.ExitCode;
+        Error = error ?? record.State.Error;
+        StartedAt = record.State.StartedAt;
+        FinishedAt = record.State.FinishedAt;
+        Ports = status == ContainerStatus.Running ? [.. record.State.Ports] : [];
+        OwnerPid = status == ContainerStatus.Running ? record.State.OwnerPid : null;
+    }
+
+    public string Id { get; }
+    public string ShortId => Id[..12];
+    public string Name { get; }
+    public DateTimeOffset Created { get; }
+
+    /// <summary>The image as it was given.</summary>
+    public string Image { get; }
+    public string ImageId { get; }
+    public IReadOnlyList<string> Entrypoint { get; }
+    public IReadOnlyList<string> Command { get; }
+
+    /// <summary>The main process's program and arguments.</summary>
+    public IReadOnlyList<string> Args => [.. Entrypoint, .. Command];
+    public IReadOnlyList<string> Environment { get; }
+    public string WorkingDirectory { get; }
+    public string User { get; }
+    public string Hostname { get; }
+    public IReadOnlyDictionary<string, string> Labels { get; }
+    public IReadOnlyList<string> ExposedPorts { get; }
+    public string StopSignal { get; }
+    public TimeSpan StopTimeout { get; }
+    public bool OpenStdin { get; }
+    public IReadOnlyList<PortBinding> PortBindings { get; }
+    public int MemoryMiB { get; }
+    public int Cpus { get; }
+    public bool AutoRemove { get; }
+    public ContainerStatus Status { get; }
+
+    /// <summary>The main process's exit code (128 + N for signal N), once it has exited.</summary>
+    public int ExitCode { get; }
+    public string? Error { get; }
+    public DateTimeOffset? StartedAt { get; }
+    public DateTimeOffset? FinishedAt { get; }
+
+    /// <summary>Where its ports are published, while it runs.</summary>
+    public IReadOnlyList<PublishedPort> Ports { get; }
+
+    /// <summary>The host process that runs it, while it runs.</summary>
+    public int? OwnerPid { get; }
+}

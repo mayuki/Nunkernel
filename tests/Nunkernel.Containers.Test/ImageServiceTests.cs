@@ -270,11 +270,6 @@ public sealed class ImageServiceTests : IAsyncLifetime
         Assert.Equal($"manifest for {Reference}:missing not found: manifest unknown: manifest unknown", e.Message);
     }
 
-    private sealed class NoCredentials : IRegistryCredentialProvider
-    {
-        public ValueTask<RegistryCredential?> GetCredentialAsync(string registry, CancellationToken cancellationToken) => ValueTask.FromResult<RegistryCredential?>(null);
-    }
-
     private sealed class FixedCredentials(RegistryCredential credential) : IRegistryCredentialProvider
     {
         public ValueTask<RegistryCredential?> GetCredentialAsync(string registry, CancellationToken cancellationToken) => ValueTask.FromResult<RegistryCredential?>(credential);

@@ -172,30 +172,35 @@ internal static class ImageCommands
         return command;
     }
 
-    public static Command Inspect(string name = "inspect", bool anyType = false)
+    public static Command Inspect(string name = "inspect", bool anyType = false) => InspectCommand(name, anyType ? null : "image");
+
+    /// <summary><c>inspect</c> (<paramref name="only"/> null: containers, then images), <c>image inspect</c>, <c>container inspect</c>.</summary>
+    internal static Command InspectCommand(string name, string? only)
     {
-        var names = new Argument<string[]>(anyType ? "NAME" : "IMAGE") { Arity = ArgumentArity.OneOrMore };
+        var names = new Argument<string[]>(only?.ToUpperInvariant() ?? "NAME") { Arity = ArgumentArity.OneOrMore };
         var format = new Option<string?>("--format", "-f") { Description = "A Go template ({{.Id}}, {{json .Config}}, {{index .Config.Labels \"key\"}})" };
-        var type = new Option<string?>("--type") { Description = "image (containers, networks and volumes come with later milestones)" };
-        var command = anyType
-            ? new Command(name, "Show details of images (and, in later milestones, containers, networks, volumes) as JSON") { names, format, type }
-            : new Command(name, "Show images' details as JSON") { names, format };
+        var type = new Option<string?>("--type") { Description = "container or image (networks and volumes come with later milestones)" };
+        var command = only is null
+            ? new Command(name, "Show details of containers and images (and, in later milestones, networks, volumes) as JSON") { names, format, type }
+            : new Command(name, $"Show {only}s' details as JSON") { names, format };
         command.SetAction((parse, cancellationToken) => Cli.RunAsync(engine =>
         {
-            if (anyType && parse.GetValue(type) is { } t && t != "image")
-                throw new NotSupportedException($"--type {t}: only images can be inspected so far (docs/containers.md, milestone 2)");
+            string? kind = only ?? parse.GetValue(type);
+            if (kind is not (null or "image" or "container"))
+                throw new NotSupportedException($"--type {kind}: only containers and images can be inspected so far (docs/containers.md)");
             var found = new JsonArray();
             int status = 0;
             foreach (string item in parse.GetValue(names)!)
             {
-                var image = engine.Images.Find(item);
-                if (image is null)
+                if (kind is null or "container" && engine.Containers.Find(item) is { } container)
+                    found.Add(DockerShapes.ContainerInspect(container.Info));
+                else if (kind is null or "image" && engine.Images.Find(item) is { } image)
+                    found.Add(DockerShapes.ImageInspect(image, engine.Images.GetConfig(image)));
+                else
                 {
-                    Cli.Error($"No such {(anyType ? "object" : "image")}: {item}");
+                    Cli.Error($"No such {kind ?? "object"}: {item}");
                     status = 1;
-                    continue;
                 }
-                found.Add(DockerShapes.ImageInspect(image, engine.Images.GetConfig(image)));
             }
             if (parse.GetValue(format) is { } template)
                 foreach (var node in found) Console.WriteLine(Output.Format(template, node));

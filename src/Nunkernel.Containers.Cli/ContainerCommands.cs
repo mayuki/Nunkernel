@@ -1,0 +1,611 @@
+using System.CommandLine;
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Text.Json.Nodes;
+using Nunkernel.Containers.Images;
+
+namespace Nunkernel.Containers.Cli;
+
+/// <summary>The options of <c>run</c> and <c>create</c>, as Docker names them, and the container spec they make.</summary>
+internal sealed class ContainerFlags
+{
+    public readonly Option<bool> Detach = new("--detach", "-d") { Description = "Run in the background and print the container's ID" };
+    public readonly Option<bool> Remove = new("--rm") { Description = "Remove the container when it exits" };
+    public readonly Option<string?> Name = new("--name") { Description = "The container's name" };
+    public readonly Option<bool> Interactive = new("--interactive", "-i") { Description = "Keep stdin open" };
+    public readonly Option<bool> Tty = new("--tty", "-t") { Description = "Allocate a terminal (not yet: the process runs on pipes)" };
+    public readonly Option<string[]> Env = new("--env", "-e") { Description = "Set an environment variable (K=V, or K to take the host's)" };
+    public readonly Option<string[]> EnvFile = new("--env-file") { Description = "Read environment variables from a file" };
+    public readonly Option<string[]> Publish = new("--publish", "-p") { Description = "Publish a port: [IP:][HOSTPORT:]PORT[/tcp]; no host port picks a free one" };
+    public readonly Option<bool> PublishAll = new("--publish-all", "-P") { Description = "Publish every exposed port on a free host port" };
+    public readonly Option<string[]> Volume = new("--volume", "-v") { Description = "Mount a volume or a host directory: SOURCE:TARGET[:ro] (milestone 3)" };
+    public readonly Option<string[]> Mount = new("--mount") { Description = "type=bind|volume|tmpfs,source=...,target=...[,readonly] (milestone 3)" };
+    public readonly Option<string[]> Tmpfs = new("--tmpfs") { Description = "Mount a tmpfs: PATH[:OPTIONS] (milestone 3)" };
+    public readonly Option<string?> Network = new("--network") { Description = "Connect to a network (only the default so far; milestone 5)" };
+    public readonly Option<string[]> NetworkAlias = new("--network-alias") { Description = "A name other containers on the network reach this one by (milestone 5)" };
+    public readonly Option<string?> Hostname = new("--hostname", "-h") { Description = "The container's hostname" };
+    public readonly Option<string[]> AddHost = new("--add-host") { Description = "Add HOST:IP to /etc/hosts (host-gateway: the host)" };
+    public readonly Option<string?> Entrypoint = new("--entrypoint") { Description = "Override the image's entrypoint" };
+    public readonly Option<string?> Workdir = new("--workdir", "-w") { Description = "The working directory" };
+    public readonly Option<string?> User = new("--user", "-u") { Description = "USER[:GROUP] or UID[:GID]" };
+    public readonly Option<string[]> Label = new("--label", "-l") { Description = "Set a label (K=V)" };
+    public readonly Option<string?> Memory = new("--memory", "-m") { Description = "The container's memory (its machine's), e.g. 512m or 2g (default 1g)" };
+    public readonly Option<double?> Cpus = new("--cpus") { Description = "The container's CPUs (its machine's; rounded up, at most 16)" };
+    public readonly Option<string?> Restart = new("--restart") { Description = "Only no (restart policies: milestone 7)" };
+    public readonly Option<string?> StopSignal = new("--stop-signal") { Description = "The signal that stops the container" };
+    public readonly Option<int?> StopTimeout = new("--stop-timeout") { Description = "Seconds between the stop signal and SIGKILL" };
+    public readonly Option<string?> Platform = new("--platform") { Description = "Only linux/arm64 runs (the guest is aarch64)" };
+    public readonly Option<string?> Pull = new("--pull") { Description = "missing (default), always, never" };
+    public readonly Option<bool> CpuNative = new("--cpu-native") { Description = "Run the guest's code on the host's own engine (experimental; see docs/guest-cpu-engine.md)" };
+
+    public readonly Argument<string> Image = ImageCommands.ImageArgument();
+    public readonly Argument<string[]> Command = new("COMMAND") { Arity = ArgumentArity.ZeroOrMore, Description = "The command and its arguments (everything after IMAGE)" };
+
+    public Command AddTo(Command command, bool detachable)
+    {
+        if (detachable)
+        {
+            command.Options.Add(Detach);
+            command.Options.Add(Remove);
+        }
+        foreach (Option option in (Option[])[Name, Interactive, Tty, Env, EnvFile, Publish, PublishAll, Volume, Mount, Tmpfs, Network,
+            NetworkAlias, Hostname, AddHost, Entrypoint, Workdir, User, Label, Memory, Cpus, Restart, StopSignal, StopTimeout, Platform, Pull, CpuNative])
+            command.Options.Add(option);
+        command.Arguments.Add(Image);
+        command.Arguments.Add(Command);
+        return command;
+    }
+
+    /// <summary>Pulls the image as <c>--pull</c> says (to stderr, as <c>docker run</c> does).</summary>
+    public async Task EnsureImageAsync(ContainerEngine engine, ParseResult parse, CancellationToken cancellationToken)
+    {
+        ImageCommands.CheckPlatform(parse.GetValue(Platform));
+        string image = parse.GetValue(Image)!;
+        string policy = parse.GetValue(Pull) ?? "missing";
+        bool present = engine.Images.Find(image) is not null;
+        switch (policy)
+        {
+            case "never" when !present:
+                throw new ImageNotFoundException(image);
+            case "missing" when !present:
+            case "always":
+                if (!present) Console.Error.WriteLine($"Unable to find image '{ImageReference.Parse(image).FamiliarString}' locally");
+                var renderer = new PullRenderer(Console.Error, interactive: !Console.IsErrorRedirected);
+                var result = await engine.Images.PullAsync(image, renderer, cancellationToken);
+                renderer.Finish();
+                Console.Error.WriteLine($"Status: {(result.Updated ? "Downloaded newer image" : "Image is up to date")} for {ImageReference.Parse(image).FamiliarString}");
+                break;
+            case "missing" or "never":
+                break;
+            default:
+                throw new FormatException($"invalid pull policy {policy}: missing, always or never");
+        }
+    }
+
+    public ContainerSpec ToSpec(ContainerEngine engine, ParseResult parse)
+    {
+        if (parse.GetValue(Volume) is { Length: > 0 } || parse.GetValue(Mount) is { Length: > 0 } || parse.GetValue(Tmpfs) is { Length: > 0 })
+            throw new NotSupportedException("volumes, bind mounts and tmpfs mounts come with milestone 3 (docs/containers.md)");
+        if (parse.GetValue(Network) is { } network && network is not ("bridge" or "default"))
+            throw new NotSupportedException($"--network {network}: networks other than the default come with milestone 5 (docs/containers.md)");
+        if (parse.GetValue(NetworkAlias) is { Length: > 0 })
+            throw new NotSupportedException("--network-alias: networks come with milestone 5 (docs/containers.md)");
+        if (parse.GetValue(Restart) is { } restart && restart != "no")
+            throw new NotSupportedException($"--restart {restart}: restart policies come with milestone 7 (docs/containers.md)");
+        if (parse.GetValue(Tty)) Console.Error.WriteLine("nunc: -t: no terminal yet (milestone 7); the process runs on pipes");
+
+        string image = parse.GetValue(Image)!;
+        var environment = new Dictionary<string, string>();
+        foreach (string file in parse.GetValue(EnvFile) ?? [])
+            foreach (string line in File.ReadAllLines(file))
+                if (line.Trim() is { Length: > 0 } entry && !entry.StartsWith('#')) AddEnv(environment, line);
+        foreach (string entry in parse.GetValue(Env) ?? []) AddEnv(environment, entry);
+
+        var ports = (parse.GetValue(Publish) ?? []).Select(ParsePort).ToList();
+        if (parse.GetValue(PublishAll))
+        {
+            var config = engine.Images.GetConfig(engine.Images.Get(image)).Config;
+            foreach (string exposed in config?.ExposedPorts?.Keys ?? [])
+            {
+                var (port, protocol) = SplitProtocol(exposed);
+                if (protocol == "tcp" && !ports.Any(p => p.ContainerPort == port)) ports.Add(new PortBinding(port));
+            }
+        }
+
+        var labels = new Dictionary<string, string>();
+        foreach (string label in parse.GetValue(Label) ?? [])
+        {
+            int eq = label.IndexOf('=');
+            labels[eq < 0 ? label : label[..eq]] = eq < 0 ? "" : label[(eq + 1)..];
+        }
+
+        string[] command = parse.GetValue(Command) ?? [];
+        return new ContainerSpec
+        {
+            Image = image,
+            Name = parse.GetValue(Name),
+            Entrypoint = parse.GetValue(Entrypoint) is { } entrypoint ? entrypoint.Length == 0 ? [] : [entrypoint] : null,
+            Command = command.Length > 0 ? command : null,
+            Environment = environment,
+            WorkingDirectory = parse.GetValue(Workdir),
+            User = parse.GetValue(User),
+            Hostname = parse.GetValue(Hostname),
+            ExtraHosts = [.. (parse.GetValue(AddHost) ?? []).Select(ParseHost)],
+            Ports = ports,
+            Labels = labels,
+            OpenStdin = parse.GetValue(Interactive),
+            StopSignal = parse.GetValue(StopSignal),
+            StopTimeout = parse.GetValue(StopTimeout) is { } seconds ? TimeSpan.FromSeconds(seconds) : null,
+            MemoryMiB = parse.GetValue(Memory) is { } memory ? ParseMemory(memory) : null,
+            Cpus = parse.GetValue(Cpus) is { } cpus ? (int)Math.Ceiling(cpus) : null,
+            GuestCpu = parse.GetValue(CpuNative) ? true : null,
+            AutoRemove = parse.GetValue(Remove),
+        };
+    }
+
+    private static void AddEnv(Dictionary<string, string> environment, string entry)
+    {
+        int eq = entry.IndexOf('=');
+        if (eq == 0) throw new FormatException($"invalid environment variable: {entry}");
+        if (eq > 0) environment[entry[..eq]] = entry[(eq + 1)..];
+        else if (System.Environment.GetEnvironmentVariable(entry) is { } value) environment[entry] = value;
+    }
+
+    // [IP:][HOSTPORT:]PORT[/PROTOCOL], IPv6 addresses in brackets
+    internal static PortBinding ParsePort(string text)
+    {
+        var (rest, protocol) = SplitProtocolText(text);
+        if (protocol != "tcp") throw new NotSupportedException($"-p {text}: only TCP ports are published");
+        string? ip = null;
+        if (rest.StartsWith('['))
+        {
+            int close = rest.IndexOf(']');
+            if (close < 0 || close + 1 >= rest.Length || rest[close + 1] != ':') throw new FormatException($"invalid port specification: {text}");
+            ip = rest[1..close];
+            rest = rest[(close + 2)..];
+        }
+        string[] parts = rest.Split(':');
+        string? host;
+        string container;
+        switch (parts)
+        {
+            case [var c] when ip is null:
+                (host, container) = (null, c);
+                break;
+            case [var h, var c]:
+                (host, container) = (h, c);
+                break;
+            case [var i, var h, var c] when ip is null:
+                (ip, host, container) = (i, h, c);
+                break;
+            default:
+                throw new FormatException($"invalid port specification: {text}");
+        }
+        if (container.Contains('-') || host?.Contains('-') == true) throw new NotSupportedException($"-p {text}: port ranges are not supported");
+        if (!int.TryParse(container, out int containerPort) || containerPort is < 1 or > 65535) throw new FormatException($"invalid container port in {text}");
+        int hostPort = 0;
+        if (host is { Length: > 0 } && (!int.TryParse(host, out hostPort) || hostPort is < 0 or > 65535)) throw new FormatException($"invalid host port in {text}");
+        return new PortBinding(containerPort, hostPort, ip is { Length: > 0 } ? ip : null);
+    }
+
+    private static (string Address, string Protocol) SplitProtocolText(string text)
+    {
+        int slash = text.LastIndexOf('/');
+        return slash < 0 ? (text, "tcp") : (text[..slash], text[(slash + 1)..].ToLowerInvariant());
+    }
+
+    private static (int Port, string Protocol) SplitProtocol(string exposed)
+    {
+        var (rest, protocol) = SplitProtocolText(exposed);
+        return (int.Parse(rest, CultureInfo.InvariantCulture), protocol);
+    }
+
+    // HOST:IP (IPv6 addresses have colons: the host is before the first one) → "IP HOST"
+    private static string ParseHost(string text)
+    {
+        int colon = text.IndexOf(':');
+        if (colon <= 0) throw new FormatException($"invalid --add-host {text}: HOST:IP");
+        string ip = text[(colon + 1)..].Trim('[', ']');
+        if (ip == "host-gateway") ip = "10.0.2.2";
+        return $"{ip} {text[..colon]}";
+    }
+
+    // 512m, 2g, 1073741824 (bytes): MiB
+    internal static int ParseMemory(string text)
+    {
+        text = text.Trim().ToLowerInvariant();
+        if (text.EndsWith('b')) text = text[..^1];
+        double factor = text.Length > 0 ? text[^1] switch { 'k' => 1.0 / 1024, 'm' => 1, 'g' => 1024, 't' => 1024 * 1024, _ => 1.0 / (1024 * 1024) } : 0;
+        string number = text.Length > 0 && char.IsLetter(text[^1]) ? text[..^1] : text;
+        if (!double.TryParse(number, NumberStyles.Float, CultureInfo.InvariantCulture, out double value) || value <= 0)
+            throw new FormatException($"invalid memory size: {text}");
+        return (int)Math.Ceiling(value * factor);
+    }
+}
+
+/// <summary>The container commands: <c>run</c>, <c>create</c>, <c>start</c>, <c>ps</c>, <c>logs</c>, <c>exec</c>, ...</summary>
+internal static class ContainerCommands
+{
+    public static Command Run()
+    {
+        var flags = new ContainerFlags();
+        var command = flags.AddTo(new Command("run", "Create and start a container from an image (in the foreground unless -d)"), detachable: true);
+        command.SetAction((parse, cancellationToken) => Cli.RunAsync(async engine =>
+        {
+            await flags.EnsureImageAsync(engine, parse, cancellationToken);
+            var spec = flags.ToSpec(engine, parse);
+            if (parse.GetValue(flags.Detach))
+                throw new NotSupportedException("-d: containers in the background come with the sandbox helper process (nunc start without -a, likewise)");
+            var container = await engine.Containers.CreateAsync(spec, cancellationToken);
+            return await RunAttachedAsync(container, spec.OpenStdin, cancellationToken);
+        }, cancellationToken));
+        return command;
+    }
+
+    public static Command Create()
+    {
+        var flags = new ContainerFlags();
+        var command = flags.AddTo(new Command("create", "Create a container (its machine boots when it is started)"), detachable: false);
+        command.SetAction((parse, cancellationToken) => Cli.RunAsync(async engine =>
+        {
+            await flags.EnsureImageAsync(engine, parse, cancellationToken);
+            var container = await engine.Containers.CreateAsync(flags.ToSpec(engine, parse), cancellationToken);
+            Console.WriteLine(container.Id);
+            return 0;
+        }, cancellationToken));
+        return command;
+    }
+
+    public static Command Start()
+    {
+        var containers = new Argument<string[]>("CONTAINER") { Arity = ArgumentArity.OneOrMore };
+        var attach = new Option<bool>("--attach", "-a") { Description = "Run in the foreground with its output (without: the sandbox helper process, not yet)" };
+        var interactive = new Option<bool>("--interactive", "-i") { Description = "Attach stdin" };
+        var command = new Command("start", "Start containers") { containers, attach, interactive };
+        command.SetAction((parse, cancellationToken) => Cli.RunAsync(async engine =>
+        {
+            string[] names = parse.GetValue(containers)!;
+            if (!parse.GetValue(attach)) throw new NotSupportedException("start without -a: containers in the background come with the sandbox helper process");
+            if (names.Length != 1) throw new NotSupportedException("start -a: one container at a time");
+            var container = engine.Containers.Get(names[0]);
+            return await RunAttachedAsync(container, parse.GetValue(interactive) && container.Info.OpenStdin, cancellationToken);
+        }, cancellationToken));
+        return command;
+    }
+
+    /// <summary>Starts a container in this process with its output on the console, and waits for it (Ctrl+C: SIGINT, twice: SIGKILL).</summary>
+    private static async Task<int> RunAttachedAsync(Container container, bool stdin, CancellationToken cancellationToken)
+    {
+        var stdout = Console.OpenStandardOutput();
+        var stderr = Console.OpenStandardError();
+        var gate = new Lock();
+        try
+        {
+            await container.StartAsync((stream, data) =>
+            {
+                lock (gate)
+                {
+                    var target = stream == ContainerStream.StandardError ? stderr : stdout;
+                    target.Write(data);
+                    target.Flush();
+                }
+            }, cancellationToken);
+        }
+        catch (Exception) when (container.Info.AutoRemove)
+        {
+            // --rm: a container that did not start goes too
+            try { await container.RemoveAsync(force: true, CancellationToken.None); }
+            catch (Exception) { }
+            throw;
+        }
+
+        // Ctrl+C: SIGINT to the container; a second one: SIGKILL. SIGTERM: its stop signal, then SIGKILL.
+        int interrupts = 0;
+        Interrupts.Handler = signal => _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (signal == PosixSignal.SIGTERM) await container.StopAsync();
+                else await container.KillAsync(Interlocked.Increment(ref interrupts) == 1 ? "SIGINT" : "SIGKILL");
+            }
+            catch (Exception) { }
+        });
+        try
+        {
+            if (stdin && container.StandardInput is { } input)
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await using var console = Console.OpenStandardInput();
+                        await console.CopyToAsync(input);
+                    }
+                    catch (Exception) { }
+                    finally
+                    {
+                        try { await input.DisposeAsync(); } catch (Exception) { }
+                    }
+                });
+            return (await container.WaitAsync(CancellationToken.None)).ExitCode;
+        }
+        finally
+        {
+            Interrupts.Handler = null;
+        }
+    }
+
+    public static Command Stop()
+    {
+        var containers = new Argument<string[]>("CONTAINER") { Arity = ArgumentArity.OneOrMore };
+        var timeout = new Option<int?>("--timeout", "-t") { Description = "Seconds to wait before SIGKILL (default: the container's, 10)" };
+        var command = new Command("stop", "Stop containers: the stop signal, then SIGKILL after the timeout") { containers, timeout };
+        command.SetAction((parse, cancellationToken) => Cli.RunAsync(engine => ForEachAsync(engine, parse.GetValue(containers)!, async container =>
+        {
+            await container.StopAsync(parse.GetValue(timeout) is { } t ? TimeSpan.FromSeconds(t) : null, cancellationToken);
+        }), cancellationToken));
+        return command;
+    }
+
+    public static Command Kill()
+    {
+        var containers = new Argument<string[]>("CONTAINER") { Arity = ArgumentArity.OneOrMore };
+        var signal = new Option<string?>("--signal", "-s") { Description = "The signal (default SIGKILL)" };
+        var command = new Command("kill", "Send a signal to containers") { containers, signal };
+        command.SetAction((parse, cancellationToken) => Cli.RunAsync(engine => ForEachAsync(engine, parse.GetValue(containers)!, async container =>
+        {
+            if (container.Info.Status != ContainerStatus.Running) throw new ContainerConflictException($"container {container.Name} is not running");
+            await container.KillAsync(parse.GetValue(signal) ?? "SIGKILL", cancellationToken);
+        }), cancellationToken));
+        return command;
+    }
+
+    public static Command Rm()
+    {
+        var containers = new Argument<string[]>("CONTAINER") { Arity = ArgumentArity.OneOrMore };
+        var force = new Option<bool>("--force", "-f") { Description = "Kill a running container first" };
+        var volumes = new Option<bool>("--volumes", "-v") { Description = "Remove its anonymous volumes (none yet)" };
+        var command = new Command("rm", "Remove containers") { containers, force, volumes };
+        command.SetAction((parse, cancellationToken) => Cli.RunAsync(engine => ForEachAsync(engine, parse.GetValue(containers)!, async container =>
+        {
+            await container.RemoveAsync(parse.GetValue(force), cancellationToken);
+        }), cancellationToken));
+        return command;
+    }
+
+    /// <summary>Does something to each container named, printing its name as Docker does; one that fails is reported and the rest go on.</summary>
+    private static async Task<int> ForEachAsync(ContainerEngine engine, string[] names, Func<Container, Task> action)
+    {
+        int status = 0;
+        foreach (string name in names)
+        {
+            try
+            {
+                await action(engine.Containers.Get(name));
+                Console.WriteLine(name);
+            }
+            catch (Exception e) when (e is ContainerNotFoundException or ContainerConflictException or ContainerException)
+            {
+                Cli.Error(e.Message);
+                status = 1;
+            }
+        }
+        return status;
+    }
+
+    public static Command Ps(string name = "ps")
+    {
+        var all = new Option<bool>("--all", "-a") { Description = "Show stopped containers too" };
+        var quiet = new Option<bool>("--quiet", "-q") { Description = "Print only IDs" };
+        var filter = new Option<string[]>("--filter", "-f") { Description = "id=, name=, label=K[=V], status=created|running|exited, ancestor=IMAGE" };
+        var noTrunc = new Option<bool>("--no-trunc") { Description = "Do not shorten IDs and commands" };
+        var last = new Option<int?>("--last", "-n") { Description = "Show the N last created containers (all states)" };
+        var latest = new Option<bool>("--latest", "-l") { Description = "Show the last created container (all states)" };
+        var format = new Option<string?>("--format") { Description = "A Go template per container ({{.ID}}, {{.Names}}, {{.Status}}, ...), or json" };
+        var command = new Command(name, "List containers") { all, quiet, filter, noTrunc, last, latest, format };
+        command.SetAction((parse, cancellationToken) => Cli.RunAsync(engine =>
+        {
+            var filters = Filters.Parse(parse.GetValue(filter), "id", "name", "label", "status", "ancestor");
+            int? count = parse.GetValue(latest) ? 1 : parse.GetValue(last);
+            bool full = parse.GetValue(noTrunc);
+            IEnumerable<ContainerInfo> containers = engine.Containers.List(all: parse.GetValue(all) || count is not null || filters.TryGet("status", out _));
+            if (filters.TryGet("id", out var ids)) containers = containers.Where(c => ids.Any(i => c.Id.StartsWith(i, StringComparison.Ordinal)));
+            if (filters.TryGet("name", out var names)) containers = containers.Where(c => names.Any(n => c.Name.Contains(n.TrimStart('/'), StringComparison.Ordinal)));
+            if (filters.TryGet("label", out var labels)) containers = containers.Where(c => labels.All(l => Filters.MatchesLabel(c.Labels, l)));
+            if (filters.TryGet("status", out var statuses)) containers = containers.Where(c => statuses.Contains(c.Status.ToString().ToLowerInvariant()));
+            if (filters.TryGet("ancestor", out var ancestors))
+                containers = containers.Where(c => ancestors.Any(a => engine.Images.Find(a)?.Id == c.ImageId));
+            if (count is { } n) containers = containers.Take(n);
+            var list = containers.ToList();
+
+            if (parse.GetValue(quiet))
+            {
+                foreach (var c in list) Console.WriteLine(full ? c.Id : c.ShortId);
+                return Task.FromResult(0);
+            }
+            var rows = list.Select(c => DockerShapes.ContainerRow(c, engine, full)).ToList();
+            if (parse.GetValue(format) is { } template)
+            {
+                foreach (var row in rows) Console.WriteLine(template == "json" ? row.ToJsonString() : Output.Format(template, row));
+                return Task.FromResult(0);
+            }
+            Output.Table(Console.Out, ["CONTAINER ID", "IMAGE", "COMMAND", "CREATED", "STATUS", "PORTS", "NAMES"], rows.Select(r =>
+                (IReadOnlyList<string>)[.. new[] { "ID", "Image", "Command", "RunningFor", "Status", "Ports", "Names" }.Select(k => r[k]!.GetValue<string>())]));
+            return Task.FromResult(0);
+        }, cancellationToken));
+        return command;
+    }
+
+    public static Command Prune()
+    {
+        var force = new Option<bool>("--force", "-f") { Description = "Do not ask" };
+        var filter = new Option<string[]>("--filter") { Description = "label=K[=V], until=TIME" };
+        var command = new Command("prune", "Remove stopped containers") { force, filter };
+        command.SetAction((parse, cancellationToken) => Cli.RunAsync(async engine =>
+        {
+            var filters = Filters.Parse(parse.GetValue(filter), "label", "until");
+            if (!parse.GetValue(force) && !Cli.Confirm("WARNING! This will remove all stopped containers.")) return 0;
+            IEnumerable<ContainerInfo> stopped = engine.Containers.List(all: true).Where(c => c.Status != ContainerStatus.Running);
+            if (filters.TryGet("label", out var labels)) stopped = stopped.Where(c => labels.All(l => Filters.MatchesLabel(c.Labels, l)));
+            if (filters.TryGet("until", out var until)) stopped = stopped.Where(c => until.All(u => c.Created < ParseTime(u)));
+            var removed = new List<string>();
+            foreach (var c in stopped.ToList())
+            {
+                try
+                {
+                    await engine.Containers.RemoveAsync(c.Id, cancellationToken: cancellationToken);
+                    removed.Add(c.Id);
+                }
+                catch (Exception e) when (e is ContainerConflictException or ContainerNotFoundException) { }
+            }
+            if (removed.Count > 0)
+            {
+                Console.WriteLine("Deleted Containers:");
+                foreach (string id in removed) Console.WriteLine(id);
+                Console.WriteLine();
+            }
+            Console.WriteLine("Total reclaimed space: 0B");
+            return 0;
+        }, cancellationToken));
+        return command;
+    }
+
+    public static Command Logs()
+    {
+        var container = new Argument<string>("CONTAINER");
+        var follow = new Option<bool>("--follow", "-f") { Description = "Keep printing what it writes" };
+        var timestamps = new Option<bool>("--timestamps", "-t") { Description = "Show when each line was written" };
+        var since = new Option<string?>("--since") { Description = "Lines since a time (RFC 3339) or for a duration (10m, 1h)" };
+        var until = new Option<string?>("--until") { Description = "Lines before a time or duration ago" };
+        var tail = new Option<string?>("--tail", "-n") { Description = "The last N lines (or all)" };
+        var command = new Command("logs", "Show a container's output") { container, follow, timestamps, since, until, tail };
+        command.SetAction((parse, cancellationToken) => Cli.RunAsync(async engine =>
+        {
+            var target = engine.Containers.Get(parse.GetValue(container)!);
+            DateTimeOffset? from = ParseTime(parse.GetValue(since)), to = ParseTime(parse.GetValue(until));
+            int? last = parse.GetValue(tail) is { } t && t != "all" ? int.Parse(t, CultureInfo.InvariantCulture) : null;
+            bool stamps = parse.GetValue(timestamps);
+            var stdout = Console.OpenStandardOutput();
+            var stderr = Console.OpenStandardError();
+
+            void Print(ContainerLogEntry entry)
+            {
+                if (from is { } f && entry.Time < f || to is { } u && entry.Time > u) return;
+                string text = stamps ? $"{entry.Time.UtcDateTime:yyyy-MM-ddTHH:mm:ss.fffffffZ} {entry.Text}" : entry.Text;
+                var stream = entry.Stream == ContainerStream.StandardError ? stderr : stdout;
+                stream.Write(System.Text.Encoding.UTF8.GetBytes(text));
+                stream.Flush();
+            }
+
+            if (last is { } n)
+            {
+                // The last N lines written so far, then (with -f) the rest as it comes
+                var existing = new List<ContainerLogEntry>();
+                await foreach (var entry in target.GetLogsAsync(follow: false, cancellationToken)) existing.Add(entry);
+                foreach (var entry in existing.TakeLast(n)) Print(entry);
+                if (!parse.GetValue(follow)) return 0;
+                int skip = existing.Count;
+                await foreach (var entry in target.GetLogsAsync(follow: true, cancellationToken))
+                    if (skip-- <= 0) Print(entry);
+                return 0;
+            }
+            await foreach (var entry in target.GetLogsAsync(parse.GetValue(follow), cancellationToken)) Print(entry);
+            return 0;
+        }, cancellationToken));
+        return command;
+    }
+
+    private static DateTimeOffset? ParseTime(string? text)
+    {
+        if (text is null) return null;
+        if (DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var time)) return time;
+        if (long.TryParse(text, out long unix)) return DateTimeOffset.FromUnixTimeSeconds(unix);
+        // Go durations: 10s, 5m, 2h, 1h30m
+        var span = TimeSpan.Zero;
+        foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(text, @"(\d+(?:\.\d+)?)(ms|s|m|h)"))
+        {
+            double value = double.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture);
+            span += m.Groups[2].Value switch { "ms" => TimeSpan.FromMilliseconds(value), "s" => TimeSpan.FromSeconds(value), "m" => TimeSpan.FromMinutes(value), _ => TimeSpan.FromHours(value) };
+        }
+        return span > TimeSpan.Zero ? DateTimeOffset.UtcNow - span : throw new FormatException($"invalid time: {text}");
+    }
+
+    public static Command Exec()
+    {
+        var interactive = new Option<bool>("--interactive", "-i") { Description = "Keep stdin open" };
+        var tty = new Option<bool>("--tty", "-t") { Description = "Allocate a terminal (not yet: pipes)" };
+        var env = new Option<string[]>("--env", "-e") { Description = "Set an environment variable" };
+        var workdir = new Option<string?>("--workdir", "-w") { Description = "The working directory" };
+        var user = new Option<string?>("--user", "-u") { Description = "USER[:GROUP] or UID[:GID]" };
+        var container = new Argument<string>("CONTAINER");
+        var commandArgs = new Argument<string[]>("COMMAND") { Arity = ArgumentArity.OneOrMore };
+        var command = new Command("exec", "Run a command in a running container") { interactive, tty, env, workdir, user, container, commandArgs };
+        command.SetAction((parse, cancellationToken) => Cli.RunAsync(async engine =>
+        {
+            var target = engine.Containers.Get(parse.GetValue(container)!);
+            var environment = new Dictionary<string, string>();
+            foreach (string entry in parse.GetValue(env) ?? [])
+            {
+                int eq = entry.IndexOf('=');
+                if (eq > 0) environment[entry[..eq]] = entry[(eq + 1)..];
+                else if (Environment.GetEnvironmentVariable(entry) is { } value) environment[entry] = value;
+            }
+            await using var process = await target.StartExecAsync(parse.GetValue(commandArgs)!, new ContainerExecOptions
+            {
+                Environment = environment,
+                WorkingDirectory = parse.GetValue(workdir),
+                User = parse.GetValue(user),
+            }, cancellationToken);
+            var output = Task.WhenAll(process.StandardOutput.CopyToAsync(Console.OpenStandardOutput(), cancellationToken),
+                process.StandardError.CopyToAsync(Console.OpenStandardError(), cancellationToken));
+            if (parse.GetValue(interactive))
+                _ = Task.Run(async () =>
+                {
+                    try { await Console.OpenStandardInput().CopyToAsync(process.StandardInput, cancellationToken); }
+                    catch (Exception) { }
+                    finally { try { await process.StandardInput.DisposeAsync(); } catch (Exception) { } }
+                }, cancellationToken);
+            else
+                await process.StandardInput.DisposeAsync();
+            var status = await process.Exited.WaitAsync(cancellationToken);
+            await output;
+            return status.ShellExitCode;
+        }, cancellationToken));
+        return command;
+    }
+
+    public static Command Port()
+    {
+        var container = new Argument<string>("CONTAINER");
+        var port = new Argument<string?>("PORT") { Arity = ArgumentArity.ZeroOrOne, Description = "PORT[/tcp]" };
+        var command = new Command("port", "List a container's published ports") { container, port };
+        command.SetAction((parse, cancellationToken) => Cli.RunAsync(engine =>
+        {
+            var info = engine.Containers.Get(parse.GetValue(container)!).Info;
+            var ports = info.Ports.AsEnumerable();
+            if (parse.GetValue(port) is { } only)
+            {
+                int number = int.Parse(only.Split('/')[0], CultureInfo.InvariantCulture);
+                ports = ports.Where(p => p.ContainerPort == number);
+                if (!ports.Any()) throw new ContainerException($"no public port '{only}' published for {info.Name}");
+                foreach (var p in ports) Console.WriteLine($"{p.HostIp}:{p.HostPort}");
+                return Task.FromResult(0);
+            }
+            foreach (var p in ports) Console.WriteLine($"{p.ContainerPort}/{p.Protocol} -> {p.HostIp}:{p.HostPort}");
+            return Task.FromResult(0);
+        }, cancellationToken));
+        return command;
+    }
+
+    public static Command Wait()
+    {
+        var containers = new Argument<string[]>("CONTAINER") { Arity = ArgumentArity.OneOrMore };
+        var command = new Command("wait", "Wait for containers to stop and print their exit codes") { containers };
+        command.SetAction((parse, cancellationToken) => Cli.RunAsync(async engine =>
+        {
+            foreach (string name in parse.GetValue(containers)!)
+                Console.WriteLine((await engine.Containers.Get(name).WaitAsync(cancellationToken)).ExitCode);
+            return 0;
+        }, cancellationToken));
+        return command;
+    }
+}

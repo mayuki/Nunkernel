@@ -271,18 +271,37 @@ The console API (`SendConsoleInput`, `WaitForConsoleOutputAsync`) automates the 
 `Gpu = new VirtioGpuOptions { Virgl = VirglMode.Preferred }` offers the guest a graphics card, with 3D where the host
 can (`machine.Gpu`: the display's picture and its frames, a resource's picture read back from the GPU, counters).
 
-## Containers (planned)
+## Containers (in progress)
 
 Pulling OCI (Docker) images and running them, each container in a Linux machine of its own, with a .NET API, a
 Docker Engine API daemon (for the docker CLI, Testcontainers and Aspire) and a Docker-like CLI, `nunc`: the design,
 what was checked on the guest kernel and the milestones are in [docs/containers.md](docs/containers.md). So far
 images are pulled (their linux/arm64 variants, from Docker Hub, ghcr.io, mcr.microsoft.com and other registries,
 with the credentials of `docker login`) and kept in a store (`NUNKERNEL_CONTAINERS_DIR`, default
-`~/.local/share/nunkernel/containers`):
+`~/.local/share/nunkernel/containers`), and containers run in the foreground of the process that starts them:
 
 ```bash
-dotnet run --project src/Nunkernel.Containers.Cli -c Release -- pull redis:7-alpine
-dotnet run --project src/Nunkernel.Containers.Cli -c Release -- images
+alias nunc='dotnet run --project src/Nunkernel.Containers.Cli -c Release --'
+nunc pull redis:7-alpine
+nunc images
+nunc run --rm alpine sh -c 'cat /etc/os-release; id'
+nunc run --rm -e POSTGRES_PASSWORD=pw -p 5432:5432 postgres:17-alpine    # Ctrl+C stops it
+nunc ps -a; nunc logs NAME; nunc rm NAME
+```
+
+From .NET:
+
+```csharp
+await using var engine = await ContainerEngine.OpenAsync();
+await engine.Images.PullAsync("redis:7-alpine");
+await using var redis = await engine.Containers.CreateAsync(new ContainerSpec
+{
+    Image = "redis:7-alpine",
+    Ports = [new PortBinding(6379)],         // a free host port
+});
+await redis.StartAsync();
+int port = redis.GetHostPort(6379);
+var ping = await redis.ExecAsync(["redis-cli", "ping"]);
 ```
 
 ## Layout
@@ -293,15 +312,15 @@ dotnet run --project src/Nunkernel.Containers.Cli -c Release -- images
 | `src/Nunkernel.Host` | The kernel host: WASI, unkernel imports, task switching, IRQs, console, devices (block, vsock, 9p, network, shared memory, virtio-gpu) |
 | `src/Nunkernel` | The public API: `LinuxMachine`, guest programs, port forwarding, mounts, distro images, the kernel precompiler |
 | `src/Nunkernel.Cli` | The console CLI |
-| `src/Nunkernel.Containers` | Containers (docs/containers.md): image references, the registry client, the image store |
-| `src/Nunkernel.Containers.Cli` | `nunc`, the Docker-like CLI for containers (images so far) |
+| `src/Nunkernel.Containers` | Containers (docs/containers.md): image references, the registry client, the image store, sandboxes (a machine per container) and its guest agent |
+| `src/Nunkernel.Containers.Cli` | `nunc`, the Docker-like CLI for containers (images; containers in the foreground) |
 | `src/Nunkernel.Wayland` | A Wayland compositor for the apps behind the guest's relay: the relay's link protocol, the Wayland protocols, buffers, input; platform-independent, no UI |
 | `src/Nunkernel.Desktop.Windows` | The desktop app for Windows (WPF): boots the guest, serves its Wayland relay, a window per app window |
 | `src/Nunkernel.Tools.Inspect` | Prints the imports, exports and instruction statistics of a Wasm module as JSON |
 | `tests/Nunkernel.Runtime.Test` | Compiler unit tests (Wasm modules built in C#) |
 | `tests/Nunkernel.Host.Test` | Task switcher, block device, vsock, 9p backend, network stack, virtio transport and graphics card unit tests |
 | `tests/Nunkernel.Test` | Integration tests that boot the kernel (skipped without the kernel) |
-| `tests/Nunkernel.Containers.Test` | Containers unit tests (references, credentials, pulls against a registry in memory) |
+| `tests/Nunkernel.Containers.Test` | Containers tests: references, credentials, pulls against a registry in memory, and containers in real machines (skipped without the kernel) |
 | `tests/Nunkernel.Wayland.Test` | Compositor unit tests against a scripted relay (no guest) |
 | `tests/guest` | .NET programs for the guest (runtime checks, an ASP.NET Core app), built into `artifacts/guest` |
 | `kernel/` | The kernel (`unkernel.wasm`: upstream's, built with the patches in `patches/`) and its CIL (`unkernel.cil.dll`, and `unkernel.smp.cil.dll` for several CPUs), GPL-2.0, with where their source is (`SOURCE.md`) |

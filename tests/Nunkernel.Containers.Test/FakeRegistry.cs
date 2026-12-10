@@ -120,6 +120,13 @@ internal sealed class FakeRegistry : HttpMessageHandler
     public static string Digest(byte[] content) => "sha256:" + Convert.ToHexStringLower(SHA256.HashData(content));
 }
 
+/// <summary>No credentials for any registry (the tests must not read the machine's Docker config).</summary>
+internal sealed class NoCredentials : Nunkernel.Containers.Registry.IRegistryCredentialProvider
+{
+    public ValueTask<Nunkernel.Containers.Registry.RegistryCredential?> GetCredentialAsync(string registry, CancellationToken cancellationToken)
+        => ValueTask.FromResult<Nunkernel.Containers.Registry.RegistryCredential?>(null);
+}
+
 /// <summary>Builds images for <see cref="FakeRegistry"/>: layers from files, a config, a manifest, an index.</summary>
 internal sealed class FakeImage
 {
@@ -176,6 +183,33 @@ internal sealed class FakeImage
             Manifest = Encoding.UTF8.GetBytes(manifest.ToJsonString()),
             Layers = built,
         };
+    }
+
+    /// <summary>An image of the given layers (uncompressed tars, gzipped here) with a container config.</summary>
+    public static FakeImage FromTars(IReadOnlyList<byte[]> tars, JsonObject containerConfig)
+    {
+        var built = tars.Select(tar => (Blob: Compress(tar, s => new GZipStream(s, CompressionLevel.Fastest, leaveOpen: true)), DiffId: FakeRegistry.Digest(tar), TarSize: (long)tar.Length)).ToList();
+        var config = new JsonObject
+        {
+            ["created"] = "2026-11-02T03:04:05Z",
+            ["architecture"] = "arm64",
+            ["os"] = "linux",
+            ["config"] = containerConfig,
+            ["rootfs"] = new JsonObject
+            {
+                ["type"] = "layers",
+                ["diff_ids"] = new JsonArray([.. built.Select(l => (JsonNode)l.DiffId)]),
+            },
+        };
+        byte[] configBytes = Encoding.UTF8.GetBytes(config.ToJsonString());
+        var manifest = new JsonObject
+        {
+            ["schemaVersion"] = 2,
+            ["mediaType"] = "application/vnd.oci.image.manifest.v1+json",
+            ["config"] = Descriptor("application/vnd.oci.image.config.v1+json", configBytes),
+            ["layers"] = new JsonArray([.. built.Select(l => (JsonNode)Descriptor("application/vnd.oci.image.layer.v1.tar+gzip", l.Blob))]),
+        };
+        return new FakeImage { Config = configBytes, Manifest = Encoding.UTF8.GetBytes(manifest.ToJsonString()), Layers = built };
     }
 
     /// <summary>Puts the image's blobs in the registry and its manifest under a tag (unless null).</summary>
@@ -244,5 +278,41 @@ internal sealed class FakeImage
         var output = new MemoryStream();
         using (var compressor = open(output)) compressor.Write(data);
         return output.ToArray();
+    }
+}
+
+/// <summary>Builds a layer's tar: directories, files (with modes) and symbolic links, in order.</summary>
+internal sealed class TarBuilder
+{
+    private readonly MemoryStream _tar = new();
+    private readonly TarWriter _writer;
+
+    public TarBuilder() => _writer = new TarWriter(_tar, TarEntryFormat.Pax, leaveOpen: true);
+
+    public TarBuilder Directory(string path, UnixFileMode mode = (UnixFileMode)0b111_101_101)
+    {
+        _writer.WriteEntry(new PaxTarEntry(TarEntryType.Directory, path.TrimEnd('/') + "/") { Mode = mode });
+        return this;
+    }
+
+    public TarBuilder File(string path, string content, UnixFileMode mode = (UnixFileMode)0b110_100_100)
+        => File(path, Encoding.UTF8.GetBytes(content), mode);
+
+    public TarBuilder File(string path, byte[] content, UnixFileMode mode = (UnixFileMode)0b110_100_100, int uid = 0, int gid = 0)
+    {
+        _writer.WriteEntry(new PaxTarEntry(TarEntryType.RegularFile, path) { DataStream = new MemoryStream(content), Mode = mode, Uid = uid, Gid = gid });
+        return this;
+    }
+
+    public TarBuilder Symlink(string path, string target)
+    {
+        _writer.WriteEntry(new PaxTarEntry(TarEntryType.SymbolicLink, path) { LinkName = target, Mode = (UnixFileMode)0b111_111_111 });
+        return this;
+    }
+
+    public byte[] ToArray()
+    {
+        _writer.Dispose();
+        return _tar.ToArray();
     }
 }

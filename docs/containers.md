@@ -195,6 +195,20 @@ A sandbox is a `LinuxMachine` built for one container:
   machine: `start` boots a new one on the same disks, so its writable layer survives (Docker semantics), and
   `docker cp` from it boots one without starting the entrypoint.
 
+**As built in milestone 2** (`Sandboxes/Sandbox.cs`), simpler than the above until the erofs layers come:
+
+- The bundled initramfs as it is, with `kw.root=base`; the agent's two scripts (`Sandboxes/Agent/agent.sh` and
+  `exec.sh`, embedded resources) are written to `/run/kw-ctr/` over kwtty after the boot, not appended as a cpio.
+- One disk, the container's `rw.img`: the data disk template (ext4, label `kwdata`) made 16 GiB sparse. The base
+  `init` mounts it on `/data` and grows the file system to the file (`kwbox growfs`). The image's layers are
+  unpacked into `/data/rootfs` at the first start: the host decompresses each layer and streams the plain tar into
+  `tar -x` in the guest, after removing what the layer's whiteouts delete (they are read on the host first). A
+  marker file names the image, so later starts skip the unpack, and the files the container wrote survive.
+- The machine boots at `start`, not at `create`, and runs until the main process ends. About 0.6 s to boot with the
+  precompiled kernel cached; alpine unpacks in 0.2 s. PostgreSQL is ready 17 s after `run`, initdb included.
+- One `NetStack` per sandbox (`HostLoopback`); published ports are `PortForward`s on 0.0.0.0 unless an address is
+  given, as in Docker.
+
 ### Images
 
 **References.** `[registry/]repository[:tag][@digest]` with Docker's normalization: no registry means `docker.io`,
@@ -261,11 +275,15 @@ are the ones verified above.
   standard device nodes, `devpts`, `/dev/shm` and `mqueue` in the root, moves the root onto `/`
   (`mount --rbind R R; cd R; mount --move . /`), raises `RLIMIT_NOFILE` to 1,048,576, and execs the entrypoint
   under `chroot` in the working directory, as the image's or the request's user. The entrypoint is then PID 1, as
-  in Docker. Which BusyBox tool sets the user from outside the new root (the image may have none of its own) is
-  settled in milestone 2: `nsenter`'s `-r`, `-w`, `-S` and `-G` do all four steps, but only `-r` and `-w` were run
-  (for exec, below).
-- **Exec** is `nsenter -t PID -m -u -i -p -r -w<dir> -- CMD` over a kwtty session of its own, with the exec's
-  environment (verified), and `-S UID -G GID` for another user (not yet run).
+  in Docker. The user is set from inside the new root with the base's BusyBox, copied into the container's `/dev`
+  tmpfs (`/dev/.kw/busybox`, so the image needs no shell of its own): `exec.sh` resolves `USER[:GROUP]` or
+  `UID[:GID]` against the image's `/etc/passwd` and `/etc/group` as Docker does (exit code 126 and Docker's message
+  for an unknown user, 127 for a command not in `PATH`), sets `HOME` from the user, then runs
+  `nsenter -F -S UID -G GID -- CMD` under `env -i` with exactly the container's environment. (BusyBox `setpriv`
+  lacks `--reuid`.) Supplementary groups are cleared, not set from `/etc/group` (milestone 7).
+- **Exec** is `nsenter -t PID -m -u -i -p -r -- /dev/.kw/busybox sh /dev/.kw/exec.sh ...` over a kwtty session of
+  its own: the same `exec.sh` as the main process, so the user, working directory and environment follow the same
+  rules.
 - **Signals.** `docker stop` sends the image's `StopSignal` (SIGTERM by default) to the container's PID 1
   (`kill -SIG PID` over kwtty), waits the timeout, sends SIGKILL, and if the main process still has not ended the
   host powers the machine off. When the main process ends, kwtty reports its exit status (or signal: exit code
@@ -539,19 +557,27 @@ Docker shapes (inspect JSON, filters) in `Nunkernel.Containers.DockerApi` rather
 
 | Project | Contents | State |
 |---|---|---|
-| `src/Nunkernel.Containers` | The engine: image references, registry client, store, layer conversion, sandboxes, networks, volumes | images (milestone 1): `ContainerEngine`, `ImageService`, `RegistryClient`, `DockerConfigCredentials` |
-| `src/Nunkernel.Containers.Cli` | `nunc`, the Docker-like CLI (System.CommandLine) | `pull`, `images`, `rmi`, `tag`, `image ...`, `inspect` (images); the other commands say which milestone builds them |
+| `src/Nunkernel.Containers` | The engine: image references, registry client, store, layer conversion, sandboxes, networks, volumes | images (milestone 1): `ContainerEngine`, `ImageService`, `RegistryClient`, `DockerConfigCredentials`; containers in process (milestone 2): `ContainerService`, `Container`, `ContainerSpec`, `Sandbox` and the shell agent |
+| `src/Nunkernel.Containers.Cli` | `nunc`, the Docker-like CLI (System.CommandLine) | images: `pull`, `images`, `rmi`, `tag`, `image ...`; containers: `run` and `start -a` in the foreground, `create`, `ps`, `logs`, `rm`, `port`, `wait`, `inspect`, `container ...`, and `stop`, `kill`, `exec` for containers this process runs; the other commands say which milestone builds them |
 | `src/Nunkernel.Containers.DockerApi` | The Engine API daemon (ASP.NET Core) | not created yet |
-| `tests/Nunkernel.Containers.Test` | Unit tests (and, later, ones that boot sandboxes) | references, credentials, pulls against a registry in memory |
+| `tests/Nunkernel.Containers.Test` | Unit tests, and tests that boot sandboxes (skipped without the kernel) | references, credentials, pulls against a registry in memory; containers of an image made from the guest's own BusyBox (layers, whiteouts, users, environment, ports, exec, stop, restart) |
 
 ## Milestones
 
 1. **Images** (done). The registry client (bearer and basic auth, credential helpers, indexes resolved to linux/arm64,
    digests checked), the store, `nunc pull`, `images`, `rmi`, `image inspect`. Test: pull the images of the table
    above; refuse SQL Server with a clear message.
-2. **Run.** The sandbox (generated initramfs, the shell agent, the writable ext4 disk, layers unpacked in the guest
-   for now), `ContainerEngine` in process, `nunc run` in the foreground with `--rm`, `-e`, `-w`, `-u`,
-   `--entrypoint`, `-p`, exit codes and logs; exec, stop, kill. Test: alpine, redis, postgres as in the prototype.
+2. **Run** (done). The sandbox (the shell agent, the writable ext4 disk, layers unpacked in the guest for now; see
+   The sandbox, As built), `ContainerEngine.Containers` in process, `nunc run` in the foreground with `--rm`, `-e`,
+   `--env-file`, `-w`, `-u`, `-h`, `--add-host`, `--entrypoint`, `-p`, `-P`, `-i`, `-m`, `--cpus`, exit codes,
+   Docker's signal proxying (Ctrl+C sends SIGINT, a second one SIGKILL; SIGTERM stops), logs in json-file format;
+   exec, stop, kill. Tested with alpine, redis (published port, `redis-cli` over it), postgres (initdb, a
+   connection, a second start that keeps the database).
+   - **2b. The sandbox helper process** (brought forward from milestone 6): `nunc run -d`, `start` without `-a`,
+     and `stop`, `kill`, `exec`, `restart` of a container run by another process. A container's machine runs in a
+     helper process of its own, which the library and the CLI start and talk to over a Unix socket (named pipe on
+     Windows); the daemon uses the same helper. Until then, a container lives in the process that starts it, and
+     the commands that need it from another process say so.
 3. **Layers as erofs.** The erofs writer, `CompositeBlockDevice`, overlay in the guest; volumes, bind mounts, tmpfs,
    archives in and out.
 4. **The daemon and Testcontainers.** Kestrel on a socket, pipe and TCP; the endpoints above; events; Ryuk;
@@ -559,8 +585,7 @@ Docker shapes (inspect JSON, filters) in `Nunkernel.Containers.DockerApi` rather
 5. **Networks and Aspire.** Networks with names, aliases and routes between sandboxes; `host.docker.internal`;
    the `docker` CLI's commands as DCP runs them; persistent containers across restarts. Test: an AppHost with
    PostgreSQL, Redis and a project, under `aspire run`.
-6. **Processes.** The sandbox helper process for the daemon; machine teardown and kernel reuse in
-   `Nunkernel.Host`.
+6. **Processes.** Machine teardown and kernel reuse in `Nunkernel.Host` (the helper process comes with 2b).
 7. **Later.** TTYs (kwtty's TERM option and `Resize`: `docker run -it`, `docker attach`), health checks, stats,
    restart policies, published UDP, `NetStack` subnets, crun or a Native AOT agent, several containers in one
    machine, `docker build` (BuildKit in a sandbox, or a builder of our own for simple Dockerfiles), image save and

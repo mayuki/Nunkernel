@@ -20,6 +20,24 @@ public sealed record ContainerEngineOptions
     /// Default: <c>NUNKERNEL_INSECURE_REGISTRIES</c>, separated by commas.
     /// </summary>
     public IReadOnlyList<string>? InsecureRegistries { get; init; }
+
+    /// <summary>The kernel containers' machines run; default: <see cref="LinuxMachine.FindKernel"/>.</summary>
+    public string? KernelPath { get; init; }
+
+    /// <summary>Run the precompiled kernel (built once and cached; see <see cref="LinuxMachineOptions.Precompile"/>). Default: true.</summary>
+    public bool Precompile { get; init; } = true;
+
+    /// <summary>What precompiling the kernel (the first time) reports.</summary>
+    public Action<KernelPrecompileProgress>? PrecompileProgress { get; init; }
+
+    /// <summary>
+    /// Run containers' guest code on the host's own engine (<see cref="LinuxMachineOptions.EnableGuestCpu"/>; experimental,
+    /// several times as fast where it runs) unless a container says otherwise. Default: <c>NUNKERNEL_CONTAINERS_CPU_NATIVE=1</c>.
+    /// </summary>
+    public bool GuestCpu { get; init; } = Environment.GetEnvironmentVariable("NUNKERNEL_CONTAINERS_CPU_NATIVE") is "1" or "true";
+
+    /// <summary>The machines' messages (boot, devices).</summary>
+    public Action<string>? Log { get; init; }
 }
 
 /// <summary>
@@ -28,10 +46,11 @@ public sealed record ContainerEngineOptions
 /// </summary>
 public sealed class ContainerEngine : IAsyncDisposable
 {
-    private ContainerEngine(string storeDirectory, ImageService images)
+    private ContainerEngine(string storeDirectory, ImageService images, ContainerEngineOptions options)
     {
         StoreDirectory = storeDirectory;
         Images = images;
+        Containers = new ContainerService(storeDirectory, images, options);
     }
 
     /// <summary>The store's directory.</summary>
@@ -39,6 +58,9 @@ public sealed class ContainerEngine : IAsyncDisposable
 
     /// <summary>The images.</summary>
     public ImageService Images { get; }
+
+    /// <summary>The containers.</summary>
+    public ContainerService Containers { get; }
 
     /// <summary>
     /// <c>NUNKERNEL_CONTAINERS_DIR</c>, else the user's data directory: <c>%LOCALAPPDATA%\Nunkernel\containers</c> on
@@ -67,8 +89,13 @@ public sealed class ContainerEngine : IAsyncDisposable
         var insecure = options.InsecureRegistries
             ?? (Environment.GetEnvironmentVariable("NUNKERNEL_INSECURE_REGISTRIES") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         var registry = new RegistryClient(options.HttpClient, options.Credentials ?? new DockerConfigCredentials(), insecure);
-        return Task.FromResult(new ContainerEngine(store, new ImageService(store, registry)));
+        return Task.FromResult(new ContainerEngine(store, new ImageService(store, registry), options));
     }
 
-    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    /// <summary>Kills the containers this process runs (their machines cannot outlive it).</summary>
+    public async ValueTask DisposeAsync()
+    {
+        foreach (var container in Containers.List().Where(c => Containers.GetRunning(c.Id) is not null))
+            await Containers.Get(container.Id).DisposeAsync();
+    }
 }

@@ -8,21 +8,41 @@ using Nunkernel.Containers.Cli;
 // not built yet says so and exits with 1.
 var root = new RootCommand("Run OCI (Docker) images on Nunkernel: linux/arm64 containers, each in a Linux machine of its own")
 {
-    Commands.Pull(), Commands.Images(), Commands.Rmi(), Commands.Tag(), Commands.Image(),
+    Commands.Pull(), Commands.Images(), Commands.Rmi(), Commands.Tag(), Commands.Image(), Commands.Container(),
     Commands.Run(), Commands.Create(), Commands.Start(), Commands.Stop(), Commands.Kill(), Commands.Restart(),
     Commands.Rm(), Commands.Ps(), Commands.Logs(), Commands.Exec(), Commands.Inspect(), Commands.Port(),
     Commands.Cp(), Commands.Top(), Commands.Wait(),
     Commands.Network(), Commands.Volume(), Commands.System(),
     Commands.Daemon(), Commands.Context(), Commands.Version(),
 };
-return await root.Parse(DockerArgs.SeparateContainerCommand(root, args)).InvokeAsync();
+// Ctrl+C and SIGTERM cancel the command (a second Ctrl+C ends the process), except while a container runs in the
+// foreground: then they go to the container, as docker run's signal proxy sends them
+using var interrupted = new CancellationTokenSource();
+int interrupts = 0;
+Action<PosixSignalContext> onSignal = context =>
+{
+    if (Interrupts.Handler is { } handler)
+    {
+        context.Cancel = true;
+        handler(context.Signal);
+    }
+    else if (Interlocked.Increment(ref interrupts) == 1)
+    {
+        context.Cancel = true;
+        interrupted.Cancel();
+    }
+};
+using var sigint = PosixSignalRegistration.Create(PosixSignal.SIGINT, onSignal);
+using var sigterm = PosixSignalRegistration.Create(PosixSignal.SIGTERM, onSignal);
+return await root.Parse(DockerArgs.SeparateContainerCommand(root, args))
+    .InvokeAsync(new InvocationConfiguration { ProcessTerminationTimeout = null }, interrupted.Token);
 
 namespace Nunkernel.Containers.Cli
 {
     internal static class Commands
     {
         // Milestones of docs/containers.md
-        private const int Run_ = 2, Storage = 3, Daemon_ = 4, Networks = 5;
+        private const string Helper = "2b", Storage = "3", Daemon_ = "4", Networks = "5", Processes = "6";
 
         public static Command Pull() => ImageCommands.Pull();
         public static Command Images() => ImageCommands.List();
@@ -35,87 +55,34 @@ namespace Nunkernel.Containers.Cli
             ImageCommands.Inspect(), ImageCommands.Prune(),
         };
 
-        public static Command Run() => new Command("run", "Create and start a container from an image (in the foreground unless -d)")
+        public static Command Container() => new Command("container", "Manage containers")
         {
-            new Argument<string>("IMAGE"),
-            new Argument<string[]>("COMMAND") { Arity = ArgumentArity.ZeroOrMore, Description = "The command and its arguments (everything after IMAGE)" },
-        }.With(ContainerOptions.All(detachable: true)).NotYet(Run_);
+            ContainerCommands.Run(), ContainerCommands.Create(), ContainerCommands.Start(), ContainerCommands.Stop(),
+            ContainerCommands.Kill(), ContainerCommands.Rm(), ContainerCommands.Ps("ls"), ContainerCommands.Logs(),
+            ContainerCommands.Exec(), ImageCommands.InspectCommand("inspect", "container"), ContainerCommands.Port(),
+            ContainerCommands.Wait(), ContainerCommands.Prune(),
+        };
 
-        public static Command Create() => new Command("create", "Create a container (its machine boots and waits for start)")
-        {
-            new Argument<string>("IMAGE"),
-            new Argument<string[]>("COMMAND") { Arity = ArgumentArity.ZeroOrMore },
-        }.With(ContainerOptions.All(detachable: false)).NotYet(Run_);
-
-        public static Command Start() => new Command("start", "Start containers")
-        {
-            new Argument<string[]>("CONTAINER") { Arity = ArgumentArity.OneOrMore },
-            new Option<bool>("--attach", "-a"),
-        }.NotYet(Run_);
-
-        public static Command Stop() => new Command("stop", "Stop containers: the stop signal, then SIGKILL after the timeout")
-        {
-            new Argument<string[]>("CONTAINER") { Arity = ArgumentArity.OneOrMore },
-            new Option<int?>("--timeout", "-t") { Description = "Seconds to wait before SIGKILL (default 10)" },
-            new Option<string?>("--signal", "-s"),
-        }.NotYet(Run_);
-
-        public static Command Kill() => new Command("kill", "Send a signal to containers (default SIGKILL)")
-        {
-            new Argument<string[]>("CONTAINER") { Arity = ArgumentArity.OneOrMore },
-            new Option<string?>("--signal", "-s"),
-        }.NotYet(Run_);
+        public static Command Run() => ContainerCommands.Run();
+        public static Command Create() => ContainerCommands.Create();
+        public static Command Start() => ContainerCommands.Start();
+        public static Command Stop() => ContainerCommands.Stop();
+        public static Command Kill() => ContainerCommands.Kill();
 
         public static Command Restart() => new Command("restart", "Restart containers")
         {
             new Argument<string[]>("CONTAINER") { Arity = ArgumentArity.OneOrMore },
             new Option<int?>("--timeout", "-t"),
-        }.NotYet(Run_);
+        }.NotYet(Helper);
 
-        public static Command Rm() => new Command("rm", "Remove containers")
-        {
-            new Argument<string[]>("CONTAINER") { Arity = ArgumentArity.OneOrMore },
-            new Option<bool>("--force", "-f") { Description = "Kill a running container first" },
-            new Option<bool>("--volumes", "-v") { Description = "Remove its anonymous volumes" },
-        }.NotYet(Run_);
-
-        public static Command Ps() => new Command("ps", "List containers")
-        {
-            new Option<bool>("--all", "-a"),
-            new Option<bool>("--quiet", "-q"),
-            new Option<string[]>("--filter", "-f") { Description = "label=K[=V], name=N, status=S, network=N" },
-            new Option<bool>("--no-trunc"),
-        }.NotYet(Run_);
-
-        public static Command Logs() => new Command("logs", "Show a container's output")
-        {
-            new Argument<string>("CONTAINER"),
-            new Option<bool>("--follow", "-f"),
-            new Option<bool>("--timestamps", "-t"),
-            new Option<string?>("--since"),
-            new Option<string?>("--until"),
-            new Option<string?>("--tail", "-n"),
-        }.NotYet(Run_);
-
-        public static Command Exec() => new Command("exec", "Run a command in a running container")
-        {
-            new Option<bool>("--interactive", "-i"),
-            new Option<bool>("--tty", "-t"),
-            new Option<bool>("--detach", "-d"),
-            new Option<string[]>("--env", "-e"),
-            new Option<string?>("--workdir", "-w"),
-            new Option<string?>("--user", "-u"),
-            new Argument<string>("CONTAINER"),
-            new Argument<string[]>("COMMAND") { Arity = ArgumentArity.OneOrMore },
-        }.NotYet(Run_);
+        public static Command Rm() => ContainerCommands.Rm();
+        public static Command Ps() => ContainerCommands.Ps();
+        public static Command Logs() => ContainerCommands.Logs();
+        public static Command Exec() => ContainerCommands.Exec();
 
         public static Command Inspect() => ImageCommands.Inspect(anyType: true);
 
-        public static Command Port() => new Command("port", "List a container's published ports")
-        {
-            new Argument<string>("CONTAINER"),
-            new Argument<string?>("PORT") { Arity = ArgumentArity.ZeroOrOne },
-        }.NotYet(Run_);
+        public static Command Port() => ContainerCommands.Port();
 
         public static Command Cp() => new Command("cp", "Copy files between a container and the host (CONTAINER:PATH)")
         {
@@ -123,12 +90,9 @@ namespace Nunkernel.Containers.Cli
             new Argument<string>("DESTINATION"),
         }.NotYet(Storage);
 
-        public static Command Top() => new Command("top", "Show a container's processes") { new Argument<string>("CONTAINER") }.NotYet(Run_);
+        public static Command Top() => new Command("top", "Show a container's processes") { new Argument<string>("CONTAINER") }.NotYet(Processes);
 
-        public static Command Wait() => new Command("wait", "Wait for containers to stop and print their exit codes")
-        {
-            new Argument<string[]>("CONTAINER") { Arity = ArgumentArity.OneOrMore },
-        }.NotYet(Run_);
+        public static Command Wait() => ContainerCommands.Wait();
 
         public static Command Network() => new Command("network", "Manage networks (names and aliases that containers reach each other by)")
         {
@@ -174,49 +138,10 @@ namespace Nunkernel.Containers.Cli
                 Console.WriteLine($"nunc {version}");
                 Console.WriteLine($" .NET {Environment.Version} on {RuntimeInformation.RuntimeIdentifier}");
                 Console.WriteLine(" containers: linux/arm64 (each in a Linux machine of its own)");
-                Console.WriteLine(" engine: not built yet (docs/containers.md)");
+                Console.WriteLine(" engine: in process (the daemon: docs/containers.md, milestone 4)");
                 return 0;
             });
             return command;
-        }
-    }
-
-    /// <summary>The options of <c>run</c> and <c>create</c>, as Docker names them.</summary>
-    internal static class ContainerOptions
-    {
-        public static IEnumerable<Option> All(bool detachable)
-        {
-            if (detachable)
-            {
-                yield return new Option<bool>("--detach", "-d") { Description = "Run in the background (needs the daemon)" };
-                yield return new Option<bool>("--rm") { Description = "Remove the container when it exits" };
-            }
-            yield return new Option<string?>("--name") { Description = "The container's name" };
-            yield return new Option<bool>("--interactive", "-i") { Description = "Keep stdin open" };
-            yield return new Option<bool>("--tty", "-t") { Description = "Allocate a terminal" };
-            yield return new Option<string[]>("--env", "-e") { Description = "Set an environment variable (K=V, or K to take the host's)" };
-            yield return new Option<string[]>("--env-file") { Description = "Read environment variables from a file" };
-            yield return new Option<string[]>("--publish", "-p") { Description = "Publish a port: [IP:][HOSTPORT:]PORT[/tcp]; no host port picks a free one" };
-            yield return new Option<bool>("--publish-all", "-P") { Description = "Publish every exposed port on a free host port" };
-            yield return new Option<string[]>("--volume", "-v") { Description = "Mount a volume or a host directory: SOURCE:TARGET[:ro]" };
-            yield return new Option<string[]>("--mount") { Description = "type=bind|volume|tmpfs,source=...,target=...[,readonly]" };
-            yield return new Option<string[]>("--tmpfs") { Description = "Mount a tmpfs: PATH[:OPTIONS]" };
-            yield return new Option<string?>("--network") { Description = "Connect to a network" };
-            yield return new Option<string[]>("--network-alias") { Description = "A name other containers on the network reach this one by" };
-            yield return new Option<string?>("--hostname", "-h") { Description = "The container's hostname" };
-            yield return new Option<string[]>("--add-host") { Description = "Add HOST:IP to /etc/hosts" };
-            yield return new Option<string?>("--entrypoint") { Description = "Override the image's entrypoint" };
-            yield return new Option<string?>("--workdir", "-w") { Description = "The working directory" };
-            yield return new Option<string?>("--user", "-u") { Description = "USER[:GROUP] or UID[:GID]" };
-            yield return new Option<string[]>("--label", "-l") { Description = "Set a label (K=V)" };
-            yield return new Option<string?>("--memory", "-m") { Description = "The container's memory (its machine's), e.g. 512m or 2g (default 1g)" };
-            yield return new Option<double?>("--cpus") { Description = "The container's CPUs (its machine's; whole numbers, at most 16)" };
-            yield return new Option<string?>("--restart") { Description = "no, on-failure[:N], always, unless-stopped" };
-            yield return new Option<string?>("--stop-signal") { Description = "The signal that stops the container" };
-            yield return new Option<int?>("--stop-timeout") { Description = "Seconds between the stop signal and SIGKILL" };
-            yield return new Option<string?>("--platform") { Description = "Only linux/arm64 runs (the guest is aarch64)" };
-            yield return new Option<string?>("--pull") { Description = "missing (default), always, never" };
-            yield return new Option<bool>("--cpu-native") { Description = "Run the guest's code on the host's own engine (x64; see docs/guest-cpu-engine.md)" };
         }
     }
 
@@ -232,9 +157,17 @@ namespace Nunkernel.Containers.Cli
         /// </summary>
         public static string[] SeparateContainerCommand(RootCommand root, string[] args)
         {
+            // nunc container run ...: the same, one level down
+            if (args.Length > 1 && args[0] == "container" && s_commandTaking.Contains(args[1]))
+                return [args[0], .. SeparateContainerCommand(root.Subcommands.First(c => c.Name == "container"), args[1..])];
+            return SeparateContainerCommand((Command)root, args);
+        }
+
+        private static string[] SeparateContainerCommand(Command parent, string[] args)
+        {
             if (args.Length == 0 || !s_commandTaking.Contains(args[0])) return args;
-            var command = root.Subcommands.First(c => c.Name == args[0]);
-            var valueTaking = command.Options.Where(o => o.Arity.MaximumNumberOfValues > 0)
+            var command = parent.Subcommands.First(c => c.Name == args[0]);
+            var valueTaking = command.Options.Where(o => o.Arity.MaximumNumberOfValues > 0 && o.ValueType != typeof(bool))
                 .SelectMany(o => o.Aliases.Prepend(o.Name)).ToHashSet(StringComparer.Ordinal);
             for (int i = 1; i < args.Length; i++)
             {
@@ -256,15 +189,8 @@ namespace Nunkernel.Containers.Cli
     {
         extension(Command command)
         {
-            /// <summary>Adds options to a command.</summary>
-            public Command With(IEnumerable<Option> options)
-            {
-                foreach (var option in options) command.Options.Add(option);
-                return command;
-            }
-
             /// <summary>Marks a command as not built yet: it says so, naming its milestone, and exits with 1.</summary>
-            public Command NotYet(int milestone)
+            public Command NotYet(string milestone)
             {
                 command.SetAction(parseResult =>
                 {
