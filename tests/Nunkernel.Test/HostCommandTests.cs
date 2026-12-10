@@ -333,4 +333,30 @@ public class HostCommandTests(HostCommandMachine fixture) : IClassFixture<HostCo
             Assert.True(m.Commands.Ready.IsCompletedSuccessfully);
         }
     }
+
+    [Fact]
+    public async Task ARestoreSyncsWhenTheSnapshotDidNotKnowTheGuestsNames()
+    {
+        // A sync that failed leaves the guest's names unknown (here: "gone" stays in /run/kw/bin although the table
+        // dropped it); a snapshot then and a restore with the same table must still sync the guest
+        HostCommandHandler one = _ => ValueTask.FromResult<HostCommandResult>(1);
+        KernelSnapshot snapshot;
+        await using (var m = BootedMachine.CreateOrSkip(o => o with { Commands = [new("keep", one), new("gone", one)] }))
+        {
+            await m.StartAsync(Token);
+            await m.ExecuteAsync("sh", ["-c", "printf '#!/bin/sh\\nexit 1\\n' > /tmp/fail; chmod +x /tmp/fail; mount --bind /tmp/fail /usr/bin/kwbox"],
+                new GuestProcessOptions { User = "root" }, Token);
+            await Assert.ThrowsAsync<HostCommandException>(() => m.Commands.RemoveAsync("gone", Token));
+            var r = await m.ExecuteAsync("sh", ["-c", "umount /usr/bin/kwbox; ls /run/kw/bin"], new GuestProcessOptions { User = "root" }, Token);
+            Assert.Equal("gone\nkeep\n", r.StandardOutput);
+            snapshot = await m.SnapshotAsync(new SnapshotOptions { Stop = true }, Token);
+        }
+
+        await using (var m = BootedMachine.CreateOrSkip(o => o with { Restore = snapshot, Commands = [new("keep", one)] }))
+        {
+            await m.StartAsync(Token);
+            var r = await m.ExecuteAsync("ls", ["/run/kw/bin"], cancellationToken: Token);
+            Assert.Equal("keep\n", r.StandardOutput);
+        }
+    }
 }
