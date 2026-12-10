@@ -6,11 +6,14 @@
     <Project Path="src/Nunkernel.GuestCpu/Nunkernel.GuestCpu.csproj" />
     <Project Path="src/Nunkernel.Host/Nunkernel.Host.csproj" />
     <Project Path="src/Nunkernel.Cli/Nunkernel.Cli.csproj" />
+    <Project Path="src/Nunkernel.Containers/Nunkernel.Containers.csproj" />
+    <Project Path="src/Nunkernel.Containers.Cli/Nunkernel.Containers.Cli.csproj" />
     <Project Path="src/Nunkernel.Wayland/Nunkernel.Wayland.csproj" />
     <Project Path="src/Nunkernel.Desktop.Windows/Nunkernel.Desktop.Windows.csproj" />
     <Project Path="src/Nunkernel.Tools.Inspect/Nunkernel.Tools.Inspect.csproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/Nunkernel.Containers.Test/Nunkernel.Containers.Test.csproj" />
     <Project Path="tests/Nunkernel.GuestCpu.Test/Nunkernel.GuestCpu.Test.csproj" />
     <Project Path="tests/Nunkernel.Host.Test/Nunkernel.Host.Test.csproj" />
     <Project Path="tests/Nunkernel.Runtime.Test/Nunkernel.Runtime.Test.csproj" />

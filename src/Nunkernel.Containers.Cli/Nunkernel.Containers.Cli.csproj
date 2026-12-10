@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>nunc</AssemblyName>
+    <RootNamespace>Nunkernel.Containers.Cli</RootNamespace>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <!-- As the main CLI: no dynamic PGO for the kernel's interpreter (docs/architecture.md, Huge functions) -->
+    <TieredPGO>false</TieredPGO>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="System.CommandLine" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Nunkernel.Containers\Nunkernel.Containers.csproj" />
+  </ItemGroup>
+
+</Project>

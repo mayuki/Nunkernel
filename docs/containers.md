@@ -1,0 +1,613 @@
+# Containers: research and design
+
+This document is the research and the design for running OCI (Docker) images on Nunkernel: pulling an image,
+running it as a container, and connecting that to the ecosystem through a Docker-compatible API, so that
+[Aspire](https://aspire.dev) and [Testcontainers for .NET](https://dotnet.testcontainers.org) can use Nunkernel in
+place of Docker. Nothing of it is built yet beyond the skeleton projects (see [Projects](#projects)); what is marked
+*verified* below was run in this repository's guest, with the commands in [Reproducing](#reproducing).
+
+## In short
+
+- **It is feasible.** The guest kernel has what containers need: all eight namespaces, cgroup v2 (with the `pids`
+  controller, `cgroup.freeze` and `cgroup.kill`), overlayfs, erofs, ext4, loop devices, veth, bridges, seccomp
+  filters. Images of linux/arm64 run as they are: the official `alpine`, `redis` and `postgres` images were pulled
+  from Docker Hub, unpacked and run in the guest in namespaces of their own, Redis answered the host through a
+  forwarded port, and PostgreSQL ran `initdb` and accepted connections 12 s after it was started (3 s with
+  `--cpu-native`).
+- **One micro-VM per container.** Each container is a `LinuxMachine` of its own (a sandbox), booted on the bundled
+  base initramfs (`kw.root=base`, BusyBox and kwbox, no distro image), with the image's layers as read-only disks
+  under an overlay and a writable ext4 disk. A machine with one CPU boots and runs a program in 0.3 s with the
+  precompiled kernel, four run side by side in one process, and each costs some 95 MiB besides what its guest uses.
+  Containers then get their own CPU thread, their own loopback (no port conflicts) and their own memory limit,
+  which a shared VM on the UP kernel would not give them.
+- **Images are pulled and converted on the host.** A C# client of the OCI distribution API pulls the linux/arm64
+  variant (the guest runs aarch64 code only), and each layer becomes an erofs image once, cached by its diff ID.
+  Unpacking in the guest works too (the prototype did it) but took 15 s for `postgres:17-alpine`.
+- **The container is started by the guest's own tools.** A script on the base initramfs assembles the root,
+  enters new mount, PID, UTS and IPC namespaces (`unshare`), moves the root in place (`mount --move` and `chroot`:
+  `pivot_root` is not allowed out of an initramfs) and runs the entrypoint as PID 1. `docker exec` is `nsenter`
+  into those namespaces. Both run over kwtty, so stdio, exit status and signals use what `LinuxMachine` already has.
+- **Three layers of API.** A library (`Nunkernel.Containers`: images, containers, networks, volumes), a Docker
+  Engine API daemon on top of it (Kestrel on a Unix socket, a named pipe or TCP), and a CLI (`nunc`) that a human
+  uses like `docker`.
+- **Testcontainers: feasible**, as a client of the Engine API: it pins API version 1.44 and uses some 30 endpoints.
+  Its resource reaper (Ryuk) can be emulated by the daemon. What it cannot run is an image without a linux/arm64
+  variant: SQL Server (`mcr.microsoft.com/mssql/server`, 2022 and 2025) and the classic Cosmos DB emulator among
+  them.
+- **Aspire: feasible with the real `docker` CLI** pointed at the daemon (`DOCKER_HOST` or a docker context). Aspire's
+  orchestrator (DCP) runs the `docker` executable from `PATH`, checks its version (25 or later) and parses its
+  output, so a `docker` look-alike would have to reproduce Docker's output exactly; the daemon only has to answer
+  the Engine API as Docker does, `/events` included. Aspire's container tunnel needs `docker build` and a binary of
+  the host's architecture, so it is turned off (`ASPIRE_ENABLE_CONTAINER_TUNNEL=false`) and containers reach the
+  host through `host.docker.internal`, which the guest's NAT already maps to the host's loopback.
+- **What it costs.** Guest code is emulated: start-up and CPU-bound work take seconds where Docker takes
+  milliseconds (the numbers below). There is no `docker build` at first, no IPv6, no published UDP port, and bind
+  mounts go through 9p (files show as uid 1000, `chown` is ignored).
+
+## What was checked
+
+### The guest kernel
+
+On the repository's kernel with Alpine (`--user root --exec`), then on the base shell (`--distro none`):
+
+| Feature | Result |
+|---|---|
+| Namespaces | `cgroup ipc mnt net pid time user uts` in `/proc/self/ns`; `unshare -m -u -i -n -p -f --mount-proc` gives PID 1, its own hostname and its own loopback; `unshare -U -r` maps root |
+| cgroups | cgroup v2 mounted by the base's `rc`; controllers: `pids` only; `cgroup.freeze`, `cgroup.kill`, PSI files |
+| File systems | `overlay erofs ext2/3/4 squashfs 9p fuse tmpfs vfat exfat iso9660` (`/proc/filesystems`) |
+| Block | kwblk disks (`/dev/wd*`, at most 16, attached at boot only: the driver has no hot-plug), `/dev/loop-control` and `losetup` |
+| Network devices | `veth`, `bridge`, `dummy` created with `ip link add`; `/dev/net/tun`; `ip_forward`; no IPv6; `/proc/net/ip_tables_names` absent |
+| Security | seccomp filters (`kill_process ... user_notif ... allow`), full capabilities as root |
+| Root | an overlay of the distro image with `pivot_root` working (Alpine); the base shell's root is the initramfs (rootfs), out of which `pivot_root` fails with EINVAL, as on any Linux, so a container root there is moved in place with `mount --move` and entered with `chroot` |
+| Tools | BusyBox 1.37 in the base initramfs: `unshare nsenter chroot switch_root pivot_root setpriv losetup mount ip brctl nc tar timeout`; kwbox (`tty serve`, `9p`, `vsock connect/listen`, `growfs`, `hotplug`, ...) |
+
+### Running images (the prototype)
+
+A Python script pulled the linux/arm64 manifests and layers from Docker Hub, the directory was mounted into the guest
+(9p), and a shell script on the base shell unpacked the layers onto a tmpfs (`tar -xzf` per layer, whiteouts
+removed), set up `/proc`, `/sys`, `/dev`, `/tmp` and `resolv.conf`, and ran the image's entrypoint and command in
+`unshare -m -u -i -p -f` with the root moved in place and the image's working directory. 4-core x64 host,
+precompiled kernel, `--mem 1024` (2048 for PostgreSQL); one run each:
+
+| Image | What ran | Result |
+|---|---|---|
+| `alpine:3.21` | `cat /etc/os-release; ps; wget http://example.com` | PID 1 in its namespace, its own hostname, the NAT works; 2.3 s from the host's command line to exit, the CLI's start included |
+| `redis:7-alpine` | `docker-entrypoint.sh redis-server` (which `chown`s `/data` and drops to `redis` with su-exec) | listening; the host's `PING`, `SET`, `GET` through `--forward 16379:6379` answered `+PONG +OK v` |
+| `postgres:17-alpine` | `docker-entrypoint.sh postgres` with `POSTGRES_PASSWORD` (initdb, then the server) | ready 12 s after the start; 3 s with `--cpu-native`. Unpacking its 296 MB in the guest took 15 s (9 s with `--cpu-native`) |
+| `redis:7-alpine` (running) | `nsenter -t PID -m -u -i -p -r -w sh -c ...` from the base shell | the exec sees the container's PIDs (it is PID 11, the container's init PID 1), hostname and root; `setpriv --reuid=999 --regid=1000` switches the user; SIGTERM to PID 1 without a handler is ignored (as in Docker), SIGKILL ends it |
+
+Things the prototype showed that the design takes care of: an image's `WorkingDir` must be applied (Redis's
+entrypoint `chown`s the current directory, which was `/`); the guest's default `RLIMIT_NOFILE` is 4,096 (Redis
+lowered `maxclients`; Docker gives 1,048,576); IPv6 sockets fail (`errno 97`), which images tolerate.
+
+Not verified: [crun](https://github.com/containers/crun) (a static arm64 binary of 1.8 MB) as the guest's OCI
+runtime. Running it in the guest was refused by this session's permission policy, so whether kwemu runs it (it uses
+`clone3`, the new mount API, and copies itself to a memfd) is open.
+
+### Machines in one process
+
+A file-based app (`#:project src/Nunkernel`) started machines with `kw.root=base`, 512 MiB and the precompiled
+kernel, and ran a shell loop of 20,000 iterations in each:
+
+| | Wall time | Working set | Threads |
+|---|---|---|---|
+| 1 machine | 3.3 s | 164 MiB | 50 |
+| 4 machines at once | 4.5 s | 447 MiB | 161 |
+
+Starting and stopping machines one after another (`ExecuteAsync("true")`, 256 MiB) takes 0.27–0.39 s each, and the
+process grows by about 85 MiB a machine (145 MiB after the first, 2,047 MiB after the 24th): kernel load contexts are
+never unloaded (`KernelLoadContext`), and the threads of a stopped machine's tasks, with its memory, stay until
+the process exits (architecture.md, Exit). From the 17th machine on, a start takes 1.2 s: past
+`KernelHost.MaxCpus` loads, the precompiled image is loaded again without its native code and the JIT compiles the
+kernel. A host that runs machines for a long time (the daemon) needs either the kernel's instances reused or a
+process per machine: see [Processes](#processes).
+
+### Images for linux/arm64
+
+The registries' indexes, read on 2026-12-10:
+
+| Image | linux/arm64 |
+|---|---|
+| `postgres`, `redis`, `valkey/valkey`, `rabbitmq`, `mongo`, `mysql`, `mariadb`, `nginx`, `nats`, `apache/kafka`, `confluentinc/cp-kafka`, `docker.elastic.co/elasticsearch/elasticsearch`, `quay.io/keycloak/keycloak`, `datalust/seq`, `axllent/mailpit`, `ollama/ollama`, `qdrant/qdrant`, `ghcr.io/microsoft/garnet` | yes |
+| `mcr.microsoft.com/azure-storage/azurite`, `.../azure-messaging/servicebus-emulator`, `.../azure-messaging/eventhubs-emulator`, `.../cosmosdb/linux/azure-cosmos-emulator:vnext-preview`, `.../dotnet/aspire-dashboard`, `.../azurelinux/base/core:3.0` | yes |
+| `testcontainers/ryuk:0.14.0`, `testcontainers/sshd:1.4.0` | yes |
+| `mcr.microsoft.com/mssql/server:2022-latest` and `:2025-latest`, `mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:latest` | **no** (linux/amd64 only) |
+
+The guest's user space is aarch64 code run by kwemu (or the guest CPU engine), and neither runs x86 code, so
+images without a linux/arm64 variant are refused at pull time, as Docker on an arm64 machine without emulation
+refuses them.
+
+## Goals and non-goals
+
+Goals, in order:
+
+1. An embedded API: a .NET program pulls an image and runs, inspects, execs into, stops and removes containers,
+   with ports, environment, volumes, bind mounts and networks, without Docker installed and without native code.
+2. A CLI, `nunc`, that a human uses like `docker` (`pull`, `run`, `ps`, `exec`, `logs`, ...).
+3. A Docker Engine API daemon complete enough for Testcontainers for .NET and, through the real `docker` CLI, for
+   Aspire's run mode (`aspire run`, `dotnet run` of an AppHost).
+
+Not goals (now): images of other architectures; `docker build` and BuildKit (later, see Milestones); Swarm,
+plugins, checkpoints; Docker Compose beyond what the Engine API gives the `docker compose` plugin for free;
+isolation against a hostile guest beyond what the machine already gives.
+
+## Architecture
+
+```text
+ Aspire (DCP) ── docker CLI ──┐
+ Testcontainers (Docker.DotNet)┼─► Docker Engine API daemon     Nunkernel.Containers.DockerApi (Kestrel:
+ nunc (CLI) ───────────────────┘   (unix socket / npipe / tcp)   versioned routes, hijacked streams, events, Ryuk)
+ a .NET program ─────────────────────────┐        │
+                                         ▼        ▼
+                              ContainerEngine                    Nunkernel.Containers
+            ┌──────────────┬──────────────┼──────────────┬───────────────┐
+        ImageStore     Containers      Networks        Volumes        Events, logs
+   (registry client,  (records,      (virtual nets,  (ext4 images,
+    content store,     state, logs)   DNS, routing)   9p binds)
+    layers → erofs)        │
+                           ▼
+                    ContainerSandbox  ── one per running (or created) container
+                     LinuxMachine (kw.root=base, generated initramfs with the agent)
+                       disks: layer erofs images (composite), rw ext4, volumes
+                       NetStack with a ContainerNetworkBackend (DNS, routes to other sandboxes)
+                       kwtty: the container's main process, exec, port forwards, 9p binds
+                           ▼
+                    guest: /kw/ctr scripts → losetup, overlay, mounts → unshare → mount --move, chroot → entrypoint
+```
+
+### Why a machine per container
+
+| | A machine per container | One shared machine, containers as namespaces |
+|---|---|---|
+| CPU | each container runs on its own host thread (the UP kernel) | every container shares the UP kernel's one thread, or the SMP kernel's CPUs, which cost more per program (architecture.md, Several CPUs) |
+| Ports | each container has its own loopback; the host forwards to it | containers share the guest's network, or each needs a netns, a veth and a relay for every published port |
+| Limits | `--memory` is the machine's memory, `--cpus` its CPUs | the guest has no memory or CPU controller (only `pids`) |
+| Disks | known at create time, attached at boot | the driver cannot add disks after boot, so layers pulled later need another path (9p, or a disk that grows) |
+| Faults | a guest panic ends one container | it ends all of them |
+| Cost | ~95 MiB and a kernel load per container; the guest JIT warms up per container | one kernel; the JIT's code is shared by containers of the same image |
+| Precedents | Kata Containers, Apple's Containerization framework | Docker Desktop, Podman machine, Colima |
+
+The first column is what Docker semantics need with the least work in the guest, and what makes parallel containers
+(Testcontainers runs them by the dozen) actually run in parallel. The guest agent is written so that it could later
+run several containers in one machine (a pod: `--network container:X`), but nothing depends on that.
+
+### The sandbox
+
+A sandbox is a `LinuxMachine` built for one container:
+
+- **Kernel and root.** The bundled kernel with `kw.root=base` on the command line: the base initramfs's `init` skips
+  the distro image and runs BusyBox `init`, whose `inittab` starts `kwbox tty serve` (kwtty on vsock port 1022). The
+  initramfs is the bundled one with a second cpio archive appended (the kernel unpacks concatenated archives) that
+  adds `/kw/ctr/` (the agent's scripts) and the container's spec files. Building a newc cpio in C# is a few dozen
+  lines.
+- **Disks.** `wda` is the image's layers (below), `wdb` the container's writable layer (an ext4 image made from the
+  kernel's data disk template, `KwsparseImage`, 4 GiB sparse, its label patched so that `init` does not mount it on
+  `/data`), `wdc` and on its named volumes. At most 16 disks.
+- **Memory and CPUs.** `--memory` (default 1 GiB: images like PostgreSQL need more than the base's 256 MiB), `--cpus`
+  (default 1).
+- **Network.** A `NetStack` of its own (user-mode NAT; `HostLoopback`), with a backend that resolves and routes the
+  names of the container's networks (see [Networking](#networking)).
+- **Guest code.** The engine's options choose the precompiled kernel and `--cpu-native` for every sandbox.
+- **When it boots.** At `create`, not at `start`: a created container's machine is up with its root assembled and
+  waits for `start`. Clients copy files into created containers (Testcontainers and Aspire both do, between create
+  and start), may exec before start, and the 0.3 s boot overlaps with the client's next request. A created
+  container left alone is shut down after a while and booted again when needed. An exited container has no
+  machine: `start` boots a new one on the same disks, so its writable layer survives (Docker semantics), and
+  `docker cp` from it boots one without starting the entrypoint.
+
+### Images
+
+**References.** `[registry/]repository[:tag][@digest]` with Docker's normalization: no registry means `docker.io`,
+a single name on Docker Hub gets `library/`, no tag and no digest means `latest`, and Docker Hub is reached at
+`registry-1.docker.io` (`ImageReference`, in the skeleton).
+
+**Pulling.** The OCI distribution API (v2): `GET /v2/<name>/manifests/<ref>` with the OCI and Docker media types
+in `Accept`, an image index (or Docker manifest list) resolved to `linux/arm64` (variant `v8` or none), then the
+manifest, the config and the layers (`GET /v2/<name>/blobs/<digest>`), each checked against its digest.
+Authentication: anonymous bearer tokens from the realm of `WWW-Authenticate`, basic and bearer credentials from
+`~/.docker/config.json` (`auths`, `credHelpers`, `credsStore`: the helper `docker-credential-<name> get`), and,
+through the daemon, the client's `X-Registry-Auth`. Media types: OCI and Docker v2 schema 2; layers `tar`,
+`tar+gzip` and `tar+zstd` (`ZstandardStream`, in `System.IO.Compression` from .NET 11; on .NET 10 zstd layers are
+refused). Schema 1 manifests and foreign (non-distributable) layers are refused.
+
+**Store.** Under the engine's directory (`NUNKERNEL_CONTAINERS_DIR`; default `~/.local/share/nunkernel/containers`,
+`%LOCALAPPDATA%\Nunkernel\containers` on Windows), not the download cache, since containers and volumes are data:
+
+```text
+blobs/sha256/<hex>          manifests, configs and compressed layers as pulled (kept for push and save; prunable)
+layers/<diff-id hex>.erofs  layers converted for the guest
+images.json                 repository:tag and repository@digest → manifest digest; image ID = config digest
+containers/<id>/            container.json (spec and state), rw.img, log (JSON lines), archives to apply at start
+volumes/<name>/             volume.json, volume.img
+networks/<id>.json
+run/docker.sock             the daemon's socket (Linux, macOS)
+```
+
+The store is shared by the daemon and in-process users of the library; writes take a lock file per area.
+
+**Layers for the guest.** Each layer is converted once, while it is pulled, into an erofs image: the tar stream
+(`System.Formats.Tar`: PAX and GNU long names, hard links, devices, `SCHILY.xattr.*`) is decompressed, its diff ID
+checked against the config's `rootfs.diff_ids`, file data written to the image as it comes, and the metadata
+(extended inodes with uid, gid, mode and mtime; directories; xattrs; inline symlinks) after it. OCI whiteouts become
+overlayfs ones: `.wh.NAME` a character device 0/0 named `NAME`, `.wh..wh..opq` the directory's
+`trusted.overlay.opaque=y`. The writer is uncompressed erofs only, a few hundred lines; tests check it against
+`fsck.erofs` from erofs-utils where it is installed and by mounting it in the guest. This is what containerd's erofs
+snapshotter does, and erofs is what the distro images already are.
+
+**The root in the guest.** The layers of an image are one disk: a `CompositeBlockDevice` (new) that lays the
+layers' erofs files end to end at aligned offsets, read in place. The agent attaches each with
+`losetup -r -o OFFSET` and mounts it, and the root is
+`overlay lowerdir=lN:...:l1,upperdir=/kw/rw/upper,workdir=/kw/rw/work`. Layers are shared between images and never
+copied. (Until the erofs writer exists, the first milestone unpacks the layers in the guest onto the writable
+disk at the container's first start, as the prototype did.)
+
+**What the engine keeps per image:** the config's `Env`, `Entrypoint`, `Cmd`, `WorkingDir`, `User`,
+`ExposedPorts`, `Volumes`, `Labels`, `StopSignal`, `Healthcheck`, for inspect and for creating containers.
+
+### The guest agent
+
+The first agent is shell, on the base initramfs's BusyBox, in `/kw/ctr/`, run over kwtty as root. The pieces it uses
+are the ones verified above.
+
+- **`start`** is the container's main process. kwtty's OPEN carries the arguments (entrypoint and command, so no
+  shell quoting) and the environment exactly; the spec (user, working directory, hostname, mounts, rlimits) is in
+  files of the generated initramfs. It assembles the root (loop devices, erofs, ext4, overlay), mounts the volumes
+  and the bind mounts (`kwbox 9p` for host directories) and `tmpfs` mounts into it, fills an empty new volume from
+  the image's content at its path (Docker's copy-up), writes `/etc/hosts`, `/etc/hostname` and
+  `/etc/resolv.conf`, extracts the archives that were copied in before the start, then
+  `exec unshare -m -u -i -p -f /kw/ctr/init "$@"`.
+- **`init`** (PID 1 of the new PID namespace until it execs) mounts `proc`, `sysfs`, a `tmpfs` `/dev` with the
+  standard device nodes, `devpts`, `/dev/shm` and `mqueue` in the root, moves the root onto `/`
+  (`mount --rbind R R; cd R; mount --move . /`), raises `RLIMIT_NOFILE` to 1,048,576, and execs the entrypoint
+  under `chroot` in the working directory, as the image's or the request's user. The entrypoint is then PID 1, as
+  in Docker. Which BusyBox tool sets the user from outside the new root (the image may have none of its own) is
+  settled in milestone 2: `nsenter`'s `-r`, `-w`, `-S` and `-G` do all four steps, but only `-r` and `-w` were run
+  (for exec, below).
+- **Exec** is `nsenter -t PID -m -u -i -p -r -w<dir> -- CMD` over a kwtty session of its own, with the exec's
+  environment (verified), and `-S UID -G GID` for another user (not yet run).
+- **Signals.** `docker stop` sends the image's `StopSignal` (SIGTERM by default) to the container's PID 1
+  (`kill -SIG PID` over kwtty), waits the timeout, sends SIGKILL, and if the main process still has not ended the
+  host powers the machine off. When the main process ends, kwtty reports its exit status (or signal: exit code
+  128+N) and the machine is stopped.
+- **Network.** The container stays in the machine's network namespace: its `eth0`, its loopback. A port published
+  on the host reaches the guest's 127.0.0.1, where a server bound to 0.0.0.0 or 127.0.0.1 accepts it, and a
+  container's `/proc/net/tcp` shows its own listeners (Testcontainers' internal port check reads it).
+- **Pause** freezes the container's cgroup (`cgroup.freeze`); **top** is `ps` in the namespace.
+
+What shell cannot do well: supplementary groups and capability sets for the user (`nsenter -S/-G` would set uid and
+gid only; Docker also sets the user's groups from the image's `/etc/group` and a default capability set), seccomp
+profiles, and anything that needs a long-lived process watching the container (health checks run from the host,
+so this is not urgent). Two candidates replace it later, behind the same host interface: crun with an OCI runtime
+spec generated on the host (not yet run in the guest), or an agent of our own in C#, built with Native AOT for
+linux-arm64 (`eng/build-guest-aot.sh` already cross-builds one; such a program starts in well under a second in the
+guest).
+
+### Networking
+
+**Out.** Each sandbox's `NetStack` gives the container `10.0.2.15`, a gateway and DNS, and terminates its TCP and
+UDP on host sockets: the container reaches what the host process reaches.
+
+**To the host.** `host.docker.internal`, `gateway.docker.internal`, `host.containers.internal` and
+`host.testcontainers.internal` resolve to the gateway, 10.0.2.2, which `HostLoopback` maps to the host's 127.0.0.1,
+as Docker Desktop and OrbStack map `host.docker.internal` (Aspire's projects listen on the host's loopback).
+
+**In: published ports.** `-p HOSTIP:HOSTPORT:PORT` is a `PortForward`: a host listener (127.0.0.1 or the given
+address; a free port when HOSTPORT is empty or 0, which is how Testcontainers and Aspire publish everything) whose
+connections go over vsock to the guest's 127.0.0.1:PORT (kwtty CONNECT). TCP only: published UDP needs a relay in
+the guest (later).
+
+**Between containers.** Docker networks are the engine's: a network has an ID, a name, a subnet (172.18.0.0/16 and
+on), and members with an IP, a name and aliases. A sandbox's `NetStack` gets a `ContainerNetworkBackend` (an
+`INetworkBackend`) that wraps `SocketNetworkBackend`:
+
+- `LookupAsync(name)`: a container name, hostname or alias on one of this container's networks resolves to that
+  container's IP; anything else goes to the host's resolver. (The guest's DNS server, 10.0.2.3, asks the backend.)
+- `Connect(ip, port)`: an IP of a container on a shared network is connected over vsock to that container's
+  sandbox (`ConnectGuestAsync(port)`), which needs no packet routing between machines: `NetStack` terminates the
+  TCP connection anyway, since the address is not on its subnet. Other addresses go to host sockets.
+
+So `postgres:5432` from one container reaches PostgreSQL in another with names and aliases, which is what Aspire
+(`<resource>.dev.internal`) and Testcontainers (network aliases) use. What it does not give: the container's own
+`eth0` says 10.0.2.15 while inspect says 172.18.0.N, so software that announces its own IP to its peers (Kafka's
+advertised listeners left to default, cluster protocols) or talks UDP to another container does not work yet.
+`NetStack` with a configurable subnet (DHCP handing out the network IP, ARP answered for the peers) is the next
+step, and an Ethernet switch between the stacks the one after.
+
+### Volumes, bind mounts, files
+
+- **Named and anonymous volumes** are ext4 images (from the same template, 4 GiB sparse) attached as disks, so
+  ownership, permissions, hard links and `fsync` behave (PostgreSQL insists that its data directory belongs to it,
+  which 9p cannot give). An image's `VOLUME` paths get anonymous volumes, as in Docker, removed with the container
+  by `rm -v`. A volume is in one running sandbox at a time; a second container that mounts a volume in use fails
+  (Docker allows it; rare in the targeted uses).
+- **Bind mounts** of host directories are 9p (`P9Server`, `kwbox 9p`), with its limits: every file shows uid and
+  gid 1000, `chown` is ignored, no hard links, no device files. Windows paths (`C:\src`) are accepted as sources.
+- **tmpfs mounts** are tmpfs in the guest.
+- **Copying files** (`docker cp`, `PUT/GET /containers/{id}/archive`): into a running or created container, the tar
+  stream goes to `tar -x` in the guest over kwtty (the created container's machine is up); reading one is
+  `tar -c` there, with the `X-Docker-Container-Path-Stat` header from a `stat` of the path. For an exited
+  container a machine is booted without the entrypoint.
+
+### Logs, events, health
+
+The host keeps each container's stdout and stderr as JSON lines (`{"log","stream","time"}`, Docker's json-file
+format) next to its record; `logs` reads them with `follow`, `since`, `until`, `tail` and `timestamps`. The engine
+raises Docker's events (container `create`, `start`, `die` with `exitCode`, `stop`, `kill`, `destroy`, `pause`,
+`health_status`; network `create`, `connect` and `disconnect` with the `container` attribute, `destroy`; volume and
+image events), which `/events` streams with filters. A `HEALTHCHECK` (image or request) runs from the host as an
+exec on its interval and sets `State.Health`.
+
+### Processes
+
+A guest bug in a machine on a guarded memory ends the whole process (architecture.md, Guarded memory), and the
+measurements above show that a process keeps about 85 MiB for every machine it has run. So:
+
+- The library runs sandboxes **in its own process** by default, which suits a program, a test run or the CLI's
+  one-shot `run`.
+- The daemon runs each sandbox in **a helper process** of its own (`nunc sandbox`, the role of a containerd shim):
+  one `LinuxMachine`, the agent's host side, the port forwards, and a small RPC over a Unix socket or named pipe.
+  A crash or a leak then stays with one container, the memory of a removed container goes back to the system,
+  and sandboxes can outlive a restart of the daemon. It costs a .NET process start (about 0.1 s) per container.
+- `Nunkernel.Host` should still learn to tear a machine down (unwind its parked task threads, free its memory) and
+  to reuse a stopped machine's loaded kernel for the next one; until it does, the in-process mode documents its
+  growth.
+
+### The Docker Engine API daemon
+
+Kestrel minimal APIs (`Nunkernel.Containers.DockerApi`), listening on a Unix socket (`run/docker.sock` in the
+store), a named pipe on Windows (`\\.\pipe\nunkernel_engine`) and optionally `tcp://127.0.0.1:PORT`, without TLS.
+`nunc daemon` runs it in the foreground; `nunc context` creates a docker context named `nunkernel` and prints the
+`DOCKER_HOST` line.
+
+- **Versions.** Routes are accepted with and without `/v1.NN`, from 1.44 (what Testcontainers pins) up to the
+  version reported; `_ping` (GET and HEAD) answers `API-Version` with the highest
+  version implemented, and the `docker` CLI negotiates down to it. `/version` reports `Os: linux`,
+  `Arch: arm64`, `ApiVersion`, `MinAPIVersion: 1.44` and a component naming Nunkernel. `/info` reports the store,
+  counts, `OSType: linux`, `Architecture: aarch64`, `IndexServerAddress`, CPUs and memory.
+- **Wire details.** JSON in either case (clients send `TTY`, `HostIp`); errors as `{"message"}` with Docker's
+  statuses (404 for unknown objects, which clients branch on; 409 for a name in use or a running container) and
+  Docker's message texts where clients match them (`No such container`, `... is already in progress`).
+  Attach and exec start hijack the connection: 101 with `Upgrade: tcp` (Kestrel's `IHttpUpgradeFeature`), then the
+  raw stream, multiplexed with 8-byte headers unless the container has a TTY. An exec's exit code is set before
+  its stream is closed.
+- **Endpoints.** What Testcontainers, the `docker` CLI's common commands and Aspire's DCP use:
+
+| Area | Endpoints |
+|---|---|
+| System | `GET/HEAD /_ping`, `GET /version`, `GET /info`, `GET /events` (stream; filters `type`, `container`, `label`, `event`), `GET /system/df` |
+| Images | `GET /images/json`, `GET /images/{name}/json`, `POST /images/create` (`fromImage`, `tag`, `platform`; progress as JSON messages), `DELETE /images/{name}`, `POST /images/{name}/tag`, `POST /images/prune` |
+| Containers | `GET /containers/json` (`all`, filters `label` (both forms), `name`, `id`, `network`, `status`), `POST /containers/create` (`name`, `platform`), `GET /containers/{id}/json`, `POST /containers/{id}/start`, `stop` (`t`, `signal`), `restart`, `kill` (`signal`), `pause`, `unpause`, `wait` (`condition`), `rename`, `DELETE /containers/{id}` (`force`, `v`), `GET /containers/{id}/logs`, `POST /containers/{id}/attach`, `PUT/GET/HEAD /containers/{id}/archive`, `GET /containers/{id}/top`, `GET /containers/{id}/stats` (`stream=false`), `POST /containers/{id}/resize`, `POST /containers/prune` |
+| Exec | `POST /containers/{id}/exec`, `POST /exec/{id}/start`, `GET /exec/{id}/json`, `POST /exec/{id}/resize` |
+| Networks | `GET /networks`, `GET /networks/{id}`, `POST /networks/create`, `POST /networks/{id}/connect`, `disconnect`, `DELETE /networks/{id}`, `POST /networks/prune` |
+| Volumes | `GET /volumes`, `GET /volumes/{name}`, `POST /volumes/create`, `DELETE /volumes/{name}`, `POST /volumes/prune` |
+| Later | `POST /build` and BuildKit's `/session` and `/grpc`, `GET /images/{name}/get`, `POST /images/load`, `POST /images/{name}/push` |
+
+- **Create.** The body's `Image`, `Cmd`, `Entrypoint`, `Env`, `WorkingDir`, `User`, `Hostname`, `Labels`,
+  `ExposedPorts`, `Tty`, `OpenStdin`, `StopSignal`, `Healthcheck`; `HostConfig.PortBindings`, `Binds` and `Mounts`
+  (bind, volume, tmpfs), `AutoRemove`, `RestartPolicy`, `ExtraHosts`, `Memory`, `NanoCpus`, `Privileged` (accepted,
+  meaningless in a machine of its own), `NetworkMode`; `NetworkingConfig.EndpointsConfig` keyed by network name or
+  ID, with `Aliases`. Unknown fields are ignored. Inspect returns Docker's shape with every field clients read
+  (`State.Status` one of Docker's six values, RFC 3339 times, `Config`, `Mounts`, `NetworkSettings.Ports` and
+  `Networks` with `NetworkID`, `IPAddress`, `Gateway`, `MacAddress`, `Aliases`).
+- **Ryuk.** Testcontainers starts `testcontainers/ryuk` with the Docker socket mounted, privileged, and talks to it
+  over TCP. The daemon recognises the image and runs the reaper itself, without a sandbox: a container record whose
+  port 8080 is a host listener, whose log says `Started`, and which answers `ACK` to each `label=...` line and,
+  10 s after its last connection closes, removes the containers, networks, volumes and images with those labels.
+  (Running the real Ryuk would need the daemon's socket inside the guest, which a vsock relay could give later.)
+
+### The CLI
+
+`nunc` (`Nunkernel.Containers.Cli`) has Docker's command names and the flags that matter, so that a human types
+what they would type for `docker`:
+
+```text
+nunc pull IMAGE                      nunc images | rmi | image inspect | image prune
+nunc run [-d] [-it] [--rm] [--name N] [-e K=V] [-p [IP:]HOST:PORT] [-v SRC:DST[:ro]] [--network N]
+         [--network-alias A] [--entrypoint E] [-w DIR] [-u USER] [--memory M] [--cpus N] IMAGE [CMD...]
+nunc create | start | stop | kill | restart | rm | ps | logs [-f] | exec [-it] | inspect | port | cp | top | wait
+nunc network create | ls | inspect | connect | disconnect | rm
+nunc volume create | ls | inspect | rm | prune
+nunc system info | df | prune         nunc daemon [--socket PATH] [--tcp PORT]       nunc context
+```
+
+It talks to the daemon over the Engine API when one is running (so the CLI is also a client test of the daemon), and
+otherwise runs the engine in its own process: images and inspection work on the store directly, and `run` runs the
+container in the foreground (`-d` needs the daemon, and says so). Options for the machines (`--precompile`,
+`--cpu-native`, `--kernel`) are the main CLI's.
+
+## Aspire
+
+What Aspire 13.6 and 17.0 (and the DCP versions they ship) require, from their sources:
+
+- **The runtime is the `docker` executable.** `ASPIRE_CONTAINER_RUNTIME` accepts `docker`, `podman` and `wslc`, and
+  DCP runs that name from `PATH`; no path or other runtime can be configured. DCP's health check, every 5 s, is
+  `docker --version` (it must say `Docker version X.Y.Z`, 25 or later) and
+  `docker network ls --no-trunc --format "{{json .}}"`. `aspire doctor` also reads `docker version -f json` and
+  warns below 28. So the real Docker CLI is needed, pointed at the daemon; a look-alike `docker` would have to match
+  the CLI's output byte for byte (Podman needed 2,000 lines of its own parser in DCP).
+- **What DCP runs.** `docker create` (with `--network name=<network ID>,alias=...`, `--mount`,
+  `-p 127.0.0.1::PORT`, `-e`, `--label`, `--entrypoint`), `container inspect`, `container cp` (a tar into the
+  created container), `container start`, `stop -t 10`, `rm -v`, `container ls` with label filters,
+  `container logs --follow --timestamps`, `network create`/`inspect`/`connect`/`rm`, `volume create`/`inspect`/`rm`,
+  `image pull`/`inspect`, `exec`, and two long-running `docker events --filter type=container|network` streams that
+  drive its reconciliation. Every one of these is a plain Engine API call, listed above.
+- **Networks and names.** One network per app (`aspire-session-network-...`, or `aspire-persistent-network-...` with
+  persistent containers); containers join it by network ID with the aliases `<resource>` and
+  `<resource>.dev.internal`, which other containers use. Published ports are random ports on the host's
+  127.0.0.1, behind DCP's proxies.
+- **Persistent containers** (`ContainerLifetime.Persistent`) are found again by name and a `lifecycle-key` label on
+  the next run, and their networks and volumes are kept: the daemon keeps containers, networks, volumes and labels
+  across its own restarts (a persistent container keeps running as long as the daemon, or its helper process,
+  does).
+- **The container tunnel** (on by default since 13.3) builds an image with `docker build` from
+  `mcr.microsoft.com/azurelinux/base/core:3.0` plus a DCP binary built for the host's architecture, so it can run
+  neither without a build nor, on an x64 host, in an arm64 guest. With `ASPIRE_ENABLE_CONTAINER_TUNNEL=false`
+  containers reach the host's projects at `host.docker.internal`, which the guest resolves to the host's loopback.
+- **Not available:** `AddDockerfile` and anything else that builds (until `docker build` is), SQL Server
+  (`AddSqlServer`) and the classic Cosmos DB emulator (amd64 only), publishing (`aspire publish` and `deploy` use
+  `buildx`, `push` and `compose`).
+
+Set-up, once the daemon exists:
+
+```bash
+nunc daemon &                                   # or a service
+docker context use nunkernel                    # created by `nunc context`; or DOCKER_HOST=unix://.../docker.sock
+export ASPIRE_CONTAINER_RUNTIME=docker ASPIRE_ENABLE_CONTAINER_TUNNEL=false
+aspire run
+```
+
+Verdict: feasible for apps whose containers have linux/arm64 images (PostgreSQL, Redis/Valkey/Garnet, RabbitMQ,
+MongoDB, MySQL, Kafka, Azurite, the Service Bus and Event Hubs emulators, Keycloak, Seq, ...). Start-up takes seconds
+per container rather than Docker's fraction of a second, and the container tunnel stays off.
+
+## Testcontainers
+
+What Testcontainers for .NET 4.17 (and `main`, 4.18) requires, from its sources and its client's
+(`Docker.DotNet.Enhanced`):
+
+- **Finding the daemon.** `DOCKER_HOST` (or `docker.host` in `~/.testcontainers.properties`): `unix://PATH`,
+  `npipe://./pipe/NAME` and `tcp://HOST:PORT` all work. Docker contexts are consulted only after
+  `/var/run/docker.sock`, and never on Windows, so `DOCKER_HOST` is the reliable way.
+- **API.** Version 1.44 pinned (every path is `/v1.44/...`); only `_ping` must answer for discovery; `/version`'s
+  `Os` must be present (it is searched for "Windows"). The endpoints are the ones above: image inspect and pull with
+  `X-Registry-Auth` always sent, create with `PortBindings` `HostPort: ""` for random ports and `Mounts` (never
+  `Binds`), archive PUT after create and before start (absolute entry names; parents created), archive GET with
+  `X-Docker-Container-Path-Stat`, start, inspect (polled), logs, attach, exec create/start/inspect, wait, stop,
+  delete with `force` and `v`, networks with aliases, volumes, label filters in both forms.
+- **Wait strategies.** `UntilInternalTcpPortIsAvailable` execs
+  `/bin/sh -c "true && (grep -i ':0*HEX' /proc/net/tcp* || nc -vz -w 1 localhost PORT || /bin/bash -c '</dev/tcp/localhost/PORT')"`
+  in the container: it sees its own listeners, since it shares the machine's network. The others are exec exit
+  codes (the modules' `pg_isready`, `redis-cli ping`), log lines, HTTP or TCP from the host to the mapped port,
+  `State.Health`, and archive reads.
+- **Mapped ports.** For a Unix socket or named pipe the host is 127.0.0.1 and the port
+  `NetworkSettings.Ports["P/tcp"][0].HostPort`, which must be filled within 15 s of the start: the daemon binds the
+  listeners when it starts the container.
+- **Ryuk** is emulated by the daemon (above); `TESTCONTAINERS_RYUK_DISABLED=true` also works, and then containers
+  of a crashed test run are left behind.
+- **Host ports for containers** (`ExposeHostPortsAsync`) run `testcontainers/sshd` and route containers to it by IP
+  on a network named `bridge`: they need the inter-container routing above, and a `bridge` network that exists.
+- **Not available:** images without linux/arm64 (Testcontainers.MsSql among the modules),
+  `ImageFromDockerfileBuilder` (needs a build), Compose.
+
+Set-up:
+
+```bash
+export DOCKER_HOST=unix://$HOME/.local/share/nunkernel/containers/run/docker.sock   # Windows: npipe://./pipe/nunkernel_engine
+dotnet test
+```
+
+Verdict: feasible, and the better first target: its API surface is smaller than Aspire's, it needs no `docker` CLI,
+and its own module tests (PostgreSQL, Redis, RabbitMQ, Kafka, ...) are a ready acceptance suite.
+
+## Public API (sketch)
+
+```csharp
+using Nunkernel.Containers;
+
+await using var engine = await ContainerEngine.OpenAsync(new ContainerEngineOptions
+{
+    // StoreDirectory, KernelPath, Precompile = true, GuestCpu = true, SandboxHosting = InProcess | Process
+});
+
+await engine.Images.PullAsync("redis:7-alpine", progress: null);
+
+await using var redis = await engine.Containers.CreateAsync(new ContainerSpec
+{
+    Image = "redis:7-alpine",
+    Name = "cache",
+    Environment = { ["REDIS_ARGS"] = "--save ''" },
+    Ports = [new PortBinding(ContainerPort: 6379)],             // a free host port on 127.0.0.1
+    Mounts = [Mount.Volume("redis-data", "/data")],
+    Networks = [new NetworkAttachment("app", Aliases: ["cache"])],
+    MemoryMiB = 512,
+});
+await redis.StartAsync();
+int port = redis.GetHostPort(6379);
+
+ContainerExecResult ping = await redis.ExecAsync(["redis-cli", "ping"]);
+await foreach (ContainerLogEntry line in redis.GetLogsAsync(follow: false)) Console.WriteLine(line.Text);
+await redis.StopAsync(TimeSpan.FromSeconds(10));
+await redis.RemoveAsync(removeVolumes: true);
+```
+
+Containers, networks and volumes are also reachable by ID and name (`engine.Containers.Get("cache")`), and the engine
+raises events (`engine.Events`). The daemon is a thin translation of the Engine API onto these types, which keeps the
+Docker shapes (inspect JSON, filters) in `Nunkernel.Containers.DockerApi` rather than in the library.
+
+## Projects
+
+| Project | Contents | State |
+|---|---|---|
+| `src/Nunkernel.Containers` | The engine: image references, registry client, store, layer conversion, sandboxes, networks, volumes | `ImageReference` only |
+| `src/Nunkernel.Containers.Cli` | `nunc`, the Docker-like CLI (System.CommandLine) | the command tree; commands not built yet say so |
+| `src/Nunkernel.Containers.DockerApi` | The Engine API daemon (ASP.NET Core) | not created yet |
+| `tests/Nunkernel.Containers.Test` | Unit tests (and, later, ones that boot sandboxes) | `ImageReference` tests |
+
+## Milestones
+
+1. **Images.** The registry client (bearer and basic auth, credential helpers, indexes resolved to linux/arm64,
+   digests checked), the store, `nunc pull`, `images`, `rmi`, `image inspect`. Test: pull the images of the table
+   above; refuse SQL Server with a clear message.
+2. **Run.** The sandbox (generated initramfs, the shell agent, the writable ext4 disk, layers unpacked in the guest
+   for now), `ContainerEngine` in process, `nunc run` in the foreground with `--rm`, `-e`, `-w`, `-u`,
+   `--entrypoint`, `-p`, exit codes and logs; exec, stop, kill. Test: alpine, redis, postgres as in the prototype.
+3. **Layers as erofs.** The erofs writer, `CompositeBlockDevice`, overlay in the guest; volumes, bind mounts, tmpfs,
+   archives in and out.
+4. **The daemon and Testcontainers.** Kestrel on a socket, pipe and TCP; the endpoints above; events; Ryuk;
+   persistent state. Test: Testcontainers' PostgreSQL, Redis, RabbitMQ and generic-container tests against it.
+5. **Networks and Aspire.** Networks with names, aliases and routes between sandboxes; `host.docker.internal`;
+   the `docker` CLI's commands as DCP runs them; persistent containers across restarts. Test: an AppHost with
+   PostgreSQL, Redis and a project, under `aspire run`.
+6. **Processes.** The sandbox helper process for the daemon; machine teardown and kernel reuse in
+   `Nunkernel.Host`.
+7. **Later.** TTYs (kwtty's TERM option and `Resize`: `docker run -it`, `docker attach`), health checks, stats,
+   restart policies, published UDP, `NetStack` subnets, crun or a Native AOT agent, several containers in one
+   machine, `docker build` (BuildKit in a sandbox, or a builder of our own for simple Dockerfiles), image save and
+   load, push.
+
+## Risks and open questions
+
+- **Speed.** Guest code is emulated. PostgreSQL's 12 s (3 s with `--cpu-native`) is fine for a test suite that
+  starts it once; a suite that starts many containers will feel it. `--cpu-native` (x64 Linux, and Windows as far
+  as Wine shows) should be the default where it runs.
+- **Memory.** About 95 MiB per sandbox besides the guest's own use, and guest memory sized for the image (1 GiB
+  default). Ten containers are a few GiB.
+- **Windows hosts.** Everything is managed code and runs there in principle (the named pipe for the daemon, Docker's
+  static `docker.exe` for Aspire), but none of it has been run on Windows.
+- **Docker's version number.** `aspire doctor` warns when the server's `Version` is below 28. Whether `/version`
+  reports a Docker-like version for that (with Nunkernel's own in `Components`, as Podman does with its API) or only
+  Nunkernel's, and accepts the warning, is to be decided.
+- **crun.** Not run yet (see What was checked). If it runs under kwemu it gives Docker's process semantics
+  (groups, capabilities, rlimits, seccomp) for free, and the agent shrinks to setting up the root and the mounts.
+- **Image coverage.** Anything amd64-only is out of reach; that includes SQL Server, which many .NET developers use
+  with both Aspire and Testcontainers.
+
+## Reproducing
+
+The kernel features (as root on Alpine, or on the base shell with `--distro none`):
+
+```bash
+dotnet run --project src/Nunkernel.Cli -c Release -- --precompile --user root --exec \
+  'cat /proc/filesystems; ls -l /proc/self/ns; cat /sys/fs/cgroup/cgroup.controllers;
+   unshare -m -u -i -n -p -f --mount-proc sh -c "echo pid=\$\$; hostname ctr; ip link; ps";
+   ip link add v0 type veth peer name v1 && ip link add br0 type bridge && echo ok'
+```
+
+A container root on the base shell, given the image's layers (`layer0.tar.gz`, ...) in a host directory `img`
+(any OCI client fetches them; the prototype used a 60-line Python script against `registry-1.docker.io`):
+
+```bash
+dotnet run --project src/Nunkernel.Cli -c Release -- --precompile --distro none --mem 1024 --user root \
+  --mount img:/img:ro --forward 16379:6379 --exec '
+  R=/tmp/ctr/rootfs; mkdir -p /tmp/ctr && mount -t tmpfs -o size=512m tmpfs /tmp/ctr && mkdir -p $R
+  for l in /img/layer*.tar.gz; do tar -xzf $l -C $R; done
+  mkdir -p $R/proc $R/sys $R/dev $R/tmp; echo "nameserver 10.0.2.3" > $R/etc/resolv.conf
+  exec unshare -m -u -i -p -f sh -c "
+    mount --make-rprivate /; mount --rbind /dev $R/dev; mount -t proc proc $R/proc
+    mount -t sysfs sysfs $R/sys; mount -t tmpfs tmpfs $R/tmp; hostname ctr1
+    mount --rbind $R $R; cd $R && mount --move . / && exec chroot . sh -c \"cd /data && exec docker-entrypoint.sh redis-server --protected-mode no\""'
+```
+
+Machines in one process: a file-based app with `#:project src/Nunkernel/Nunkernel.csproj` that creates
+`LinuxMachine`s with `ExtraCommandLine = "kw.root=base"` and `Precompile = true`, starts them, and runs
+`ExecuteAsync` on each (`dotnet run app.cs -c Release`).
