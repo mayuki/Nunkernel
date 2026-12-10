@@ -16,6 +16,7 @@
   <ItemGroup>
     <InternalsVisibleTo Include="Nunkernel" />
     <InternalsVisibleTo Include="Nunkernel.Host.Test" />
+    <InternalsVisibleTo Include="Nunkernel.Test" />
   </ItemGroup>
 
 </Project>

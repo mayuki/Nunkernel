@@ -359,6 +359,12 @@ public sealed record DeviceSnapshots
                     json.WriteEndArray();
                     json.WriteEndObject();
                 }
+                if (v.Commands.Count > 0)
+                {
+                    json.WriteStartArray("commands");
+                    foreach (var c in v.Commands) c.Write(json);
+                    json.WriteEndArray();
+                }
                 json.WriteEndObject();
             }
         }
@@ -415,6 +421,9 @@ public sealed record DeviceSnapshots
                     Mounts = v.TryGetProperty("mounts", out var ms) && ms.ValueKind == JsonValueKind.Object && ms.TryGetProperty("mounts", out var list)
                         ? [.. list.EnumerateArray().Select(MountSnapshot.Read)]
                         : [],
+                    Commands = v.TryGetProperty("commands", out var cs) && cs.ValueKind == JsonValueKind.Array
+                        ? [.. cs.EnumerateArray().Select(CommandSnapshot.Read)]
+                        : [],
                 }
                 : new VsockSnapshot(false, 0, 0);
         }
@@ -462,7 +471,58 @@ public sealed record VsockSnapshot(bool Started, uint GuestCid, uint RxMax)
 {
     /// <summary>The host directories mounted in the guest, whose connections the restored kernel keeps.</summary>
     public IReadOnlyList<MountSnapshot> Mounts { get; init; } = [];
+
+    /// <summary>
+    /// The host commands the guest had (Nunkernel's <c>LinuxMachine.Commands</c>): their names in /run/kw/bin and the
+    /// guest paths that run them. Their handlers are host objects and do not travel: a restore is given its commands,
+    /// and the guest's are made to match them.
+    /// </summary>
+    public IReadOnlyList<CommandSnapshot> Commands { get; init; } = [];
 }
+
+/// <summary>How a guest path runs a host command (<see cref="CommandPathSnapshot"/>).</summary>
+public enum CommandPathKind
+{
+    /// <summary>A symlink to kwbox put into the initramfs at boot; it stays.</summary>
+    Boot,
+    /// <summary>A symlink into /run/kw/bin made while the machine ran.</summary>
+    Link,
+    /// <summary>kwbox bind-mounted over a regular file of the guest.</summary>
+    Bind,
+}
+
+/// <summary>A host command in a snapshot: its name, and the guest paths that ran it.</summary>
+public sealed record CommandSnapshot(string Name)
+{
+    public IReadOnlyList<CommandPathSnapshot> Paths { get; init; } = [];
+
+    internal void Write(Utf8JsonWriter json)
+    {
+        json.WriteStartObject();
+        json.WriteString("name", Name);
+        json.WriteStartArray("paths");
+        foreach (var p in Paths)
+        {
+            json.WriteStartObject();
+            json.WriteString("path", p.Path);
+            json.WriteString("kind", p.Kind.ToString().ToLowerInvariant());
+            json.WriteEndObject();
+        }
+        json.WriteEndArray();
+        json.WriteEndObject();
+    }
+
+    internal static CommandSnapshot Read(JsonElement c) => new(c.GetProperty("name").GetString() ?? "")
+    {
+        Paths = c.TryGetProperty("paths", out var ps) && ps.ValueKind == JsonValueKind.Array
+            ? [.. ps.EnumerateArray().Select(p => new CommandPathSnapshot(p.GetProperty("path").GetString() ?? "",
+                Enum.TryParse<CommandPathKind>(p.TryGetProperty("kind", out var k) ? k.GetString() : null, ignoreCase: true, out var kind) ? kind : CommandPathKind.Link))]
+            : [],
+    };
+}
+
+/// <summary>A guest path that ran a host command at a snapshot, and how.</summary>
+public sealed record CommandPathSnapshot(string Path, CommandPathKind Kind);
 
 /// <summary>
 /// A host directory mounted in the guest (<c>LinuxMachine.MountAsync</c>), as a snapshot keeps it: where, from which

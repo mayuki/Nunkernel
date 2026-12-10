@@ -482,6 +482,26 @@ the fids below a removed or replaced path stale, the guest cannot reach outside 
 Every file shows uid and gid 1000 (the distro images' user) and chown is ignored; on Windows files and directories get
 the execute bits where they have read. A read-only export answers every change with EROFS.
 
+### Host commands (kwcmd over vsock)
+
+The guest's half is upstream's kwcmd, in kwbox: a program whose `argv[0]` is no kwbox tool of its own connects to vsock
+port 1020 and sends ARG, ENV and START frames (kwtty's framing: argv, `K=V`, then version, which of stdin, stdout and
+stderr are terminals, the size, pid, uid, gid and the working directory). `HostCommandTable` listens on that port from
+before the kernel runs, with one session per connection (at most 256 at once): it looks the name up, runs the
+handler with a `HostCommandContext` on the thread pool, relays stdout and stderr in DATA and STDERR frames of at most
+16 KiB within the guest's credit, asks for stdin one read at a time (STDIN, answered with DATA or EOF), and ends with
+EXIT (a code, or a signal kwcmd then dies by) or ERROR for a name it does not have. The connection's end is the
+guest process's: it cancels `Aborted` and fails later writes.
+
+The guest finds commands in `/run/kw/bin` (`kwbox cmd sync NAME...`, run as root through kwtty whenever the set of
+names changes; kwtty and the login shells put it first on `PATH`) and at paths: links to kwbox in a newc archive
+appended to the initramfs at boot (in the base shell's root, or in the kw layer above a distro's root where the layer
+has the directory), symlinks into `/run/kw/bin` made at run time otherwise, or kwbox bind-mounted over a file
+(`ReplaceExisting`). One shell script run through kwtty does the sync and the paths and reports what each path is,
+which the table keeps, with the names, for removals and for snapshots (`VsockSnapshot.Commands`); a restore is given
+its commands and makes the guest match them. `SpawnAsync`, `ExecuteAsync` and `ConnectGuestAsync` wait for the first
+sync. The design, the protocol and what was verified: [host-commands.md](host-commands.md).
+
 ### Network (kwnet)
 
 `NetDevice` is the kernel's end: Ethernet frames from the guest go to an `INetworkDevice`, frames for the guest are queued
@@ -1709,7 +1729,8 @@ Performance:
 
 Features:
 
-- Host commands (programs of the host that the guest runs, vsock port 1020) and pty sessions (an interactive shell over vsock).
+- Pty sessions (an interactive shell over vsock). Host commands: signals, resizes and raw terminals, which need kwcmd
+  changes upstream ([host-commands.md](host-commands.md), Protocol extensions); `xdg-open` in the desktop app.
 - Managed devices: `mmap` of a shared region, the caller's memory for pointers inside an ioctl's argument, snapshots,
   and a CLI option (the later milestones of [managed-devices.md](managed-devices.md)).
 - GUI apps: the Windows clipboard (the relay announces its selection cache), input methods (text-input), primary

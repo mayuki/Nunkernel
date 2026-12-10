@@ -59,10 +59,28 @@ if (opts.Restore is not null)
 var stdout = Console.OpenStandardOutput();
 var stderr = Console.OpenStandardError();
 var stdoutLock = new Lock();
-if ((opts.Exec is not null || opts.Forwards.Count > 0 || opts.Mounts.Count > 0) && opts.NoVsock)
+if ((opts.Exec is not null || opts.Forwards.Count > 0 || opts.Mounts.Count > 0 || opts.Commands.Count > 0) && opts.NoVsock)
 {
-    Console.Error.WriteLine("[host] --exec, --forward and --mount need vsock (drop --no-vsock)");
+    Console.Error.WriteLine("[host] --exec, --forward, --mount and --command need vsock (drop --no-vsock)");
     return 2;
+}
+
+// --command NAME|PATH=PROGRAM: a host command that runs the host program PROGRAM with the guest's arguments, in the
+// host directory of the guest's working directory (through --mount), else in the current directory
+var commands = new List<HostCommand>();
+foreach (var spec in opts.Commands)
+{
+    int eq = spec.IndexOf('=');
+    try
+    {
+        if (eq <= 0 || eq == spec.Length - 1) throw new ArgumentException($"--command NAME|PATH=PROGRAM, not {spec}");
+        commands.Add(HostCommand.FromProcess(spec[..eq], spec[(eq + 1)..], new HostProcessOptions { WorkingDirectory = Environment.CurrentDirectory }));
+    }
+    catch (ArgumentException ex)
+    {
+        Console.Error.WriteLine($"[host] {ex.Message}");
+        return 2;
+    }
 }
 
 // --mount HOSTDIR:GUESTPATH[:ro]: 9p over vsock. A restore continues the snapshot's mounts on the directories given
@@ -211,6 +229,7 @@ await using var machine = LinuxMachine.Create(new LinuxMachineOptions
     Network = network,
     Restore = restore,
     RestoreMounts = [.. restoreMounts.Select(m => m.Mount)],
+    Commands = commands,
     ConsoleCaptureLimit = 0,
     Log = msg => Console.Error.WriteLine(msg),
     Trace = opts.Verbose ? msg => Console.Error.WriteLine(msg) : null,
@@ -465,6 +484,7 @@ internal sealed record CliOptions
     public int? NetMtu { get; init; }
     public IReadOnlyList<string> Forwards { get; init; } = [];
     public IReadOnlyList<string> Mounts { get; init; } = [];
+    public IReadOnlyList<string> Commands { get; init; } = [];
     public string? SaveAssembly { get; init; }
     public string? Restore { get; init; }
     public bool CpusGiven { get; init; }
@@ -529,6 +549,12 @@ internal sealed record CliOptions
                              the network)
           --mount HOSTDIR:GUESTPATH[:ro]
                              mount a host directory in the guest (9p over vsock; repeatable)
+          --command NAME|PATH=PROGRAM
+                             a host command: the guest runs NAME (from /run/kw/bin, first on PATH) or PATH (made
+                             in the guest) and the host runs PROGRAM with the guest's arguments, in the host directory
+                             of the guest's working directory (a --mount; else the current directory), stdin, stdout
+                             and stderr relayed, its exit code passed back (repeatable). The guest then runs PROGRAM
+                             with arguments of its choosing
           --input "TEXT"     type TEXT into the console (\n = Enter, ^C = Ctrl-C, {N} = wait N seconds,
                              {save=FILE} = save a snapshot of the machine to FILE and run on, {suspend=FILE} = save
                              it and stop)
@@ -594,6 +620,7 @@ internal sealed record CliOptions
                     "--net-mtu" => o with { NetMtu = int.Parse(Next()) },
                     "--forward" => o with { Forwards = [.. o.Forwards, Next()] },
                     "--mount" => o with { Mounts = [.. o.Mounts, Next()] },
+                    "--command" => o with { Commands = [.. o.Commands, Next()] },
                     "--save-assembly" => o with { SaveAssembly = Next() },
                     "--restore" => o with { Restore = Next() },
                     "-h" or "--help" => throw new OperationCanceledException(),

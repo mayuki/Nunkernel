@@ -110,6 +110,11 @@ public class SnapshotTests
                             ],
                         },
                     ],
+                    Commands =
+                    [
+                        new CommandSnapshot("myapp") { Paths = [new("/usr/local/bin/myapp", CommandPathKind.Boot), new("/opt/x/myapp", CommandPathKind.Bind)] },
+                        new CommandSnapshot("plain"),
+                    ],
                 },
                 Network = new NetworkSnapshot([0x52, 0x54, 0, 0x12, 0x34, 0x56]),
                 Shm = new ShmSnapshot(true, [new ShmExportSnapshot(7, 3, 2, 8192, [0x10000, 0x11000])]),
@@ -143,6 +148,9 @@ public class SnapshotTests
         Assert.Equal([(".", P9FileType.Directory), ("a", P9FileType.Symlink)], mount.Fids[0].Listing!);
         Assert.Equal(savedMount.Fids[1], mount.Fids[1]);
         Assert.Equal(savedMount.Fids[2] with { Write = false }, mount.Fids[2] with { Listing = null }); // an orphan is not opened again
+        Assert.Equal(["myapp", "plain"], read.Devices.Vsock.Commands.Select(c => c.Name));
+        Assert.Equal([new("/usr/local/bin/myapp", CommandPathKind.Boot), new CommandPathSnapshot("/opt/x/myapp", CommandPathKind.Bind)], read.Devices.Vsock.Commands[0].Paths);
+        Assert.Empty(read.Devices.Vsock.Commands[1].Paths);
         Assert.Equal(snapshot.Devices.Network!.Mac, read.Devices.Network!.Mac);
         var export = Assert.Single(read.Devices.Shm!.Exports);
         Assert.Equal((7u, 3u, 2u, 8192UL), (export.Id, export.Flags, export.Generation, export.Size));
