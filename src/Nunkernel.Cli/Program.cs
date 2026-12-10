@@ -528,7 +528,6 @@ internal sealed record CliOptions
                     "--gl" => o with { Gl = true },
                     "--no-net" => o with { NoNet = true },
                     "--no-jit" => o with { NoJit = true },
-                    "--cpu-native" => o, // (once the way to ask for the kernel's CPU engine, which now is the only CPU: taken and ignored)
                     "--cpus" => o with { Cpus = int.Parse(Next()), CpusGiven = true },
                     "--no-kernel-split" => o with { NoKernelSplit = true },
                     "--precompile" => o with { Precompile = true },

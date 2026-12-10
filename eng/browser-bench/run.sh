@@ -4,7 +4,8 @@
 # Debian in the guest, for each host in turn, ROUNDS rounds (default 3) in a rotating order, LIMIT_S (default 3600)
 # for a run; then table.py's table. A HOST is
 #   nunkernel[:CHECKOUT]   Nunkernel from a checkout built in Release (default this one), with its own kernel
-#   engine[:CHECKOUT]      the same with --cpu-native: guest code as the host's machine code (docs/guest-cpu-engine.md)
+#   engine[:CHECKOUT]      the same with --cpu-native, for a checkout from when the kernel had kwemu and the CPU
+#                          engine was an option (docs/guest-cpu-engine.md); this checkout's CLI has no such option
 #   node[:KERNEL]          upstream's npm CLI on Node.js, with the package's kernel or the file KERNEL
 # The data disk (DATA, default artifacts/browser-bench/data.img; install.sh makes it) is attached with --snapshot, so
 # every run starts from the same disk. The Speedometer tree and this directory are mounted over 9p.

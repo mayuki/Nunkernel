@@ -139,7 +139,6 @@ internal sealed class MainWindow : Window
                 case "--cpus" when i + 1 < args.Length && int.TryParse(args[i + 1], out int cpus): o = o with { Cpus = Math.Clamp(cpus, 1, Nunkernel.Host.KernelHost.MaxCpus) }; i++; break;
                 case "--data" when i + 1 < args.Length: o = o with { DataDisk = args[++i] }; break;
                 case "--no-precompile": o = o with { Precompile = false }; break;
-                case "--cpu-native": break; // (once the way to ask for the kernel's CPU engine, which now is the only CPU)
                 case "--no-gl": o = o with { Gl = false }; break;
                 case "--run" when i + 1 < args.Length: _startup.Add((args[++i], false)); break;
                 case "--run-root" when i + 1 < args.Length: _startup.Add((args[++i], true)); break;

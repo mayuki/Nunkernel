@@ -15,8 +15,8 @@ guest, with the commands in [Reproducing](#reproducing).
   controller, `cgroup.freeze` and `cgroup.kill`), overlayfs, erofs, ext4, loop devices, veth, bridges, seccomp
   filters. Images of linux/arm64 run as they are: the official `alpine`, `redis` and `postgres` images were pulled
   from Docker Hub, unpacked and run in the guest in namespaces of their own, Redis answered the host through a
-  forwarded port, and PostgreSQL ran `initdb` and accepted connections 12 s after it was started (3 s with
-  `--cpu-native`).
+  forwarded port, and PostgreSQL ran `initdb` and accepted connections 3 s after it was started (12 s when guest
+  code still ran on kwemu's JIT).
 - **One micro-VM per container.** Each container is a `LinuxMachine` of its own (a sandbox), booted on the bundled
   base initramfs (`kw.root=base`, BusyBox and kwbox, no distro image), with the image's layers as read-only disks
   under an overlay and a writable ext4 disk. A machine with one CPU boots and runs a program in 0.3 s with the
@@ -80,7 +80,7 @@ precompiled kernel, `--mem 1024` (2048 for PostgreSQL); one run each:
 |---|---|---|
 | `alpine:3.21` | `cat /etc/os-release; ps; wget http://example.com` | PID 1 in its namespace, its own hostname, the NAT works; 2.3 s from the host's command line to exit, the CLI's start included |
 | `redis:7-alpine` | `docker-entrypoint.sh redis-server` (which `chown`s `/data` and drops to `redis` with su-exec) | listening; the host's `PING`, `SET`, `GET` through `--forward 16379:6379` answered `+PONG +OK v` |
-| `postgres:17-alpine` | `docker-entrypoint.sh postgres` with `POSTGRES_PASSWORD` (initdb, then the server) | ready 12 s after the start; 3 s with `--cpu-native`. Unpacking its 296 MB in the guest took 15 s (9 s with `--cpu-native`) |
+| `postgres:17-alpine` | `docker-entrypoint.sh postgres` with `POSTGRES_PASSWORD` (initdb, then the server) | ready 3 s after the start (12 s on kwemu's JIT, which the kernel had then). Unpacking its 296 MB in the guest took 9 s (15 s) |
 | `redis:7-alpine` (running) | `nsenter -t PID -m -u -i -p -r -w sh -c ...` from the base shell | the exec sees the container's PIDs (it is PID 11, the container's init PID 1), hostname and root; `setpriv --reuid=999 --regid=1000` switches the user; SIGTERM to PID 1 without a handler is ignored (as in Docker), SIGKILL ends it |
 
 Things the prototype showed that the design takes care of: an image's `WorkingDir` must be applied (Redis's
@@ -196,7 +196,7 @@ A sandbox is a `LinuxMachine` built for one container:
   (default 1).
 - **Network.** A `NetStack` of its own (user-mode NAT; `HostLoopback`), with a backend that resolves and routes the
   names of the container's networks (see [Networking](#networking)).
-- **Guest code.** The engine's options choose the precompiled kernel and `--cpu-native` for every sandbox.
+- **Guest code.** The engine's options choose the precompiled kernel for every sandbox.
 - **When it boots.** At `create`, not at `start`: a created container's machine is up with its root assembled and
   waits for `start`. Clients copy files into created containers (Testcontainers and Aspire both do, between create
   and start), may exec before start, and the 0.3 s boot overlaps with the client's next request. A created
@@ -764,7 +764,7 @@ It talks to the daemon over the Engine API when one is running (so the CLI is al
 otherwise runs the engine in its own process: images and inspection work on the store directly, and containers run
 in sandbox helper processes, so `run -d` and `start` leave them running and any `nunc` reaches them
 (`NUNKERNEL_CONTAINERS_IN_PROCESS=1` keeps a container in the command's own process instead). Options for the machines (`--precompile`,
-`--cpu-native`, `--kernel`) are the main CLI's.
+`--kernel`) are the main CLI's.
 
 With `-t` (`run`, `create`, `exec`) the container gets a terminal the size of the CLI's window. `run -it`, `start -ai`,
 `attach` and `exec -it` then put the CLI's terminal in raw mode (`cfmakeraw` on Unix, VT input on Windows), so keys,
@@ -889,7 +889,7 @@ using Nunkernel.Containers;
 
 await using var engine = await ContainerEngine.OpenAsync(new ContainerEngineOptions
 {
-    // StoreDirectory, KernelPath, Precompile = true, GuestCpu = true,
+    // StoreDirectory, KernelPath, Precompile = true,
     // SandboxHelper = SandboxHelperCommand.ForCurrentProcess("__sandbox")   (default: machines in this process)
 });
 
@@ -988,9 +988,8 @@ Docker shapes (inspect JSON, filters) in `Nunkernel.Containers.DockerApi` rather
 
 ## Risks and open questions
 
-- **Speed.** Guest code is emulated. PostgreSQL's 12 s (3 s with `--cpu-native`) is fine for a test suite that
-  starts it once; a suite that starts many containers will feel it. `--cpu-native` (x64 Linux, and Windows as far
-  as Wine shows) should be the default where it runs.
+- **Speed.** Guest code is emulated. PostgreSQL's 3 s is fine for a test suite that starts it once; a suite that
+  starts many containers will feel it.
 - **Memory.** About 95 MiB per sandbox besides the guest's own use, and guest memory sized for the image (1 GiB
   default). Ten containers are a few GiB.
 - **Windows hosts.** Everything is managed code and runs there in principle (the named pipe for the daemon, Docker's

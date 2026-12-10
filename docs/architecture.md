@@ -744,9 +744,8 @@ every task at a point where all of its state is in memory, so a snapshot is the 
   have stay uncommitted. The host then enters `kw_resume` instead of `_start`; on SMP the kernel starts the other
   CPUs with `wasm_cpu_start` as at boot, and they enter `kw_secondary_resume`. The monotonic clock goes on from the
   snapshot's (an offset in `WasiHost`), the unread console input is queued again, the console size is the
-  snapshot's when the new machine has none. The kernel does the rest: kwemu forgets its JIT code (`kw_host_reset`)
-  and asks the host's capabilities again, so the restored machine may compile with another engine (`--cpu-native`
-  or not); kwvsock resets its connections; kwparkd steps the realtime clock and reseeds the random generator
+  snapshot's when the new machine has none. The kernel does the rest: its CPU for guest code starts anew (`kw_host_reset`:
+  the restored machine's engine may make other code than the saved one's did); kwvsock resets its connections; kwparkd steps the realtime clock and reseeds the random generator
   (`random: crng reseeded due to virtual machine fork`).
 - **Devices.** `DeviceSnapshots` keeps what the kernel told a device's host side once and does not tell a restored
   host again: kwvsock's guest CID and largest packet, kwnet's MAC (the network is attached to the restored device),
@@ -1316,7 +1315,7 @@ of varying size compiled first made no measurable difference).
 
 Performance:
 
-- The guest CPU engine (`--cpu-native`, `kernel/cpu`): AArch64 translated straight to the host's machine
+- The guest CPU engine (`kernel/cpu`; `--cpu-native` then, the only CPU now): AArch64 translated straight to the host's machine
   code, in place of kwemu's Wasm modules and of nearly all its interpreter runs. It is there for x64 Linux (and for
   x64 Windows, run under Wine and not yet on a Windows machine; for arm64 hosts a first stage of a back end that
   copies most instructions, run on emulated CPUs and on Windows on Arm), with an engine for every guest CPU, 3 to 4 times as fast as the default on the .NET SDK workload, on Node.js and on

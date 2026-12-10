@@ -44,8 +44,6 @@ internal sealed class ContainerFlags
     public readonly Option<string?> StopSignal = new("--stop-signal") { Description = "The signal that stops the container" };
     public readonly Option<int?> StopTimeout = new("--stop-timeout") { Description = "Seconds between the stop signal and SIGKILL" };
     public readonly Option<string?> Platform = new("--platform") { Description = "Only linux/arm64 runs (the guest is aarch64)" };
-    // (once the way to ask for the kernel's CPU engine, which now is the only CPU: taken and ignored)
-    public readonly Option<bool> CpuNative = new("--cpu-native") { Description = "Ignored: guest code always runs on the kernel's CPU engine", Hidden = true };
     public readonly Option<string?> Pull = new("--pull") { Description = "missing (default), always, never" };
 
     public readonly Argument<string> Image = ImageCommands.ImageArgument();
@@ -61,7 +59,7 @@ internal sealed class ContainerFlags
         }
         foreach (Option option in (Option[])[Name, Interactive, Tty, Env, EnvFile, Publish, PublishAll, Volume, Mount, Tmpfs, Network,
             NetworkAlias, Ip, Hostname, AddHost, Entrypoint, Workdir, User, Label, Memory, Cpus, Restart, HealthCmd, HealthInterval,
-            HealthTimeout, HealthRetries, HealthStartPeriod, HealthStartInterval, NoHealthcheck, StopSignal, StopTimeout, Platform, Pull, CpuNative])
+            HealthTimeout, HealthRetries, HealthStartPeriod, HealthStartInterval, NoHealthcheck, StopSignal, StopTimeout, Platform, Pull])
             command.Options.Add(option);
         command.Arguments.Add(Image);
         command.Arguments.Add(Command);

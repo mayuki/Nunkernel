@@ -72,7 +72,7 @@ FUZZ_SIMD=1 dotnet bin/Release/net10.0/a64x.dll --fuzz 100000 --seed 2002 --fpsr
 `--host arm64` has the engine make arm64 code on an x64 machine and run it on an emulated CPU: Unicorn again, given
 the process's memory at its own addresses (`kernel/cpu/Arm64Emulated.cs`). Every option above applies,
 at a hundredth of the speed, and `NUNKERNEL_CPU_HOST=arm64` does the same for anything else that makes an engine
-(the CLI with `--cpu-native`, the unit tests). The arm64 back end's golden files are recorded so:
+(the CLI, the unit tests). The arm64 back end's golden files are recorded so:
 
 ```bash
 dotnet bin/Release/net10.0/a64x.dll --host arm64 --fuzz 300000 --seed 1001 --fpsr --record $G/fuzz-arm64.txt
