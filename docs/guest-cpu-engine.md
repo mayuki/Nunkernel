@@ -1678,11 +1678,25 @@ What is left is to make it one with the kernel's own assembly (the kernel's CIL 
 kernel's functions calling the engine's directly and not through an import that the host binds): the assembly is
 written to be found either way, and takes nothing of the host's.
 
-**What is left of kwemu.** Its code is in the kernel's file. Its run loop and its JIT do not run; `kw_cpu_init` (which clears the 32 MiB of a CPU's structure), `kw_set_isa` and the flushes of its
-TLBs do, each of the flushes after the engine's own. Without them the kernel must be built with the contract's
-functions as imports in kwemu's place (`eng/build-kernel.sh` with one more patch), which the engine's side then
-answers; `kw_set_isa` is where an instruction set option that the kernel switches off would be switched off in
-the engine, which it is not.
+**What is left of kwemu.** Its code is in the kernel's file. Its run loop and its JIT do not run; `kw_cpu_init`
+(which clears the 32 MiB of a CPU's structure), `kw_set_isa` and the flushes of its TLBs do, each of the flushes
+after the engine's own. `kw_clear_reservation` is the engine's own already: its monitor is closed at every entry
+of a run, which is where every way back to the guest arrives.
+
+The rest cannot be taken out of a kernel that is built. `kw_cpu_init`, `kw_set_isa`, `kw_isa_supported`,
+`kw_clear_reservation`, `kw_host_reset` and `kw_flush_tlb_all` are not functions of the kernel's file: the linker
+has put them into the kernel's own functions that call them (`kw_cpu_setup`, `kw_resume`, the way back to the
+guest), and there is nothing to rewrite by name. Of the contract, the file has `kw_set_pgd`,
+`kw_flush_tlb_range`, `kw_abi_version`, kwemu's flush of everything and its run loop. So the kernel must be built
+with the contract's functions as imports in kwemu's place (`eng/build-kernel.sh` with one more patch), which the
+engine's side then answers; `kw_set_isa` is where an instruction set option that the kernel switches off would be
+switched off in the engine, which it is not. That build belongs with the step that makes the engine one with the
+kernel's assembly: the imports are what the kernel's CIL would then call in it.
+
+kwemu's own flushes were tried left out (the rewritten functions returning after the engine's): a session of
+process starts and pipes has 3,830 flushes, and its times are the same with and without them (process starts
+0.09 to 0.2 s, pipes 0.22, `yes | head` 1.0, three runs of each in turns). They are left in: they cost nothing
+that can be measured, and with them kwemu's state stays right for `NUNKERNEL_CPU_KWEMU=1`.
 
 ## What is left
 
