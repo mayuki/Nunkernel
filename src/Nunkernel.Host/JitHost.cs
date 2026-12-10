@@ -152,6 +152,21 @@ internal sealed class JitHost
         }
 
         public void Stop() => _queue.Writer.TryComplete();
+
+        /// <summary>Waits for the threads to end, after <see cref="Stop"/>: they finish the modules queued first.</summary>
+        public bool Join(TimeSpan timeout)
+        {
+            Thread[] compilers;
+            lock (_lock) compilers = _compilers ?? [];
+            var waited = Stopwatch.StartNew();
+            foreach (var thread in compilers)
+            {
+                if (thread.ThreadState.HasFlag(System.Threading.ThreadState.Unstarted)) continue;
+                var left = timeout - waited.Elapsed;
+                if (!thread.Join(left > TimeSpan.Zero ? left : TimeSpan.Zero)) return false;
+            }
+            return true;
+        }
     }
 
     private readonly bool _enabled, _chaining, _registerHomes, _simd, _nativeRequested, _tiered;
@@ -253,6 +268,15 @@ internal sealed class JitHost
         _extraQueue.Writer.TryComplete();
         if (s_extraCompiles > 0)
             Console.Error.WriteLine(FormattableString.Invariant($"[host] jit extra: {Interlocked.Read(ref _extraCount)} modules compiled {s_extraCompiles} more times, {Interlocked.Read(ref _extraTicks) * 1000.0 / Stopwatch.Frequency:F0} ms"));
+    }
+
+    /// <summary>Waits for this host's own threads (native compiles; the compilers if it has a pool of its own) to end, after <see cref="Stop"/>.</summary>
+    public bool Join(TimeSpan timeout)
+    {
+        var waited = Stopwatch.StartNew();
+        if (Volatile.Read(ref _nativeThread) is { } native && !native.Join(timeout)) return false;
+        var left = timeout - waited.Elapsed;
+        return !_ownsPool || _pool.Join(left > TimeSpan.Zero ? left : TimeSpan.Zero);
     }
 
     public JitStatistics Statistics

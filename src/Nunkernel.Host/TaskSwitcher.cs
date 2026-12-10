@@ -47,6 +47,7 @@ internal sealed class TaskSwitcher
     private readonly Action<string> _onFatal;
     private readonly int _stackSize;
     private readonly bool _placeTasks, _portableWaits;
+    private readonly KernelThreads? _threads;
     private bool _stopped;
     private long _switches;
     private int _threadsStarted;
@@ -54,9 +55,11 @@ internal sealed class TaskSwitcher
 
     /// <param name="placeTasks">Wake a task on the processor of the task that hands over to it, where the platform can (<see cref="CanPlaceTasks"/>).</param>
     /// <param name="portableWaits">Wait as on a platform without a better wait (for tests of that path).</param>
+    /// <param name="threads">Counts the task threads this starts, from their start until they end.</param>
     public TaskSwitcher(Action<long, long> retFromFork, Action<Exception> onTaskFault, Action<string> onFatal, int stackSize,
-        bool placeTasks = true, bool portableWaits = false)
+        bool placeTasks = true, bool portableWaits = false, KernelThreads? threads = null)
     {
+        _threads = threads;
         _portableWaits = portableWaits;
         _retFromFork = retFromFork;
         _onTaskFault = onTaskFault;
@@ -165,6 +168,8 @@ internal sealed class TaskSwitcher
 
     private void StartThread(long prev, long next)
     {
+        // (under _lock, before Stop: the kernel has not exited, so the count takes the thread)
+        if (_threads is not null && !_threads.TryEnter()) throw new StackDroppedException();
         int number = Interlocked.Increment(ref _threadsStarted);
         var state = new TaskThread(this) { Prev = prev, Next = next };
         var thread = new Thread(() => RunTasks(state), _stackSize)
@@ -172,7 +177,15 @@ internal sealed class TaskSwitcher
             IsBackground = true,
             Name = $"kernel task {number}",
         };
-        thread.Start();
+        try
+        {
+            thread.Start();
+        }
+        catch
+        {
+            _threads?.Leave();
+            throw;
+        }
     }
 
     /// <summary>A task thread: runs its task until the task's stack is dropped, then waits for the next new task.</summary>
@@ -198,6 +211,7 @@ internal sealed class TaskSwitcher
         {
             t_current = null;
             self.Baton.Dispose();
+            _threads?.Leave();
         }
     }
 

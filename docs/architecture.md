@@ -230,8 +230,9 @@ forward):
   the generated code keeps its state in static fields, so every instance needs its own copy, and the runtime ignores
   ReadyToRun code in collectible contexts (the whole kernel would be JIT-compiled again, slower than a dynamic
   assembly). Instances started this way stay loaded until the process exits (a kernel compiled at start-up is not
-  collectible either); the code pages are mapped from the image and shared. An image that cannot be loaded or bound is
-  reported, and the kernel is compiled at start-up instead.
+  collectible either); the code pages are mapped from the image and shared. A machine that is taken apart hands its
+  assembly back for the next machine, which then loads nothing (see Exit, Tear-down). An image that cannot be loaded
+  or bound is reported, and the kernel is compiled at start-up instead.
 - `LinuxMachine` does all this when asked (`LinuxMachineOptions.Precompile`, CLI `--precompile`): the first start of
   a kernel builds the image, later ones load it in about 40 ms instead of compiling for 2 s. If the image cannot be
   built (no network for crossgen2, a single-file app, an unsupported platform), the kernel is compiled at start-up.
@@ -369,7 +370,46 @@ Console input is a byte queue; the guest tty echoes and edits lines. The interac
 | Host error | 255 | A switch to an unknown task, returning from `_start` or `ret_from_fork`, ... |
 | Stop request | (0 in the CLI) | `LinuxMachine.StopAsync` / Ctrl-], or a snapshot that stops the machine ("stopped after a snapshot") |
 
-Task threads do not necessarily stop at once after a stop (they unwind the next time they call the host), so the linear memory is not freed before the process exits.
+Task threads do not necessarily stop at once after a stop: they unwind the next time they call the host.
+
+### Tear-down
+
+A process that runs machine after machine (a test run, the containers' daemon) kept everything of every machine it had
+run: some 85 MiB each, 8 GiB of address space each for the guarded memory, and the kernel's code compiled again for
+each (with a precompiled image, by the JIT from the 17th machine on). The generated code keeps its instance's state in static fields of an
+assembly that is never unloaded (see The saved kernel assembly), and those fields reach the host through the imports'
+delegates, and the host everything else. `KernelHost.TearDownAsync`, which `LinuxMachine.DisposeAsync` calls, takes a
+machine apart once nothing can touch it any more:
+
+- **Threads.** `KernelThreads` counts the threads that run the kernel's code: CPU 0's first thread, every CPU's task
+  threads (`TaskSwitcher` counts its own from their start until they end, parked and idle ones included) and the
+  other CPUs' first threads. The count closes when the kernel exits, after the task switchers have stopped, so no
+  thread is started afterwards; the tear-down waits until it is 0. A task's thread unwinds at its next call into
+  the host, which the clock makes every few milliseconds. An idle secondary CPU waits in the kernel itself, on a
+  word of its own that the kernel does not export, and with its timer's timeout, which may be none: on Linux, where
+  such a wait is a futex on the guest's memory, the tear-down reads the address that each of the process's threads
+  waits on (`/proc/self/task/ID/syscall`), sets every bit of a word in this machine's memory and wakes it; the
+  kernel takes the bits for interrupts and reads the clock, and the thread unwinds there.
+- **The rest.** It also waits until no block request is in flight (an asynchronous read writes into guest memory
+  from a pool thread), the copies of the kernel for other CPUs are loaded, and kwemu's JIT compilers have ended.
+- **Then** it clears every static field of the kernels' generated code (`KernelHost.ReleaseState`: the memory's
+  address, the imports, the table, the globals), so the host, the machine and all they reach become garbage,
+  kwemu's JIT modules (collectible assemblies) included; hands a kernel loaded from an assembly (the saved one or a
+  precompiled image) back to `KernelLoadContext`, whose next load of that file binds the same assembly again
+  (`WasmCompiler.Load`, which checks that it is of this kernel; instantiation sets every static field again) instead
+  of loading another copy; disposes the guest CPU engine's code; and frees the guest's memory. A kernel compiled at
+  start-up is released but not reused (its assembly is not one `WasmCompiler.Load` takes).
+- **What stays.** The memory, when the machine has a graphics card or kwshm (their host sides read it from the
+  host's threads, through objects the application holds), or when a thread has not unwound within the timeout (10 s;
+  reported in the trace). The machine then keeps it, as every machine did before.
+
+None of it is in `Nunkernel.Runtime`, whose source the saved kernel assembly's compilation ID hashes: the host
+clears the fields through the compiled module's public types, and binds a fresh `CompiledModule` to the assembly for
+each instance. Starting and disposing machines one after another (`kw.root=base`, 256 MiB, `true` run in each, the
+saved assembly): the process held 117 MiB after the first and 134 MiB after the 24th, where it held 570 MiB after the
+6th before, and each machine after the first started and ran in 0.18 s instead of 1.3–1.45 s, its kernel's code
+compiled and tiered up already. Three machines at once take three assemblies, which the next three take again; two
+2-CPU machines at once four (an assembly per CPU).
 
 ## Devices (M5)
 
@@ -416,6 +456,12 @@ with stdin, stdout and stderr streams; `ExecuteAsync` collects the output (with 
 is retried while the server is not listening yet, so these calls also wait for the guest to finish booting. kwtty's
 CONNECT option makes the guest connect to a port on its own loopback and turns the session into a raw byte stream:
 `ConnectGuestAsync` and `PortForward` (`--forward`) build on it, without any network device.
+Without PIPES the guest runs the program on a pseudo-terminal (forkpty) of the size OPEN carries, with TERM from its
+TERM option (`xterm-256color` when absent): `GuestProcessOptions.Terminal` (`GuestTerminal`: columns, rows, `Term`)
+asks for that, the program's stdout and stderr then arrive as one stream (the terminal's), Ctrl-C and the other
+control characters on stdin become signals as on any terminal, and `GuestProcess.ResizeAsync` sends kwtty's RESIZE
+(the program gets SIGWINCH). A terminal has no end of input, so disposing its stdin stream leaves it open, and the
+session ends when the program (the session leader) ends.
 
 ### Host directories (9P2000.L over vsock)
 
@@ -452,7 +498,12 @@ zero-window probes, flow control both ways: the guest's window shrinks while the
 backend is paused while too much waits for the guest) and bridged to an `INetworkBackend` connection; UDP datagrams go
 through per-flow backend sockets that expire after 60 s idle. `SocketNetworkBackend` uses this machine's sockets and
 resolver: the guest reaches what this process can reach. ICMP echo to other hosts, IPv6, IP fragments and inbound
-connections are not supported (port forwarding goes through vsock instead).
+TCP connections are not supported (TCP port forwarding goes through vsock instead). UDP comes in on flows the host
+opens (`NetStack.OpenInboundUdp`): datagrams reach a port of the guest from a source the host picks (the gateway, or
+an address outside the subnet), and the guest's answers to that source come back to the host, not to the backend.
+`UdpPortForward` (`LinuxMachine.ForwardUdpPort`, `--forward HOSTPORT:GUESTPORT/udp`) is a host UDP socket that gives
+each client a flow of its own, from 10.0.2.2 and a port of its own (20000–59999); the flows expire as the guest's own
+do, after 60 s idle, and share their limit (256, the oldest dropped).
 
 ### Shared memory (kwshm)
 
@@ -1252,8 +1303,11 @@ another day): the emulated CPU is what all of Chromium's threads wait for.
 - Host directories: `MountAsync` (a `GuestMount` to unmount).
 - Snapshots: `SnapshotAsync(SnapshotOptions)`, `LinuxMachineOptions.Restore` (`KernelSnapshot`: `SaveAsync`,
   `LoadAsync`, `WriteTo`, `ReadFrom`) and `RestoreMounts` (the restored mounts are in `Mounts`); see Snapshots.
-- `GuestProcessOptions.User` runs a guest program as another user (CLI `--user`).
-- A stopped machine cannot be restarted; create a new instance.
+- `GuestProcessOptions.User` runs a guest program as another user (CLI `--user`); `GuestProcessOptions.Terminal` on
+  a pseudo-terminal (`GuestProcess.IsTerminal`, `ResizeAsync`).
+- A stopped machine cannot be restarted; create a new instance. `DisposeAsync` takes the machine apart (see Exit,
+  Tear-down; `IsTornDown`), and `LinuxMachine.KernelReuse` counts the compiled kernels loaded, taken again and kept.
+  Machines of one kernel file share its parse (once per process and file version).
 
 Departure from the plan: `StartAsync` completes when the kernel starts, not when the guest is ready. The guest programs
 API waits for the guest's kwtty server instead, which is up once the guest has booted.

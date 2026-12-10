@@ -23,12 +23,32 @@ namespace Nunkernel.Host;
 /// repository's <c>kernel/</c> has it) has none to lose: the JIT compiles every load of it, and every load is of the
 /// file itself, so nothing is written next to it.
 /// </para>
+/// <para>
+/// Since a context is never unloaded, a machine that has been taken apart (<see cref="KernelHost.TearDownAsync"/>)
+/// hands its assembly back (<see cref="Return"/>), with its instance's static fields cleared, and the next machine of
+/// the process that loads the same file takes it again instead of loading another copy: its code is compiled already
+/// (and, being hot, recompiled at tier 1), and the process does not grow by a copy of the kernel's code per machine.
+/// </para>
 /// </remarks>
 internal sealed class KernelLoadContext : AssemblyLoadContext
 {
     private static readonly Assembly s_runtime = typeof(WasmCompiler).Assembly;
     private static readonly Dictionary<string, int> s_loads = new(StringComparer.OrdinalIgnoreCase);
-    private static int s_count;
+    // Per file: the assemblies of instances that have been released, for the next instances
+    private static readonly Dictionary<string, Stack<Assembly>> s_released = new(StringComparer.OrdinalIgnoreCase);
+    private static int s_count, s_reused;
+
+    /// <summary>The kernel assemblies loaded in this process (each in a context of its own).</summary>
+    public static int Loads => Volatile.Read(ref s_count);
+
+    /// <summary>How many times an assembly that had been handed back was taken again instead of loading one.</summary>
+    public static int Reuses => Volatile.Read(ref s_reused);
+
+    /// <summary>The assemblies handed back and not taken again yet.</summary>
+    public static int Pooled
+    {
+        get { lock (s_released) return s_released.Values.Sum(stack => stack.Count); }
+    }
 
     private KernelLoadContext() : base($"Nunkernel kernel {Interlocked.Increment(ref s_count)}", isCollectible: false)
     {
@@ -38,6 +58,19 @@ internal sealed class KernelLoadContext : AssemblyLoadContext
     public static CompiledModule Load(WasmModule module, string path)
     {
         path = Path.GetFullPath(path);
+        while (TakeReturned(path) is { } returned)
+        {
+            try
+            {
+                var reused = WasmCompiler.Load(module, returned);
+                Interlocked.Increment(ref s_reused);
+                return reused;
+            }
+            catch (InvalidDataException)
+            {
+                // Of another kernel or compiler (the file was replaced since it was loaded): not taken, nor kept
+            }
+        }
         int load;
         lock (s_loads) s_loads[path] = load = s_loads.GetValueOrDefault(path) + 1;
         // Contexts are never unloaded, so a process that starts machine after machine keeps loading: past what one
@@ -45,6 +78,28 @@ internal sealed class KernelLoadContext : AssemblyLoadContext
         // stays a few copies large
         string file = load == 1 || load > KernelHost.MaxCpus || !HasPrecompiledCode(path) ? path : CopyOf(path, load);
         return WasmCompiler.Load(module, new KernelLoadContext().LoadFromAssemblyPath(file));
+    }
+
+    /// <summary>
+    /// Takes back the assembly of a compiled module that <see cref="Load"/> made from <paramref name="path"/>, for the
+    /// next instance. Its instance must be released (<see cref="KernelHost.ReleaseState"/>) and no thread may run its
+    /// code; a module of another origin is ignored.
+    /// </summary>
+    public static void Return(CompiledModule compiled, string path)
+    {
+        var assembly = compiled.StateType.Assembly;
+        if (assembly.IsDynamic || GetLoadContext(assembly) is not KernelLoadContext) return;
+        path = Path.GetFullPath(path);
+        lock (s_released)
+        {
+            if (!s_released.TryGetValue(path, out var stack)) s_released[path] = stack = new();
+            if (!stack.Contains(assembly)) stack.Push(assembly);
+        }
+    }
+
+    private static Assembly? TakeReturned(string path)
+    {
+        lock (s_released) return s_released.TryGetValue(path, out var stack) && stack.TryPop(out var assembly) ? assembly : null;
     }
 
     /// <summary>Whether the assembly file is a ReadyToRun image: its CLI header then names a native header.</summary>

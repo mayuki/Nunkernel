@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Reflection;
 using System.Text;
 using Nunkernel.Devices;
 using Nunkernel.Networking;
@@ -207,6 +208,13 @@ public sealed class KernelHost : IDisposable
     private readonly Lock _fileServerLock = new();
     private P9Server? _fileServer;
     private readonly List<P9Export> _restoredMounts = [];
+    // CPU 0's compiled kernel, and the file it was loaded from (null when it was compiled here): at a tear-down the
+    // file's assemblies go back for the next machine of the process
+    private CompiledModule? _compiled;
+    private string? _kernelAssemblyPath;
+    private readonly KernelThreads _threads = new();
+    private readonly Lock _teardownLock = new();
+    private Task<bool>? _teardown;
 
     public KernelHost(WasmModule module, KernelOptions options)
     {
@@ -386,6 +394,7 @@ public sealed class KernelHost : IDisposable
                 compiled = KernelLoadContext.Load(_module, precompiledKernelPath);
                 if (compiled.GuardedMemory && !_memory.IsGuarded)
                 {
+                    KernelLoadContext.Return(compiled, precompiledKernelPath); // never instantiated: as good as new for the next machine
                     compiled = null;
                     Log($"[host] the precompiled kernel {precompiledKernelPath} needs a guarded memory; compiling the kernel instead");
                 }
@@ -401,6 +410,7 @@ public sealed class KernelHost : IDisposable
         Func<CompiledModule> another;
         if (compiled is not null)
         {
+            _kernelAssemblyPath = precompiledKernelPath;
             another = () => KernelLoadContext.Load(_module, precompiledKernelPath!);
         }
         else
@@ -410,7 +420,7 @@ public sealed class KernelHost : IDisposable
             another = () => WasmCompiler.Compile(_module, compilerOptions);
         }
         _kernelCopies = [.. Enumerable.Range(1, Cpus - 1).Select(_ => Task.Run(another))];
-        compiled ??= another();
+        _compiled = compiled ??= another();
         var compile = sw.Elapsed - parse;
 
         var args = string.IsNullOrEmpty(cmdline) ? new[] { "vmlinux" } : ["vmlinux", cmdline];
@@ -442,12 +452,13 @@ public sealed class KernelHost : IDisposable
         }
 
         var retFromFork = _instance.GetFunction<Action<long, long>>("ret_from_fork");
-        _tasks = new TaskSwitcher(retFromFork, OnTrap, Fatal, _options.TaskStackSize, _options.PlaceTasks);
+        _tasks = new TaskSwitcher(retFromFork, OnTrap, Fatal, _options.TaskStackSize, _options.PlaceTasks, threads: _threads);
         // A restored snapshot enters at kw_resume: CPU 0's idle task on a fresh stack
         string entry = restore is null ? "_start" : "kw_resume";
         var start0 = _instance.GetFunction<Action>(entry);
         Timings = new BootTimings(parse, compile, sw.Elapsed - parse - compile, precompiled);
 
+        if (!_threads.TryEnter()) return _exited.Task; // stopped while it started
         var thread = new Thread(() =>
         {
             try
@@ -462,13 +473,25 @@ public sealed class KernelHost : IDisposable
             {
                 OnTrap(ex);
             }
+            finally
+            {
+                _threads.Leave();
+            }
         }, Math.Max(_options.TaskStackSize, 64 * 1024 * 1024))
         {
             IsBackground = true,
             Name = $"kernel {entry}",
         };
         HostProfile.Start();
-        thread.Start();
+        try
+        {
+            thread.Start();
+        }
+        catch
+        {
+            _threads.Leave();
+            throw;
+        }
         return _exited.Task;
     }
 
@@ -482,6 +505,7 @@ public sealed class KernelHost : IDisposable
         _tasks?.Stop();
         _jit.Stop();
         foreach (var cpu in Secondaries) cpu.Stop();
+        _threads.Close(); // (after the task switchers stop: they start no thread any more)
         _jitCompilers.Stop();
         WakeCpu0();
         _vsockDevice.Close();
@@ -1008,7 +1032,8 @@ public sealed class KernelHost : IDisposable
     private int StartCpu(int cpu, long idle)
     {
         if (!_smp || cpu < 1 || cpu >= Cpus || Result is not null) return -ENOSYS;
-        var secondary = new SecondaryCpu(this, _wasi!, _options, cpu, idle, NewJitHost());
+        if (!_threads.TryEnter()) return -ENOSYS; // the kernel has exited
+        var secondary = new SecondaryCpu(this, _wasi!, _options, cpu, idle, NewJitHost(), _threads);
         lock (_secondaries) _secondaries.Add(secondary);
         // A restored kernel starts its CPUs only to resume them (__kw_resume)
         secondary.Start(_kernelCopies[cpu - 1], InitFlag(), resume: _restored);
@@ -1036,11 +1061,155 @@ public sealed class KernelHost : IDisposable
             Trace($"[host] imports without a device (trap if called): {stubbed.Count}");
     }
 
+    /// <summary>How long <see cref="TearDownAsync"/> waits for the kernel's threads by default.</summary>
+    public static readonly TimeSpan DefaultTearDownTimeout = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// The kernel assemblies of this process: loaded, taken again from machines that were taken apart
+    /// (<see cref="TearDownAsync"/>), and waiting for the next machine.
+    /// </summary>
+    public static KernelReuseStatistics ReuseStatistics => new(KernelLoadContext.Loads, KernelLoadContext.Reuses, KernelLoadContext.Pooled);
+
+    /// <summary>The machine has been taken apart (<see cref="TearDownAsync"/>): its memory is freed.</summary>
+    public bool IsTornDown => _teardown is { IsCompletedSuccessfully: true, Result: true };
+
+    /// <summary>
+    /// Takes the machine apart, stopping it first if it runs: waits until no thread runs the kernel's code (a task's
+    /// thread unwinds at its next call into the host, which the clock makes every few milliseconds), no block request
+    /// is in flight and kwemu's JIT has stopped compiling; then releases the kernel's instances (the static fields of
+    /// their generated code, so that this host and all it reaches can be collected), hands a kernel loaded from an
+    /// assembly back for the next machine of the process, and frees the guest CPU engine's code and the guest's
+    /// memory. A process then keeps nothing of a machine that has ended, and the next machine skips loading the kernel.
+    /// </summary>
+    /// <remarks>
+    /// The memory stays (as it did before there was a tear-down) when the machine has a graphics card or kwshm, whose
+    /// host sides read it from the host's own threads, and when a thread does not unwind within the timeout.
+    /// </remarks>
+    /// <returns>Whether the machine was taken apart.</returns>
+    public Task<bool> TearDownAsync(TimeSpan? timeout = null)
+    {
+        if (Result is null) Stop("torn down");
+        lock (_teardownLock) return _teardown ??= TearDownCoreAsync(timeout ?? DefaultTearDownTimeout);
+    }
+
+    private async Task<bool> TearDownCoreAsync(TimeSpan timeout)
+    {
+        var waited = Stopwatch.StartNew();
+        TimeSpan Left() => timeout - waited.Elapsed is var left && left > TimeSpan.Zero ? left : TimeSpan.Zero;
+        bool Gave(string what)
+        {
+            Trace($"[host] tear-down: {what} after {waited.Elapsed.TotalSeconds:F1} s; the machine keeps its memory");
+            return false;
+        }
+
+        // A thread unwinds at its next call into the host. A secondary CPU that idles waits in the kernel itself, on a
+        // word of its own and with its timer's timeout, which may be none: it is woken where the host can find the word
+        while (await Task.WhenAny(_threads.None, Task.Delay(TimeSpan.FromMilliseconds(100) < Left() ? TimeSpan.FromMilliseconds(100) : Left())).ConfigureAwait(false) != _threads.None)
+        {
+            if (Left() == TimeSpan.Zero) return Gave($"{_threads.Count} kernel threads still run");
+            if (_smp) WakeWaitsInMemory();
+        }
+        while (_block.InFlight > 0)
+        {
+            if (Left() == TimeSpan.Zero) return Gave($"{_block.InFlight} block requests are still in flight");
+            await Task.Delay(5).ConfigureAwait(false);
+        }
+        foreach (var copy in _kernelCopies)
+            if (await Task.WhenAny(copy, Task.Delay(Left())).ConfigureAwait(false) != copy) return Gave("a copy of the kernel is still being loaded");
+        if (!_jitCompilers.Join(Left()) || !_jit.Join(Left()) || Secondaries.Any(cpu => !cpu.Jit.Join(Left())))
+            return Gave("kwemu's JIT still compiles");
+
+        // Nothing runs the kernel's code any more, on any CPU
+        var kernels = new List<CompiledModule>();
+        if (_compiled is not null) kernels.Add(_compiled);
+        kernels.AddRange(_kernelCopies.Where(copy => copy.IsCompletedSuccessfully).Select(copy => copy.Result));
+        foreach (var kernel in kernels.Distinct())
+        {
+            ReleaseState(kernel);
+            if (_kernelAssemblyPath is { } path) KernelLoadContext.Return(kernel, path);
+        }
+        _cpu?.Dispose();
+        if (Gpu is null && !_shm.Enabled)
+        {
+            Volatile.Write(ref _irqAddr, 0); // a late interrupt from the host (console input) no longer writes the word
+            _memory?.Dispose();
+        }
+        Trace($"[host] tear-down: done in {waited.Elapsed.TotalMilliseconds:F0} ms");
+        return true;
+    }
+
+    /// <summary>
+    /// Wakes this process's threads that wait in <c>memory.atomic.wait32</c> on a word of the guest's memory (Linux,
+    /// where such a wait is a futex on the memory itself: a thread's <c>/proc/self/task/ID/syscall</c> names the
+    /// address it waits on). An idle secondary CPU waits on a word of its own that the kernel does not export; after
+    /// the wake it reads the clock, and unwinds there. Elsewhere such a CPU ends its wait when its timer is due.
+    /// </summary>
+    private unsafe void WakeWaitsInMemory()
+    {
+        if (!OperatingSystem.IsLinux() || !AtomicWaiters.UsesFutex || _memory is not { } memory) return;
+        string futex = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture switch
+        {
+            System.Runtime.InteropServices.Architecture.X64 => "202",
+            System.Runtime.InteropServices.Architecture.Arm64 => "98",
+            _ => "",
+        };
+        if (futex.Length == 0) return;
+        ulong start = (ulong)memory.Pointer, end = start + memory.Size;
+        try
+        {
+            foreach (string task in Directory.EnumerateDirectories("/proc/self/task"))
+            {
+                string[] call;
+                try
+                {
+                    call = File.ReadAllText(Path.Combine(task, "syscall")).Split(' ');
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    continue; // the thread has ended, or the file cannot be read
+                }
+                if (call.Length < 2 || call[0] != futex || !call[1].StartsWith("0x", StringComparison.Ordinal)) continue;
+                ulong address = Convert.ToUInt64(call[1][2..], 16);
+                if (address >= start && address < end && address % 4 == 0)
+                {
+                    Trace($"[host] tear-down: waking a wait at 0x{address - start:x} in the guest's memory");
+                    // The kernel waits again while the word is 0, so the word must say something: every bit, taken
+                    // for interrupts, whose handling calls the host (the clock at least), where the thread unwinds
+                    Interlocked.Or(ref *(int*)address, -1);
+                    AtomicWaiters.Notify((void*)address, int.MaxValue);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // No /proc: the wait ends when its timer is due
+        }
+    }
+
+    /// <summary>
+    /// Clears the static fields that a compiled module's generated code keeps its instance's state in (the memory's
+    /// address and size, the imports, the table, the globals): what the imports reach can then be collected, and the
+    /// module can be bound for another instance (<see cref="WasmCompiler.Load"/>; instantiation sets every one of
+    /// them again). No thread may run the module's code.
+    /// </summary>
+    internal static unsafe void ReleaseState(CompiledModule compiled)
+    {
+        foreach (var type in (IEnumerable<Type>)[compiled.StateType, .. compiled.FunctionClasses])
+            foreach (var field in type.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.DeclaredOnly))
+            {
+                if (field.IsLiteral || field.IsInitOnly) continue;
+                object? empty = field.FieldType.IsPointer ? Pointer.Box(null, field.FieldType)
+                    : field.FieldType.IsValueType ? Activator.CreateInstance(field.FieldType)
+                    : null;
+                field.SetValue(null, empty);
+            }
+    }
+
     public void Dispose()
     {
         if (Result is null) Stop("disposed");
         // Its renderer, if it has one, is for the next machine of the process
         Gpu?.Dispose();
-        // Kernel threads may still be running, so the memory and the wait handle live until the process exits
+        // Kernel threads may still be running, so the memory lives on unless the machine is taken apart (TearDownAsync)
     }
 }
