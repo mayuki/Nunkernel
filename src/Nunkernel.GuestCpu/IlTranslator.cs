@@ -127,6 +127,7 @@ internal sealed unsafe partial class IlTranslator
     /// <summary>A block of a region: its words, as far as the scan went, and its labels in the method.</summary>
     private sealed class Body
     {
+        public CpuEngine.PageCode Page = null!; // (another page than the head's: a region across pages)
         public ulong Start;
         public uint[] Words = [];
         public int Count;
@@ -628,13 +629,21 @@ internal sealed unsafe partial class IlTranslator
         _bodies.Add(head);
         bool preloads = !_opt.NoChain && !_bounce;
         _regionMost = promote ? s_regionForced ?? 256 : counter != 0 ? 0 : RegionMost;
+        _promoting = promote;
         if (preloads && _regionMost > 0) { Grow(); if (s_regionLoops) KeepLoops(); }
         if (promote && _bodies.Count < 2) return null;
         _region = preloads && (_bodies.Count > 1 || (!s_noLoop && Leads(head, pc)));
+        FindInlineCalls();
         if (!_region && _bodies.Count > 1) _bodies.RemoveRange(1, _bodies.Count - 1);
-        // (what the region rests on beyond the head's words: the others')
+        // (what the region rests on beyond the head's words: the others', of its page and of others)
+        _others.Clear();
         for (int b = 1; b < _bodies.Count; b++)
-            for (int i = 0; i < _bodies[b].Count; i++) { _deps.Add((uint)((_bodies[b].Start + (ulong)i * 4) & 0xFFF)); _deps.Add(_bodies[b].Words[i]); }
+        {
+            List<uint> deps = _deps;
+            if (_bodies[b].Page != _page && !_others.TryGetValue(_bodies[b].Page, out deps!)) _others[_bodies[b].Page] = deps = [];
+            for (int i = 0; i < _bodies[b].Count; i++) { deps.Add((uint)((_bodies[b].Start + (ulong)i * 4) & 0xFFF)); deps.Add(_bodies[b].Words[i]); }
+        }
+        _crossRegion = _others.Count != 0;
 
         int instructions = 0;
         foreach (Body b in _bodies) instructions += b.Count;
@@ -728,6 +737,8 @@ internal sealed unsafe partial class IlTranslator
         block.SourceAt = _e.ArenaAdd(head.Words.AsSpan(0, head.Count));
         block.DepsCount = _deps.Count / 2;
         block.DepsAt = _e.ArenaAdd(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_deps));
+        foreach (var (other, deps) in _others)
+            (block.Others ??= []).Add((other, _e.ArenaAdd(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(deps)), deps.Count / 2));
         return block;
     }
 
@@ -792,13 +803,14 @@ internal sealed unsafe partial class IlTranslator
     }
 
     /// <summary>The instructions of a block from pc: to the first jump, an instruction without a translation, the page's end or the most a block has.</summary>
-    private Body Scan(ulong pc)
+    private Body Scan(ulong pc, CpuEngine.PageCode? page = null)
     {
         int most = _bounce ? 1 : Math.Min(_opt.MaxBlock, _insn.Length);
-        var b = new Body { Start = pc, Words = new uint[most] };
+        var b = new Body { Start = pc, Words = new uint[most], Page = page ?? _page };
+        byte* source = b.Page.Source;
         for (ulong p = pc, pageEnd = (pc | 0xFFF) + 1; p < pageEnd && b.Count < most; p += 4)
         {
-            uint w = *(uint*)(_source + (p & 0xFFF));
+            uint w = *(uint*)(source + (p & 0xFFF));
             Fc c = Classify(w);
             if ((c & Fc.Unknown) != 0) { b.Unsupported = true; break; }
             b.Words[b.Count++] = w;
@@ -815,7 +827,10 @@ internal sealed unsafe partial class IlTranslator
     }
 
     /// <summary>Where a block goes on by direct branches, and behind it (behind a call: where the call returns to).</summary>
-    private IEnumerable<ulong> Successors(Body b)
+    private IEnumerable<ulong> Successors(Body b) => Successors(b, null);
+
+    /// <summary>The successors; callees, where asked, the BL targets among them.</summary>
+    private IEnumerable<ulong> Successors(Body b, HashSet<ulong>? callees)
     {
         for (int i = 0; i < b.Count; i++)
         {
@@ -824,8 +839,47 @@ internal sealed unsafe partial class IlTranslator
             bool branch = (w & 0xFC000000) == 0x14000000 || (w & 0xFF000010) == 0x54000000 || (w & 0x7E000000) is 0x34000000 or 0x36000000;
             if (branch) yield return Translator.TargetOf(at, w);
             if (_calls && IsCall(w)) yield return at + 4;
+            if (_calls && !s_noInline && (w & 0xFC000000) == 0x94000000)
+            {
+                // (BL: the callee)
+                ulong callee = Translator.TargetOf(at, w);
+                callees?.Add(callee);
+                yield return callee;
+            }
         }
         if (!b.Ended && !b.Unsupported) yield return b.Start + (ulong)b.Count * 4;
+    }
+
+    // ---- calls within a region ----
+    //
+    // A region takes in the callees of its BLs as it does the targets of branches (where they are warm), and a BL whose
+    // callee and return address are both its blocks is a branch of the method: X30 set, no host call, the registers
+    // kept in locals across it. A RET of the region whose target is such a return address branches to it (whatever
+    // RET it is: the code at the address is the block's either way); any other is a return as before.
+    // (diagnostics: IL_INLINE_CALLS=0, no callees in regions)
+
+    private static readonly bool s_noInline = Environment.GetEnvironmentVariable("IL_INLINE_CALLS") == "0";
+    // (IL_CROSS_PAGE=1: regions across pages, off: see CpuEngine.Install)
+    private static readonly bool s_noCrossPage = Environment.GetEnvironmentVariable("IL_CROSS_PAGE") != "1";
+    // (and IL_CROSS_MOST=n, the most instructions of other pages in a region)
+    private static readonly int s_crossMost = int.TryParse(Environment.GetEnvironmentVariable("IL_CROSS_MOST"), out int crossMost) ? crossMost : 32;
+    private bool _promoting, _crossRegion;
+    private readonly Dictionary<CpuEngine.PageCode, List<uint>> _others = [];
+    private readonly HashSet<ulong> _inlineCalls = [], _inlineReturns = [];
+
+    /// <summary>The region's BLs that are branches of the method, and their return addresses.</summary>
+    private void FindInlineCalls()
+    {
+        _inlineCalls.Clear(); _inlineReturns.Clear();
+        if (!_region || s_noInline || !_calls) return;
+        foreach (Body b in _bodies)
+            for (int i = 0; i < b.Count; i++)
+            {
+                uint w = b.Words[i];
+                if ((w & 0xFC000000) != 0x94000000) continue;
+                ulong at = b.Start + (ulong)i * 4, target = Translator.TargetOf(at, w);
+                if (_bodies.Exists(x => x.Start == target) && _bodies.Exists(x => x.Start == at + 4)) { _inlineCalls.Add(at); _inlineReturns.Add(at + 4); }
+            }
     }
 
     // (diagnostics: IL_REGION_LOOPS=1 keeps in a region only the blocks of its loops through the head: in a session
@@ -857,14 +911,23 @@ internal sealed unsafe partial class IlTranslator
     /// </summary>
     private void Grow()
     {
-        int instructions = _bodies[0].Count;
+        int instructions = _bodies[0].Count, elsewhere = 0;
+        var callees = new HashSet<ulong>();
         for (int k = 0; k < _bodies.Count && _bodies.Count < 32; k++)
-            foreach (ulong t in Successors(_bodies[k]))
+            foreach (ulong t in Successors(_bodies[k], callees))
             {
-                if (t >> 12 != _pc0 >> 12 || _bodies.Exists(b => b.Start == t) || !_e.Warm(_page, t)) continue;
-                Body next = Scan(t);
-                if (next.Count == 0 || instructions + next.Count > _regionMost) continue;
+                if (_bodies.Exists(b => b.Start == t)) continue;
+                // (a callee of another page where the region is made as a second tier, of a page in its slot now, and
+                // the blocks of its page that it leads to; not other blocks of other pages, which made regions a
+                // whole page's code again at the JIT's price)
+                bool other = t >> 12 != _pc0 >> 12;
+                CpuEngine.PageCode? page = !other ? _page
+                    : _promoting && !s_noCrossPage && (callees.Contains(t) || _bodies[k].Page.Vpage == t >> 12) ? _e.CurrentPage(t >> 12) : null;
+                if (page is null || !_e.Warm(page, t)) continue;
+                Body next = Scan(t, page);
+                if (next.Count == 0 || instructions + next.Count > _regionMost || (other && elsewhere + next.Count > s_crossMost)) continue;
                 instructions += next.Count;
+                if (other) elsewhere += next.Count;
                 _bodies.Add(next);
             }
     }
@@ -875,9 +938,9 @@ internal sealed unsafe partial class IlTranslator
     /// To the block at a guest pc: through a cell that the engine fills when it links the jump (and, into another
     /// page, only while that page's slot holds the page it was linked for). Emitted where it is called.
     /// </summary>
-    private void Jump(ulong target, Snap snap, bool afterCall = false)
+    private void Jump(ulong target, Snap snap, bool afterCall = false, bool forceOut = false)
     {
-        if (_region && _bodies.Find(b => b.Start == target) is { } there) { BranchIn(there, snap, afterCall); return; }
+        if (!forceOut && _region && _bodies.Find(b => b.Start == target) is { } there) { BranchIn(there, snap, afterCall); return; }
         WriteBack(snap.Dirty);
         if (snap.Flags != FK.Stored && FlagsLiveAt(target)) StoreFlags(snap.Flags, snap.F64);
         bool across = target >> 12 != _pc0 >> 12;
@@ -1060,6 +1123,15 @@ internal sealed unsafe partial class IlTranslator
     /// </summary>
     private void BranchIn(Body b, Snap snap, bool afterCall)
     {
+        // (a region across pages: into any of its blocks only while that block's page is in its slot as the page
+        // it was made from; else out by a jump as from another method, whose way in fills the slot and checks the
+        // page's blocks, of which one is this region's shadow there: CpuEngine.Install)
+        if (_crossRegion)
+        {
+            ulong into = b.Start;
+            SAddr(CpuEngine.SSlots + (int)((into >> 12) & (CpuEngine.SlotCount - 1)) * 4); E(OpCodes.Ldind_U4); I4((int)b.Page.Id);
+            E(OpCodes.Bne_Un, Cold(() => Jump(into, snap, afterCall, forceOut: true), "guard"));
+        }
         // (nothing to store: in a region what is changed stays so across its blocks, with write-back)
         if (snap.Flags != FK.Stored && FlagsLiveAt(b.Start)) StoreFlags(snap.Flags, snap.F64);
         if (snap.Retired != 0) { E(OpCodes.Ldarg_2); I8(snap.Retired); E(OpCodes.Sub); il.Emit(OpCodes.Starg_S, (byte)2); }
@@ -1191,6 +1263,7 @@ internal sealed unsafe partial class IlTranslator
             if ((w >> 31) != 0)
             {
                 I8((long)(_pc + 4)); StX(30);
+                if (_region && _inlineCalls.Contains(_pc)) { BranchIn(_bodies.Find(b => b.Start == target)!, Now(_index + 1), afterCall: false); return true; }
                 if (_calls) { CallTo(target, Now(_index + 1), _pc + 4); return true; }
             }
             Jump(target, Now(_index + 1));
@@ -1234,7 +1307,18 @@ internal sealed unsafe partial class IlTranslator
                 I8((long)(_pc + 4)); StX(30);
                 if (_calls) { CallIndirect(T0, Now(_index + 1), _pc + 4); return true; }
             }
-            if (kind == 2 && _calls) { Return(T0, Now(_index + 1)); return true; }
+            if (kind == 2 && _calls)
+            {
+                Snap snap = Now(_index + 1);
+                if (_region)
+                    foreach (ulong r in _inlineReturns)
+                    {
+                        Body there = _bodies.Find(b => b.Start == r)!;
+                        Ld(T0); I8((long)r); E(OpCodes.Beq, Cold(() => BranchIn(there, snap, afterCall: false), "inret"));
+                    }
+                Return(T0, snap);
+                return true;
+            }
             Indirect(T0, Now(_index + 1));
             return true;
         }

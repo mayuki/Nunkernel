@@ -1089,6 +1089,18 @@ checks of code, the run loop and its ways out are the engine's own; what a block
   again, and a block of straight-line code is in the region of every block that leads to it: made with every
   block, in a session of Node.js they were 329 MB of CIL for 105 and the JIT's 117 s for 48 (Large programs,
   below).
+- **Calls within a region.** A region takes in the callees of its BLs as it does the targets of branches, and a
+  BL whose callee and return address are both its blocks is a branch of the method (X30 set, no host call, the
+  registers kept across it); a RET whose target is such a return address branches to it. `kb`'s fib, recursive,
+  took 17.7 ms for 29.2 with regions forced; awk 1.14 s for 1.18 (`IL_INLINE_CALLS=0` for comparison).
+- **Regions across pages** (`IL_CROSS_PAGE=1`, off): blocks of other pages in a region, as callees and what they
+  lead to in their page (`IL_CROSS_MOST`, 32 instructions of them by default). A branch into any block of such a
+  region looks first that the block's page is in its slot as the page it was made from, and else goes out by a
+  jump, whose way in fills the slot and checks the page; in each other page a block without code stands for the
+  region with the words it read there, and when the page is found changed it goes, and the region with it. Every
+  step of Node.js prints the same with them, but they made the shell's workloads slower (awk 1.38 to 1.72 s for
+  1.12, with the regions' CIL two to three times as long): library functions are in the regions of all their hot
+  callers, at the JIT's price, which competes with the guest for the host's cores.
 - **Hot code only, compiled in the background** (`CpuEngineOptions.IlHot`, `NUNKERNEL_CPU_IL_HOT`; the kernel's
   host has 128, a64x 0). Code that no block is made for is counted where the engine reaches it; till it has been
   reached so often the engine leaves with `CpuExit.Interpret` for the stretch to the next jump, and kwemu
@@ -1311,9 +1323,9 @@ kwemu's interpreter, a twentieth of the time. On x64 the engine's own translator
 better, so CIL is for the hosts it makes no code for: on arm64 this is an engine that runs where only kwemu runs
 now, and on x64 it says what such an engine would be. What would make it better there is what goes on in a block,
 where nine tenths of the time is; neither the machine code's groups of accesses nor registers stored on the ways
-out carried over, and what is left is the method itself: its frame on every entry and the registers read anew from
-the file, which only fewer methods (a region that goes on across calls and pages) or a signature with guest
-registers among its arguments would take away.
+out carried over, nor guest registers as arguments, and regions across pages cost the JIT more than they gave; of
+what was tried against the method's own cost only calls within a region paid, a little. The JIT's throughput is
+what a large program waits on.
 
 Diagnostics: `IL_REGION=n` (regions of n instructions at most, made the first time too; 0: none), `IL_NOLOOP=1`,
 `IL_NOCALLS=1`, `IL_SPLIT=0` and `IL_WRITEBACK=1` turn off, for comparison, regions, the loops, the calls, the pairs'

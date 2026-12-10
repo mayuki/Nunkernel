@@ -328,7 +328,10 @@ public sealed unsafe partial class CpuEngine : IDisposable
         public bool Pending, Gone;    // compiled in the background yet, and unlinked meanwhile;
         public List<nint>? SelfCells; // and its jumps to itself, to link once it is;
         public bool Promoted;         // its region asked for (made as CIL, entries counted),
-        public Block? Replaces;       // or, a region being made, the block whose code it is to replace
+        public Block? Replaces;       // or, a region being made, the block whose code it is to replace;
+        public List<(PageCode Page, int DepsAt, int DepsCount)>? Others; // a region across pages: what it rests on in others,
+        public List<Block>? Shadows;  // and the blocks there that stand for it (no code, its words of that page),
+        public Block? Owner;          // or such a block: the region it stands for
     }
 
     internal struct Site
@@ -1090,6 +1093,14 @@ public sealed unsafe partial class CpuEngine : IDisposable
         return _il is not null && Opt.IlHot > 0 ? Heat(pc, page) : Make(pc, page, Form.Grouped);
     }
 
+    /// <summary>The page in the slot of vpage now, if one is (no slot filled to find it).</summary>
+    internal PageCode? CurrentPage(ulong vpage)
+    {
+        int index = (int)(vpage & (SlotCount - 1));
+        PageCode? page = _slotPage[index];
+        return page is not null && page.Vpage == vpage && Slot(index) != 0 ? page : null;
+    }
+
     private PageCode? PageAt(ulong vpage)
     {
         int index = (int)(vpage & (SlotCount - 1));
@@ -1186,7 +1197,12 @@ public sealed unsafe partial class CpuEngine : IDisposable
         _invalidated++;
         PageCode page = b.Page;
         page.Blocks.RemoveAt(index);
-        page.ByPc.Remove(Key(b.Pc, b.Form));
+        if (b.Owner is null) page.ByPc.Remove(Key(b.Pc, b.Form));
+        // (a region across pages goes with what it read of another page, and its shadows there with it)
+        if (b.Owner is { Gone: false } owner && owner.Page.Blocks.IndexOf(owner) is int at and >= 0) Invalidate(owner, at);
+        if (b.Shadows is { } shadows)
+            foreach (Block shadow in shadows)
+                if (shadow.Page.Blocks.IndexOf(shadow) is int i and >= 0) { shadow.Page.Blocks.RemoveAt(i); shadow.Gone = true; }
         if (_il is not null) b.Gone = true;
         if (b.Entry != 0 && _il is not null) UnlinkIl(b);
         else if (b.Entry != 0)

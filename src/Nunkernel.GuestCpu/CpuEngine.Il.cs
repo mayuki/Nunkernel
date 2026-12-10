@@ -127,6 +127,11 @@ public sealed unsafe partial class CpuEngine
     private void Install(Block b, Block region, nint entry)
     {
         if (b.Gone || entry == 0 || b.Entry == 0 || !Same(region, b.Page.Source)) return;
+        // (and in the other pages of a region across pages)
+        if (region.Others is { } others)
+            foreach (var (page, at, count) in others)
+                for (int d = 0; d < count; d++)
+                    if (*(uint*)(page.Source + _arena[at + 2 * d]) != _arena[at + 2 * d + 1]) return;
         nint old = b.Entry;
         b.Entry = entry;
         if (b.Incoming is { } cells)
@@ -144,6 +149,17 @@ public sealed unsafe partial class CpuEngine
         b.DepsCount = region.DepsCount;
         if (b.Method is not null) _graveyard.Add(b.Method);
         b.Method = region.Method;
+        // A region across pages: in each other page a block that stands for it, without code but with the words it
+        // read there, which goes when the page is found changed, and the region with it (the page is protected
+        // from stores by the engine as any page of code is)
+        if (region.Others is { } shadowed)
+            foreach (var (page, at, count) in shadowed)
+            {
+                var shadow = new Block { Page = page, Pc = page.Vpage << 12, Form = b.Form, DepsAt = at, DepsCount = count, Owner = b };
+                page.Blocks.Add(shadow);
+                (b.Shadows ??= []).Add(shadow);
+                if (AddCodeSource(page)) Protect(page.Source);
+            }
     }
 
     /// <summary>A pending block's method to the JIT, on a thread of its own (<see cref="IlCompiler"/>).</summary>
