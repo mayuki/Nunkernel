@@ -30,7 +30,9 @@ public sealed record SandboxHelperCommand(string FileName, IReadOnlyList<string>
 /// <summary>
 /// A container's helper process: it runs the container's machine, so that the container outlives the process that
 /// started it, and serves its control socket (start, attach, stop, kill, exec) to the engines of any process. It ends
-/// when the container stops (and its restart policy does not start it again: the helper makes the restarts).
+/// when the container stops (and its restart policy does not start it again: the helper makes the restarts), unless
+/// it was started for a pool of helpers kept ready (<see cref="ContainerEngineOptions.WarmSandboxHelpers"/>): such a
+/// helper loads the kernel before it is given a container, and goes back to the pool when the container stops.
 /// </summary>
 public static class ContainerSandboxHelper
 {
@@ -38,12 +40,21 @@ public static class ContainerSandboxHelper
     /// Runs as the helper of a container: <c>--store DIR --id ID [--kernel PATH] [--no-precompile]</c>. Writes
     /// <c>ready</c> (or <c>error: ...</c>) as the first line of standard output, which the starting engine waits for,
     /// and nothing after it.
+    /// <para>
+    /// With <c>--pool</c> instead of <c>--id</c>, a helper kept ready: it boots a machine as a container's and takes
+    /// it apart (so that its containers take the loaded kernel), writes <c>ready</c>, then takes lines on standard
+    /// input: <c>bind ID</c> makes it the helper of that container (it answers <c>ready</c> or <c>error: ...</c>, and
+    /// <c>free</c> once the container has stopped), <c>exit</c> or the end of the input ends it once it has no
+    /// container. While it boots its machine it writes <c>progress STAGE LOADED TOTAL</c> lines for a kernel being
+    /// precompiled (TOTAL <c>-</c> when not known). <c>--no-warm-up</c>: ready at once (its first container's
+    /// machine loads the kernel).
+    /// </para>
     /// </summary>
     /// <returns>The process's exit code.</returns>
     public static async Task<int> RunAsync(IReadOnlyList<string> args, CancellationToken cancellationToken = default)
     {
         string? store = null, id = null, kernel = null;
-        bool precompile = true;
+        bool precompile = true, pool = false, warmUp = true;
         for (int i = 0; i < args.Count; i++)
         {
             switch (args[i])
@@ -52,35 +63,33 @@ public static class ContainerSandboxHelper
                 case "--id" when i + 1 < args.Count: id = args[++i]; break;
                 case "--kernel" when i + 1 < args.Count: kernel = args[++i]; break;
                 case "--no-precompile": precompile = false; break;
+                case "--pool": pool = true; break;
+                case "--no-warm-up": warmUp = false; break;
                 default:
                     Console.Out.WriteLine($"error: unknown argument {args[i]}");
                     return 2;
             }
         }
-        if (store is null || id is null)
+        if (store is null || (id is null) != pool)
         {
-            Console.Out.WriteLine("error: --store DIR --id ID are needed");
+            Console.Out.WriteLine("error: --store DIR and --id ID (or --pool) are needed");
             return 2;
         }
-        return await new HelperServer(store, id, kernel, precompile).RunAsync(cancellationToken);
+        return await new HelperProcess(store, kernel, precompile, warmUp).RunAsync(id, cancellationToken);
     }
 }
 
-internal sealed class HelperServer(string store, string id, string? kernel, bool precompile)
+// The helper process: its engine, signals, and the containers it serves (one, or one after another in a pool)
+internal sealed class HelperProcess(string store, string? kernel, bool precompile, bool warmUp)
 {
-    private static readonly TimeSpan StartTimeout = TimeSpan.FromSeconds(60);
+    private readonly CancellationTokenSource _terminate = new();
+    private volatile HelperServer? _current;
 
-    private readonly Lock _lock = new();
-    private readonly List<Attacher> _attachers = [];
-    private readonly TaskCompletionSource _started = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly TaskCompletionSource<int> _done = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private ContainerEngine _engine = null!;
-    private volatile Action<KernelPrecompileProgress>? _progress;
-    private int _startRequested;
-    private bool _exited;
-
-    public async Task<int> RunAsync(CancellationToken cancellationToken)
+    public async Task<int> RunAsync(string? id, CancellationToken cancellationToken)
     {
+        // The protocol's lines are the only output: anything else written to standard output goes to standard error
+        var protocol = Console.Out;
+        if (id is null) Console.SetOut(Console.Error);
         // Ctrl+C in the terminal that started it, and its closing, are not for the helper; SIGTERM stops the container
         var signals = new List<PosixSignalRegistration>();
         foreach (var signal in (PosixSignal[])[PosixSignal.SIGINT, PosixSignal.SIGHUP, PosixSignal.SIGQUIT, PosixSignal.SIGTERM])
@@ -90,38 +99,151 @@ internal sealed class HelperServer(string store, string id, string? kernel, bool
                 signals.Add(PosixSignalRegistration.Create(signal, context =>
                 {
                     context.Cancel = true;
-                    if (context.Signal == PosixSignal.SIGTERM) _ = StopOnTermAsync();
+                    if (context.Signal == PosixSignal.SIGTERM)
+                    {
+                        _terminate.Cancel();
+                        if (_current is { } server) _ = server.StopOnTermAsync();
+                    }
                 }));
             }
             catch (PlatformNotSupportedException) { }
         }
 
+        ContainerEngine? engine = null;
+        try
+        {
+            engine = await ContainerEngine.OpenAsync(new ContainerEngineOptions
+            {
+                StoreDirectory = store,
+                KernelPath = kernel,
+                Precompile = precompile,
+                PrecompileProgress = p => _current?.Progress?.Invoke(p),
+            }, cancellationToken);
+            if (id is not null)
+            {
+                var server = new HelperServer(store, id, engine);
+                _current = server;
+                return (await server.ServeAsync(Say, cancellationToken)).ExitCode;
+            }
+            return await RunPooledAsync(engine, protocol, cancellationToken);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            Say($"error: {e.Message}");
+            return 1;
+        }
+        finally
+        {
+            if (engine is not null) await engine.DisposeAsync();
+            foreach (var registration in signals) registration.Dispose();
+        }
+
+        void Say(string line)
+        {
+            try
+            {
+                protocol.WriteLine(line);
+                protocol.Flush();
+            }
+            catch (IOException) { }
+        }
+    }
+
+    private async Task<int> RunPooledAsync(ContainerEngine engine, TextWriter protocol, CancellationToken cancellationToken)
+    {
+        // The kernel loaded and taken apart, for the containers to take
+        try
+        {
+            if (warmUp) await engine.Containers.WarmUpAsync(p => Say($"progress {p.Stage} {p.Loaded} {(p.Total is { } total ? total : "-")}"), cancellationToken);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            Say($"error: {e.Message}");
+            return 1;
+        }
+        if (!Say("ready")) return 0;
+        using var input = new StreamReader(Console.OpenStandardInput());
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _terminate.Token);
+        while (true)
+        {
+            string? line;
+            // (A read of standard input is not cancelled: it is left behind)
+            try { line = await input.ReadLineAsync(CancellationToken.None).AsTask().WaitAsync(stop.Token); }
+            catch (OperationCanceledException) { return 0; }
+            if (line is null or "exit") return 0;
+            if (!line.StartsWith("bind ", StringComparison.Ordinal))
+            {
+                if (!Say($"error: unknown request {line}")) return 0;
+                continue;
+            }
+            var server = new HelperServer(store, line["bind ".Length..].Trim(), engine);
+            _current = server;
+            var (served, _) = await server.ServeAsync(message => Say(message), cancellationToken);
+            _current = null;
+            if (!served) continue;
+            // Once a container has stopped: back to the pool, unless the pool has gone (its owner's end of the pipes)
+            if (_terminate.IsCancellationRequested || !Say("free")) return 0;
+            // What the container's machine left goes back to the system while the helper waits for the next (a next
+            // container waits for it, if one comes at once): the garbage of a container is some 10 MiB, and the
+            // garbage collector would let it pile up in a process that does nothing else
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+        }
+
+        bool Say(string line)
+        {
+            try
+            {
+                protocol.WriteLine(line);
+                protocol.Flush();
+                return true;
+            }
+            catch (IOException) { return false; }
+        }
+    }
+}
+
+// The helper of one container: its socket and what it serves
+internal sealed class HelperServer(string store, string id, ContainerEngine engine)
+{
+    private static readonly TimeSpan StartTimeout = TimeSpan.FromSeconds(60);
+
+    private readonly Lock _lock = new();
+    private readonly List<Attacher> _attachers = [];
+    private readonly TaskCompletionSource _started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource<int> _done = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly ContainerEngine _engine = engine;
+    private int _startRequested;
+    private bool _exited;
+    private int _answering;    // requests whose answer is not written yet (stop, kill, resize)
+
+    /// <summary>Where the kernel's precompile progress goes (the starting client).</summary>
+    public Action<KernelPrecompileProgress>? Progress { get; private set; }
+
+    /// <summary>
+    /// Serves the container until it stops: says <c>ready</c> once its socket listens (or <c>error: ...</c>, and
+    /// returns without having served it).
+    /// </summary>
+    public async Task<(bool Served, int ExitCode)> ServeAsync(Action<string> say, CancellationToken cancellationToken)
+    {
         string directory = Path.Combine(store, "containers", id);
         FileStream? helperLock = null;
         Socket? listener = null;
         string socketPath = HelperPaths.Socket(store, id);
+        bool listening = false;
         try
         {
-            if (!File.Exists(Path.Combine(directory, "container.json")))
+            if (id.Length < 12 || id.Any(c => !char.IsAsciiHexDigitLower(c)) || !File.Exists(Path.Combine(directory, "container.json")))
             {
-                Console.Out.WriteLine($"error: no such container: {id}");
-                return 1;
+                say($"error: no such container: {id}");
+                return (false, 1);
             }
             // One helper per container
             try { helperLock = new FileStream(Path.Combine(directory, "helper.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
             catch (IOException)
             {
-                Console.Out.WriteLine($"error: container {id[..12]} already has a helper process");
-                return 1;
+                say($"error: container {id[..12]} already has a helper process");
+                return (false, 1);
             }
-
-            _engine = await ContainerEngine.OpenAsync(new ContainerEngineOptions
-            {
-                StoreDirectory = store,
-                KernelPath = kernel,
-                Precompile = precompile,
-                PrecompileProgress = p => _progress?.Invoke(p),
-            }, cancellationToken);
             _engine.Containers.HelperSocketPath = socketPath;
             _engine.Containers.RestartOutput = Broadcast;
 
@@ -131,31 +253,33 @@ internal sealed class HelperServer(string store, string id, string? kernel, bool
             listener.Bind(new UnixDomainSocketEndPoint(socketPath));
             listener.Listen(64);
             _ = AcceptAsync(listener);
+            listening = true;
 
-            Console.Out.WriteLine("ready");
-            Console.Out.Flush();
-
+            say("ready");
             if (await Task.WhenAny(_started.Task, _done.Task, Task.Delay(StartTimeout, cancellationToken)) is var first
                 && first != _started.Task && first != _done.Task)
-                return 0;    // nobody asked for the start
-            return await _done.Task.WaitAsync(cancellationToken);
+                return (true, 0);    // nobody asked for the start
+            int code = await _done.Task.WaitAsync(cancellationToken);
+            // The answer to the stop or kill that ended the container, before the helper goes (or serves another)
+            for (int i = 0; i < 50 && Volatile.Read(ref _answering) > 0; i++) await Task.Delay(100, cancellationToken);
+            return (true, code);
         }
-        catch (Exception e) when (e is not OperationCanceledException)
+        catch (Exception e) when (e is not OperationCanceledException && !listening)
         {
-            try { Console.Out.WriteLine($"error: {e.Message}"); } catch (IOException) { }
-            return 1;
+            say($"error: {e.Message}");
+            return (false, 1);
         }
         finally
         {
             listener?.Dispose();
-            try { File.Delete(socketPath); } catch (IOException) { } catch (UnauthorizedAccessException) { }
-            if (_engine is not null) await _engine.DisposeAsync();
+            if (listening) try { File.Delete(socketPath); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            _engine.Containers.HelperSocketPath = null;
+            _engine.Containers.RestartOutput = null;
             helperLock?.Dispose();
-            foreach (var registration in signals) registration.Dispose();
         }
     }
 
-    private async Task StopOnTermAsync()
+    public async Task StopOnTermAsync()
     {
         if (!_started.Task.IsCompleted)
         {
@@ -184,6 +308,8 @@ internal sealed class HelperServer(string store, string id, string? kernel, bool
         {
             var request = await HelperFrames.ReadLineAsync(stream, HelperJson.Default.HelperRequest);
             if (request is null) return;
+            bool answer = request.Op is "kill" or "stop" or "resize";
+            if (answer) Interlocked.Increment(ref _answering);
             try
             {
                 switch (request.Op)
@@ -221,6 +347,10 @@ internal sealed class HelperServer(string store, string id, string? kernel, bool
             {
                 await RespondAsync(stream, gate, HelperResponse.From(e));
             }
+            finally
+            {
+                if (answer) Interlocked.Decrement(ref _answering);
+            }
         }
         catch (Exception e) when (e is IOException or ObjectDisposedException or SocketException or JsonException or InvalidDataException) { }
         finally
@@ -240,20 +370,20 @@ internal sealed class HelperServer(string store, string id, string? kernel, bool
             return;
         }
         // Precompile progress goes to the starting client
-        _progress = p => RespondAsync(stream, gate, new HelperResponse { Progress = p.Stage, Loaded = p.Loaded, Total = p.Total }).GetAwaiter().GetResult();
+        Progress = p => RespondAsync(stream, gate, new HelperResponse { Progress = p.Stage, Loaded = p.Loaded, Total = p.Total }).GetAwaiter().GetResult();
         try
         {
             await _engine.Containers.StartHereAsync(id, Broadcast, CancellationToken.None);
         }
         catch (Exception e)
         {
-            _progress = null;
+            Progress = null;
             try { await RespondAsync(stream, gate, HelperResponse.From(e)); }
             catch (Exception) { }
             _done.TrySetResult(1);
             return;
         }
-        _progress = null;
+        Progress = null;
         _started.TrySetResult();
         _ = WatchAsync();
         await RespondAsync(stream, gate, HelperResponse.Success);

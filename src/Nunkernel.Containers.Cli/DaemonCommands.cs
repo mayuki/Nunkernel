@@ -19,9 +19,18 @@ internal static class DaemonCommands
             Description = "Also listen on TCP, plain HTTP without authentication: PORT (on 127.0.0.1) or ADDRESS:PORT",
         };
         var debug = new Option<bool>("--debug", "-D") { Description = "Print the server's own messages (failed requests, the reaper)" };
+        var warm = new Option<int>("--warm-helpers")
+        {
+            Description = "How many helper processes to keep ready, with the kernel loaded, for the next containers (0: start one for each container)",
+            DefaultValueFactory = _ => 1,
+        };
+        warm.Validators.Add(result =>
+        {
+            if (result.GetValueOrDefault<int>() is < 0 or > 16) result.AddError("--warm-helpers must be from 0 to 16");
+        });
         var command = new Command("daemon", "Serve the Docker Engine API (for the docker CLI, Testcontainers and Aspire) in the foreground")
         {
-            socket, tcp, debug,
+            socket, tcp, debug, warm,
         };
         command.SetAction((parse, cancellationToken) => Cli.RunAsync(async engine =>
         {
@@ -49,7 +58,7 @@ internal static class DaemonCommands
             {
             }
             return 0;
-        }, cancellationToken));
+        }, cancellationToken, parse.GetValue(warm)));
         return command;
     }
 

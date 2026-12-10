@@ -308,7 +308,7 @@ The Docker Engine API (1.48, as Docker 28), for the `docker` CLI and Testcontain
 by the daemon itself):
 
 ```bash
-nunc daemon &                  # prints DOCKER_HOST; containers go on after it ends
+nunc daemon &                  # prints DOCKER_HOST, keeps a helper with the kernel loaded ready; containers go on after it ends
 export DOCKER_HOST=unix://$HOME/.local/share/nunkernel/containers/run/docker.sock
 docker run --rm -p 8080:80 -d --name web nginx:alpine && curl -s localhost:8080 | head -4
 docker exec web nginx -v; docker logs web; docker rm -f web

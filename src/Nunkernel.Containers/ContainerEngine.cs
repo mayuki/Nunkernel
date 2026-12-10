@@ -45,6 +45,14 @@ public sealed record ContainerEngineOptions
     /// on the store can stop, kill, exec in and attach to them. Default: none, containers run in this process.
     /// </summary>
     public SandboxHelperCommand? SandboxHelper { get; init; }
+
+    /// <summary>
+    /// With <see cref="SandboxHelper"/>, how many helper processes to keep ready for the next containers (0: none, a
+    /// helper is started for each container): each has booted a machine and taken it apart, so that its container
+    /// takes the loaded kernel (as the containers of one process do), and one whose container has stopped comes back
+    /// for another. The helpers kept ready end with the engine; those with a container end once it stops.
+    /// </summary>
+    public int WarmSandboxHelpers { get; init; }
 }
 
 /// <summary>
@@ -139,6 +147,7 @@ public sealed class ContainerEngine : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         Containers.ShutDown();
+        await Containers.DisposeHelperPoolAsync();
         await Containers.DetachAllAsync();
         await Containers.CancelRestartsAsync();
         foreach (var container in Containers.List().Where(c => Containers.GetRunning(c.Id) is not null))

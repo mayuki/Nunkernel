@@ -9,7 +9,8 @@ namespace Nunkernel.Containers.Cli;
 internal static class Cli
 {
     /// <summary>Runs a command against the engine, turning the errors a user can act on into a message and exit code 1.</summary>
-    public static async Task<int> RunAsync(Func<ContainerEngine, Task<int>> action, CancellationToken cancellationToken)
+    /// <param name="warmHelpers">How many helper processes to keep ready (the daemon's).</param>
+    public static async Task<int> RunAsync(Func<ContainerEngine, Task<int>> action, CancellationToken cancellationToken, int warmHelpers = 0)
     {
         try
         {
@@ -21,6 +22,7 @@ internal static class Cli
                 SandboxHelper = Environment.GetEnvironmentVariable("NUNKERNEL_CONTAINERS_IN_PROCESS") is "1" or "true"
                     ? null
                     : SandboxHelperCommand.ForCurrentProcess("__sandbox"),
+                WarmSandboxHelpers = warmHelpers,
             }, cancellationToken);
             return await action(engine);
         }

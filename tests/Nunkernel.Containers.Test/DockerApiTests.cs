@@ -43,6 +43,8 @@ public sealed class DockerApiFixture : IAsyncLifetime
             HttpClient = _registry.CreateClient(),
             Credentials = new NoCredentials(),
             SandboxHelper = TestImage.Helper,
+            // As nunc daemon: the containers in helpers kept ready, one after another
+            WarmSandboxHelpers = 1,
         });
         if (OperatingSystem.IsWindows()) _pipeName = "nunkernel-test-" + Guid.NewGuid().ToString("N");
         else _socketPath = Path.Combine(_store, "docker.sock");

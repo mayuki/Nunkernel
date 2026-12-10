@@ -156,6 +156,97 @@ public sealed class HelperContainerTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task KeepsHelpersReadyAndGivesThemTheNextContainers()
+    {
+        var engine = await ContainerEngine.OpenAsync(new ContainerEngineOptions
+        {
+            StoreDirectory = _store,
+            HttpClient = _registry.CreateClient(),
+            Credentials = new NoCredentials(),
+            SandboxHelper = TestImage.Helper,
+            WarmSandboxHelpers = 1,
+        }, Token);
+        Container? left = null;
+        int[] keptReady;
+        try
+        {
+            // A helper gets ready (it boots a machine first, to load the kernel)
+            var pool = engine.Containers.HelperPool!;
+            await WaitUntilAsync(() => pool.Ready == 1, TimeSpan.FromMinutes(2));
+            int ready = pool.ReadyProcessIds[0];
+
+            // A container takes it, with its output from the start; once it stops, its helper comes back (and the
+            // one started to take its place meanwhile, having served none, ends)
+            var output = new StringBuilder();
+            var first = await engine.Containers.CreateAsync(new ContainerSpec { Image = Image, MemoryMiB = 256, Command = ["sh", "-c", "echo one; exec sleep 1000"] }, Token);
+            await first.StartAsync((_, data) => { lock (output) output.Append(Encoding.UTF8.GetString(data)); }, Token);
+            Assert.Equal(ready, first.Info.OwnerPid);
+            await WaitUntilAsync(() => { lock (output) return output.ToString() == "one\n"; }, TimeSpan.FromSeconds(30));
+            await Task.Delay(TimeSpan.FromSeconds(3), Token);    // past the moment another is started to take its place
+            await first.StopAsync(TimeSpan.Zero, Token);
+            await WaitUntilAsync(() => pool.ReadyProcessIds is [var only] && only == ready, TimeSpan.FromMinutes(2));
+
+            // The next container is given the same helper (and its kernel), which serves it as the first
+            var second = await engine.Containers.CreateAsync(new ContainerSpec { Image = Image, MemoryMiB = 256, Command = ["sleep", "1000"] }, Token);
+            await second.StartAsync(cancellationToken: Token);
+            Assert.Equal(ready, second.Info.OwnerPid);
+            var exec = await second.ExecAsync(["sh", "-c", "echo two"], cancellationToken: Token);
+            Assert.Equal("two\n", exec.StandardOutput);
+            await second.KillAsync(cancellationToken: Token);
+            Assert.Equal(137, (await second.WaitAsync(Token)).ExitCode);
+            await WaitUntilAsync(() => pool.ReadyProcessIds is [var only] && only == ready, TimeSpan.FromSeconds(30));
+
+            // Two at once: one takes the helper kept ready, the other a helper started for it
+            var both = await Task.WhenAll(Enumerable.Range(0, 2).Select(async _ =>
+            {
+                var container = await engine.Containers.CreateAsync(new ContainerSpec { Image = Image, MemoryMiB = 256, Command = ["sleep", "1000"] }, Token);
+                await container.StartAsync(cancellationToken: Token);
+                return container;
+            }));
+            int[] owners = [.. both.Select(c => c.Info.OwnerPid!.Value)];
+            Assert.Contains(ready, owners);
+            Assert.NotEqual(owners[0], owners[1]);
+            await both[0].KillAsync(cancellationToken: Token);
+            left = both[1];
+            await WaitUntilAsync(() => pool.Ready == 1, TimeSpan.FromSeconds(30));
+
+            // A helper that ended while it waited (killed) is not given a container: another is
+            using (var killed = Process.GetProcessById(pool.ReadyProcessIds[0]))
+            {
+                killed.Kill();
+                await killed.WaitForExitAsync(Token);
+            }
+            var third = await engine.Containers.CreateAsync(new ContainerSpec { Image = Image, MemoryMiB = 256, Command = ["sh", "-c", "exit 7"] }, Token);
+            await third.StartAsync(cancellationToken: Token);
+            Assert.Equal(7, (await third.WaitAsync(Token)).ExitCode);
+            await WaitUntilAsync(() => pool.Ready == 1, TimeSpan.FromSeconds(30));
+            keptReady = [.. pool.ReadyProcessIds];
+        }
+        finally
+        {
+            await engine.DisposeAsync();
+        }
+
+        // The helpers kept ready end with the engine; a container goes on, and its helper ends once it stops
+        foreach (int pid in keptReady) Assert.True(await ExitsAsync(pid), "a helper kept ready ended with the engine");
+        var going = _engine.Containers.Get(left!.Id);
+        Assert.Equal(ContainerStatus.Running, going.Info.Status);
+        int leftPid = going.Info.OwnerPid!.Value;
+        await going.StopAsync(TimeSpan.Zero, Token);
+        Assert.True(await ExitsAsync(leftPid), "the helper of a container ended with it, its pool gone");
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition, TimeSpan timeout)
+    {
+        var stopwatch = Stopwatch.StartNew();
+        while (!condition())
+        {
+            if (stopwatch.Elapsed > timeout) throw new TimeoutException($"not so after {timeout.TotalSeconds} s");
+            await Task.Delay(100, Token);
+        }
+    }
+
+    [Fact]
     public async Task PassesStandardInputThroughTheHelper()
     {
         var container = await CreateAsync(new ContainerSpec { Image = Image, OpenStdin = true, Command = ["sh", "-c", "wc -c; echo done"] });

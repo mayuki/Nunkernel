@@ -40,6 +40,7 @@ public sealed partial class ContainerService
     private readonly ConcurrentDictionary<string, PendingRestart> _restarts = new();
     private readonly ConcurrentDictionary<string, TimeSpan> _backoff = new();
     private volatile bool _shuttingDown;
+    private readonly HelperPool? _helperPool;
 
     internal ContainerService(string storeDirectory, ImageService images, VolumeService volumes, NetworkService networks, ContainerEngineOptions options)
     {
@@ -53,6 +54,11 @@ public sealed partial class ContainerService
         _options = options;
         _names = new StoreFile<ContainerNamesFile>(Path.Combine(_directory, "names.json"), ContainerJson.Default.ContainerNamesFile);
         images.UsedBy = imageId => List(all: true).FirstOrDefault(c => c.ImageId == imageId)?.Name;
+        if (options is { SandboxHelper: { } helper, WarmSandboxHelpers: > 0 and var warm })
+        {
+            _helperPool = new HelperPool(helper, storeDirectory, options, warm);
+            _helperPool.Fill();
+        }
     }
 
     /// <summary>Creates a container from an image (pulled before); its machine boots when it is started.</summary>
@@ -452,6 +458,42 @@ public sealed partial class ContainerService
     /// <summary>No restarts from now on (the engine is being disposed).</summary>
     internal void ShutDown() => _shuttingDown = true;
 
+    /// <summary>The helper processes kept ready (<see cref="ContainerEngineOptions.WarmSandboxHelpers"/>), or null.</summary>
+    internal HelperPool? HelperPool => _helperPool;
+
+    /// <summary>Ends the helpers kept ready (those with a container end once it stops).</summary>
+    internal async Task DisposeHelperPoolAsync()
+    {
+        if (_helperPool is not null) await _helperPool.DisposeAsync();
+    }
+
+    /// <summary>
+    /// Boots a machine as a container's and takes it apart, so that the containers this process starts next take its
+    /// kernel instead of loading one (a helper process kept ready).
+    /// </summary>
+    internal async Task WarmUpAsync(Action<KernelPrecompileProgress>? progress, CancellationToken cancellationToken)
+    {
+        string disk = Path.Combine(_store, "run", $"warm-up-{Environment.ProcessId}.img");
+        Directory.CreateDirectory(Path.GetDirectoryName(disk)!);
+        try
+        {
+            await using var sandbox = await Sandbox.BootAsync(new SandboxOptions
+            {
+                DiskPath = disk,
+                KernelPath = _options.KernelPath,
+                MemoryMiB = 256,
+                Precompile = _options.Precompile,
+                GuestCpu = _options.GuestCpu,
+                PrecompileProgress = progress,
+                Log = _options.Log,
+            }, cancellationToken);
+        }
+        finally
+        {
+            try { File.Delete(disk); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+    }
+
     // ---- Lifecycle ----
 
     internal async Task StartAsync(string id, ContainerOutputHandler? output, CancellationToken cancellationToken)
@@ -464,7 +506,9 @@ public sealed partial class ContainerService
         var info = Inspect(id);
         if (info.Status == ContainerStatus.Running) throw new ContainerConflictException($"container {info.Name} is already running");
         if (info.Status == ContainerStatus.Restarting) throw new ContainerConflictException($"container {info.Name} is restarting (its restart policy starts it)");
-        string socket = await HelperClient.LaunchAsync(helper, _store, id, _options, cancellationToken);
+        string socket = _helperPool is { } pool
+            ? await pool.BindAsync(id, cancellationToken)
+            : await HelperClient.LaunchAsync(helper, _store, id, _options, cancellationToken);
         // Attached before the start, so that no output is missed
         ContainerAttachment? attachment = output is not null || info.OpenStdin
             ? await HelperClient.AttachAsync(socket, info.OpenStdin, output, cancellationToken, terminal: info.Tty)
@@ -477,6 +521,10 @@ public sealed partial class ContainerService
         {
             if (attachment is not null) await attachment.DisposeAsync();
             throw;
+        }
+        finally
+        {
+            _helperPool?.Replace();
         }
         if (attachment is not null && _attached.TryRemove(id, out var previous)) await previous.DisposeAsync();
         if (attachment is not null) _attached[id] = attachment;
