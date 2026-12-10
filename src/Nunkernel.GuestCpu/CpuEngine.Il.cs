@@ -303,6 +303,22 @@ public sealed unsafe partial class CpuEngine
         return block.Entry;
     }
 
+    /// <summary>A block made as CIL entered: with the guest registers its method takes as arguments (IlTranslator.PassedRegs).</summary>
+    private int Enter(nint host, byte* regs, long budget)
+    {
+        ulong* x = (ulong*)regs;
+        int[] p = IlTranslator.PassedRegs;
+        return p.Length switch
+        {
+            0 => ((delegate*<byte*, byte*, long, int>)host)(regs, _state, budget),
+            1 => ((delegate*<byte*, byte*, long, ulong, int>)host)(regs, _state, budget, x[p[0]]),
+            2 => ((delegate*<byte*, byte*, long, ulong, ulong, int>)host)(regs, _state, budget, x[p[0]], x[p[1]]),
+            3 => ((delegate*<byte*, byte*, long, ulong, ulong, ulong, int>)host)(regs, _state, budget, x[p[0]], x[p[1]], x[p[2]]),
+            4 => ((delegate*<byte*, byte*, long, ulong, ulong, ulong, ulong, int>)host)(regs, _state, budget, x[p[0]], x[p[1]], x[p[2]], x[p[3]]),
+            _ => ((delegate*<byte*, byte*, long, ulong, ulong, ulong, ulong, ulong, int>)host)(regs, _state, budget, x[p[0]], x[p[1]], x[p[2]], x[p[3]], x[p[4]]),
+        };
+    }
+
     /// <summary><see cref="RunBlocks"/> for blocks made as CIL: the same ways out, taken the same way.</summary>
     private CpuExit RunBlocksIl(byte* regs, ref long budget)
     {
@@ -318,7 +334,7 @@ public sealed unsafe partial class CpuEngine
         enter:
             *(int*)(_state + SRetDepth) = 0; // (no frame of a guest call is left: their return addresses go)
             long t0 = s_times ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-            int reason = ((delegate*<byte*, byte*, long, int>)host)(regs, _state, budget);
+            int reason = Enter(host, regs, budget);
             if (s_times) BlockTicks += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
             budget = *(long*)(_state + SBudget);
             if (_bounced) EndBounce();

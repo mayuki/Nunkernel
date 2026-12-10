@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Runtime.InteropServices;
 using System.Runtime.CompilerServices;
 using Fc = Nunkernel.GuestCpu.Translator.Fc;
 
@@ -24,13 +25,65 @@ namespace Nunkernel.GuestCpu;
 /// </remarks>
 internal sealed unsafe partial class IlTranslator
 {
-    private static readonly Type[] s_sig = [typeof(byte*), typeof(byte*), typeof(long)];
     // (A dynamic method's handle, for its function pointer: the runtime's own, which it does not make public)
     private static readonly Func<DynamicMethod, RuntimeMethodHandle>? s_handle = typeof(DynamicMethod)
         .GetMethod("GetMethodDescriptor", BindingFlags.NonPublic | BindingFlags.Instance)?.CreateDelegate<Func<DynamicMethod, RuntimeMethodHandle>>();
 
     /// <summary>Whether the runtime gives what blocks made as CIL need (a dynamic method's function pointer).</summary>
     public static bool Available => s_handle is not null;
+
+    // ---- guest registers as arguments (NUNKERNEL_CPU_IL_ARGS, none by default) ----
+    //
+    // An experiment: guest registers that cross from block to block in the host's registers, as arguments of every
+    // block's method after its three, handed on by every tail call and call. Within generated code such an argument
+    // is the register: read and written as the argument, its place in the register file stale until a way out to
+    // the engine, which stores it; after a guest call the callee has stored it on its way back, and the caller reads
+    // it anew. With SP, X0 and X1 (or X8) the shell's workloads took what they take without, and Node.js longer
+    // (46 to 52 s for 37 to 44): every way out stores them, every tail call hands them on, and the registers a block
+    // reads first are as often others. (NUNKERNEL_CPU_IL_ARGS: which, as numbers, 31 for SP; at most five, as many as
+    // x64's convention passes in registers but Windows', which passes one, and arm64's.)
+
+    /// <summary>The guest registers passed as the block methods' arguments from the fourth on (31: SP).</summary>
+    internal static readonly int[] PassedRegs = ChoosePassed();
+    private static readonly int[] s_argOf = MakeArgOf();
+    // (a block's method: regs, state, the budget, and the passed registers; after PassedRegs, which it needs)
+    private static readonly Type[] s_sig = [typeof(byte*), typeof(byte*), typeof(long), .. PassedRegs.Select(_ => typeof(ulong))];
+
+    private static int[] ChoosePassed()
+    {
+        string? env = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_IL_ARGS");
+        if (env is null or "none") return [];
+        int most = RuntimeInformation.ProcessArchitecture == Architecture.X64 && OperatingSystem.IsWindows() ? 1 : 5;
+        return [.. env.Split(',', StringSplitOptions.RemoveEmptyEntries).Select(int.Parse).Where(r => r is >= 0 and <= 31).Distinct().Take(most)];
+    }
+
+    private static int[] MakeArgOf()
+    {
+        var of = new int[32];
+        Array.Fill(of, -1);
+        for (int k = 0; k < PassedRegs.Length; k++) of[PassedRegs[k]] = k;
+        return of;
+    }
+
+    /// <summary>Pushes a block method's arguments for a call or tail call: with what ran charged, and the passed registers as they are.</summary>
+    private void PushArgs(int retired)
+    {
+        E(OpCodes.Ldarg_0); E(OpCodes.Ldarg_1); E(OpCodes.Ldarg_2);
+        if (retired != 0) { I8(retired); E(OpCodes.Sub); }
+        for (int k = 0; k < PassedRegs.Length; k++) il.Emit(OpCodes.Ldarg_S, (byte)(3 + k));
+    }
+
+    /// <summary>The passed registers to the register file (on a way out to the engine, or back from a guest call).</summary>
+    private void StorePassed()
+    {
+        for (int k = 0; k < PassedRegs.Length; k++) { RAddr(PassedRegs[k] * 8); il.Emit(OpCodes.Ldarg_S, (byte)(3 + k)); E(OpCodes.Stind_I8); }
+    }
+
+    /// <summary>The passed registers read anew from the register file (after a guest call, which stored them).</summary>
+    private void ReloadPassed()
+    {
+        for (int k = 0; k < PassedRegs.Length; k++) { RAddr(PassedRegs[k] * 8); E(OpCodes.Ldind_I8); il.Emit(OpCodes.Starg_S, (byte)(3 + k)); }
+    }
 
     // struct kw_regs, from its start (the native code works 128 bytes into it)
     private const int RPc = 256, RFpcr = 268, RFpsr = 272, RTpidr = 280, RV = 288;
@@ -160,7 +213,7 @@ internal sealed unsafe partial class IlTranslator
 
     private void Use(int g)
     {
-        if (_st[g] != 0) return;
+        if (_st[g] != 0 || s_argOf[g] >= 0) return;
         _x[g] ??= U8();
         if (_region)
         {
@@ -177,6 +230,7 @@ internal sealed unsafe partial class IlTranslator
     private void LdX(int g, bool sp = false)
     {
         if (g == 31 && !sp) { I8(0); return; }
+        if (s_argOf[g] is int k and >= 0) { il.Emit(OpCodes.Ldarg_S, (byte)(3 + k)); return; }
         Use(g);
         Ld(_x[g]!);
     }
@@ -195,6 +249,7 @@ internal sealed unsafe partial class IlTranslator
     private void StX(int g, bool sp = false)
     {
         if (g == 31 && !sp) { E(OpCodes.Pop); return; }
+        if (s_argOf[g] is int k and >= 0) { il.Emit(OpCodes.Starg_S, (byte)(3 + k)); return; }
         _x[g] ??= U8();
         St(_x[g]!);
         if (s_writeBack) { _st[g] = 2; return; }
@@ -251,6 +306,7 @@ internal sealed unsafe partial class IlTranslator
     private void Exit(int reason, ulong pc, Snap snap, bool flagsLive = true, int? info = null)
     {
         WriteBack(snap.Dirty);
+        StorePassed();
         if (flagsLive && snap.Flags != FK.Stored) StoreFlags(snap.Flags, snap.F64);
         SetPc(pc);
         SetBudget(snap.Retired);
@@ -711,6 +767,8 @@ internal sealed unsafe partial class IlTranslator
                 m |= Translator.Writes(w);
                 if (Translator.GroupAccess(w, out int rn, out _, out _, out _, out int writeBack) && writeBack != 0) m |= 1u << rn;
             }
+        // (the passed registers are arguments, stored on every way out as they are)
+        foreach (int g in PassedRegs) m &= ~(1u << g);
         return m;
     }
 
@@ -720,6 +778,7 @@ internal sealed unsafe partial class IlTranslator
         for (uint m = _regionWrites; m != 0; m &= m - 1)
         {
             int g = System.Numerics.BitOperations.TrailingZeroCount(m);
+            if (s_argOf[g] >= 0) continue;
             _x[g] ??= U8();
             _preload |= 1u << g;
             _st[g] = 2;
@@ -827,8 +886,7 @@ internal sealed unsafe partial class IlTranslator
         if (!_opt.NoChain)
         {
             LocalBuilder fn = Linked(target, across, cell, link);
-            E(OpCodes.Ldarg_0); E(OpCodes.Ldarg_1); E(OpCodes.Ldarg_2);
-            if (snap.Retired != 0) { I8(snap.Retired); E(OpCodes.Sub); }
+            PushArgs(snap.Retired);
             Ld(fn);
             TailCall();
         }
@@ -874,6 +932,7 @@ internal sealed unsafe partial class IlTranslator
     private void LinkExit(int site, ulong target, int retired)
     {
         // (pc is the site's target, which the engine takes from the site)
+        StorePassed();
         SAddr(CpuEngine.SInfo); I4(site); E(OpCodes.Stind_I4);
         SetBudget(retired);
         I4(CpuEngine.ExitLink);
@@ -904,8 +963,7 @@ internal sealed unsafe partial class IlTranslator
         LocalBuilder fn = Linked(target, across, cell, link);
         CallThrough(fn, snap.Retired, ret, plain, after);
         il.MarkLabel(plain);
-        E(OpCodes.Ldarg_0); E(OpCodes.Ldarg_1); E(OpCodes.Ldarg_2);
-        if (snap.Retired != 0) { I8(snap.Retired); E(OpCodes.Sub); }
+        PushArgs(snap.Retired);
         Ld(fn);
         TailCall();
         il.MarkLabel(link);
@@ -921,6 +979,7 @@ internal sealed unsafe partial class IlTranslator
     /// </summary>
     private void AfterCall()
     {
+        ReloadPassed();
         _retiredBase = _index + 1;
         Array.Clear(_st);
         _fk = FK.Stored;
@@ -937,8 +996,7 @@ internal sealed unsafe partial class IlTranslator
         LocalBuilder fn = Cached(target, miss);
         CallThrough(fn, snap.Retired, ret, plain, after);
         il.MarkLabel(plain);
-        E(OpCodes.Ldarg_0); E(OpCodes.Ldarg_1); E(OpCodes.Ldarg_2);
-        if (snap.Retired != 0) { I8(snap.Retired); E(OpCodes.Sub); }
+        PushArgs(snap.Retired);
         Ld(fn);
         TailCall();
         il.MarkLabel(miss);
@@ -958,8 +1016,7 @@ internal sealed unsafe partial class IlTranslator
         Ld(Ti); I4(CpuEngine.RetDepth); E(OpCodes.Bge, plain);
         SAddr(CpuEngine.SRetStack); Ld(Ti); I4(3); E(OpCodes.Shl); E(OpCodes.Add); I8((long)ret); E(OpCodes.Stind_I8);
         SAddr(CpuEngine.SRetDepth); Ld(Ti); I4(1); E(OpCodes.Add); E(OpCodes.Stind_I4);
-        E(OpCodes.Ldarg_0); E(OpCodes.Ldarg_1); E(OpCodes.Ldarg_2);
-        if (retired != 0) { I8(retired); E(OpCodes.Sub); }
+        PushArgs(retired);
         Ld(fn);
         il.EmitCalli(OpCodes.Calli, CallingConventions.Standard, typeof(int), s_sig, null);
         St(Ti);
@@ -980,6 +1037,7 @@ internal sealed unsafe partial class IlTranslator
         Ld(target); E(OpCodes.Bne_Un, other);
         SAddr(CpuEngine.SRetDepth); Ld(Ti); I4(1); E(OpCodes.Sub); E(OpCodes.Stind_I4);
         RAddr(RPc); Ld(target); E(OpCodes.Stind_I8);
+        StorePassed();
         SetBudget(snap.Retired);
         I4(CpuEngine.ExitReturn);
         E(OpCodes.Ret);
@@ -1037,8 +1095,7 @@ internal sealed unsafe partial class IlTranslator
         if (!_opt.NoChain)
         {
             LocalBuilder fn = Cached(target, miss);
-            E(OpCodes.Ldarg_0); E(OpCodes.Ldarg_1); E(OpCodes.Ldarg_2);
-            if (snap.Retired != 0) { I8(snap.Retired); E(OpCodes.Sub); }
+            PushArgs(snap.Retired);
             Ld(fn);
             TailCall();
         }
@@ -1064,6 +1121,7 @@ internal sealed unsafe partial class IlTranslator
     private void IndirectExit(LocalBuilder target, int retired)
     {
         RAddr(RPc); Ld(target); E(OpCodes.Stind_I8);
+        StorePassed();
         SetBudget(retired);
         I4(CpuEngine.ExitIndirect);
         E(OpCodes.Ret);

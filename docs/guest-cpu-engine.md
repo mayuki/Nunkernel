@@ -1294,6 +1294,11 @@ rounds), seconds:
   engine's loop, the host's, NZCV as four bits) 0.6 %: an interpreter reached without leaving the engine would
   save less than a hundredth; and a threshold of 64 or 256 instead of 128 changed the session's time by nothing
   measurable.
+- Guest registers as arguments (`NUNKERNEL_CPU_IL_ARGS`, a list of registers): SP, X0 and X1 (or X8) after the
+  method's three arguments, in the host's registers from block to block, the argument the register within the
+  method and stored on every way out. The JIT keeps them in its registers as asked, but the shell's workloads
+  took what they take without, and Node.js longer (46 and 52 s, for 37 and 44 without, in turns): every way out
+  stores them, every tail call hands them on, and the registers a block reads first are as often others. Off.
 - What the engine still leaves to kwemu here: 35 M instructions in 3.5 M calls with regions (FP arithmetic of
   awk's with operands or results it does not make, and code waiting for its region), each call a way out and back
   of some µs. Before the FP and SIMD moves were made (DUP, MOVI, FMOV in musl's string functions) the shell loop
