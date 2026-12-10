@@ -213,6 +213,7 @@ internal sealed class HelperPool(SandboxHelperCommand command, string store, Con
                 start.ArgumentList.Add(Path.GetFullPath(kernel));
             }
             if (!options.Precompile) start.ArgumentList.Add("--no-precompile");
+            if (!options.ShareImageLayers) start.ArgumentList.Add("--no-shared-layers");
             if (!warmUp) start.ArgumentList.Add("--no-warm-up");
             var process = Process.Start(start) ?? throw new ContainerException($"the sandbox helper {command.FileName} did not start");
             var helper = new PooledHelper(process, store);

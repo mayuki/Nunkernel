@@ -304,12 +304,13 @@ internal sealed class PullRenderer(TextWriter writer, bool interactive) : IProgr
                 PullProgressKind.AlreadyExists => "Already exists",
                 PullProgressKind.Downloading => $"Downloading {Bar(value.Current, value.Total)} {Output.Size(value.Current)}/{Output.Size(value.Total)}",
                 PullProgressKind.Verifying => "Download complete",
+                PullProgressKind.Extracting => $"Extracting {Bar(value.Current, value.Total)} {Output.Size(value.Current)}/{Output.Size(value.Total)}",
                 PullProgressKind.Complete => "Pull complete",
                 _ => value.Kind.ToString(),
             };
             _lines[id] = line;
-            if (interactive) Draw(force: value.Kind != PullProgressKind.Downloading);
-            else if (value.Kind is not (PullProgressKind.Downloading or PullProgressKind.Waiting)) writer.WriteLine($"{id}: {line}");
+            if (interactive) Draw(force: value.Kind is not (PullProgressKind.Downloading or PullProgressKind.Extracting));
+            else if (value.Kind is not (PullProgressKind.Downloading or PullProgressKind.Extracting or PullProgressKind.Waiting)) writer.WriteLine($"{id}: {line}");
         }
     }
 

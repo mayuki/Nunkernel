@@ -1,11 +1,14 @@
 #!/bin/busybox sh
 # Nunkernel's container agent: what the host runs over kwtty, as root on the base initramfs, to make and run a
-# container in this machine (docs/containers.md, The guest agent). /data is the container's disk; the root is
-# unpacked in /data/rootfs.
+# container in this machine (docs/containers.md, The guest agent). /data is the container's disk; the root, at
+# /data/rootfs, is the image's layers (erofs images on a disk of their own) under an overlay whose upper directory is
+# /data/upper, or (for containers made before, and layers that could not be made erofs images) unpacked there.
 #
 #   agent setup HOSTNAME [ADDR]   hosts, hostname and resolv.conf for the container (extra hosts lines on stdin); ADDR,
 #                                 its address on its network, is its hostname's (and the machine's, on lo)
-#   agent ready IMAGE-ID          exits 0 when the root is unpacked from that image
+#   agent ready IMAGE-ID          exits 0 when the root is unpacked from that image, 4 when it is the image's layers
+#   agent layers DEV OFFSET...    mounts the layers (erofs images on DEV at those offsets, the lowest first) and the
+#                                 overlay on them at the root
 #   agent whiteouts               "d PATH" removes PATH, "o DIR" empties DIR, "r PATH" removes a whiteout file (stdin)
 #   agent unpack                  unpacks a layer's tar from stdin over the root
 #   agent mark IMAGE-ID           records that the root is unpacked from that image
@@ -36,7 +39,25 @@ setup)
 	echo "nameserver 10.0.2.3" > $K/resolv.conf
 	;;
 ready)
-	[ -f /data/kw-image ] && [ "$($bb cat /data/kw-image)" = "$2" ]
+	[ -f /data/kw-image ] && [ "$($bb cat /data/kw-image)" = "$2" ] && exit 0
+	[ -f /data/kw-layers ] && exit 4
+	exit 1
+	;;
+layers)
+	dev=$2
+	shift 2
+	i=0
+	lower=
+	for off in "$@"; do
+		loop=$($bb losetup -f) && $bb losetup -r -o "$off" "$loop" "$dev" || { echo "no loop device for layer $i" >&2; exit 1; }
+		$bb mkdir -p $K/l/$i
+		$bb mount -t erofs -o ro "$loop" $K/l/$i || { echo "cannot mount layer $i" >&2; exit 1; }
+		lower=$K/l/$i${lower:+:$lower}
+		i=$((i + 1))
+	done
+	$bb mkdir -p /data/upper /data/work "$R"
+	$bb mount -t overlay -o "lowerdir=$lower,upperdir=/data/upper,workdir=/data/work,index=off" overlay "$R" || exit 1
+	[ -f /data/kw-layers ] || { echo "$i" > /data/kw-layers && $bb sync; }
 	;;
 whiteouts)
 	cd "$R" || exit 1

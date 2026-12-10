@@ -278,8 +278,9 @@ Docker Engine API daemon (for the docker CLI, Testcontainers and Aspire) and a D
 what was checked on the guest kernel and the milestones are in [docs/containers.md](docs/containers.md). So far
 images are pulled (their linux/arm64 variants, from Docker Hub, ghcr.io, mcr.microsoft.com and other registries,
 with the credentials of `docker login`) and kept in a store (`NUNKERNEL_CONTAINERS_DIR`, default
-`~/.local/share/nunkernel/containers`), and containers run, each in a helper process of its own (so they outlive
-the command that starts them), with volumes, bind mounts and tmpfs, files copied in and out, networks on which
+`~/.local/share/nunkernel/containers`), each layer made an erofs image that every container's root shares (under
+an overlay), and containers run, each in a helper process of its own (so they outlive the command that starts
+them), with volumes, bind mounts and tmpfs, files copied in and out, networks on which
 containers reach each other by name, alias and address, terminals (`-it`), health checks and restart policies; the daemon serves the Docker Engine API to the `docker` CLI,
 to Testcontainers and to Aspire:
 

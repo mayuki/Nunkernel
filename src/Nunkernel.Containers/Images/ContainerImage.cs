@@ -75,7 +75,7 @@ public sealed record ImageLayer(string Digest, string MediaType, long Size, stri
 /// <summary>What a pull reports as it goes.</summary>
 /// <param name="Kind">What happened.</param>
 /// <param name="Id">The layer's short digest, for layer events.</param>
-/// <param name="Current">Bytes so far (<see cref="PullProgressKind.Downloading"/>).</param>
+/// <param name="Current">Bytes so far (<see cref="PullProgressKind.Downloading"/>, <see cref="PullProgressKind.Extracting"/>).</param>
 /// <param name="Total">Bytes in all.</param>
 /// <param name="Message">The text of a <see cref="PullProgressKind.Status"/> event.</param>
 public readonly record struct PullProgress(PullProgressKind Kind, string? Id = null, long Current = 0, long Total = 0, string? Message = null);
@@ -92,6 +92,8 @@ public enum PullProgressKind
     Downloading,
     /// <summary>A layer is downloaded and being checked (its tar against the config's diff ID).</summary>
     Verifying,
+    /// <summary>A layer is being made the erofs image containers' roots are made of (Docker's "Extracting"; <see cref="PullProgress.Current"/> bytes of its tar of <see cref="PullProgress.Total"/>).</summary>
+    Extracting,
     /// <summary>A layer is pulled.</summary>
     Complete,
 }

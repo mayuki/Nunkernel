@@ -4,6 +4,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using Nunkernel.Containers.Images;
+using Nunkernel.Containers.Internal;
 using Nunkernel.Containers.Sandboxes;
 using Nunkernel.Containers.Store;
 
@@ -551,9 +552,11 @@ public sealed partial class ContainerService
             string? hostsAddress = (networks.FirstOrDefault(n => n.Name == record.Host.NetworkMode) ?? networks.FirstOrDefault())?
                 .Endpoints.First(e => e.ContainerId == id).IPAddress;
             var volumes = record.Host.Mounts.Where(m => m.Type == ContainerMountType.Volume).Select(m => m.Source!).Distinct().ToList();
+            var layers = await RootLayersAsync(id, image, cancellationToken);
             sandbox = await Sandbox.BootAsync(new SandboxOptions
             {
                 Volumes = [.. volumes.Select(_volumes.DiskPath)],
+                Layers = layers,
                 DiskPath = Path.Combine(ContainerDirectory(id), "rw.img"),
                 KernelPath = _options.KernelPath,
                 MemoryMiB = record.Host.MemoryMiB,
@@ -787,8 +790,10 @@ public sealed partial class ContainerService
             try { locks.Add(new FileStream(Path.Combine(ContainerDirectory(id), "machine.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)); }
             catch (IOException) { throw new ContainerConflictException($"container {record.Name} has a machine already (it is starting or running)"); }
             if (Inspect(id).Status == ContainerStatus.Running) throw new ContainerConflictException($"container {record.Name} is running");
+            var layers = await RootLayersAsync(id, image, cancellationToken);
             await using var sandbox = await Sandbox.BootAsync(new SandboxOptions
             {
+                Layers = layers,
                 DiskPath = Path.Combine(ContainerDirectory(id), "rw.img"),
                 KernelPath = _options.KernelPath,
                 MemoryMiB = 256,
@@ -811,6 +816,24 @@ public sealed partial class ContainerService
 
     private Task RunOfflineAsync(string id, Func<Sandbox, Task> operation, CancellationToken cancellationToken)
         => RunOfflineAsync(id, async sandbox => { await operation(sandbox); return 0; }, cancellationToken);
+
+    /// <summary>
+    /// The erofs images of the image's layers that a container's root is made of (attached to its machine), or none
+    /// when its root is unpacked on its disk: a container made before layers were shared (it has a disk already, and
+    /// no <c>layers</c> file), one made without <see cref="ContainerEngineOptions.ShareImageLayers"/>, or one whose
+    /// image has a layer that cannot be an erofs image. Its <c>layers</c> file says which, from its first start on.
+    /// </summary>
+    private async Task<IReadOnlyList<string>> RootLayersAsync(string id, ContainerImage image, CancellationToken cancellationToken)
+    {
+        string marker = Path.Combine(ContainerDirectory(id), "layers");
+        if (File.Exists(marker))
+            return await _images.GetLayerImagesAsync(image, null, cancellationToken)
+                ?? throw new ContainerException($"the layers of image {Digests.Short(image.Id)} cannot be made erofs images, which the container's root is made of");
+        if (!_options.ShareImageLayers || image.Layers.Count == 0 || File.Exists(Path.Combine(ContainerDirectory(id), "rw.img"))) return [];
+        if (await _images.GetLayerImagesAsync(image, null, cancellationToken) is not { } layers) return [];
+        await File.WriteAllTextAsync(marker, image.Id + "\n", cancellationToken);
+        return layers;
+    }
 
     // Pumps the main process's output until it exits, then records the exit and stops the machine
     private async Task<ContainerExitStatus> RunAsync(string id, RunningContainer running)

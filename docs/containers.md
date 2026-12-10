@@ -24,8 +24,9 @@ guest, with the commands in [Reproducing](#reproducing).
   Containers then get their own CPU thread, their own loopback (no port conflicts) and their own memory limit,
   which a shared VM on the UP kernel would not give them.
 - **Images are pulled and converted on the host.** A C# client of the OCI distribution API pulls the linux/arm64
-  variant (the guest runs aarch64 code only), and each layer becomes an erofs image once, cached by its diff ID.
-  Unpacking in the guest works too (the prototype did it) but took 15 s for `postgres:17-alpine`.
+  variant (the guest runs aarch64 code only), and each layer becomes an erofs image once, cached by its chain ID.
+  Unpacking in the guest works too (the prototype did it, and containers did until milestone 8) but takes seconds
+  for `postgres:17-alpine` and a copy of the image on every container's disk.
 - **The container is started by the guest's own tools.** A script on the base initramfs assembles the root,
   enters new mount, PID, UTS and IPC namespaces (`unshare`), moves the root in place (`mount --move` and `chroot`:
   `pivot_root` is not allowed out of an initramfs) and runs the entrypoint as PID 1. `docker exec` is `nsenter`
@@ -156,7 +157,7 @@ isolation against a hostile guest beyond what the machine already gives.
                            ▼
                     ContainerSandbox  ── one per running (or created) container
                      LinuxMachine (kw.root=base, generated initramfs with the agent)
-                       disks: layer erofs images (composite), rw ext4, volumes
+                       disks: rw ext4, volumes, the layers' erofs images (one disk)
                        NetStack with a ContainerNetworkBackend (DNS, routes to other sandboxes)
                        kwtty: the container's main process, exec, port forwards, 9p binds
                            ▼
@@ -212,6 +213,7 @@ A sandbox is a `LinuxMachine` built for one container:
   unpacked into `/data/rootfs` at the first start: the host decompresses each layer and streams the plain tar into
   `tar -x` in the guest, after removing what the layer's whiteouts delete (they are read on the host first). A
   marker file names the image, so later starts skip the unpack, and the files the container wrote survive.
+  (Milestone 8 replaced this with the layers' erofs images under an overlay; see Images, As built in milestone 8.)
 - The machine boots at `start`, not at `create`, and runs until the main process ends. About 0.6 s to boot with the
   precompiled kernel cached; alpine unpacks in 0.2 s. PostgreSQL is ready 17 s after `run`, initdb included.
 - One `NetStack` per sandbox (`HostLoopback`); published ports are `PortForward`s on 0.0.0.0 unless an address is
@@ -243,10 +245,11 @@ refused). Schema 1 manifests and foreign (non-distributable) layers are refused.
 
 ```text
 blobs/sha256/<hex>          manifests, configs and compressed layers as pulled (kept for push and save; prunable)
-layers/<diff-id hex>.erofs  layers converted for the guest
+layers/<chain-id hex>.erofs layers converted for the guest (.unsupported: one that cannot be, and why)
 images.json                 images (ID = config digest, manifest, tags, digests pulled by, layers) and layers checked
 pulls/<random>.txt          the blobs of a pull in progress, which garbage collection keeps
-containers/<id>/            container.json (spec and state), rw.img, log (JSON lines), archives to apply at start
+containers/<id>/            container.json (spec and state), rw.img, layers (its root is made of them), log (JSON
+                            lines), archives to apply at start
 volumes/<name>/             volume.json, volume.img
 networks/<id>.json
 run/docker.sock             the daemon's socket (Linux, macOS)
@@ -269,6 +272,52 @@ layers' erofs files end to end at aligned offsets, read in place. The agent atta
 `overlay lowerdir=lN:...:l1,upperdir=/kw/rw/upper,workdir=/kw/rw/work`. Layers are shared between images and never
 copied. (Until the erofs writer exists, the first milestone unpacks the layers in the guest onto the writable
 disk at the container's first start, as the prototype did.)
+
+**As built in milestone 8** (`Images/Erofs.cs`, `Sandboxes/LayerDisk.cs`, the agent's `layers`):
+
+- `ErofsLayerWriter` reads the tar once (`TarReader`, no copy of the data): each file's whole blocks go to the
+  image as they come, its tail is kept (in memory, past 32 MiB in a temporary file) and written inline after its
+  inode where it fits in the inode's block (a tail of 4033 to 4095 bytes gets a block of its own instead), and
+  the metadata follows the data: an extended inode for every file (owner, mode with setuid and sticky bits, mtime
+  to the nanosecond, links), extended attributes inline (`user.`, `security.`, and `trusted.` but overlayfs' own;
+  not ACLs), directories' entries sorted by their bytes as the kernel's lookup needs, and the root at nid 1. Hard
+  links share an inode; one to a file the layer does not have (OCI allows a lower layer's) makes the layer
+  unsupported, and such an image's containers unpack their root instead. A directory the tar does not list (only
+  files in it) takes the attributes it has in the layers below, read back with `ErofsReader` (overlayfs' view:
+  whiteouts and opaque directories hide what is under them), or 0755 root's, as unpacking the layers one over the
+  other would leave it. An image is named by its layer's chain ID (the layers below are part of what it is),
+  written to a temporary file and moved into place, so that two processes making it at once both get it, and
+  deleted by the garbage collection of `rmi` and `image prune` once no image has the chain. Tests read images back,
+  check them with `fsck.erofs --extract` (erofs-utils, where installed) against the tar's files, and mount them in
+  the guest.
+- A pull makes the images after the downloads, lowest layer first, and reports Docker's `Extracting` with the bytes
+  of the tar read (`PullProgressKind.Extracting`); a layer's `Pull complete` comes after it. An image pulled
+  before is converted at its first container's start. `postgres:17-alpine`'s 295 MB layer takes 1.4 s.
+- The container's machine gets the images as one more disk after the volumes' (`LayerDisk`: the files opened
+  shared and read in place, so a container has at most 14 volumes), and the agent's `layers DEV OFFSET...` binds
+  each to a loop device (`losetup -r -o`), mounts it read-only (`erofs`), and mounts the overlay on
+  `/data/rootfs` with its upper and work directories on the container's disk (`/data/upper`, `/data/work`,
+  `index=off`). The rest of the agent (`extract`, `archive`, `stat`, `init`) works on `/data/rootfs` as it did.
+  `/data/kw-layers` on the disk and `containers/<id>/layers` on the host say that the container's root is made of
+  the layers, so its later starts mount them again (making images that went missing); a container with a disk and
+  no such file (made before) keeps its unpacked root, and `ContainerEngineOptions.ShareImageLayers`
+  (`NUNKERNEL_CONTAINERS_SHARED_LAYERS=0`) makes new containers unpack theirs as before.
+- Renaming a directory of a lower layer fails with `EXDEV` (the overlay's `redirect_dir` is off, as Docker's
+  overlay2 has it by default) and `mv` copies instead.
+
+`postgres:17-alpine` in process (4 CPUs, Debug build, precompiled kernel; `postgres --version`, so that the
+entrypoint returns at once):
+
+| | 1st container | 2nd and 3rd | Its disk |
+|---|---|---|---|
+| Unpacked | 5.65 s | 5.19 s | 342 MB |
+| Shared layers | 2.40 s (the layers converted at this start: an image pulled before) | 1.40–1.51 s | 15 MB |
+
+The layers take 306 MB once, for every container. PostgreSQL itself (`run -d` to the second "ready to accept
+connections", initdb included) is ready in 13.9 s instead of 18.7 s, with 143 MiB of the guest's page cache in use
+instead of 373 MiB (the unpacked root's files went through it). The loop devices read the disk through its page
+cache (BusyBox's `losetup` cannot ask for direct I/O), so a file's data can be cached twice; that has not shown in
+the numbers.
 
 **What the engine keeps per image:** the config's `Env`, `Entrypoint`, `Cmd`, `WorkingDir`, `User`,
 `ExposedPorts`, `Volumes`, `Labels`, `StopSignal`, `Healthcheck`, for inspect and for creating containers.
@@ -415,8 +464,7 @@ step, and an Ethernet switch between the stacks the one after.
 - Not yet: an image's `VOLUME` paths get no anonymous volumes (they are plain directories of the container's disk);
   copying out of a stopped container sees its own files, not what its volumes and bind mounts hold, and copying
   into a stopped container under a volume's mount point lands below the mount (except into a new volume, which
-  copy-up then fills); the erofs layers (unpacking in the guest is fast enough for the targeted images, so they
-  come later).
+  copy-up then fills). (The erofs layers planned here came in milestone 8.)
 
 ### Logs, events, health
 
@@ -597,7 +645,8 @@ the foreground; `nunc context` prints the `DOCKER_HOST` line and the `docker con
   `PublishAllPorts`, `Binds`, `Mounts`, `Tmpfs`, `Memory` (raised to 128 MiB with a warning), `NanoCpus` and
   `CpuCount`, `ExtraHosts`, `AutoRemove`. `Privileged` is ignored (`NetworkMode` and `NetworkingConfig` were
   until milestone 5, `RestartPolicy` and `Healthcheck` until milestone 7). A start gives the clients that attached before it (`docker run` attaches,
-  waits, then starts) the output from the first byte. `wait` has Docker's three conditions: `removed` (what
+  waits, then starts) the output from the first byte: such an attach is listed before its answer goes (since
+  milestone 8; before, a start that came right after the answer could miss it, and the client got nothing). `wait` has Docker's three conditions: `removed` (what
   `docker run --rm` uses) waits for the removal and reports the last run's exit code. `archive` HEAD, GET and PUT
   with `X-Docker-Container-Path-Stat` (Go's `FileMode` bits); a PUT to `/` with absolute entry names, as
   Testcontainers sends it, creates the missing parents. `top` is `ps` in the container; `stats` reports the limits
@@ -885,7 +934,7 @@ Docker shapes (inspect JSON, filters) in `Nunkernel.Containers.DockerApi` rather
    `Nunkernel.Host` (the helper process came with 2b): a disposed machine's threads are waited for (an idle CPU of
    an SMP kernel woken), its kernel's static state is cleared, its memory freed, and its loaded kernel goes to the
    next machine. Tested with machines in a row and at once, on one CPU and two, and the containers' suites.
-7. **Terminals, health, restarts, warm helpers** (in progress).
+7. **Terminals, health, restarts, warm helpers** (done).
    - **7a. Terminals** (done; see The guest agent, Terminals, the daemon's Added in milestone 7, and The CLI):
      kwtty's pseudo-terminals for containers and execs, sizes and resizes, `TERM`, detach keys, `nunc run -it`,
      `start -ai`, `attach` and `exec -it` in raw mode. Tested in process, through helpers, over the Engine API, and by
@@ -898,9 +947,12 @@ Docker shapes (inspect JSON, filters) in `Nunkernel.Containers.DockerApi` rather
    - **7c. Warm helpers** (done; see Processes, Helpers kept ready): helper processes kept ready by the daemon,
      with the kernel loaded, that go back for the next container once theirs stops (taking the kernel as the
      in-process mode does): a container's start against the daemon from 1.3–1.8 s to 0.75–0.9 s.
-8. **Later.** Stats, published UDP, `NetStack` subnets, layers as erofs (the erofs writer, `CompositeBlockDevice`,
-   overlay in the guest), anonymous volumes for an image's `VOLUME`s, crun or a Native AOT agent, several containers in one
-   machine, `docker build` (BuildKit in a sandbox, or a builder of our own for simple Dockerfiles), image save and
+8. **Shared layers** (done; see Images, As built in milestone 8): the erofs writer and reader, layers converted at
+   pull (or at the first start) and named by chain ID, one disk of them per machine, the overlay in the guest,
+   garbage collection, the unpacked root kept for containers made before. A container's first start with
+   `postgres:17-alpine` from 5.2–5.7 s to 1.4–1.5 s, its disk from 342 MB to 15 MB.
+9. **Later.** Stats, published UDP, `NetStack` subnets, anonymous volumes for an image's `VOLUME`s, crun or a
+   Native AOT agent, several containers in one machine, `docker build` (BuildKit in a sandbox, or a builder of our own for simple Dockerfiles), image save and
    load, push.
 
 ## Risks and open questions

@@ -36,6 +36,14 @@ public sealed record ContainerEngineOptions
     /// </summary>
     public bool GuestCpu { get; init; } = Environment.GetEnvironmentVariable("NUNKERNEL_CONTAINERS_CPU_NATIVE") is "1" or "true";
 
+    /// <summary>
+    /// Make containers' roots of their image's layers, shared: each layer an erofs image (made as the image is pulled),
+    /// mounted read-only under an overlay whose upper directory is on the container's disk, instead of unpacking the
+    /// layers onto each container's disk. Containers made before keep the root they have. Default: true, unless
+    /// <c>NUNKERNEL_CONTAINERS_SHARED_LAYERS=0</c>.
+    /// </summary>
+    public bool ShareImageLayers { get; init; } = Environment.GetEnvironmentVariable("NUNKERNEL_CONTAINERS_SHARED_LAYERS") is not ("0" or "false");
+
     /// <summary>The machines' messages (boot, devices).</summary>
     public Action<string>? Log { get; init; }
 
@@ -140,7 +148,7 @@ public sealed class ContainerEngine : IAsyncDisposable
         var insecure = options.InsecureRegistries
             ?? (Environment.GetEnvironmentVariable("NUNKERNEL_INSECURE_REGISTRIES") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         var registry = new RegistryClient(options.HttpClient, options.Credentials ?? new DockerConfigCredentials(), insecure);
-        return Task.FromResult(new ContainerEngine(store, new ImageService(store, registry), options));
+        return Task.FromResult(new ContainerEngine(store, new ImageService(store, registry, options.ShareImageLayers), options));
     }
 
     /// <summary>Kills the containers this process runs (their machines cannot outlive it); those in helper processes go on.</summary>

@@ -1,3 +1,4 @@
+using System.Text;
 using Nunkernel.Containers.Internal;
 using Nunkernel.Containers.Registry;
 using Nunkernel.Containers.Store;
@@ -12,13 +13,17 @@ public sealed class ImageService
     private readonly BlobStore _blobs;
     private readonly StoreFile<ImageIndexFile> _index;
     private readonly string _pullsDirectory;
+    private readonly string _layersDirectory;
+    private readonly bool _shareLayers;
 
-    internal ImageService(string storeDirectory, RegistryClient registry)
+    internal ImageService(string storeDirectory, RegistryClient registry, bool shareLayers = true)
     {
         _registry = registry;
         _blobs = new BlobStore(Path.Combine(storeDirectory, "blobs"));
         _index = new StoreFile<ImageIndexFile>(Path.Combine(storeDirectory, "images.json"), StoreJson.Default.ImageIndexFile);
         _pullsDirectory = Path.Combine(storeDirectory, "pulls");
+        _layersDirectory = Path.Combine(storeDirectory, "layers");
+        _shareLayers = shareLayers;
     }
 
     /// <summary>Says which container uses an image (by ID), if one does; set by the engine once it has containers.</summary>
@@ -115,6 +120,7 @@ public sealed class ImageService
         // The layers, a few at a time, each checked against its digest and its diff ID
         var known = _index.Read().Layers;
         var layers = new LayerRecord[manifest.Layers.Count];
+        bool[] pulled = new bool[layers.Length];
         for (int i = 0; i < layers.Length; i++)
             progress?.Report(new PullProgress(PullProgressKind.Waiting, Digests.Short(manifest.Layers[i].Digest)));
         await Parallel.ForEachAsync(Enumerable.Range(0, layers.Length),
@@ -144,7 +150,9 @@ public sealed class ImageService
                     throw new DigestMismatchException($"{reference.FamiliarString}: layer {id} unpacks to {diffId}, not the {diffIds[i]} its config says");
                 }
                 layers[i] = new LayerRecord(descriptor.MediaType ?? MediaTypes.OciLayerGzip, descriptor.Size, diffId, unpacked);
-                progress?.Report(new PullProgress(PullProgressKind.Complete, id));
+                pulled[i] = true;
+                // With shared layers, complete once its erofs image is made (in order, below)
+                if (!_shareLayers) progress?.Report(new PullProgress(PullProgressKind.Complete, id));
             });
 
         _blobs.Write(manifestResponse.Digest, manifestResponse.Content);
@@ -183,8 +191,15 @@ public sealed class ImageService
             return isNew || tagged;
         }, cancellationToken);
 
-        progress?.Report(new PullProgress(PullProgressKind.Status, Message: $"Digest: {top.Digest}"));
         var image = Find(imageId) ?? throw new InvalidOperationException("the image just pulled is not in the store");
+        // The layers as the erofs images containers' roots are made of (as Docker extracts them), lowest first
+        if (_shareLayers)
+        {
+            var layerProgress = progress is null ? null : new LayerProgress(progress, image, pulled);
+            await GetLayerImagesAsync(image, layerProgress, cancellationToken);
+            layerProgress?.CompleteAll();
+        }
+        progress?.Report(new PullProgress(PullProgressKind.Status, Message: $"Digest: {top.Digest}"));
         return new PullResult(image, top.Digest, updated);
     }
 
@@ -226,6 +241,176 @@ public sealed class ImageService
 
     /// <summary>Opens a layer's tar stream (decompressed).</summary>
     public Stream OpenLayerTar(ImageLayer layer) => LayerCompression.OpenTar(_blobs.OpenRead(layer.Digest));
+
+    // ---- Layers as erofs images, shared by the containers' roots ----
+
+    /// <summary>
+    /// The chain IDs of an image's layers (Docker's and containerd's layer IDs): the first layer's diff ID, then for
+    /// each next one the digest of the chain ID below it, a space and its diff ID. A layer's erofs image depends on
+    /// the layers below it (the directories it does not list take their attributes from them).
+    /// </summary>
+    internal static IReadOnlyList<string> ChainIds(IEnumerable<string> diffIds)
+    {
+        var ids = new List<string>();
+        string? chain = null;
+        foreach (string diffId in diffIds)
+        {
+            chain = chain is null ? diffId : Digests.Sha256(Encoding.ASCII.GetBytes($"{chain} {diffId}"));
+            ids.Add(chain);
+        }
+        return ids;
+    }
+
+    private string LayerImagePath(string chainId) => Path.Combine(_layersDirectory, Digests.Hex(chainId) + ".erofs");
+
+    // Says that the layer cannot be an erofs image (and why), so that it is not tried again
+    private string UnsupportedPath(string chainId) => Path.Combine(_layersDirectory, Digests.Hex(chainId) + ".unsupported");
+
+    /// <summary>
+    /// The erofs images of an image's layers, lowest first, made where missing (pulling makes them); null when a
+    /// layer cannot be one (a hard link to a file of a layer below), and its containers' roots are unpacked instead.
+    /// </summary>
+    internal async Task<IReadOnlyList<string>?> GetLayerImagesAsync(ContainerImage image, IProgress<(int Layer, long Current, long Total)>? progress, CancellationToken cancellationToken)
+    {
+        var chains = ChainIds(image.Layers.Select(l => l.DiffId));
+        var paths = new List<string>();
+        for (int i = 0; i < chains.Count; i++)
+        {
+            string path = LayerImagePath(chains[i]);
+            if (!File.Exists(path))
+            {
+                if (File.Exists(UnsupportedPath(chains[i]))) return null;
+                int layer = i;
+                if (!await Task.Run(() => MakeLayerImage(image.Layers[layer], chains[layer], paths, progress is null ? null : p => progress.Report((layer, p, image.Layers[layer].UnpackedSize)), cancellationToken), cancellationToken))
+                    return null;
+            }
+            paths.Add(path);
+        }
+        return paths;
+    }
+
+    // Writes a layer's erofs image (to a temporary file, then moved into place: another process may be making it too)
+    private bool MakeLayerImage(ImageLayer layer, string chainId, IReadOnlyList<string> lower, Action<long>? progress, CancellationToken cancellationToken)
+    {
+        Directory.CreateDirectory(_layersDirectory);
+        string path = LayerImagePath(chainId);
+        string temporary = Path.Combine(_layersDirectory, $"{Digests.Hex(chainId)}.{Guid.NewGuid():N}.tmp");
+        var readers = new List<ErofsReader>();
+        try
+        {
+            for (int i = lower.Count - 1; i >= 0; i--) readers.Add(new ErofsReader(lower[i]));
+            using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 1 << 16))
+            // The tar read to its end is not the image made: the whole of it is reported once it is in place
+            using (var tar = new ReadProgressStream(OpenLayerTar(layer), progress is null ? null : read => progress(Math.Min(read, layer.UnpackedSize - 1)), cancellationToken))
+            {
+                byte[] uuid = Convert.FromHexString(Digests.Hex(chainId))[..16];
+                ErofsLayerWriter.Write(tar, output, uuid, directory => LowerDirectory(readers, directory));
+            }
+            try
+            {
+                File.Move(temporary, path);
+            }
+            catch (IOException) when (File.Exists(path))
+            {
+                // Made by another process meanwhile (the same image)
+            }
+            progress?.Invoke(layer.UnpackedSize);
+            return true;
+        }
+        catch (InvalidDataException e)
+        {
+            File.WriteAllText(UnsupportedPath(chainId), e.Message + "\n");
+            return false;
+        }
+        finally
+        {
+            foreach (var reader in readers) reader.Dispose();
+            try { File.Delete(temporary); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    // A directory's attributes in the layers below (the top one first), as overlayfs shows them
+    private static ErofsDirectoryAttributes? LowerDirectory(IReadOnlyList<ErofsReader> layers, string path)
+    {
+        foreach (var layer in layers)
+        {
+            var inode = layer.Lookup(path, out bool hidesBelow);
+            if (inode is not null)
+                return inode.IsDirectory ? new ErofsDirectoryAttributes(inode.Mode, inode.Uid, inode.Gid, inode.MTime, inode.MTimeNanoseconds) : null;
+            if (hidesBelow) return null;
+        }
+        return null;
+    }
+
+    // Pull progress for the layers' erofs images, for the layers this pull downloaded: Docker's "Extracting", then
+    // "Pull complete" once a layer's image is made (or, for one made before or that cannot be made, at the end)
+    private sealed class LayerProgress(IProgress<PullProgress> progress, ContainerImage image, bool[] pulled) : IProgress<(int Layer, long Current, long Total)>
+    {
+        private readonly bool[] _completed = new bool[pulled.Length];
+        private long _last;
+
+        public void Report((int Layer, long Current, long Total) value)
+        {
+            if (!pulled[value.Layer] || _completed[value.Layer]) return;
+            long now = Environment.TickCount64;
+            bool done = value.Current >= value.Total;
+            if (value.Current > 0 && !done && now - _last < 100) return;
+            _last = now;
+            string id = Digests.Short(image.Layers[value.Layer].Digest);
+            progress.Report(new PullProgress(PullProgressKind.Extracting, id, Math.Min(value.Current, value.Total), value.Total));
+            if (!done) return;
+            _completed[value.Layer] = true;
+            progress.Report(new PullProgress(PullProgressKind.Complete, id));
+        }
+
+        public void CompleteAll()
+        {
+            for (int i = 0; i < pulled.Length; i++)
+            {
+                if (!pulled[i] || _completed[i]) continue;
+                _completed[i] = true;
+                progress.Report(new PullProgress(PullProgressKind.Complete, Digests.Short(image.Layers[i].Digest)));
+            }
+        }
+    }
+
+    // A stream's reader's progress (bytes read), at most every 4 MiB; stops when canceled
+    private sealed class ReadProgressStream(Stream inner, Action<long>? progress, CancellationToken cancellationToken) : Stream
+    {
+        private long _read, _reported;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => _read; set => throw new NotSupportedException(); }
+
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+
+        public override int Read(Span<byte> buffer)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            int n = inner.Read(buffer);
+            _read += n;
+            if (progress is not null && (_read - _reported >= 4 << 20 || _reported == 0))
+            {
+                _reported = _read;
+                progress(_read);
+            }
+            return n;
+        }
+
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) inner.Dispose();
+            base.Dispose(disposing);
+        }
+    }
 
     /// <summary>Tags an image (<c>docker tag SOURCE TARGET</c>).</summary>
     public async Task TagAsync(string source, string target, CancellationToken cancellationToken = default)
@@ -324,9 +509,31 @@ public sealed class ImageService
             foreach (string layer in file.Layers.Keys.Where(k => !used.Contains(k)).ToArray()) file.Layers.Remove(layer);
             // Under the lock, so that no pull records an image whose blobs this deletes
             foreach (string blob in _blobs.List().Where(b => !used.Contains(b)).ToArray()) _blobs.Delete(blob);
+            CollectLayerImages(file);
             return 0;
         }, cancellationToken);
 
+    // Deletes the erofs images of layer chains no image has (a container's machine that has one open goes on reading it)
+    private void CollectLayerImages(ImageIndexFile file)
+    {
+        if (!Directory.Exists(_layersDirectory)) return;
+        var chains = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var record in file.Images)
+            chains.UnionWith(ChainIds(record.Layers.Select(d => file.Layers.TryGetValue(d, out var l) ? l.DiffId : d)).Select(Digests.Hex));
+        foreach (string path in Directory.EnumerateFiles(_layersDirectory))
+        {
+            string name = Path.GetFileName(path);
+            bool remove = name.EndsWith(".tmp", StringComparison.Ordinal)
+                ? File.GetLastWriteTimeUtc(path) < DateTime.UtcNow.AddDays(-1)    // left by a process that died
+                : !chains.Contains(name.Split('.')[0]);
+            if (!remove) continue;
+            try { File.Delete(path); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    // The blobs' bytes and the layers' erofs images'
     private long BlobBytes()
     {
         long total = 0;
@@ -334,6 +541,14 @@ public sealed class ImageService
         {
             try { total += _blobs.GetSize(digest); }
             catch (IOException) { }
+        }
+        if (Directory.Exists(_layersDirectory))
+        {
+            foreach (var file in new DirectoryInfo(_layersDirectory).EnumerateFiles("*.erofs"))
+            {
+                try { total += file.Length; }
+                catch (IOException) { }
+            }
         }
         return total;
     }

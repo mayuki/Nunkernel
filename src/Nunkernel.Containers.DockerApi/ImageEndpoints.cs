@@ -185,14 +185,14 @@ internal static class ImageEndpoints
                         ? new JsonObject { ["status"] = text[(pulling + 2)..], ["id"] = text[..pulling] }
                         : new JsonObject { ["status"] = text };
                     break;
-                case PullProgressKind.Downloading:
+                case PullProgressKind.Downloading or PullProgressKind.Extracting:
                     long now = Environment.TickCount64;
                     lock (_lastDownload)
                     {
                         if (value.Current < value.Total && _lastDownload.TryGetValue(value.Id ?? "", out long last) && now - last < 200) return;
                         _lastDownload[value.Id ?? ""] = now;
                     }
-                    message = Layer("Downloading", value.Id);
+                    message = Layer(value.Kind == PullProgressKind.Downloading ? "Downloading" : "Extracting", value.Id);
                     message["progressDetail"] = new JsonObject { ["current"] = value.Current, ["total"] = value.Total };
                     message["progress"] = $"{value.Current}/{value.Total}";
                     break;

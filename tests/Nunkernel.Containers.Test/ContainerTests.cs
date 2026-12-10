@@ -354,6 +354,52 @@ public sealed class ContainerTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task MakesItsRootOfTheImagesLayersUnderAnOverlay()
+    {
+        Assert.SkipWhen(Environment.GetEnvironmentVariable("NUNKERNEL_CONTAINERS_SHARED_LAYERS") is "0" or "false", "the suite runs with unpacked roots");
+        // Each layer an erofs image, made as the image was pulled
+        Assert.Equal(2, Directory.GetFiles(Path.Combine(_store, "layers"), "*.erofs").Length);
+        var (code, output, error) = await RunAsync("sh", "-c",
+            "grep ' / ' /proc/mounts | busybox cut -d' ' -f1-3; busybox stat -c '%n %a %u:%g' /tmp /home /home/app /etc/dir; " +
+            "echo mine > /etc/dir/b; busybox mv /etc/dir /etc/moved && cat /etc/moved/b; ls /etc/dir 2>&1 | grep -c 'No such'");
+        Assert.True(code == 0, error);
+        Assert.Equal(["overlay / overlay", "/tmp 1777 0:0", "/home 755 0:0", "/home/app 755 0:0", "/etc/dir 755 0:0", "mine", "1"],
+            output.TrimEnd().Split('\n'));
+        // What a container writes is its own
+        (code, output, _) = await RunAsync("cat", "/etc/dir/b");
+        Assert.Equal((0, "b\n"), (code, output));
+
+        // The layers' images go with the image
+        foreach (var container in _engine.Containers.List(all: true)) await _engine.Containers.RemoveAsync(container.Id, force: true, Token);
+        await _engine.Images.RemoveAsync(Image, cancellationToken: Token);
+        Assert.Empty(Directory.GetFiles(Path.Combine(_store, "layers")));
+    }
+
+    [Fact]
+    public async Task UnpacksItsRootWithoutSharedLayersAndKeepsItSo()
+    {
+        var spec = new ContainerSpec { Image = Image, Command = ["sh", "-c", "grep ' / ' /proc/mounts | busybox cut -d' ' -f3; ls /etc/dir; test -e /etc/removed || echo removed-gone; echo run >> /state; wc -l < /state"] };
+        string id;
+        await using (var unpacking = await ContainerEngine.OpenAsync(new ContainerEngineOptions { StoreDirectory = _store, ShareImageLayers = false }, Token))
+        {
+            await using var container = await unpacking.Containers.CreateAsync(spec with { MemoryMiB = 256 }, Token);
+            id = container.Id;
+            var output = new StringBuilder();
+            await container.StartAsync((_, data) => { lock (output) output.Append(Encoding.UTF8.GetString(data)); }, Token);
+            Assert.Equal(0, (await container.WaitAsync(Token)).ExitCode);
+            Assert.Equal(["ext4", "b", "removed-gone", "1"], output.ToString().TrimEnd().Split('\n'));
+        }
+        // A container made so (as before layers were shared) keeps its unpacked root
+        await using (var again = _engine.Containers.Get(id))
+        {
+            var output = new StringBuilder();
+            await again.StartAsync((_, data) => { lock (output) output.Append(Encoding.UTF8.GetString(data)); }, Token);
+            Assert.Equal(0, (await again.WaitAsync(Token)).ExitCode);
+            Assert.Equal(["ext4", "b", "removed-gone", "2"], output.ToString().TrimEnd().Split('\n'));
+        }
+    }
+
+    [Fact]
     public async Task KeepsItsFilesAcrossStarts()
     {
         await using var container = await CreateAsync("sh", "-c", "echo run >> /state; wc -l < /state");

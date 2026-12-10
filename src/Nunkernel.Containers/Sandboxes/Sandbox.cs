@@ -25,6 +25,12 @@ internal sealed record SandboxOptions
     /// <summary>The volumes' disks, attached after the container's (wdb, wdc, ...; made from the template when missing).</summary>
     public IReadOnlyList<string> Volumes { get; init; } = [];
 
+    /// <summary>
+    /// The erofs images of the image's layers, lowest first (<see cref="ImageService.GetLayerImagesAsync"/>), attached
+    /// as one disk after the volumes' for the container's root; none: the root is unpacked on the container's disk.
+    /// </summary>
+    public IReadOnlyList<string> Layers { get; init; } = [];
+
     /// <summary>The machine network's transport (owned by the sandbox); default: this machine's sockets.</summary>
     public INetworkBackend? NetworkBackend { get; init; }
 }
@@ -44,8 +50,9 @@ internal static class SandboxDefaults
 
 /// <summary>
 /// A container's Linux machine: the bundled kernel on its base root (<c>kw.root=base</c>), the container's disk at
-/// <c>/data</c>, a user-mode network of its own, and the shell agent (<c>Agent/agent.sh</c>) that unpacks the image's
-/// layers into <c>/data/rootfs</c> and runs the container's processes in namespaces with that root.
+/// <c>/data</c>, a user-mode network of its own, and the shell agent (<c>Agent/agent.sh</c>) that makes the
+/// container's root at <c>/data/rootfs</c> (the image's layers under an overlay, or unpacked there) and runs the
+/// container's processes in namespaces with that root.
 /// </summary>
 internal sealed class Sandbox : IAsyncDisposable
 {
@@ -57,16 +64,18 @@ internal sealed class Sandbox : IAsyncDisposable
     private readonly LinuxMachine _machine;
     private readonly NetStack _network;
     private readonly INetworkBackend? _backend;
-    private readonly FileBlockDevice[] _disks;
+    private readonly IBlockDevice[] _disks;
+    private readonly (string Device, long[] Offsets)? _layers;
     private readonly List<PortForward> _forwards = [];
     private readonly List<GuestMount> _mounts = [];
 
-    private Sandbox(LinuxMachine machine, NetStack network, INetworkBackend? backend, FileBlockDevice[] disks)
+    private Sandbox(LinuxMachine machine, NetStack network, INetworkBackend? backend, IBlockDevice[] disks, (string, long[])? layers)
     {
         _machine = machine;
         _network = network;
         _backend = backend;
         _disks = disks;
+        _layers = layers;
     }
 
     public LinuxMachine Machine => _machine;
@@ -84,20 +93,29 @@ internal sealed class Sandbox : IAsyncDisposable
     public static async Task<Sandbox> BootAsync(SandboxOptions options, CancellationToken cancellationToken)
     {
         NetStack? network = null;
-        var disks = new List<FileBlockDevice>();
+        var disks = new List<IBlockDevice>();
         LinuxMachine? machine = null;
         try
         {
             string kernel = options.KernelPath ?? LinuxMachine.FindKernel()
                 ?? throw new FileNotFoundException("unkernel.wasm was not found: set NUNKERNEL_KERNEL, or run from the repository (kernel/unkernel.wasm)");
             if (!File.Exists(options.DiskPath)) DataDisk.Create(kernel, options.DiskPath, options.DiskSize);
-            if (options.Volumes.Count > 15) throw new ContainerException("a container has at most 15 volumes (a machine has 16 disks)");
+            int maxVolumes = options.Layers.Count > 0 ? 14 : 15;
+            if (options.Volumes.Count > maxVolumes)
+                throw new ContainerException($"a container has at most {maxVolumes} volumes (a machine has 16 disks{(options.Layers.Count > 0 ? ", and its image's layers take one" : "")})");
             bool[] fresh = [.. options.Volumes.Select(v => !File.Exists(v))];
             for (int i = 0; i < fresh.Length; i++)
                 if (fresh[i]) DataDisk.Create(kernel, options.Volumes[i], SandboxDefaults.DiskSize, VolumeLabel);
 
             network = new NetStack(new NetStackOptions { HostLoopback = true, Backend = options.NetworkBackend });
             foreach (string path in (string[])[options.DiskPath, .. options.Volumes]) disks.Add(new FileBlockDevice(path));
+            (string, long[])? layers = null;
+            if (options.Layers.Count > 0)
+            {
+                var layerDisk = new LayerDisk(options.Layers);
+                disks.Add(layerDisk);
+                layers = ($"/dev/wd{(char)('a' + disks.Count - 1)}", [.. layerDisk.Offsets]);
+            }
             machine = LinuxMachine.Create(new LinuxMachineOptions
             {
                 KernelPath = kernel,
@@ -112,7 +130,7 @@ internal sealed class Sandbox : IAsyncDisposable
                 ConsoleCaptureLimit = 64 * 1024,
                 Log = options.Log,
             });
-            var sandbox = new Sandbox(machine, network, options.NetworkBackend, [.. disks]);
+            var sandbox = new Sandbox(machine, network, options.NetworkBackend, [.. disks], layers);
             await machine.StartAsync(cancellationToken);
             await sandbox.InstallAgentAsync(cancellationToken);
             // The volumes' disks, mounted in the machine (the container's init binds them into its root)
@@ -246,12 +264,22 @@ internal sealed class Sandbox : IAsyncDisposable
         return result.StandardOutput;
     }
 
-    /// <summary>Unpacks the image's layers into the container's root, unless it was unpacked from this image before (on this disk).</summary>
-    /// <returns>Whether it unpacked them now.</returns>
+    /// <summary>
+    /// Makes the container's root: mounts the image's layers (<see cref="SandboxOptions.Layers"/>) under the overlay
+    /// whose upper directory is on the container's disk, or unpacks them into the root on that disk, unless they were
+    /// unpacked from this image before (as they were for the containers made before layers were shared).
+    /// </summary>
+    /// <returns>Whether the root was made now (not the disk's from before).</returns>
     public async Task<bool> PrepareRootAsync(ImageService images, ContainerImage image, CancellationToken cancellationToken)
     {
         var ready = await AgentAsync(["ready", image.Id], cancellationToken: cancellationToken);
         if (ready.ExitCode == 0) return false;
+        if (_layers is var (device, offsets))
+        {
+            ThrowIfFailed(await AgentAsync(["layers", device, .. offsets.Select(o => o.ToString())], cancellationToken: cancellationToken), "mounting the image's layers");
+            return ready.ExitCode != 4;
+        }
+        if (ready.ExitCode == 4) throw new ContainerException("the container's root is its image's layers, which its machine does not have");
         foreach (var layer in image.Layers)
         {
             // OCI whiteouts: what the layer removes from those below goes before it is unpacked, the whiteout files after

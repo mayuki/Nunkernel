@@ -258,8 +258,12 @@ internal sealed class ApiState(ContainerEngine engine, DockerApiOptions options)
     public ConcurrentDictionary<string, ExecInstance> Execs { get; } = new();
     public ReaperRegistry Reapers { get; } = new();
 
-    /// <summary>Clients attached to a container before it started (<c>docker run</c> attaches, then starts).</summary>
-    public ConcurrentDictionary<string, List<PendingAttach>> PendingAttaches { get; } = new();
+    /// <summary>
+    /// Clients attaching to a container before it started (<c>docker run</c> attaches, then starts): each is listed
+    /// before its answer goes, so that the start the client sends once it has the answer finds it, and completes once
+    /// the attachment is set up (null if it failed first).
+    /// </summary>
+    public ConcurrentDictionary<string, List<Task<PendingAttach?>>> PendingAttaches { get; } = new();
 
     /// <summary>The ends of the containers this server started: each completes after its <c>die</c> event.</summary>
     public ConcurrentDictionary<string, Task<ContainerExitStatus>> Watches { get; } = new();

@@ -131,7 +131,21 @@ internal static class ContainerEndpoints
     /// <summary>Starts a container, with the clients attached to it before (their output from the first byte), and watches for its end.</summary>
     internal static async Task StartContainerAsync(ApiState state, Container container)
     {
-        var pending = state.PendingAttaches.TryRemove(container.Id, out var list) ? list : [];
+        Task<PendingAttach?>[] attaching = [];
+        if (state.PendingAttaches.TryRemove(container.Id, out var list))
+            lock (list) attaching = [.. list];
+        // Those still setting up (their answers just sent) are waited for, a while
+        var pending = new List<PendingAttach>();
+        foreach (var attach in attaching)
+        {
+            try
+            {
+                if (await attach.WaitAsync(TimeSpan.FromSeconds(30)) is { } ready) pending.Add(ready);
+            }
+            catch (TimeoutException)
+            {
+            }
+        }
         ContainerOutputHandler? output = pending.Count == 0 ? null : (stream, data) =>
         {
             byte[] copy = data.ToArray();
@@ -597,36 +611,51 @@ internal static class ContainerEndpoints
         var info = container.Info;
         if (info.Status == ContainerStatus.Exited && stream && !logs) throw new DockerApiException(409, "You cannot attach to a stopped container, start it first");
         byte[] detachKeys = DetachKeys.Parse(context.Query("detachKeys"));
-        var hijacked = await context.Response.HijackAsync(StreamFramer.ContentTypeFor(info.Tty));
-        var framer = new StreamFramer(hijacked, multiplexed: !info.Tty);
-        if (logs)
+        // Before its start (docker run): the start sends its output from the first byte. Listed before the answer
+        // goes, as the client starts the container once it has it.
+        TaskCompletionSource<PendingAttach?>? before = null;
+        if (stream && info.Status == ContainerStatus.Created)
         {
-            await foreach (var entry in container.GetLogsAsync(follow: false, context.Aborted))
-                if (entry.Stream == ContainerStream.StandardError ? stderr : stdout)
-                    await framer.WriteAsync(entry.Stream == ContainerStream.StandardError ? StreamFramer.Stderr : StreamFramer.Stdout, Encoding.UTF8.GetBytes(entry.Text), context.Aborted);
+            before = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            var task = before.Task;
+            context.State.PendingAttaches.AddOrUpdate(container.Id, _ => [task], (_, list) => { lock (list) list.Add(task); return list; });
         }
-        if (!stream || info.Status == ContainerStatus.Exited)
+        try
         {
-            hijacked.CloseWrite();
-            return;
-        }
+            var hijacked = await context.Response.HijackAsync(StreamFramer.ContentTypeFor(info.Tty));
+            var framer = new StreamFramer(hijacked, multiplexed: !info.Tty);
+            if (logs)
+            {
+                await foreach (var entry in container.GetLogsAsync(follow: false, context.Aborted))
+                    if (entry.Stream == ContainerStream.StandardError ? stderr : stdout)
+                        await framer.WriteAsync(entry.Stream == ContainerStream.StandardError ? StreamFramer.Stderr : StreamFramer.Stdout, Encoding.UTF8.GetBytes(entry.Text), context.Aborted);
+            }
+            if (!stream || info.Status == ContainerStatus.Exited)
+            {
+                hijacked.CloseWrite();
+                return;
+            }
 
-        var attach = new PendingAttach(framer, hijacked, stdin && info.OpenStdin, stdout, stderr, info.Tty, detachKeys);
-        if (info.Status == ContainerStatus.Created)
-        {
-            // Before its start (docker run): the start sends its output from the first byte
-            context.State.PendingAttaches.AddOrUpdate(container.Id, _ => [attach], (_, list) => { lock (list) list.Add(attach); return list; });
-            await attach.Completion.WaitAsync(context.Aborted);
+            var attach = new PendingAttach(framer, hijacked, stdin && info.OpenStdin, stdout, stderr, info.Tty, detachKeys);
+            if (before is not null)
+            {
+                before.SetResult(attach);
+                await attach.Completion.WaitAsync(context.Aborted);
+            }
+            else
+            {
+                await using var attachment = await container.AttachAsync((s, data) => attach.Send(s, data.ToArray()), attach.WantsInput, context.Aborted);
+                attach.ConnectInput(attachment.StandardInput);
+                await Task.WhenAny(attachment.ExitedOrDetached, attach.Completion).WaitAsync(context.Aborted);
+                attach.Complete();
+                await attach.Completion.WaitAsync(context.Aborted);
+            }
+            hijacked.CloseWrite();
         }
-        else
+        finally
         {
-            await using var attachment = await container.AttachAsync((s, data) => attach.Send(s, data.ToArray()), attach.WantsInput, context.Aborted);
-            attach.ConnectInput(attachment.StandardInput);
-            await Task.WhenAny(attachment.ExitedOrDetached, attach.Completion).WaitAsync(context.Aborted);
-            attach.Complete();
-            await attach.Completion.WaitAsync(context.Aborted);
+            before?.TrySetResult(null);
         }
-        hijacked.CloseWrite();
     }
 
     private static async Task StatArchiveAsync(ApiContext context)

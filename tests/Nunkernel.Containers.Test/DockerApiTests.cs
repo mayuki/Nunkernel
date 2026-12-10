@@ -401,7 +401,9 @@ public sealed class DockerApiTests(DockerApiFixture fixture) : IClassFixture<Doc
         byte[] buffer = new byte[4096];
         while (!text.ToString().Contains(expected, StringComparison.Ordinal))
         {
-            int n = await stream.ReadAsync(buffer, Token).AsTask().WaitAsync(TimeSpan.FromSeconds(30), Token);
+            int n;
+            try { n = await stream.ReadAsync(buffer, Token).AsTask().WaitAsync(TimeSpan.FromSeconds(30), Token); }
+            catch (TimeoutException) { throw new TimeoutException($"no \"{expected}\" in 30 s: \"{text}\""); }
             if (n == 0) throw new EndOfStreamException($"the stream ended before \"{expected}\": \"{text}\"");
             text.Append(Encoding.UTF8.GetString(buffer, 0, n));
         }

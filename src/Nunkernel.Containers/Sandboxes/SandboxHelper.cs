@@ -37,7 +37,7 @@ public sealed record SandboxHelperCommand(string FileName, IReadOnlyList<string>
 public static class ContainerSandboxHelper
 {
     /// <summary>
-    /// Runs as the helper of a container: <c>--store DIR --id ID [--kernel PATH] [--no-precompile]</c>. Writes
+    /// Runs as the helper of a container: <c>--store DIR --id ID [--kernel PATH] [--no-precompile] [--no-shared-layers]</c>. Writes
     /// <c>ready</c> (or <c>error: ...</c>) as the first line of standard output, which the starting engine waits for,
     /// and nothing after it.
     /// <para>
@@ -54,7 +54,7 @@ public static class ContainerSandboxHelper
     public static async Task<int> RunAsync(IReadOnlyList<string> args, CancellationToken cancellationToken = default)
     {
         string? store = null, id = null, kernel = null;
-        bool precompile = true, pool = false, warmUp = true;
+        bool precompile = true, sharedLayers = true, pool = false, warmUp = true;
         for (int i = 0; i < args.Count; i++)
         {
             switch (args[i])
@@ -63,6 +63,7 @@ public static class ContainerSandboxHelper
                 case "--id" when i + 1 < args.Count: id = args[++i]; break;
                 case "--kernel" when i + 1 < args.Count: kernel = args[++i]; break;
                 case "--no-precompile": precompile = false; break;
+                case "--no-shared-layers": sharedLayers = false; break;
                 case "--pool": pool = true; break;
                 case "--no-warm-up": warmUp = false; break;
                 default:
@@ -75,12 +76,12 @@ public static class ContainerSandboxHelper
             Console.Out.WriteLine("error: --store DIR and --id ID (or --pool) are needed");
             return 2;
         }
-        return await new HelperProcess(store, kernel, precompile, warmUp).RunAsync(id, cancellationToken);
+        return await new HelperProcess(store, kernel, precompile, sharedLayers, warmUp).RunAsync(id, cancellationToken);
     }
 }
 
 // The helper process: its engine, signals, and the containers it serves (one, or one after another in a pool)
-internal sealed class HelperProcess(string store, string? kernel, bool precompile, bool warmUp)
+internal sealed class HelperProcess(string store, string? kernel, bool precompile, bool sharedLayers, bool warmUp)
 {
     private readonly CancellationTokenSource _terminate = new();
     private volatile HelperServer? _current;
@@ -117,6 +118,7 @@ internal sealed class HelperProcess(string store, string? kernel, bool precompil
                 StoreDirectory = store,
                 KernelPath = kernel,
                 Precompile = precompile,
+                ShareImageLayers = sharedLayers,
                 PrecompileProgress = p => _current?.Progress?.Invoke(p),
             }, cancellationToken);
             if (id is not null)
@@ -594,6 +596,7 @@ internal static class HelperClient
             start.ArgumentList.Add(Path.GetFullPath(kernel));
         }
         if (!options.Precompile) start.ArgumentList.Add("--no-precompile");
+        if (!options.ShareImageLayers) start.ArgumentList.Add("--no-shared-layers");
 
         using var process = Process.Start(start) ?? throw new ContainerException($"the sandbox helper {helper.FileName} did not start");
         process.StandardInput.Close();
