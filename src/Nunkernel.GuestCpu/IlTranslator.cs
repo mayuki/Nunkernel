@@ -58,7 +58,7 @@ internal sealed unsafe partial class IlTranslator
     private FK _fk;
     private bool _f64;
     private LocalBuilder? _fa, _fb, _fr, _fv;
-    private readonly List<(Label Label, Action Body, byte[] Loaded)> _cold = [];
+    private readonly List<(Label Label, Action Body, byte[] Loaded, string Kind)> _cold = [];
     private readonly List<nint> _selfCells = [];
     private readonly List<(nint Cell, CpuEngine.Block Target)> _linked = [];
     private LocalBuilder? _t0, _t1, _t2, _ea, _h, _te, _ti;
@@ -118,11 +118,35 @@ internal sealed unsafe partial class IlTranslator
     /// Code for what rarely runs, after the block's own: a label to branch to. It is emitted with the registers'
     /// locals as they are here, where the branch is (a register that the block loads later is loaded anew there).
     /// </summary>
-    private Label Cold(Action body)
+    private Label Cold(Action body, string kind = "other")
     {
         Label l = il.DefineLabel();
-        _cold.Add((l, body, _st.ToArray()));
+        _cold.Add((l, body, _st.ToArray(), kind));
         return l;
+    }
+
+    // (diagnostics: IL_SIZES=1 prints at the process's end how many bytes of CIL went to what)
+    private static readonly Dictionary<string, (long Bytes, long Count)>? s_sizes = Environment.GetEnvironmentVariable("IL_SIZES") == "1" ? MakeSizes() : null;
+
+    private static Dictionary<string, (long, long)> MakeSizes()
+    {
+        var sizes = new Dictionary<string, (long, long)>();
+        AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+        {
+            lock (sizes)
+            {
+                long all = sizes.Values.Sum(v => v.Item1);
+                foreach (var (k, (b, n)) in sizes.OrderByDescending(p => p.Value.Item1))
+                    Console.Error.WriteLine($"[il] {k,-12} {b,14:N0} bytes {100.0 * b / Math.Max(1, all),5:F1}% in {n,10:N0}, {(double)b / Math.Max(1, n),6:F1} each");
+            }
+        };
+        return sizes;
+    }
+
+    private static void Size(string kind, long bytes, long count = 1)
+    {
+        if (s_sizes is null) return;
+        lock (s_sizes) { var (b, n) = s_sizes.GetValueOrDefault(kind); s_sizes[kind] = (b + bytes, n + count); }
     }
 
     private void TailCall()
@@ -241,7 +265,7 @@ internal sealed unsafe partial class IlTranslator
         Snap snap = Now(_index);
         ulong pc = _pc;
         bool flagsLive = snap.Flags != FK.Stored && FlagsLiveAt(pc);
-        return Cold(() => Exit(CpuEngine.ExitHandBack, pc, snap, flagsLive, info: 0));
+        return Cold(() => Exit(CpuEngine.ExitHandBack, pc, snap, flagsLive, info: 0), "handback");
     }
 
     // ---- NZCV ----
@@ -569,7 +593,7 @@ internal sealed unsafe partial class IlTranslator
         foreach (Body b in _bodies) { b.Label = il.DefineLabel(); b.HasStop = b.HasStopAfterCall = b.HasReload = false; }
 
         // Entry: the budget covers the whole block (and no interrupt is pending, nor anything from another CPU)
-        Label stop = Cold(() => Exit(CpuEngine.ExitBudget, pc, new Snap(0, FK.Stored, true, 0)));
+        Label stop = Cold(() => Exit(CpuEngine.ExitBudget, pc, new Snap(0, FK.Stored, true, 0)), "budget");
         StopUnless(stop, head.Count);
         if (counter != 0)
         {
@@ -608,12 +632,16 @@ internal sealed unsafe partial class IlTranslator
                 else Jump(next, Now(_count));
             }
         }
+        int hotEnd = il.ILOffset;
         for (int k = 0; k < _cold.Count; k++)
         {
             il.MarkLabel(_cold[k].Label);
             _cold[k].Loaded.CopyTo(_st, 0);
+            int at = il.ILOffset;
             _cold[k].Body();
+            Size(_cold[k].Kind, il.ILOffset - at);
         }
+        Size("main", hotEnd, instructions);
         if (_region)
         {
             il.MarkLabel(preload);
@@ -845,8 +873,8 @@ internal sealed unsafe partial class IlTranslator
     /// <summary>The way out of a jump whose cell is not linked (yet): the site, for the engine to link it.</summary>
     private void LinkExit(int site, ulong target, int retired)
     {
+        // (pc is the site's target, which the engine takes from the site)
         SAddr(CpuEngine.SInfo); I4(site); E(OpCodes.Stind_I4);
-        SetPc(target);
         SetBudget(retired);
         I4(CpuEngine.ExitLink);
         E(OpCodes.Ret);
@@ -982,13 +1010,13 @@ internal sealed unsafe partial class IlTranslator
         ulong start = b.Start;
         if (afterCall && !b.HasStopAfterCall)
         {
-            b.StopAfterCall = Cold(() => Exit(CpuEngine.ExitBudget, start, new Snap(0, FK.Stored, true, 0)));
+            b.StopAfterCall = Cold(() => Exit(CpuEngine.ExitBudget, start, new Snap(0, FK.Stored, true, 0)), "budget");
             b.HasStopAfterCall = true;
         }
         else if (!afterCall && !b.HasStop)
         {
             uint dirty = _regionWrites;
-            b.Stop = Cold(() => Exit(CpuEngine.ExitBudget, start, new Snap(dirty, FK.Stored, true, 0)));
+            b.Stop = Cold(() => Exit(CpuEngine.ExitBudget, start, new Snap(dirty, FK.Stored, true, 0)), "budget");
             b.HasStop = true;
         }
         StopUnless(afterCall ? b.StopAfterCall : b.Stop, b.Count);
@@ -1045,7 +1073,7 @@ internal sealed unsafe partial class IlTranslator
     private Label SideExit(ulong target)
     {
         Snap snap = Now(_index + 1);
-        return Cold(() => Jump(target, snap));
+        return Cold(() => Jump(target, snap), "side");
     }
 
     // ---- instructions ----

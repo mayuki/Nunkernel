@@ -184,7 +184,7 @@ internal sealed unsafe partial class IlTranslator
         {
             SAddr(CpuEngine.SInfo2); Ld(ea); E(OpCodes.Stind_I8);
             Exit(CpuEngine.ExitTlbMiss, pc, snap, flagsLive, info: info);
-        });
+        }, "tlbmiss");
     }
 
     /// <summary>An address that must be a multiple of bytes: otherwise the instruction is the interpreter's (which raises the event).</summary>
@@ -333,7 +333,7 @@ internal sealed unsafe partial class IlTranslator
             Probe(Ea2, bytes, !load, missHigh, H2);
             Body();
             Jump(next, after with { Dirty = Dirty() }); // (with write-back, what the pair wrote is changed)
-        });
+        }, "pairsplit");
         if (_groupOf[_index] >= 0) Grouped(Ea, !load, missLow, () => Probe(Ea, 2 * bytes, !load, split, H));
         else Probe(Ea, 2 * bytes, !load, split, H);
         Ld(H); I4(bytes); E(OpCodes.Add); St(H2);

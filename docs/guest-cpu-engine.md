@@ -1238,7 +1238,24 @@ runs, ms:
   CPUs were the interpreter's (25 M calls of it); the machine code 11.0 s. Every step prints the same, and the unit
   tests of several CPUs pass on CIL (two CPUs counting together lose nothing).
 - What is left is still the JIT: in the SDK script 172,000 methods of 365 MB of CIL took 144 s of its threads,
-  200 bytes of CIL a guest instruction (Shorter CIL, the next step).
+  200 bytes of CIL a guest instruction (Shorter CIL, below).
+
+**Shorter CIL.** What a block's CIL is (`IL_SIZES=1`, the shell's workloads): its instructions 53 %, 54 bytes
+each; the ways out of TLB misses 17 % (55 bytes each), the pairs' way of their own where the TLB has no entry for
+both halves 14 % (277 bytes each), conditional branches' ways out 12.5 % (85 bytes each), budget checks' 2.5 %.
+
+- Ways out shared by a method's sites (each site packing what is its own into a local and branching to the
+  method's one way out) made the shell's CIL a tenth shorter (8.05 MB to 7.28) and the TLB-miss ways out half as
+  long; the JIT's time did not follow (Node.js 63 and 67 s of it; the cold-code program 28 to 33 s either way, its
+  small methods 3 % longer with the shared code): what the JIT costs is mostly a method's, not a byte's of its
+  cold code. Not kept, but for a link's way out without the pc, which the engine takes from the site.
+- Without the JIT's optimizations a method compiles in half the time (the cold-code program's JIT 29.7 s to 14.6
+  with `DOTNET_JITMinOpts=1` for the whole process; `kb`'s code two to three times as slow). A DynamicMethod is
+  always optimized; made by a MethodBuilder with NoOptimization (in collectible assemblies that reach the
+  translator's helpers by IgnoresAccessChecksTo) the JIT took 19.8 s for 29.7, but a type of its own for each
+  method cost 125 µs more (13 s for the program's 106,000), and the program took longer. Methods batched into
+  types would be the way, at the price of waiting for a batch. Not kept.
+- What made the JIT's work smaller was fewer and smaller methods: regions as a second tier (above).
 
 **Under the kernel.** The five workloads of the base shell (`--distro none`), three rounds in one boot each, every
 configuration in the same hour; the third round, and the whole run (boot, the files the workloads use, three
