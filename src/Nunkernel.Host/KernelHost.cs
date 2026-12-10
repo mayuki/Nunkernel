@@ -207,8 +207,8 @@ public sealed class KernelHost : IDisposable
             {
                 _cpu = new GuestCpuHost(severalCpus: Cpus > 1);
                 _cpuSeat = _cpu.NewSeat();
-                if (_cpu.MakesCil) Log("[host] the guest CPU engine makes its blocks as CIL for the runtime's JIT (docs/guest-cpu-engine.md, Blocks made as CIL)");
-                if (GuestCpuHost.ReturnsAreChecked) Log("[host] this process has a shadow stack: the guest CPU engine makes the guest's calls and returns jumps (docs/guest-cpu-engine.md, The engine on Windows)");
+                if (_cpu.MakesCil) Log("[host] the guest CPU engine makes its blocks as CIL for the runtime's JIT");
+                if (GuestCpuHost.ReturnsAreChecked) Log("[host] this process has a shadow stack: the guest CPU engine makes the guest's calls and returns jumps");
             }
         }
         _jit = NewJitHost();
