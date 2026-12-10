@@ -40,6 +40,11 @@ Milestones M0–M7 of the design document work, and the precompiled kernel of M8
 - **Network** (kwnet): a user-mode NAT of TCP and UDP over host sockets, with DHCP, DNS and ping to the gateway; UDP
   ports of the guest are reachable from the host too (UDP port forwarding).
 - **Host directories** in the guest: a 9P2000.L server over vsock, read-write or read-only.
+- **Host commands**: methods of the C# host that the guest runs as programs, by name (`myapp`, from `/run/kw/bin`,
+  first on `PATH`) or at a path (`/usr/local/bin/myapp`, `/bin/myapp`), with their arguments, environment, working
+  directory, stdin, stdout, stderr and exit status relayed by the guest's kwcmd (upstream's protocol, vsock port 1020);
+  added and removed while the machine runs, kept across a snapshot's restore by name and path. Host programs can be
+  exposed so too (`--command`). See [docs/host-commands.md](docs/host-commands.md).
 - **A graphics card** (virtio-gpu over kwvirtio, optional): the guest's stock `virtio_gpu` driver gets a card with one
   display, whose picture the host reads. On Windows (x64 and arm64) the card can do 3D: the guest's Mesa renders on
   the host's OpenGL through [virglrenderer](https://gitlab.freedesktop.org/virgl/virglrenderer), a native library that
@@ -71,7 +76,7 @@ Milestones M0–M7 of the design document work, and the precompiled kernel of M8
   disk written since the snapshot.
 - A public API, `LinuxMachine`.
 
-Not supported yet: host commands run by the guest, pty sessions over vsock, sound and the other devices,
+Not supported yet: pty sessions over vsock, signals and raw terminals for host commands, sound and the other devices,
 the memory64 kernel, guest programs, port forwards and connections across a snapshot's restore; the Windows clipboard and input methods for GUI apps. The 3D of the graphics card is
 built for Windows on arm64 as for x64, but has only run on x64.
 See [docs/architecture.md](docs/architecture.md).
@@ -137,9 +142,10 @@ As upstream's CLI, it boots Alpine with networking by default. Started from a te
 | `--user NAME` | The guest user `--exec` runs as (default: the distro's own, e.g. `user` on Alpine; `root` for `apk add`) |
 | `--forward HOSTPORT:GUESTPORT` | Forward the host's 127.0.0.1:HOSTPORT to the guest's 127.0.0.1:GUESTPORT (repeatable) |
 | `--mount HOSTDIR:GUESTPATH[:ro]` | Mount a host directory in the guest (9p over vsock; repeatable) |
+| `--command NAME\|PATH=PROGRAM` | A host command: the guest runs NAME (from `/run/kw/bin`) or PATH, and the host runs its program PROGRAM with the guest's arguments, in the host directory of the guest's working directory (through `--mount`; else the current directory), with stdin, stdout and stderr relayed and its exit code passed back (repeatable). The guest then runs PROGRAM with arguments of its choosing |
 | `--no-net` | No network. By default the guest is 10.0.2.15, the gateway 10.0.2.2 is the host's 127.0.0.1, DNS is 10.0.2.3 |
 | `--net-mtu N` | The MTU handed out by DHCP |
-| `--no-vsock` | Do not offer the vsock device (`--exec`, `--forward` and `--mount` need it) |
+| `--no-vsock` | Do not offer the vsock device (`--exec`, `--forward`, `--mount` and `--command` need it) |
 | `--shm` | Offer kwshm (`/dev/kwshm`: guest shared memory files the host reads in place; the Wayland relay needs it) |
 | `--gpu` | Offer a graphics card (virtio-gpu: `/dev/dri/card0` and `renderD128` in the guest, KMS on one display of 1280×800). The guest renders in software |
 | `--gl` | That card with 3D: the guest's Mesa (its `virtio_gpu` driver) renders on the host's OpenGL through virglrenderer (Windows; `eng/fetch-virglrenderer` gets the native library). Where the library or OpenGL is missing, the card is as with `--gpu` |
@@ -170,6 +176,10 @@ dotnet run --project src/Nunkernel.Cli -c Release -- --distro none --data data.i
 
 ```bash
 dotnet run --project src/Nunkernel.Cli -c Release -- --mount .:/work --exec 'ls -la /work'
+```
+
+```bash
+dotnet run --project src/Nunkernel.Cli -c Release -- --mount .:/work --command /usr/local/bin/hostgit=git --exec 'cd /work && hostgit log -1 --oneline'
 ```
 
 ```bash
@@ -249,6 +259,15 @@ await using var machine = LinuxMachine.Create(new LinuxMachineOptions
     DistroImage = alpine,
     DataDiskPath = "data.img",
     Network = network,
+    // A method of the host as a guest program: `myapp a b` or /usr/local/bin/myapp in the guest
+    Commands =
+    [
+        new HostCommand("/usr/local/bin/myapp", async context =>
+        {
+            await context.Out.WriteLineAsync($"{string.Join(' ', context.Arguments)} from {context.WorkingDirectory}");
+            return 0; // the exit code
+        }),
+    ],
 });
 await machine.StartAsync();
 
@@ -261,6 +280,16 @@ await using var process = await machine.SpawnAsync("cat");
 await process.StandardInput.WriteAsync("hello\n"u8.ToArray());
 await process.StandardInput.DisposeAsync();
 Console.WriteLine(await new StreamReader(process.StandardOutput).ReadToEndAsync());
+
+// Add and remove host commands while the machine runs
+await machine.Commands.AddAsync("hello", async context =>
+{
+    string name = await context.In.ReadLineAsync() ?? "nobody";
+    await context.Out.WriteLineAsync($"hello, {name}");
+    return 0;
+});
+Console.WriteLine((await machine.ExecuteAsync("sh", ["-c", "myapp a b; echo you | hello"])).StandardOutput);
+await machine.Commands.RemoveAsync("hello");
 
 // Reach a port on the guest's loopback, or forward a host port to it
 using var forward = machine.ForwardPort(8080, 80);
@@ -302,6 +331,15 @@ point while the snapshot is stored and stops only once that succeeded (a failed 
 `SnapshotCommitException` and the machine runs on). Disks in a snapshot are `ISnapshotBlockDevice`s: `FileBlockDevice`,
 and a `MemoryBlockDevice` as long as nothing wrote it. A restore continues the snapshot's mounts on the directories
 given in `RestoreMounts` (`new HostMount(hostDirectory, guestPath)`), listed in `machine.Mounts`.
+Host commands (`HostCommand`: a name or path and a handler) run once per guest process: the handler's
+`HostCommandContext` has the process's arguments, environment, working directory, terminal state and stdio
+(`StandardInput` is pulled a guest read at a time; `Out` and `Error` are UTF-8 writers), `Aborted` for a process that
+went away, and `TryGetHostPath` for a guest path inside a mount; what it returns is the exit code or a signal
+(`HostCommandResult.Killed("TERM")`), and a throw is its message on stderr and exit 1. `HostCommand.Create`,
+`FromText` and `FromProcess` (a host program; it gives the guest that program with any arguments) cover common
+shapes. A path holding a file is refused unless `ReplaceExisting` (kwbox is bind-mounted over the file until the
+command goes). Every guest process can run every command, and what it says of its user is not checked: a host
+command is a capability given to the whole guest.
 `Gpu = new VirtioGpuOptions { Virgl = VirglMode.Preferred }` offers the guest a graphics card, with 3D where the host
 can (`machine.Gpu`: the display's picture and its frames, a resource's picture read back from the GPU, counters).
 
@@ -390,14 +428,14 @@ var ping = await redis.ExecAsync(["redis-cli", "ping"]);
 | `src/Nunkernel.Tools.Inspect` | Prints the imports, exports and instruction statistics of a Wasm module as JSON |
 | `tests/Nunkernel.Runtime.Test` | Compiler unit tests (Wasm modules built in C#) |
 | `tests/Nunkernel.Host.Test` | Task switcher, block device, vsock, 9p backend, network stack, virtio transport, graphics card and snapshot format unit tests |
-| `tests/Nunkernel.Test` | Integration tests that boot the kernel (skipped without the kernel) |
+| `tests/Nunkernel.Test` | Integration tests that boot the kernel (skipped without the kernel), and the host commands' sessions against a scripted kwcmd |
 | `tests/Nunkernel.Containers.Test` | Containers tests: references, credentials, pulls against a registry in memory, containers in real machines, networks, the Docker Engine API with raw requests and Testcontainers (skipped without the kernel) |
 | `samples/Nunkernel.Containers.AspireCheck` | An Aspire AppHost that checks itself against `nunc daemon` (not in the solution: it needs the Aspire CLI and the `docker` CLI) |
 | `tests/Nunkernel.Wayland.Test` | Compositor unit tests against a scripted relay (no guest) |
 | `tests/guest` | .NET programs for the guest (runtime checks, an ASP.NET Core app), built into `artifacts/guest` |
 | `kernel/` | The kernel (`unkernel.wasm`: upstream's, built with the patches in `patches/`) and its CIL (`unkernel.cil.dll`, and `unkernel.smp.cil.dll` for several CPUs), GPL-2.0, with where their source is (`SOURCE.md`) |
 | `upstream/manifest.json` | The upstream commit and release the kernel is built from, and hashes |
-| `eng/` | Scripts that build and update the kernel, build the Native AOT guest program, fetch the guest SDK and fetch virglrenderer |
+| `eng/` | Scripts that build and update the kernel, build the Native AOT guest program, fetch the guest SDK and fetch virglrenderer; spikes (`host-commands-spike.cs`, the checks behind docs/host-commands.md) |
 
 ## Tests
 

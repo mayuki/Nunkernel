@@ -333,6 +333,9 @@ public sealed class KernelHost : IDisposable
     /// <summary>The mounts a restore continued (<see cref="KernelOptions.RestoreMounts"/>), in the snapshot's order.</summary>
     internal IReadOnlyList<P9Export> RestoredMounts => _restoredMounts;
 
+    /// <summary>The host commands the guest has, for a snapshot (<see cref="VsockSnapshot.Commands"/>; set by Nunkernel's LinuxMachine). Called on a kernel thread at the snapshot point.</summary>
+    internal Func<IReadOnlyList<CommandSnapshot>>? CommandSnapshots { get; set; }
+
     internal void Trace(string message) => _options.Trace?.Invoke(message);
 
     /// <summary>The bundled initramfs and command line (custom sections written by bundle.mjs).</summary>
@@ -818,7 +821,9 @@ public sealed class KernelHost : IDisposable
             Disks = disks,
             Devices = new DeviceSnapshots
             {
-                Vsock = _vsockDevice.SaveState() is { } vsock && mounts ? vsock with { Mounts = fileServer!.Save() } : _vsockDevice.SaveState(),
+                Vsock = _vsockDevice.SaveState() is { } vsock
+                    ? vsock with { Mounts = mounts ? fileServer!.Save() : vsock.Mounts, Commands = CommandSnapshots?.Invoke() ?? [] }
+                    : null,
                 Network = _net.SaveState(),
                 Shm = _shm.SaveState(),
             },
