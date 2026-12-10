@@ -1096,8 +1096,10 @@ checks of code, the run loop and its ways out are the engine's own; what a block
   compiles it on a thread of its own, and the engine takes the code in at its next look-up, interpreting the
   block meanwhile. 128 is about what interpreting a block costs (3 µs a way out to kwemu and back) against the JIT's
   0.4 ms. The JIT has all the cores but one, one to four threads (`NUNKERNEL_CPU_IL_THREADS`).
-- What it has: the integer instructions; loads and stores of every kind, of FP and SIMD registers too; exclusives
-  and LSE atomics as for one CPU; of FP and SIMD the moves (FMOV, DUP, INS, UMOV, SMOV, MOVI and its kin, the
+- What it has: the integer instructions; loads and stores of every kind, of FP and SIMD registers too; exclusives,
+  CAS and LSE atomics, for several CPUs as the machine code has them (`Interlocked`'s compare-and-swaps and swaps,
+  a store-exclusive a compare-and-swap against what its load-exclusive read, a load-acquire a volatile load and a
+  store-release an exchange: on arm64 LDAR, STLR and LSE's own); of FP and SIMD the moves (FMOV, DUP, INS, UMOV, SMOV, MOVI and its kin, the
   vector logic), FCMP, FCCMP, FCSEL, the conversions between integers and FP values by every rounding, FADD, FSUB,
   FMUL, FDIV, FMADD and its kin, FNMUL, FMAX, FMIN, FMAXNM, FMINNM, FABS, FNEG, FSQRT, FRINT*, FCVT between singles
   and doubles, and the same of vectors (lane-wise, by an element, pairwise, across the lanes, with the scalar
@@ -1111,7 +1113,7 @@ checks of code, the run loop and its ways out are the engine's own; what a block
   multiply-add for the error of a product, the remainder of a quotient or of a square root, Boldo and Muller's
   ErrFma for a fused multiply-add, each while no product is near tiny); NaNs, infinities, overflow, underflow and
   any FPCR but the default are the interpreter's, and so is a vector instruction one of whose lanes is. So are
-  the reciprocal estimates, the half-precision instructions, and the exclusives and atomics of several CPUs.
+  the reciprocal estimates and the half-precision instructions.
 - **AdvSIMD's integer arithmetic** is the runtime's portable vectors (`System.Runtime.Intrinsics.Vector128`,
   `IlTranslator.Vector.cs`), which the JIT makes SSE and AVX on x64 and AdvSIMD's own on arm64: add, subtract,
   multiply and multiply-accumulate (by an element too), the compares, max and min, absolute differences and their
@@ -1232,6 +1234,9 @@ runs, ms:
   they cost a twentieth more than none in Node.js and made the shell's workloads faster than before (awk
   1.18 s for 1.37, sort 0.49 for 0.57 in turns), the first compile of each block being cheaper. 2,048 or 32,768
   entries instead of 8,192 made no difference.
+- On two CPUs (`--cpus 2`) Node.js took 45.9 s, for 47.0 when the exclusives, CAS, LDAR, STLR and SWP of several
+  CPUs were the interpreter's (25 M calls of it); the machine code 11.0 s. Every step prints the same, and the unit
+  tests of several CPUs pass on CIL (two CPUs counting together lose nothing).
 - What is left is still the JIT: in the SDK script 172,000 methods of 365 MB of CIL took 144 s of its threads,
   200 bytes of CIL a guest instruction (Shorter CIL, the next step).
 

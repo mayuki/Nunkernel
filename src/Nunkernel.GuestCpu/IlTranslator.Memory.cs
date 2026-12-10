@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Reflection.Emit;
 
 namespace Nunkernel.GuestCpu;
@@ -398,11 +399,82 @@ internal sealed unsafe partial class IlTranslator
         return true;
     }
 
-    // ---- exclusive, acquire and release, atomic: as for one CPU (with others, they are the interpreter's) ----
+    // ---- exclusive, acquire and release, atomic ----
+    //
+    // For one CPU an instruction is atomic because nothing runs between its parts. With several (_shared) as the
+    // machine code has it: a compare-and-swap, a swap and the other read-modify-writes are the host's interlocked
+    // operations (a loop around a compare-and-swap for the ones it has not), a store-exclusive is a compare-and-swap
+    // against what its load-exclusive read (it fails when another CPU changed the bytes, not when they changed and
+    // changed back, as in kwemu and QEMU), a load-acquire a volatile load and a store-release an exchange, so that no
+    // later load passes it. On arm64 the JIT makes those LDAR, STLR and LSE's own instructions or their loops.
+
+    private static readonly MethodInfo s_sharedCas = typeof(IlTranslator).GetMethod(nameof(SharedCas), BindingFlags.NonPublic | BindingFlags.Static)!;
+    private static readonly MethodInfo s_sharedRmw = typeof(IlTranslator).GetMethod(nameof(SharedRmw), BindingFlags.NonPublic | BindingFlags.Static)!;
+    private static readonly MethodInfo s_sharedStore = typeof(IlTranslator).GetMethod(nameof(SharedStore), BindingFlags.NonPublic | BindingFlags.Static)!;
+
+    /// <summary>The bytes at h (1 &lt;&lt; size of them) set to value where they hold expected: what they held, zero-extended.</summary>
+    private static ulong SharedCas(nint h, ulong expected, ulong value, int size) => size switch
+    {
+        0 => Interlocked.CompareExchange(ref *(byte*)h, (byte)value, (byte)expected),
+        1 => Interlocked.CompareExchange(ref *(ushort*)h, (ushort)value, (ushort)expected),
+        2 => Interlocked.CompareExchange(ref *(uint*)h, (uint)value, (uint)expected),
+        _ => Interlocked.CompareExchange(ref *(ulong*)h, value, expected),
+    };
+
+    /// <summary>STLR with others: an exchange.</summary>
+    private static void SharedStore(nint h, ulong value, int size)
+    {
+        switch (size)
+        {
+            case 0: Interlocked.Exchange(ref *(byte*)h, (byte)value); break;
+            case 1: Interlocked.Exchange(ref *(ushort*)h, (ushort)value); break;
+            case 2: Interlocked.Exchange(ref *(uint*)h, (uint)value); break;
+            default: Interlocked.Exchange(ref *(ulong*)h, value); break;
+        }
+    }
+
+    /// <summary>
+    /// LDADD, LDCLR, LDEOR, LDSET, LDSMAX, LDSMIN, LDUMAX, LDUMIN, SWP (how bits 0 to 3: 0 to 8; bits 4, 5: the size)
+    /// with others: what the bytes held, the operation's result stored for it atomically.
+    /// </summary>
+    private static ulong SharedRmw(nint h, ulong operand, int how)
+    {
+        int op = how & 15, size = how >> 4, bits = 8 << size;
+        ulong mask = size == 3 ? ulong.MaxValue : (1UL << bits) - 1;
+        operand &= mask;
+        if (op == 8)
+            return size switch
+            {
+                0 => Interlocked.Exchange(ref *(byte*)h, (byte)operand), 1 => Interlocked.Exchange(ref *(ushort*)h, (ushort)operand),
+                2 => Interlocked.Exchange(ref *(uint*)h, (uint)operand), _ => Interlocked.Exchange(ref *(ulong*)h, operand),
+            };
+        ulong old = size switch { 0 => Volatile.Read(ref *(byte*)h), 1 => Volatile.Read(ref *(ushort*)h), 2 => Volatile.Read(ref *(uint*)h), _ => Volatile.Read(ref *(ulong*)h) };
+        while (true)
+        {
+            ulong value = op switch
+            {
+                0 => old + operand, 1 => old & ~operand, 2 => old ^ operand, 3 => old | operand,
+                4 => Signed(old) >= Signed(operand) ? old : operand, 5 => Signed(old) <= Signed(operand) ? old : operand,
+                6 => old >= operand ? old : operand, _ => old <= operand ? old : operand,
+            } & mask;
+            ulong seen = SharedCas(h, old, value, size);
+            if (seen == old) return old;
+            old = seen;
+        }
+
+        long Signed(ulong v) => size == 3 ? (long)v : (long)(v << (64 - bits)) >> (64 - bits);
+    }
+
+    /// <summary>Pushes the 1 &lt;&lt; size bytes at H zero-extended, as a load-acquire (volatile: on arm64 an LDAR).</summary>
+    private void LoadAcquire(int size)
+    {
+        Ld(H); E(OpCodes.Volatile);
+        E(size switch { 0 => OpCodes.Ldind_U1, 1 => OpCodes.Ldind_U2, 2 => OpCodes.Ldind_U4, _ => OpCodes.Ldind_I8 });
+        if (size < 3) E(OpCodes.Conv_U8);
+    }
 
     private bool Exclusive(uint w, bool emit)
     {
-        if (_shared) return false;
         if (!emit) return true;
         int size = (int)(w >> 30), bytes = 1 << size, rs = (int)(w >> 16) & 31, rn = (int)(w >> 5) & 31, rt = (int)w & 31;
         bool load = ((w >> 22) & 1) != 0;
@@ -413,7 +485,8 @@ internal sealed unsafe partial class IlTranslator
             BaseToEa(rn);
             RequireAligned(Ea, bytes);
             Access(Ea, bytes, !load);
-            if (load) { LoadInt(size, false); StX(rt); }
+            if (load) { if (_shared) LoadAcquire(size); else LoadInt(size, false); StX(rt); }
+            else if (_shared) { Ld(H); LdX(rt); I4(size); Call(s_sharedStore); }
             else StoreInt(size, rt);
             return true;
         }
@@ -426,7 +499,15 @@ internal sealed unsafe partial class IlTranslator
             SAddr(CpuEngine.SExclAddr); Ld(Ea); E(OpCodes.Stind_I8);
             SAddr(CpuEngine.SExclSize); I4(bytes); E(OpCodes.Stind_I4);
             Access(Ea, bytes, false);
-            LoadInt(size, false); StX(rt);
+            if (_shared)
+            {
+                // (with others: what the store-exclusive must still find)
+                LoadAcquire(size); St(T1);
+                SAddr(CpuEngine.SExclValue); Ld(T1); E(OpCodes.Stind_I8);
+                Ld(T1);
+            }
+            else LoadInt(size, false);
+            StX(rt);
             return true;
         }
         // STXR stores if the monitor is open on exactly these bytes, and closes it either way
@@ -435,8 +516,18 @@ internal sealed unsafe partial class IlTranslator
         SAddr(CpuEngine.SExclAddr); E(OpCodes.Ldind_I8); Ld(Ea); E(OpCodes.Bne_Un, other);
         SAddr(CpuEngine.SExclSize); E(OpCodes.Ldind_I4); I4(bytes); E(OpCodes.Bne_Un, other);
         Access(Ea, bytes, true);
-        StoreInt(size, rt);
-        I8(0); St(T1); E(OpCodes.Br, done);
+        if (_shared)
+        {
+            // A compare-and-swap against what the load-exclusive read: 0 where it found it, else 1
+            Ld(H); SAddr(CpuEngine.SExclValue); E(OpCodes.Ldind_I8); LdX(rt); I4(size); Call(s_sharedCas);
+            SAddr(CpuEngine.SExclValue); E(OpCodes.Ldind_I8); E(OpCodes.Ceq); I4(1); E(OpCodes.Xor); E(OpCodes.Conv_U8); St(T1);
+        }
+        else
+        {
+            StoreInt(size, rt);
+            I8(0); St(T1);
+        }
+        E(OpCodes.Br, done);
         il.MarkLabel(other);
         I8(1); St(T1);
         il.MarkLabel(done);
@@ -460,6 +551,12 @@ internal sealed unsafe partial class IlTranslator
         BaseToEa(rn);
         RequireAligned(Ea, bytes);
         Access(Ea, bytes, true);
+        if (_shared)
+        {
+            // What was there, also where the compare passed
+            Ld(H); LdX(rs); Narrow(size); LdX(rt); I4(size); Call(s_sharedCas); StX(rs);
+            return;
+        }
         LoadInt(size, false); St(T1);
         Label differs = il.DefineLabel();
         Ld(T1); LdX(rs); Narrow(size); E(OpCodes.Bne_Un, differs);
@@ -470,7 +567,6 @@ internal sealed unsafe partial class IlTranslator
 
     private bool Atomic(uint w, bool emit)
     {
-        if (_shared) return false;
         if (!emit) return true;
         int size = (int)(w >> 30), bytes = 1 << size, rs = (int)(w >> 16) & 31, rn = (int)(w >> 5) & 31, rt = (int)w & 31;
         if ((w & 0x3FFFFC00) == 0x38BFC000)
@@ -479,7 +575,8 @@ internal sealed unsafe partial class IlTranslator
             BaseToEa(rn);
             RequireAligned(Ea, bytes);
             Access(Ea, bytes, false);
-            LoadInt(size, false); StX(rt);
+            if (_shared) LoadAcquire(size); else LoadInt(size, false);
+            StX(rt);
             return true;
         }
         int op = ((w >> 15) & 1) != 0 ? 8 : (int)(w >> 12) & 7;
@@ -487,6 +584,11 @@ internal sealed unsafe partial class IlTranslator
         BaseToEa(rn);
         RequireAligned(Ea, bytes);
         Access(Ea, bytes, true);
+        if (_shared)
+        {
+            Ld(H); LdX(rs); I4(op | size << 4); Call(s_sharedRmw); StX(rt);
+            return true;
+        }
         LoadInt(size, false); St(T1);
         switch (op)
         {

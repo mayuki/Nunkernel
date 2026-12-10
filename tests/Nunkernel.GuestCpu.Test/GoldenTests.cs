@@ -18,6 +18,7 @@ public class GoldenTests
     // Blocks made as CIL (CpuBackend.Il), on any 64-bit host: what they translate and compute is the host's own on none
     [InlineData("fuzz-il.txt", false)]
     [InlineData("fuzz-il-vectors.txt", false)]
+    [InlineData("fuzz-il.txt", true)]
     public void TranslatedInstructionsComputeWhatUnicornAgreedWith(string file, bool shared)
     {
         string[] lines = File.ReadAllLines(Path.Combine(AppContext.BaseDirectory, "Golden", file));
