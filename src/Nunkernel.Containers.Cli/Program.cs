@@ -8,7 +8,7 @@ using Nunkernel.Containers.Cli;
 // not built yet says so and exits with 1.
 var root = new RootCommand("Run OCI (Docker) images on Nunkernel: linux/arm64 containers, each in a Linux machine of its own")
 {
-    Commands.Pull(), Commands.Images(), Commands.Rmi(), Commands.Image(),
+    Commands.Pull(), Commands.Images(), Commands.Rmi(), Commands.Tag(), Commands.Image(),
     Commands.Run(), Commands.Create(), Commands.Start(), Commands.Stop(), Commands.Kill(), Commands.Restart(),
     Commands.Rm(), Commands.Ps(), Commands.Logs(), Commands.Exec(), Commands.Inspect(), Commands.Port(),
     Commands.Cp(), Commands.Top(), Commands.Wait(),
@@ -22,42 +22,17 @@ namespace Nunkernel.Containers.Cli
     internal static class Commands
     {
         // Milestones of docs/containers.md
-        private const int Images_ = 1, Run_ = 2, Storage = 3, Daemon_ = 4, Networks = 5;
+        private const int Run_ = 2, Storage = 3, Daemon_ = 4, Networks = 5;
 
-        public static Command Pull() => new Command("pull", "Pull an image (its linux/arm64 variant) from a registry")
-        {
-            ImageArgument(),
-            new Option<bool>("--quiet", "-q") { Description = "Print only the image's digest" },
-        }.NotYet(Images_);
-
-        private static Argument<string> ImageArgument()
-        {
-            var argument = new Argument<string>("IMAGE") { Description = "The image, e.g. redis:7-alpine or ghcr.io/org/app:tag" };
-            argument.Validators.Add(result =>
-            {
-                if (!ImageReference.TryParse(result.GetValueOrDefault<string>(), out _, out var error))
-                    result.AddError(error);
-            });
-            return argument;
-        }
-
-        public static Command Images() => new Command("images", "List images")
-        {
-            new Argument<string?>("REPOSITORY") { Arity = ArgumentArity.ZeroOrOne },
-            new Option<bool>("--quiet", "-q") { Description = "Print only image IDs" },
-            new Option<bool>("--digests") { Description = "Show digests" },
-        }.NotYet(Images_);
-
-        public static Command Rmi() => new Command("rmi", "Remove images")
-        {
-            new Argument<string[]>("IMAGE") { Arity = ArgumentArity.OneOrMore },
-            new Option<bool>("--force", "-f"),
-        }.NotYet(Images_);
+        public static Command Pull() => ImageCommands.Pull();
+        public static Command Images() => ImageCommands.List();
+        public static Command Rmi() => ImageCommands.Remove();
+        public static Command Tag() => ImageCommands.Tag();
 
         public static Command Image() => new Command("image", "Manage images")
         {
-            new Command("inspect", "Show an image's details") { new Argument<string[]>("IMAGE") { Arity = ArgumentArity.OneOrMore } }.NotYet(Images_),
-            new Command("prune", "Remove unused images") { new Option<bool>("--all", "-a") }.NotYet(Images_),
+            ImageCommands.Pull(), ImageCommands.List("ls"), ImageCommands.Remove("rm"), ImageCommands.Tag(),
+            ImageCommands.Inspect(), ImageCommands.Prune(),
         };
 
         public static Command Run() => new Command("run", "Create and start a container from an image (in the foreground unless -d)")
@@ -134,12 +109,7 @@ namespace Nunkernel.Containers.Cli
             new Argument<string[]>("COMMAND") { Arity = ArgumentArity.OneOrMore },
         }.NotYet(Run_);
 
-        public static Command Inspect() => new Command("inspect", "Show containers', images', networks' or volumes' details as JSON")
-        {
-            new Argument<string[]>("NAME") { Arity = ArgumentArity.OneOrMore },
-            new Option<string?>("--type"),
-            new Option<string?>("--format", "-f"),
-        }.NotYet(Run_);
+        public static Command Inspect() => ImageCommands.Inspect(anyType: true);
 
         public static Command Port() => new Command("port", "List a container's published ports")
         {

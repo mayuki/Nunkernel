@@ -216,7 +216,8 @@ refused). Schema 1 manifests and foreign (non-distributable) layers are refused.
 ```text
 blobs/sha256/<hex>          manifests, configs and compressed layers as pulled (kept for push and save; prunable)
 layers/<diff-id hex>.erofs  layers converted for the guest
-images.json                 repository:tag and repository@digest → manifest digest; image ID = config digest
+images.json                 images (ID = config digest, manifest, tags, digests pulled by, layers) and layers checked
+pulls/<random>.txt          the blobs of a pull in progress, which garbage collection keeps
 containers/<id>/            container.json (spec and state), rw.img, log (JSON lines), archives to apply at start
 volumes/<name>/             volume.json, volume.img
 networks/<id>.json
@@ -538,14 +539,14 @@ Docker shapes (inspect JSON, filters) in `Nunkernel.Containers.DockerApi` rather
 
 | Project | Contents | State |
 |---|---|---|
-| `src/Nunkernel.Containers` | The engine: image references, registry client, store, layer conversion, sandboxes, networks, volumes | `ImageReference` only |
-| `src/Nunkernel.Containers.Cli` | `nunc`, the Docker-like CLI (System.CommandLine) | the command tree; commands not built yet say so |
+| `src/Nunkernel.Containers` | The engine: image references, registry client, store, layer conversion, sandboxes, networks, volumes | images (milestone 1): `ContainerEngine`, `ImageService`, `RegistryClient`, `DockerConfigCredentials` |
+| `src/Nunkernel.Containers.Cli` | `nunc`, the Docker-like CLI (System.CommandLine) | `pull`, `images`, `rmi`, `tag`, `image ...`, `inspect` (images); the other commands say which milestone builds them |
 | `src/Nunkernel.Containers.DockerApi` | The Engine API daemon (ASP.NET Core) | not created yet |
-| `tests/Nunkernel.Containers.Test` | Unit tests (and, later, ones that boot sandboxes) | `ImageReference` tests |
+| `tests/Nunkernel.Containers.Test` | Unit tests (and, later, ones that boot sandboxes) | references, credentials, pulls against a registry in memory |
 
 ## Milestones
 
-1. **Images.** The registry client (bearer and basic auth, credential helpers, indexes resolved to linux/arm64,
+1. **Images** (done). The registry client (bearer and basic auth, credential helpers, indexes resolved to linux/arm64,
    digests checked), the store, `nunc pull`, `images`, `rmi`, `image inspect`. Test: pull the images of the table
    above; refuse SQL Server with a clear message.
 2. **Run.** The sandbox (generated initramfs, the shell agent, the writable ext4 disk, layers unpacked in the guest
