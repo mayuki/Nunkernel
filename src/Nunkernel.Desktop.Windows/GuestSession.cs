@@ -96,8 +96,9 @@ internal sealed class GuestSession(CompositorHost host) : IAsyncDisposable
         Log?.Invoke($"[host] booting ({options.MemoryMiB} MiB, {_machine.Cpus} CPU{(_machine.Cpus == 1 ? "" : "s")}, data disk {dataDisk})");
         await _machine.StartAsync(cancellationToken).ConfigureAwait(false);
         Log?.Invoke($"[host] {_machine.Banner}");
-        // (Where there is no engine, the kernel's host has said why, and kwemu runs the guest's code as ever)
-        if (_machine.GuestCpuStatistics is not null) Log?.Invoke("[host] guest code runs as machine code of the host's own engine (--cpu-native)");
+        // What runs the guest's code: the engine and its instruction set, or kwemu's JIT. (Where the engine was
+        // asked for and there is none, the kernel's host has said why.)
+        Log?.Invoke($"[host] guest code: {_machine.GuestCodeRunner}");
 
         var shm = _machine.Shm ?? throw new InvalidOperationException("the kernel has no kwshm device");
         var buffers = new KwshmBufferSource(shm);

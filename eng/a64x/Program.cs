@@ -25,6 +25,9 @@ using Nunkernel.GuestCpu;
 //                         --record FILE (when nothing differs: the run's digests, a golden file of the unit tests)
 //     --translate-all FILE [ROUNDS]
 //                         translate every instruction of an ELF's executable segments and report the time
+//     --host arm64|x64    the instruction set of the code the engine makes (default: the process's own). Arm64 on
+//                         an x64 machine runs that code on an emulated CPU, Unicorn again, to test the arm64 back
+//                         end where there is no arm64 machine: every option above applies, at a fraction of the speed
 unsafe
 {
     bool fixedOffset = false, lockstep = false, alwaysSave = false, abiFlags = false, callRet = true, lazyFlags = false, fpsr = false, shared = false;
@@ -33,7 +36,9 @@ unsafe
     uint[]? words = null;
     string? record = null;
     int maxBlock = 64, repeat = 1, ai = 0;
-    int[]? mapped = [31, 0, 1, 8, 9, 19, 20, 2, 10];
+    int[]? mapped = null;
+    bool autoMap = false;
+    Architecture host = CpuEngine.DefaultHost;
     for (; ai < args.Length && args[ai].StartsWith("--"); ai++)
     {
         switch (args[ai])
@@ -53,18 +58,22 @@ unsafe
             case "--shared": shared = true; break;
             case "--record": record = args[++ai]; break;
             case "--translate-all": return TranslateAll(args[++ai], fixedOffset, args.Length > ai + 1 ? int.Parse(args[ai + 1]) : 3);
-            case "--map": mapped = args[++ai] == "auto" ? null : [.. args[ai].Split(',', StringSplitOptions.RemoveEmptyEntries).Select(int.Parse)]; break;
+            case "--map":
+                autoMap = args[++ai] == "auto";
+                mapped = autoMap ? null : [.. args[ai].Split(',', StringSplitOptions.RemoveEmptyEntries).Select(int.Parse)];
+                break;
+            case "--host": host = args[++ai] == "arm64" ? Architecture.Arm64 : Architecture.X64; break;
             default: Console.Error.WriteLine($"unknown option {args[ai]}"); return 2;
         }
     }
     if (fuzz > 0)
     {
-        using var f = new Fuzz(seed, words, lazyFlags, fpsr, mapped ?? [31, 0, 1, 8, 9, 19, 20, 2, 10, 21], shared);
+        using var f = new Fuzz(seed, words, lazyFlags, fpsr, mapped, shared, host);
         int differ = f.Run(fuzz);
         if (record is not null)
         {
             if (differ != 0 || words is not null || lazyFlags) { Console.Error.WriteLine("[fuzz] not recorded: a golden file is of random words with NZCV always stored, all of which Unicorn agreed with"); return 1; }
-            Fuzz.Record(record, seed, fuzz, Environment.GetEnvironmentVariable("FUZZ_SIMD") is not null);
+            Fuzz.Record(record, seed, fuzz, Environment.GetEnvironmentVariable("FUZZ_SIMD") is not null, host);
         }
         return differ;
     }
@@ -77,8 +86,10 @@ unsafe
     var e = new CpuEngine(new CpuEngineOptions
     {
         FixedOffset = fixedOffset, FixedOffsetBase = (nint)memory.Base, NoChain = lockstep, AlwaysSaveFlags = alwaysSave, AbiFlags = abiFlags,
-        CallRet = callRet, SvcExits = true, MaxBlock = maxBlock, Mapped = mapped ?? AutoMap(elf),
+        CallRet = callRet, SvcExits = true, MaxBlock = maxBlock, HostArchitecture = host,
+        Mapped = autoMap ? AutoMap(elf) : mapped ?? (host == Architecture.X64 ? [31, 0, 1, 8, 9, 19, 20, 2, 10] : null),
     }, memory);
+    e.Emulated?.Map(memory.Base, (nuint)MemSize);
     ulong* x = (ulong*)NativeMemory.AlignedAlloc(800, 16); // struct kw_regs
     var stdout = Console.OpenStandardOutput();
     var wall = Stopwatch.StartNew();
@@ -154,13 +165,18 @@ unsafe
         // The generated code as it is, and how many instructions the assembler says it wrote where blocks are:
         // a disassembler's count of the same bytes must agree (eng/a64x/README.md)
         e.DumpCode(dump);
-        Console.Error.WriteLine($"[a64x] {e.A.Written:N0} instructions written where the blocks' own code is");
+        Console.Error.WriteLine($"[a64x] {(host == Architecture.Arm64 ? e.A64.Written : e.A.Written):N0} instructions written{(host == Architecture.Arm64 ? "" : " where the blocks' own code is")}");
     }
     if (st.HostInstructions != 0)
         Console.Error.WriteLine($"[a64x] {st.HostInstructions:N0} host instructions in the blocks' own code: {(double)st.HostInstructions / totalInsns:F4} a guest instruction");
-    Console.Error.WriteLine($"[a64x] translated {st.Blocks:N0} blocks, {st.Instructions:N0} instructions, {st.CodeBytes:N0} bytes of x64 " +
+    if (st.HostInstructionsOf is { } of)
+        Console.Error.WriteLine("[a64x] of them, a guest instruction: " + string.Join(", ", of.Select((n, k) => $"{CpuEngineStatistics.KindNames[k]} {(double)n / totalInsns:F3}")));
+    if (st.UnalignedLooks != 0)
+        Console.Error.WriteLine($"[a64x] {st.UnalignedLooks:N0} accesses that were not at a multiple of their size, each six instructions that are not counted above");
+    Console.Error.WriteLine($"[a64x] translated {st.Blocks:N0} blocks, {st.Instructions:N0} instructions, {st.CodeBytes:N0} bytes of {(host == Architecture.Arm64 ? "arm64" : "x64")} code " +
         $"({(double)st.CodeBytes / Math.Max(1, st.Instructions):F1} per instruction) and {st.StubBytes:N0} of stubs in {st.TranslateTime.TotalMilliseconds:F2} ms " +
-        $"({st.TranslateTime.TotalMilliseconds * 1e6 / Math.Max(1, st.Instructions):F0} ns per instruction); {st.NativeExits:N0} exits from generated code, {st.TlbFills:N0} TLB fills");
+        $"({st.TranslateTime.TotalMilliseconds * 1e6 / Math.Max(1, st.Instructions):F0} ns per instruction); {st.NativeExits:N0} exits from generated code, {st.TlbFills:N0} TLB fills" +
+        (st.Veneers + st.CacheFlushes != 0 ? $"; {st.Veneers:N0} veneers, the cache emptied {st.CacheFlushes:N0} times" : ""));
     return status;
 }
 

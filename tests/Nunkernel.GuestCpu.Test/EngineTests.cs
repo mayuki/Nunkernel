@@ -9,7 +9,7 @@ public unsafe class EngineTests
 
     private static TestMachine NewMachine(CpuEngineOptions? options = null)
     {
-        Assert.SkipUnless(CpuEngine.IsSupported, "the engine makes x64 code (AVX2, BMI), for Linux and Windows");
+        Assert.SkipUnless(CpuEngine.IsSupported, "the engine makes x64 code (AVX2, BMI) and arm64 code, for Linux and Windows");
         return new TestMachine(options);
     }
 
@@ -132,7 +132,10 @@ public unsafe class EngineTests
         // loop's code is made again for the registers it uses, computes the same, and takes fewer host instructions.
         static (ulong Sum, CpuEngineStatistics Statistics) Loop(bool adapt)
         {
-            using var m = NewMachine(new CpuEngineOptions { AdaptRegisters = adapt, AdaptInstructions = 2000, CountHostInstructions = true });
+            // (an arm64 host has host registers for twenty-two: there the first choice is one that leaves the
+            // loop's seven out)
+            int[]? first = CpuEngine.DefaultHost == Architecture.Arm64 ? [31, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 30] : null;
+            using var m = NewMachine(new CpuEngineOptions { AdaptRegisters = adapt, AdaptInstructions = 2000, CountHostInstructions = true, Mapped = first });
             m.X(0) = 20_000;
             m.Pc = Code + Programs.Others;
             CpuExit exit;
@@ -148,6 +151,75 @@ public unsafe class EngineTests
         Assert.Equal(1, adapted.MapChanges);
         Assert.Equal(2, adapted.RegisterMaps);
         Assert.True(adapted.HostInstructions * 10 < first.HostInstructions * 7, $"{adapted.HostInstructions:N0} host instructions for {first.HostInstructions:N0}");
+    }
+
+    // A page of sixteen runs of 63 additions to X0, each run ending in a jump to the next and the last one in a
+    // jump into the page behind: mapped at one address after another it is as much code as a test wants, every
+    // run a block of its own for each address.
+    private const ulong Runs = 0x1000_0000;
+    private const int RunBytes = 256, RunAdds = 63;
+
+    private static TestMachine RunsMachine(int pages, CpuEngineOptions options)
+    {
+        var m = NewMachine(options);
+        uint* code = (uint*)m.Page(TestMachine.SparePage);
+        for (int i = 0; i < 1024; i++) code[i] = (i & 63) == 63 ? 0x14000001u : 0x91000400u; // b .+4; add x0, x0, #1
+        for (int p = -1; p < pages; p++) m.Map(Runs + (ulong)(p * 4096L), TestMachine.SparePage, execute: true);
+        return m;
+    }
+
+    [Fact]
+    public void AJumpToABlockThatABranchDoesNotReachGoesThroughAVeneer()
+    {
+        Assert.SkipUnless(CpuEngine.DefaultHost == Architecture.Arm64, "the arm64 back end's: a jump of x64 reaches all of its cache");
+        // Regions of 128 KiB and a reach of as much, where a B's is 128 MiB: the same code without gigabytes of it
+        const int pages = 41;
+        using var m = RunsMachine(pages, new CpuEngineOptions { Arm64RegionBytes = 128 << 10, Arm64Reach = 128 << 10 });
+        // The first run's block is made first, then 190 KiB of other blocks; what runs then, from the page before,
+        // is made behind those: its jump into the first run, and the first run's jump on, reach too far
+        Assert.Equal(TranslateResult.Native, m.Engine.Translate(Runs));
+        for (int p = 1; p < pages; p++)
+            for (int run = 0; run < 16; run++) Assert.Equal(TranslateResult.Native, m.Engine.Translate(Runs + (ulong)(p * 4096 + run * RunBytes)));
+        Assert.Equal(0, m.Engine.Statistics.Veneers);
+        for (int pass = 0; pass < 2; pass++) // (the second time by the links, and none of them made anew)
+        {
+            m.X(0) = 0;
+            m.Pc = Runs - RunBytes;
+            Assert.Equal(CpuExit.NoBlock, m.Run(out long used, budget: 10_000_000));
+            Assert.Equal(Runs + pages * 4096UL, m.Pc);
+            Assert.Equal((1 + 16UL * pages) * RunAdds, m.X(0));
+            Assert.Equal((1 + 16L * pages) * (RunAdds + 1), used);
+            var made = m.Engine.Statistics;
+            Assert.InRange(made.Veneers, 3, 64);
+            Assert.Equal(0, made.CacheFlushes);
+            if (pass == 1) Assert.Equal(1, made.NativeExits - _exitsBefore);
+            _exitsBefore = made.NativeExits;
+        }
+    }
+
+    private long _exitsBefore;
+
+    [Fact]
+    public void ARegionWithoutRoomForAnotherVeneerHasTheCacheEmptied()
+    {
+        Assert.SkipUnless(CpuEngine.DefaultHost == Architecture.Arm64, "the arm64 back end's: a jump of x64 reaches all of its cache");
+        const int pages = 40;
+        using var m = RunsMachine(pages + 32, new CpuEngineOptions { Arm64RegionBytes = 128 << 10, Arm64Reach = 128 << 10 });
+        // Every second run's block first, then 150 KiB of other blocks: the runs between are made as they are
+        // reached, far from the blocks before and behind them, and every jump between the two kinds wants a veneer.
+        // A region has 128: more are not to be had, the jumps that find none go by the engine, and the next block
+        // that is to be made has the cache emptied, after which all are made in the order they run.
+        for (int p = 0; p < pages; p++)
+            for (int run = 0; run < 16; run += 2) Assert.Equal(TranslateResult.Native, m.Engine.Translate(Runs + (ulong)(p * 4096 + run * RunBytes)));
+        for (int p = pages; p < pages + 32; p++)
+            for (int run = 0; run < 16; run++) Assert.Equal(TranslateResult.Native, m.Engine.Translate(Runs + (ulong)(p * 4096 + run * RunBytes)));
+        m.X(0) = 0;
+        m.Pc = Runs;
+        Assert.Equal(CpuExit.NoBlock, m.Run(out long used, budget: 100_000_000));
+        Assert.Equal(Runs + (pages + 32) * 4096UL, m.Pc);
+        Assert.Equal(16UL * (pages + 32) * RunAdds, m.X(0));
+        Assert.Equal(16L * (pages + 32) * (RunAdds + 1), used);
+        Assert.True(m.Engine.Statistics.CacheFlushes >= 1, "the cache was not emptied");
     }
 
     [Fact]
@@ -478,6 +550,16 @@ public unsafe class EngineTests
         m.D(1) = 0;
         m.V(0) = 0x5555; m.V(0, 1) = 0x6666;
         m.Pc = Code + Programs.FloatNaN;
+        if (m.Engine.Arm)
+        {
+            // An arm64 host makes the NaN itself, by the architecture's own rules: nothing is handed back
+            Assert.Equal(CpuExit.Unsupported, m.Run(out long both));
+            Assert.Equal(2, both);
+            Assert.Equal(0x7FF8000000000000UL, m.V(0));
+            Assert.Equal(0UL, m.V(0, 1));
+            Assert.Equal(1u, m.Fpsr & 1); // an invalid operation
+            return;
+        }
         Assert.Equal(CpuExit.HandBack, m.Run(out long used));
         Assert.Equal(1, used);
         Assert.Equal(7UL, m.X(0));
@@ -545,6 +627,70 @@ public unsafe class EngineTests
         Assert.Equal(100u, m.Engine.ExitWord);
         Assert.Equal(0, used);
         Assert.Equal(77UL, m.X(0));
+    }
+
+    [Theory]
+    [InlineData(0x100, 0)]  // every access at a multiple of its size
+    [InlineData(0x101, 7)]  // none of them
+    [InlineData(0xFF0, 0)]  // up to a page's last byte
+    [InlineData(0xFF1, 7)]  // (the last of them is in two pages)
+    public void AnAccessIsTheSameWhereverInAPageItIs(int at, int unaligned)
+    {
+        // The arm64 back end looks for an access as one at a multiple of its size, and again when it is not
+        using var m = NewMachine(new CpuEngineOptions { CountHostInstructions = true, CountKinds = true });
+        m.Map(Data + 0x1000, TestMachine.SparePage, write: true);
+        new Span<byte>(m.Page(TestMachine.DataPage), 4096).Fill(0xA5);
+        new Span<byte>(m.Page(TestMachine.SparePage), 4096).Fill(0x5A);
+        m.X(1) = Data + (ulong)at;
+        m.X(2) = 0x8122_3344_5566_F788;
+
+        m.RunToEnd(Programs.Sizes);
+
+        Assert.Equal(0x8122_3344_5566_F788UL, m.X(3));
+        Assert.Equal(0x5566_F788UL, m.X(4));
+        Assert.Equal(0xF788UL, m.X(5));
+        // (the two bytes behind the two stored are the first page's, or the second's)
+        int behind = (at + 14 < 4096 ? 0xA5 : 0x5A) | (at + 15 < 4096 ? 0xA5 : 0x5A) << 8;
+        Assert.Equal((ulong)(0xF788 | behind << 16), m.X(6));
+        byte[] first = new byte[4096], second = new byte[4096];
+        Array.Fill(first, (byte)0xA5); Array.Fill(second, (byte)0x5A);
+        byte[] stored = [0x88, 0xF7, 0x66, 0x55, 0x44, 0x33, 0x22, 0x81, 0x88, 0xF7, 0x66, 0x55, 0x88, 0xF7];
+        for (int i = 0; i < stored.Length; i++)
+        {
+            if (at + i < 4096) first[at + i] = stored[i]; else second[at + i - 4096] = stored[i];
+        }
+        Assert.Equal(first, new ReadOnlySpan<byte>(m.Page(TestMachine.DataPage), 4096).ToArray());
+        Assert.Equal(second, new ReadOnlySpan<byte>(m.Page(TestMachine.SparePage), 4096).ToArray());
+        if (CpuEngine.DefaultHost == Architecture.Arm64) Assert.Equal(unaligned, m.Engine.Statistics.UnalignedLooks + m.Engine.Statistics.TwoPageAccesses);
+    }
+
+    [Theory]
+    [InlineData(0x100, 1)]
+    [InlineData(0xFE8, 1)]  // the group's range in two pages: every access looks for itself
+    [InlineData(0x100, 0)]  // the branch in the group's middle is taken
+    public void AGroupsAccessesAreItsOwnBehindOtherInstructions(int at, ulong x14)
+    {
+        // What a group keeps for its accesses lasts over an instruction that is copied, one that needs the
+        // engine's registers, a look of another access (which misses, and is come back to) and a branch
+        using var m = NewMachine();
+        m.Map(Data + 0x1000, TestMachine.SparePage, write: true);
+        ulong[] words = [0x1111_0000_0000_0001, 0x2222_0000_0000_0002, 0x3333_0000_0000_0003, 0x4444_0000_0000_0004, 0x5555_0000_0000_0005];
+        for (int i = 0; i < words.Length; i++) *(ulong*)m.At(Data + (ulong)(at + 8 * i)) = words[i];
+        *(ulong*)m.At(Data + 0x1800) = 0x7777_0000_0000_0007;
+        m.X(1) = Data + (ulong)at; m.X(9) = 41; m.X(10) = Data + 0x1800; m.X(11) = 0; m.X(13) = 0x100; m.X(14) = x14;
+        m.X(7) = 99;
+
+        m.RunToEnd(Programs.Between);
+
+        Assert.Equal(words[0], m.X(2));
+        Assert.Equal(words[1], m.X(24));
+        Assert.Equal(words[1] + 0x100, m.X(25));
+        Assert.Equal(words[2], m.X(5));
+        Assert.Equal(0x7777_0000_0000_0007UL, m.X(4));
+        Assert.Equal(words[3], m.X(6));
+        Assert.Equal(42UL, m.X(9));
+        Assert.Equal(x14 != 0 ? words[1] + 0x100 : 99, m.X(7));
+        Assert.Equal(x14 != 0 ? words[1] + 0x100 : words[4], *(ulong*)m.At(Data + (ulong)(at + 32)));
     }
 
     [Fact]

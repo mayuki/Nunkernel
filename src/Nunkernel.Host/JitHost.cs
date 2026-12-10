@@ -228,6 +228,17 @@ internal sealed class JitHost
         }
     }
 
+    /// <summary>
+    /// What runs the guest's code with this host, in a few words: kwemu's interpreter alone, or its JIT and what
+    /// the JIT's modules are compiled to. Known once the kernel is attached. (Whether the kernel's kwemu ever asks
+    /// for the JIT that is offered is known only afterwards: <see cref="JitStatistics.Requested"/>.)
+    /// </summary>
+    public string Description
+        => !_enabled ? "kwemu's interpreter"
+            : _native is null ? "kwemu's JIT, compiled to CIL"
+            : _tiered ? "kwemu's JIT, compiled to machine code first and to CIL where it is hot"
+            : "kwemu's JIT, compiled to machine code";
+
     /// <summary>The kernel exited: stop compiling.</summary>
     public void Stop()
     {

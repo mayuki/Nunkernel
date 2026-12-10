@@ -175,6 +175,34 @@ Across: // loads and stores at x1, which is four bytes before a page's end
         ldur    w8, [x1, #2]
         udf     #0
 
+Sizes:  // stores of eight, four and two bytes of x2 at x1, x1 + 8 and x1 + 12, and what loads of those sizes find there: x3, w4,
+        // w5, and x6 = the four bytes at x1 + 12 with their sign. Each at a register and x11, which is 0: none is of a group.
+        mov     x11, #0
+        str     x2, [x1, x11]
+        add     x9, x1, #8
+        str     w2, [x9, x11]
+        add     x10, x1, #12
+        strh    w2, [x10, x11]
+        ldr     x3, [x1, x11]
+        ldr     w4, [x9, x11]
+        ldrh    w5, [x10, x11]
+        ldrsw   x6, [x10, x11]
+        udf     #0
+
+Between: // the accesses of one group, through x1, with other instructions between them: x2, x24, x5, x6 = the words at x1, and
+        // x25 = x24 + x13 is stored behind them and read again as x7; x4 = the word at x10 + x11, x9 one more
+        ldr     x2, [x1]
+        add     x9, x9, #1
+        ldr     x24, [x1, #8]
+        add     x25, x24, x13
+        ldr     x5, [x1, #16]
+        ldr     x4, [x10, x11]
+        ldr     x6, [x1, #24]
+        cbz     x14, 20f
+        str     x25, [x1, #32]
+        ldr     x7, [x1, #32]
+20:     udf     #0
+
 Status: // NZCV and the FP status as registers: x0 = NZCV after a compare of x1 and x2, set again from x3 and read as x4 and by a branch (x5);
         // FPSR set from x6 and read as x7 after a division of d1 by d2; FPCR set from x8 and read as x9
         cmp     x1, x2

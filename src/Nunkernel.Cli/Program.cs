@@ -176,6 +176,7 @@ catch (Exception ex)
 if (opts.Verbose && machine.Timings is { } t)
 {
     Console.Error.WriteLine($"[host] {machine.Banner}");
+    Console.Error.WriteLine($"[host] guest code: {machine.GuestCodeRunner}");
     Console.Error.WriteLine($"[host] parse {t.Parse.TotalMilliseconds:F0} ms, {(t.Precompiled ? "load the precompiled kernel" : "compile")} {t.Compile.TotalMilliseconds:F0} ms, instantiate {t.Instantiate.TotalMilliseconds:F0} ms");
 }
 
@@ -299,6 +300,9 @@ static void PrintStatistics(LinuxMachine machine, Stopwatch sw)
     Console.Error.WriteLine($"[host] {sw.Elapsed.TotalSeconds:F2} s, {st.TaskSwitches} task switches, {st.TasksStarted} tasks on {st.TaskThreads} threads, {st.Idles} idles"
         + (machine.Cpus > 1 ? $", {machine.CpusStarted} of {machine.Cpus} CPUs" : ""));
     var j = machine.JitStatistics;
+    // (a kernel whose kwemu never asked for the JIT it was offered ran on the interpreter alone)
+    Console.Error.WriteLine($"[host] guest code: {machine.GuestCodeRunner}"
+        + (j.Enabled && !j.Requested && machine.GuestCpuStatistics is null ? ", which the kernel never asked for: kwemu's interpreter ran it" : ""));
     if (j.Requested)
         Console.Error.WriteLine($"[host] jit: {j.Compiled} compiled ({j.Bytes / 1024} KiB of Wasm, {j.ILBytes / 1024} KiB of IL, {j.Split} split into {j.SplitRegions} regions, {j.Recompiled} recompiled, {j.Unoptimized} unoptimized, {j.Chained} chained, {j.Simd} with SIMD, {j.RegistersInMemory} registers in memory, {j.CompileMilliseconds:F0} ms in the background, max {j.MaxCompileMilliseconds:F1} ms), " +
             $"{j.Live} live (max {j.MaxLive}), {j.Freed} freed, {j.Discarded} discarded, {j.Unloaded} unloaded, {j.Failed} failed");
@@ -312,8 +316,16 @@ static void PrintStatistics(LinuxMachine machine, Stopwatch sw)
         Console.Error.WriteLine($"[host] cpu: {e.Blocks:N0} blocks of {e.Instructions:N0} instructions translated in {e.TranslateTime.TotalMilliseconds:F0} ms, {e.CodeBytes / 1024:N0} KiB of code and {e.StubBytes / 1024:N0} KiB of stubs; {e.Invalidated:N0} blocks invalidated, {e.StoresIntoCode:N0} pages of code stored into, {e.PageRefills:N0} page slots filled ({e.PagesChecked:N0} pages checked block by block), {e.Flushes:N0} flushes of the mappings, {e.CacheFlushes} of the code; {e.Switches:N0} changes of the address space ({e.BroughtBack:N0} entries brought back in {e.SwitchTime.TotalMilliseconds:F0} ms){(e.Announced > 0 ? $"; {e.Announced:N0} pages checked for other CPUs' new code" : "")}");
         if (e.MapChanges != 0)
             Console.Error.WriteLine($"[host] cpu: {e.RegisterMaps} register maps, changed {e.MapChanges:N0} times for an address space");
+        if (e.Veneers != 0)
+            Console.Error.WriteLine($"[host] cpu: {e.Veneers:N0} veneers, for jumps to blocks that a branch does not reach");
         if (e.HostInstructions != 0)
             Console.Error.WriteLine($"[host] cpu: {e.HostInstructions:N0} host instructions in the blocks' own code, {(double)e.HostInstructions / Math.Max(1, c.NativeInstructions):F4} a guest instruction (NUNKERNEL_CPU_COUNT)");
+        if (e.HostInstructionsOf is { } of)
+            Console.Error.WriteLine("[host] cpu: of them, a guest instruction: " + string.Join(", ", of.Select((n, k) => $"{Nunkernel.GuestCpu.CpuEngineStatistics.KindNames[k]} {(double)n / Math.Max(1, c.NativeInstructions):F3}")));
+        if (e.UnalignedLooks != 0)
+            Console.Error.WriteLine($"[host] cpu: {e.UnalignedLooks:N0} accesses that were not at a multiple of their size, each six instructions that are not counted above");
+        if (e.CodeFlushes != 0)
+            Console.Error.WriteLine($"[host] cpu: the instruction cache told of new code {e.CodeFlushes:N0} times, in {e.CodeFlushTime.TotalMilliseconds:F0} ms");
         if (c.Untranslated.Count > 0)
             Console.Error.WriteLine("[host] cpu: untranslated instructions (word with its register fields cleared, times): " + string.Join(", ", c.Untranslated.Select(u => $"{u.Word:x8} {u.Count:N0}")));
     }
@@ -434,8 +446,8 @@ internal sealed record CliOptions
                              CIL in the background (a spike; x64 Linux only)
           --cpu-native       run the guest's code on the host's own engine instead of kwemu's JIT: AArch64
                              translated straight to machine code, kwemu's interpreter for what has no translation
-                             (experimental; x64 only, Linux and Windows; with --cpus every CPU has an engine of
-                             its own)
+                             (experimental; x64 and arm64, Linux and Windows; with --cpus every CPU has an engine
+                             of its own)
           --no-kernel-split  compile every function of the kernel in one method: the JIT then leaves the largest
                              unoptimized, kwemu's interpreter among them (by default they are split; a precompiled
                              kernel has them whole either way, crossgen2 optimizes them whatever their size)

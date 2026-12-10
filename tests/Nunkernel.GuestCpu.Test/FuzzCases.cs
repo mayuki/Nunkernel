@@ -24,13 +24,15 @@ internal sealed unsafe class FuzzCases : IGuestPages, IDisposable
     private readonly Random _rng;
     private readonly uint[]? _words;
     private readonly bool _single, _vectorsOnly;
+    private readonly Architecture _host;
 
     /// <param name="words">Instruction words to draw from; null: random ones.</param>
     /// <param name="single">One instruction a test.</param>
     /// <param name="vectorsOnly">Random words of the FP and SIMD class only.</param>
-    public FuzzCases(int seed, uint[]? words = null, bool single = false, bool vectorsOnly = false)
+    /// <param name="host">The instruction set of the code the engines make (<see cref="CpuEngineOptions.HostArchitecture"/>); null: the default.</param>
+    public FuzzCases(int seed, uint[]? words = null, bool single = false, bool vectorsOnly = false, Architecture? host = null)
     {
-        _rng = new Random(seed); _words = words; _single = single; _vectorsOnly = vectorsOnly;
+        _rng = new Random(seed); _words = words; _single = single; _vectorsOnly = vectorsOnly; _host = host ?? CpuEngine.DefaultHost;
         new Span<byte>(Memory, (int)MemorySize).Clear();
         _rng.NextBytes(new Span<byte>(Memory + DataBase, (int)DataSize));
     }
@@ -48,7 +50,7 @@ internal sealed unsafe class FuzzCases : IGuestPages, IDisposable
     /// <summary>An engine for the tests; shared: as for a CPU among several, whose atomic instructions are the host's locked ones.</summary>
     public CpuEngine NewEngine(bool lazyFlags, int[]? mapped = null, bool shared = false) => new(new CpuEngineOptions
     {
-        NoChain = true, AlwaysSaveFlags = !lazyFlags, Mapped = mapped ?? [31, 0, 1, 8, 9, 19, 20, 2, 10, 21],
+        NoChain = true, AlwaysSaveFlags = !lazyFlags, Mapped = mapped, HostArchitecture = _host,
         Peers = shared ? new CpuEnginePeers() : null,
     }, this);
 

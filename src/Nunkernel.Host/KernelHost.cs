@@ -96,8 +96,8 @@ public sealed record KernelOptions
     /// Run the guest's code on the host's own engine (experimental, off by default; docs/guest-cpu-engine.md):
     /// AArch64 translated straight to machine code the first time it is reached, with kwemu's interpreter for what
     /// has no translation and kwemu's JIT off. The kernel must have been prepared for it
-    /// (<see cref="KernelCpuHooks.Rewrite"/>, which LinuxMachine does); x64 only (Linux and Windows, with AVX2), and
-    /// ignored elsewhere. With an SMP kernel every CPU has an engine of its own.
+    /// (<see cref="KernelCpuHooks.Rewrite"/>, which LinuxMachine does); x64 (with AVX2) and arm64, on Linux and
+    /// Windows, and ignored elsewhere. With an SMP kernel every CPU has an engine of its own.
     /// </summary>
     public bool EnableGuestCpu { get; init; }
     /// <summary>
@@ -201,7 +201,7 @@ public sealed class KernelHost : IDisposable
         }
         if (options.EnableGuestCpu)
         {
-            if (!GuestCpuHost.IsSupported) Log("[host] the guest CPU engine makes x64 code (with AVX2, LZCNT, BMI1), for Linux and Windows: kwemu runs the guest's code");
+            if (!GuestCpuHost.IsSupported) Log("[host] the guest CPU engine makes x64 code (with AVX2, LZCNT, BMI1) and arm64 code, for Linux and Windows: kwemu runs the guest's code");
             else if (!module.Exports.Any(e => e.Name == KernelCpuHooks.RunExport)) Log("[host] the kernel is not prepared for the guest CPU engine (KernelCpuHooks.Rewrite): kwemu runs the guest's code");
             else
             {
@@ -235,6 +235,13 @@ public sealed class KernelHost : IDisposable
     {
         get { lock (_secondaries) return [.. _secondaries]; }
     }
+
+    /// <summary>
+    /// What runs the guest's code, in a few words: the guest CPU engine and the instruction set of its code
+    /// (<see cref="KernelOptions.EnableGuestCpu"/>; what it has no translation for is kwemu's interpreter's), kwemu's
+    /// JIT and what its modules are compiled to, or kwemu's interpreter alone. Known once the kernel is loaded.
+    /// </summary>
+    public string GuestCodeRunner => _cpu is not null ? GuestCpuHost.Description : _jit.Description;
 
     /// <summary>Counters of the guest CPU engine, of all CPUs together, or null when kwemu runs the guest's code (<see cref="KernelOptions.EnableGuestCpu"/>).</summary>
     public GuestCpuStatistics? GuestCpuStatistics => _cpu?.Statistics;
