@@ -239,6 +239,9 @@ public sealed unsafe partial class CpuEngine : IDisposable
 
     // The engine's state, from R13.
     internal const int SFlags = 0, SBudget = 8, SIrq = 16, SInfo = 24, SInfo2 = 32, SResume = 40, SSpBase = 48, SSpLimit = 56, SScratch = 64;
+    // (blocks made as CIL, which have no miss sites: the register file that generated code runs on, for the code
+    // after a guest call to take anew, so that nothing of the method lives across the call)
+    internal const int SRegs = SResume;
     internal const int SExclAddr = 80, SExclSize = 88;   // the exclusive monitor: the address (all ones: closed) and the bytes
     internal const int SMxcsr = 92, SMxcsrClean = 96;    // MXCSR as generated code left it, and as it starts with
     // Several CPUs: a word another CPU's engine sets to have this one leave generated code at its next block; what
@@ -389,6 +392,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
 
     private readonly IGuestPages _pages;
     private readonly byte* _state, _code, _hotEnd, _codeEnd;
+    internal byte* State => _state;
     private byte* _hotStart, _coldStart;
     // A call with the runtime's transition out of managed code: generated code runs for as long as a slice lasts and
     // touches no managed memory, so a garbage collection must not wait for it (which SuppressGCTransition would have

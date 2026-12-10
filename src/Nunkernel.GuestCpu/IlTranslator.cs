@@ -115,7 +115,7 @@ internal sealed unsafe partial class IlTranslator
     private readonly List<(Label Label, Action Body, byte[] Loaded, string Kind)> _cold = [];
     private readonly List<nint> _selfCells = [];
     private readonly List<(nint Cell, CpuEngine.Block Target)> _linked = [];
-    private LocalBuilder? _t0, _t1, _t2, _ea, _h, _te, _ti;
+    private LocalBuilder? _t0, _t1, _t2, _ea, _h, _te, _ti, _depth, _left;
     private bool _fused;  // the instruction's code is that of the next one too (RBIT and CLZ)
     // A region: the block and others of its page that it leads to by direct branches, in one method whose branches
     // between them are branches of the method (a block that jumps to its own start is the smallest). The registers
@@ -168,6 +168,8 @@ internal sealed unsafe partial class IlTranslator
     private LocalBuilder H => _h ??= il.DeclareLocal(typeof(nint));
     private LocalBuilder Te => _te ??= il.DeclareLocal(typeof(nint));
     private LocalBuilder Ti => _ti ??= il.DeclareLocal(typeof(int));
+    private LocalBuilder Depth => _depth ??= il.DeclareLocal(typeof(nint));
+    private LocalBuilder Left => _left ??= il.DeclareLocal(typeof(int));
 
     /// <summary>
     /// Code for what rarely runs, after the block's own: a label to branch to. It is emitted with the registers'
@@ -668,7 +670,7 @@ internal sealed unsafe partial class IlTranslator
         var dm = new DynamicMethod($"b_{pc:x}", typeof(int), s_sig, module, skipVisibility: true);
         il = dm.GetILGenerator(256 + instructions * 64);
         Array.Clear(_x); Array.Clear(_st);
-        _fa = _fb = _fr = _fv = null; _t0 = _t1 = _t2 = _ea = _h = _te = _ti = _h2 = _ea2 = null;
+        _fa = _fb = _fr = _fv = null; _t0 = _t1 = _t2 = _ea = _h = _te = _ti = _h2 = _ea2 = _depth = _left = null;
         Array.Clear(_gAdd); Array.Clear(_gOk);
         _cold.Clear(); _selfCells.Clear(); _linked.Clear(); _vtemps.Clear();
         _preload = 0;
@@ -1112,15 +1114,25 @@ internal sealed unsafe partial class IlTranslator
     /// </summary>
     private void CallThrough(LocalBuilder fn, int retired, ulong ret, Label plain, Label after)
     {
-        SAddr(CpuEngine.SRetDepth); E(OpCodes.Ldind_I4); St(Ti);
-        Ld(Ti); I4(CpuEngine.RetDepth); E(OpCodes.Bge, plain);
-        SAddr(CpuEngine.SRetStack); Ld(Ti); I4(3); E(OpCodes.Shl); E(OpCodes.Add); I8((long)ret); E(OpCodes.Stind_I8);
-        SAddr(CpuEngine.SRetDepth); Ld(Ti); I4(1); E(OpCodes.Add); E(OpCodes.Stind_I4);
+        // (the depth a native integer, so that it indexes as it is, and loaded twice: once for the limit, its lower
+        // half, and once more where it is used, since a local set ahead of a branch and read after it, in the block
+        // of the call, is given a register that the method saves. What the callee returns has a local of its own
+        // for the same reason: one for both would live across the call)
+        LocalBuilder depth = Depth, left = Left;
+        SAddr(CpuEngine.SRetDepth); E(OpCodes.Ldind_I4); I4(CpuEngine.RetDepth); E(OpCodes.Bge, plain);
+        SAddr(CpuEngine.SRetDepth); E(OpCodes.Ldind_I); St(depth);
+        E(OpCodes.Ldarg_1); Ld(depth); I4(3); E(OpCodes.Shl); E(OpCodes.Add); I4(CpuEngine.SRetStack); E(OpCodes.Add); I8((long)ret); E(OpCodes.Stind_I8);
+        SAddr(CpuEngine.SRetDepth); Ld(depth); I4(1); E(OpCodes.Conv_I); E(OpCodes.Add); E(OpCodes.Stind_I);
         PushArgs(retired);
         Ld(fn);
         il.EmitCalli(OpCodes.Calli, CallingConventions.Standard, typeof(int), s_sig, null);
-        St(Ti);
-        Ld(Ti); I4(CpuEngine.ExitReturn); E(OpCodes.Bne_Un, Cold(() => { Ld(Ti); E(OpCodes.Ret); }));
+        St(left);
+        Ld(left); I4(CpuEngine.ExitReturn); E(OpCodes.Bne_Un, Cold(() => { Ld(left); E(OpCodes.Ret); }));
+        // The method's arguments anew, the pointers too (the state's a constant of this engine's code, the register
+        // file's from the state): so nothing lives across the call, which then costs the method no register that it
+        // would save on every entry.
+        Ptr((nint)_e.State); il.Emit(OpCodes.Starg_S, (byte)1);
+        SAddr(CpuEngine.SRegs); E(OpCodes.Ldind_I); il.Emit(OpCodes.Starg_S, (byte)0);
         SAddr(CpuEngine.SBudget); E(OpCodes.Ldind_I8); il.Emit(OpCodes.Starg_S, (byte)2);
         E(OpCodes.Br, after);
     }
@@ -1131,11 +1143,13 @@ internal sealed unsafe partial class IlTranslator
         WriteBack(snap.Dirty);
         if (snap.Flags != FK.Stored) StoreFlags(snap.Flags, snap.F64);
         Label other = il.DefineLabel();
-        SAddr(CpuEngine.SRetDepth); E(OpCodes.Ldind_I4); St(Ti);
-        Ld(Ti); E(OpCodes.Brfalse, other);
-        SAddr(CpuEngine.SRetStack); Ld(Ti); I4(1); E(OpCodes.Sub); I4(3); E(OpCodes.Shl); E(OpCodes.Add); E(OpCodes.Ldind_I8);
+        LocalBuilder depth = Depth;
+        SAddr(CpuEngine.SRetDepth); E(OpCodes.Ldind_I); St(depth);
+        Ld(depth); E(OpCodes.Brfalse, other);
+        // (the address on top: the stack starts right after its depth)
+        E(OpCodes.Ldarg_1); Ld(depth); I4(3); E(OpCodes.Shl); E(OpCodes.Add); I4(CpuEngine.SRetStack - 8); E(OpCodes.Add); E(OpCodes.Ldind_I8);
         Ld(target); E(OpCodes.Bne_Un, other);
-        SAddr(CpuEngine.SRetDepth); Ld(Ti); I4(1); E(OpCodes.Sub); E(OpCodes.Stind_I4);
+        SAddr(CpuEngine.SRetDepth); Ld(depth); I4(1); E(OpCodes.Conv_I); E(OpCodes.Sub); E(OpCodes.Stind_I);
         RAddr(RPc); Ld(target); E(OpCodes.Stind_I8);
         StorePassed();
         SetBudget(snap.Retired);

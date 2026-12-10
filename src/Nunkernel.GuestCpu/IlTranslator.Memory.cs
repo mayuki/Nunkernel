@@ -156,10 +156,16 @@ internal sealed unsafe partial class IlTranslator
     }
 
     /// <summary>The TLB's look-up of a guest address: the host address into dst, or a branch to miss.</summary>
-    private void Probe(LocalBuilder ea, int bytes, bool write, Label miss, LocalBuilder dst)
+    private void Probe(LocalBuilder ea, int bytes, bool write, Label miss, LocalBuilder dst, bool apart = false)
     {
         int tlb = write ? CpuEngine.STlbW : CpuEngine.STlbR;
-        E(OpCodes.Ldarg_1); Ld(ea); I4(8); E(OpCodes.Shr_Un); I8((long)(_opt.TlbEntries - 1) << 4); E(OpCodes.And); E(OpCodes.Conv_I); E(OpCodes.Add); St(Te);
+        E(OpCodes.Ldarg_1); Ld(ea);
+        // (apart: the entry's place by another expression of the same value, so that the JIT does not take this
+        // look-up and the one it follows, off the block's straight way, for one: it would compute the entry and
+        // load its tag once for both, into registers that then live across the straight way's branch)
+        if (apart) { I4(12); E(OpCodes.Shr_Un); I8(_opt.TlbEntries - 1); E(OpCodes.And); I4(4); E(OpCodes.Shl); }
+        else { I4(8); E(OpCodes.Shr_Un); I8((long)(_opt.TlbEntries - 1) << 4); E(OpCodes.And); }
+        E(OpCodes.Conv_I); E(OpCodes.Add); St(Te);
         Ld(ea); if (bytes > 1) { I8(bytes - 1); E(OpCodes.Add); } I8(-4096); E(OpCodes.And);
         Ld(Te); I4(tlb); E(OpCodes.Add); E(OpCodes.Ldind_I8);
         E(OpCodes.Bne_Un, miss);
@@ -347,7 +353,7 @@ internal sealed unsafe partial class IlTranslator
         Label split = Cold(() =>
         {
             Ld(Ea); St(Ea2);
-            Probe(Ea2, bytes, !load, miss, H);
+            Probe(Ea2, bytes, !load, miss, H, apart: true);
             Ld(Ea); I8(bytes); E(OpCodes.Add); St(Ea2);
             Probe(Ea2, bytes, !load, miss, H2);
             E(OpCodes.Br, both);

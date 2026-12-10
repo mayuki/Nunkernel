@@ -413,7 +413,8 @@ public sealed unsafe partial class CpuEngine
             }
             nint host = block.Entry;
         enter:
-            *(int*)(_state + SRetDepth) = 0; // (no frame of a guest call is left: their return addresses go)
+            *(nint*)(_state + SRetDepth) = 0; // (no frame of a guest call is left: their return addresses go)
+            *(byte**)(_state + SRegs) = regs;
             long t0 = s_times ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             int reason = Enter(host, regs, budget);
             if (s_times) BlockTicks += System.Diagnostics.Stopwatch.GetTimestamp() - t0;

@@ -1450,6 +1450,68 @@ rounds), seconds:
   of some µs. Before the FP and SIMD moves were made (DUP, MOVI, FMOV in musl's string functions) the shell loop
   took 2.3 s as CIL, and before FADD and FMADD awk took 2.4 s more: 600,000 and 11.6 M calls of the interpreter.
 
+**What the JIT makes of a block.** Its listings (`DOTNET_JitDisasm="b_*"` with `DOTNET_JitStdOutFile`; a block's
+method is `b_` and its pc) and perf's samples by host instruction (`DOTNET_PerfMapEnabled=1`), for kb's fib and for
+the shell's workloads:
+
+- **No profile.** A dynamic method has none ("No PGO data"), and the release JIT takes none from
+  `DOTNET_JitSynthesizeCounts`: code off a block's straight way weighs what the straight way does, for the
+  registers and for common subexpressions. Only a block that ends in a throw is rare to it, which no way out is.
+- **The pair's look-up and its halves'.** The halves' look-ups, off the straight way, begin with the entry the
+  pair's own look-up computed, and the JIT made one of the two: the entry and its tag in registers that then live
+  across the straight way's branch, with two copies more on it. The first half's look-up now writes the entry's
+  place another way (the page's number masked and shifted, for the address shifted and masked), which the JIT does
+  not take for the same; the pair's look-up is then six instructions and a compare with the tag in memory.
+- **Locals near a call.** A local set in one basic block and read in a later one that holds a call is given a
+  register that the method saves: for the return stack's depth that was one push more on every entry, and one for
+  padding. The depth is now checked against the limit by a load of its own and loaded again, a native integer, in
+  the call's block; what the callee returns has its own local.
+- **Nothing across a guest call.** The method's arguments lived across the call in saved registers. After the
+  call they are assigned anew, the pointers too: the state's address is a constant of this engine's code, the
+  register file's is in the state (`SRegs`, set where the engine enters generated code) and the budget is read
+  from it as before. A block with a call had five pushes and two copies at its entry and has one push now.
+- **Measured**, thirty runs of each in turns, kb's fib 38 (a call every dozen instructions), milliseconds, the
+  least, the first quartile and the median: 625, 659 and 696 before, 601, 617 and 639 after; as one region
+  (`IL_REGION=256`) 332, 350 and 365 before and 326, 356 and 366 after, which is nothing. Under the kernel (the
+  shell loop, awk, sort and gzip, four rounds a boot, five boots of each in turns; the time in blocks, the least
+  and the median): 8,980 and 9,840 ms before, 9,007 and 9,542 after: nothing that these runs can tell. The host's
+  noise is 3 to 4 % from run to run, and a first comparison not made in turns had said 8 %.
+- **What runs there, counted** (a counter at each site of the generated code, taken out again). A session of the
+  four workloads is 16.4 G guest instructions: 9.1 s in blocks made as CIL (0.55 ns each) and 4.75 s in the engine
+  with its machine code (0.29). Methods are entered 561 M times, once in 29 instructions; branches within a
+  region 1,839 M; calls 332 M, and as many returns; jumps to another page 137 M, within the page 39 M, indirect
+  46 M. NZCV is stored as four bits 532 M times (372 M of them at branches within a region, 57 M at jumps, 38 M
+  each at calls and returns), and the TLB is looked into 4,784 M times, by 29 % of the instructions.
+- **Two bounds.** With flags taken as dead across calls and returns (`AbiFlags`, which the ABI says and the engine
+  cannot rely on) 193 M of the 532 M stores are left, and the time in blocks is 1.5 to 3 % less: what NZCV handed
+  on as operands instead of bits could give at most. Groups of accesses leave 2,619 M of the 4,784 M look-ups
+  (groups of two: 1,910 M) and the time as it was. So the time is not in proportion to the instructions taken
+  off the straight way: the look-ups run beside what the block waits for. What that is this host cannot say: it
+  has no counters (perf has the task's clock only).
+- **By kind of host instruction**, the samples of the eighty hottest blocks: the TLB's look-ups 24 %, stores to the
+  register file 14 %, copies between host registers 10 %, guest memory 9.5 %, address arithmetic 7 %, the frame's
+  pushes and pops 6 %, arithmetic 6 %, compares 5 %, NZCV as bits 4 %, loads from the register file 3 %, spills
+  3 %, the budget 2.6 %. By guest page the samples are twice the machine code's (19,163 for 9,281 at the same
+  rate), 1.2 to 3 times on every hot page (awk's evaluator, sort's compare function, musl's malloc and free): no
+  one place holds the difference.
+- **Tried and taken out.** In a region, registers loaded by need (what a block reads before it writes it, and
+  what those it branches to need; after a call four loads in fib's region, for all the region reads): fib as a
+  region 334 and 358 ms (the least and the median of twelve in turns) for 331 and 342 with all loaded, and the
+  kernel's workloads the same. And registers loaded where a block first reads them, in a region as in a block
+  alone, since the listing of a region shows half of what its entry loads spilled to the frame at once (seven of
+  fourteen in sort's compare function): fib 405 ms for 337, the kernel's workloads 9,463 ms in blocks for 9,145,
+  so the locals of a region pay even where the JIT spills some. Of the 59,547 register writes in the session's
+  hot code 6,636 are overwritten before any way out: stores put off to the ways out would save a ninth of them.
+- **The host's calls.** On this host a call through a pointer with its return is 1.1 ns, a direct one 0.28, a
+  call that ends in a jump through a pointer 0.56 (a loop in C; Enhanced IBRS). In fib a guest call with its
+  return costs 3 ns and a jump between blocks 0.44.
+- **Not tried**: NZCV as operands on the ways out (the bound above); the state below 2 GB, for addresses without
+  a base register in the look-ups; a kind of lazy NZCV for CCMP.
+- **Checked**: the unit tests; `eng/a64x --fuzz`, 300,000 tests against Unicorn as blocks, as regions and with
+  the engine's interpreter, without a difference; kb's seven checksums as the machine code's with blocks, with
+  regions, and with regions without calls taken in; the tests of several CPUs and the kernel's tests of the
+  engine on CIL; the shell's workloads with one CPU and two, and Node.js's eleven steps with the output they had.
+
 **What follows.** RyuJIT makes good code of AArch64 seen directly: where code loops it is within a tenth or two of
 a translator written for the purpose, and a region of a loop's blocks can be faster. Its price makes it a second
 tier, for hot code, compiled in the background, which is how it runs here under the kernel; the first tier is an
@@ -1458,8 +1520,10 @@ better, so CIL is for the hosts it makes no code for: on arm64 this is an engine
 now, and on x64 it says what such an engine would be. What would make it better there is what goes on in a block,
 where nine tenths of the time is; neither the machine code's groups of accesses nor registers stored on the ways
 out carried over, nor guest registers as arguments, and regions across pages cost the JIT more than they gave; of
-what was tried against the method's own cost only calls within a region paid, a little. The JIT's throughput is
-what a large program waits on.
+what was tried against the method's own cost only calls within a region paid, a little; and how the CIL is written
+changes the JIT's code by an instruction here and a push there (What the JIT makes of a block), a few per cent of
+code that is all calls and nothing that the kernel's workloads show. The JIT's throughput is what a large program
+waits on.
 
 Diagnostics: `IL_REGION=n` (regions of n instructions at most, made the first time too; 0: none), `IL_NOLOOP=1`,
 `IL_NOCALLS=1`, `IL_SPLIT=0` and `IL_WRITEBACK=1` turn off, for comparison, regions, the loops, the calls, the pairs'
