@@ -39,8 +39,13 @@ reader needs it, `--fpsr` compares FPSR too, `--shared` tests the engine as it i
 atomic instructions, exclusives as a compare-and-swap); `FUZZ_SIMD=1` draws words of the FP and SIMD class only,
 `FUZZ_SINGLE=1` one instruction a test, `FUZZ_BRIEF=1` prints a line per kind of difference, `FUZZ_SHOW=word` a
 test's registers, `FUZZ_TOP=n` (with `--words`) so many of the words not run as machine code, not 30. With
-`NUNKERNEL_CPU_BACKEND=il`, `FUZZ_OWN=1` has the engine's own interpreter run each test (the first tier of blocks
-made as CIL, `CpuEngine.Interpreter.cs`), not a block: what it leaves to the caller's interpreter counts as handed back.
+`FUZZ_OWN=1` has the engine's own interpreter run each test (`CpuEngine.Interpreter.cs`: what every back end falls
+back on, and the first tier of blocks made as CIL), not a block. It has every instruction, so `FUZZ_ANY=1` makes
+any random word a test's instruction, not only one that the engine makes code for, and `FUZZ_FPCR=1` starts three
+tests in four with FPCR's rounding mode, FZ, DN and AHP at random. A word that the interpreter has for no
+instruction is given to Unicorn, which should stop at it too: the words it runs all the same are listed at the end
+(`FUZZ_TOP=n` of them), to be looked at by hand. They should all be of extensions that the guest's CPU has not and
+Unicorn's has (arithmetic of halves, RDM, FCMA, the dot products, SM3 and SM4, LOR, RCPC2, pointer authentication).
 
 The unit tests replay such runs without Unicorn (`tests/Nunkernel.GuestCpu.Test/GoldenTests.cs`), against digests
 recorded here. When the set of translated instructions changes, the tests drawn change with it; make the files again,
@@ -53,6 +58,10 @@ FUZZ_SIMD=1 dotnet bin/Release/net10.0/a64x.dll --fuzz 300000 --seed 2002 --fpsr
 # blocks made as CIL: fewer tests (each is a method for the JIT), the same files on any host
 NUNKERNEL_CPU_BACKEND=il dotnet bin/Release/net10.0/a64x.dll --fuzz 20000 --seed 1001 --fpsr --record $G/fuzz-il.txt
 NUNKERNEL_CPU_BACKEND=il FUZZ_SIMD=1 dotnet bin/Release/net10.0/a64x.dll --fuzz 20000 --seed 2002 --fpsr --record $G/fuzz-il-vectors.txt
+# the engine's interpreter: any word, FPCR's modes at random (the same files on any host)
+export NUNKERNEL_CPU_BACKEND=il FUZZ_OWN=1 FUZZ_ANY=1 FUZZ_FPCR=1
+dotnet bin/Release/net10.0/a64x.dll --fuzz 100000 --seed 2001 --fpsr --record $G/fuzz-own.txt
+FUZZ_SIMD=1 dotnet bin/Release/net10.0/a64x.dll --fuzz 100000 --seed 2002 --fpsr --record $G/fuzz-own-vectors.txt
 ```
 
 `gen-programs.py` makes `tests/Nunkernel.GuestCpu.Test/Programs.cs` from `Programs.s` there (needs

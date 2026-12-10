@@ -7,7 +7,8 @@ namespace Nunkernel.GuestCpu.Test;
 /// </summary>
 public unsafe class WholeEngineTests
 {
-    public static TheoryData<CpuBackend> Backends => [CpuBackend.Native, CpuBackend.Il];
+    // (None: no blocks at all, the interpreter alone)
+    public static TheoryData<CpuBackend> Backends => [CpuBackend.Native, CpuBackend.Il, CpuBackend.None];
 
     private const ulong At = 0x50_0000;
     private const uint Udf = 0, Nop = 0xD503201F;
@@ -18,7 +19,7 @@ public unsafe class WholeEngineTests
     private static TestMachine NewMachine(CpuBackend backend, bool everyFlag, params uint[] words)
     {
         if (backend == CpuBackend.Il) Assert.SkipUnless(CpuEngine.IlSupported, "blocks as CIL need a 64-bit process that compiles dynamic code");
-        else Assert.SkipUnless(CpuEngine.IsSupported, "the engine makes x64 code (AVX2, BMI) and arm64 code, for Linux and Windows");
+        else if (backend == CpuBackend.Native) Assert.SkipUnless(CpuEngine.IsSupported, "the engine makes x64 code (AVX2, BMI) and arm64 code, for Linux and Windows");
         var m = new TestMachine(new CpuEngineOptions { Backend = backend, Complete = true, SvcExits = true, AlwaysSaveFlags = everyFlag });
         words.CopyTo(new Span<uint>(m.Page(TestMachine.SparePage), words.Length));
         m.Map(At, TestMachine.SparePage, execute: true);
@@ -50,9 +51,9 @@ public unsafe class WholeEngineTests
     [InlineData(0x38BFC020u ^ 0x04000000u)] // an atomic of vectors
     public void WhatEl0MayNotRunIsIllegal(uint word)
     {
-        foreach (CpuBackend backend in new[] { CpuBackend.Native, CpuBackend.Il })
+        foreach (CpuBackend backend in new[] { CpuBackend.Native, CpuBackend.Il, CpuBackend.None })
         {
-            if (backend == CpuBackend.Il ? !CpuEngine.IlSupported : !CpuEngine.IsSupported) continue;
+            if (backend == CpuBackend.Il ? !CpuEngine.IlSupported : backend == CpuBackend.Native && !CpuEngine.IsSupported) continue;
             using var m = NewMachine(backend, Nop, word);
             Assert.Equal(CpuExit.Illegal, m.Run(out long used));
             Assert.Equal(1, used);
@@ -91,9 +92,9 @@ public unsafe class WholeEngineTests
     [InlineData(0xC8A07C22u, true)]  // CAS X0, X2, [X1]
     public void AnExclusiveOrAtomicAccessThatIsNotAlignedIsSaidWithItsAddress(uint word, bool stores)
     {
-        foreach (CpuBackend backend in new[] { CpuBackend.Native, CpuBackend.Il })
+        foreach (CpuBackend backend in new[] { CpuBackend.Native, CpuBackend.Il, CpuBackend.None })
         {
-            if (backend == CpuBackend.Il ? !CpuEngine.IlSupported : !CpuEngine.IsSupported) continue;
+            if (backend == CpuBackend.Il ? !CpuEngine.IlSupported : backend == CpuBackend.Native && !CpuEngine.IsSupported) continue;
             using var m = NewMachine(backend, Nop, word);
             m.X(1) = TestMachine.DataAt + 3;
             *(ulong*)m.At(TestMachine.DataAt) = 0x1122334455667788;

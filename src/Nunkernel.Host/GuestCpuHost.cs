@@ -29,13 +29,15 @@ public sealed record GuestCpuStatistics(
 
 /// <summary>
 /// The guest's CPU on the host's side (docs/guest-cpu-engine.md): where the kernel calls kwemu's run loop, the host
-/// runs the guest's code as machine code (<see cref="CpuEngine"/>) and calls kwemu itself, the body of that loop,
-/// only for what the engine does not have: an instruction without a translation, an instruction that hands itself
-/// back (floating point that the host does not compute as A64 does, an access in two pages that faults), an
-/// interrupt, and the end of a short slice. The events the kernel sees are kwemu's, but for a system call, for the
-/// fault of an access within one page and for the end of a slice of the usual length, which the host makes as kwemu
-/// does.
+/// runs the guest's code on its engine (<see cref="CpuEngine"/>), which has every instruction of the guest's CPU
+/// (its blocks, and its own interpreter behind them), and makes every event the kernel sees as kwemu's contract
+/// (upstream include/kw_emu.h) has them. kwemu's own run loop is not called.
 /// </summary>
+/// <remarks>
+/// NUNKERNEL_CPU_KWEMU=1 has it as it was before the engine had an interpreter for everything, to compare: kwemu
+/// itself, the body of that loop, is then called for what the engine's blocks do not have (an instruction without
+/// a translation, one that hands itself back, an interrupt, the end of a short slice) and makes those events.
+/// </remarks>
 /// <remarks>
 /// The kernel's Wasm is rewritten for it (<see cref="KernelCpuHooks"/>). The engine reads the guest's page tables
 /// itself, as kwemu does (the Sv48 layout of include/kw_emu.h: it never writes an entry, and where an entry lacks a
@@ -100,8 +102,9 @@ internal sealed unsafe class GuestCpuHost : IDisposable
             AdaptRegisters = Env("NUNKERNEL_CPU_MAP") is null && Env("NUNKERNEL_CPU_ADAPT") != "0",
             Peers = severalCpus ? new CpuEnginePeers() : null,
             PollInterrupts = severalCpus,
-            // Where the engine makes no x64 code (an arm64 host), its blocks are CIL for the runtime's JIT
-            Backend = CpuEngine.IsSupported ? defaults.Backend : CpuBackend.Il,
+            // Where the engine makes no machine code of its own, its blocks are CIL for the runtime's JIT; where the
+            // runtime compiles no dynamic methods either, it makes no blocks and interprets (NUNKERNEL_CPU_BACKEND=none too)
+            Backend = CpuEngine.IsSupported || defaults.Backend == CpuBackend.None ? defaults.Backend : CpuEngine.IlSupported ? CpuBackend.Il : CpuBackend.None,
             // (blocks made as CIL: code is interpreted, by the engine itself where it can and else by kwemu, until
             // it has been reached so often, NUNKERNEL_CPU_IL_HOT; then its block is compiled in the background.
             // 0: at once, before it runs)
@@ -116,10 +119,13 @@ internal sealed unsafe class GuestCpuHost : IDisposable
     /// Whether this process can have the engine: it makes x64 code and arm64 code, for Linux and for Windows, and
     /// elsewhere its blocks as CIL, wherever the runtime compiles dynamic methods.
     /// </summary>
-    public static bool IsSupported => CpuEngine.IsSupported || CpuEngine.IlSupported;
+    public static bool IsSupported => CpuEngine.IsSupported || CpuEngine.IlSupported || CpuEngine.AloneSupported;
 
     /// <summary>Whether the engine's blocks are CIL for the runtime's JIT here (<see cref="CpuBackend.Il"/>), and not machine code of its own.</summary>
     public bool MakesCil => _options.Backend == CpuBackend.Il;
+
+    /// <summary>Whether the engine makes no blocks here and interprets everything (<see cref="CpuBackend.None"/>).</summary>
+    public bool Interprets => _options.Backend == CpuBackend.None;
 
     /// <summary>
     /// The engine in a few words, for a log: the instruction set of the code it makes, and whether an emulated CPU

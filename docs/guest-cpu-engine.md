@@ -63,9 +63,13 @@ the host's side that translates the guest's AArch64 code straight to x64 machine
   interprets code first, and hot blocks are compiled in regions in the background. Under the kernel that takes
   twice the machine code's time and two thirds of kwemu's JIT's. AdvSIMD's integer arithmetic is the runtime's
   portable vectors (`Vector128`), as fast as the machine code in vector loops.
-- **kwemu stays**: as the interpreter for the instructions without a translation and for the cases handed back,
-  as the maker of every event the kernel sees but system calls and page faults, and as the whole CPU on hosts
-  the engine does not cover (it makes x64 code, with AVX2, and arm64 code, for Linux and for Windows).
+- **kwemu's run loop is not called any more** (The engine alone, below). The engine has an interpreter of its
+  own behind its blocks, with every instruction of the guest's CPU, and the host makes every event the kernel
+  sees: the shell's workloads, Node.js's script and the SDK's script run without one call of kwemu's interpreter,
+  on machine code and on CIL, in the time they took or less. Where a process can have neither machine code of
+  the engine's nor dynamic methods the engine makes no blocks and interprets everything, at half the speed of
+  kwemu's interpreter. What is left of kwemu is its code in the kernel's file, of which the flushes of its own
+  TLBs still run.
 
 ## The engine as built
 
@@ -81,8 +85,10 @@ kernel (Wasm → CIL)                               host (C#)
          │                                    · an access to a page the guest may not access so ─► the event, by the host
          │                                    · an instruction without a translation, or one that hands itself
          │                                      back (a NaN, a conversion that may not fit)
-         │                                                                     ─► kwemu's interpreter for it, then on
-         └── event (KW_EV_SYSCALL, _FAULT, _BUDGET, ...) with regs exact
+         │                                                                     ─► the engine's interpreter for it, then on
+         │                                    · a word that is no instruction, a BRK, an exclusive access that is
+         │                                      not aligned, a pc that is no code's ─► the event, by the host
+         └── event (KW_EV_SYSCALL, _FAULT, _BUDGET, _ILLEGAL, ...) with regs exact
 ```
 
 **How it is put in.** The kernel is the repository's `unkernel.wasm` as it is. With `--cpu-native`
@@ -136,9 +142,11 @@ fills a slot and checks every block. The SDK script stores into 104,000 pages of
 any store costs. A JIT in the guest that writes its code through one mapping and runs it through another, as .NET
 does, is covered because both mappings are the same page of memory.
 
-**Exactness.** Whatever the engine runs it runs as the architecture says, and what it cannot it leaves to kwemu:
+**Exactness.** Whatever the engine runs it runs as the architecture says, and what its blocks cannot they leave
+to an interpreter: the engine's own (The engine alone, below), and before that, or with `NUNKERNEL_CPU_KWEMU=1`,
+kwemu's:
 
-- An instruction without a translation ends its block; kwemu's interpreter runs it (and its neighbours without
+- An instruction without a translation ends its block; the interpreter runs it (and its neighbours without
   one) and the engine goes on behind it.
 - An instruction can hand itself back before it has changed anything: an atomic access that is not aligned,
   floating point when FPCR is not zero (checked once a block), an FP result that is a NaN or the smallest normal
@@ -1553,7 +1561,114 @@ every block, as before), `NUNKERNEL_CPU_IL_UNOPT=1` blocks compiled without the 
 `NUNKERNEL_CPU_IL_INTERP=0` all code without a block's code kwemu's to interpret (none of it the engine's own), `IL_REGION_LOOPS=1` regions of loops only, `NUNKERNEL_CPU_IL_STRETCH=n` the least the interpreter runs of code not made yet (longer stretches
 were not faster); `NUNKERNEL_CPU_TIMES=1` times `kw_run`, the engine, its blocks and kwemu's interpreter (`-v`
 prints them), and `IL_COUNT=1` has every method count its entries where the machine code counts its host
-instructions (`-v` prints the count as theirs).
+instructions (`-v` prints the count as theirs). `NUNKERNEL_CPU_KWEMU=1` puts kwemu's interpreter behind the
+blocks again, and `NUNKERNEL_CPU_BACKEND=none` has the engine make no blocks (The engine alone).
+
+## The engine alone: kwemu's run loop not called
+
+The engine was built beside kwemu: whatever its blocks did not run, kwemu's interpreter ran, and kwemu made the
+events. This is the engine with that part of its own, so that nothing of kwemu's is asked to run guest code: the
+first step to a kernel whose CPU is this engine, on the kernel's side, and no emulator of another's making.
+
+**What went to kwemu**, counted by reason in a session of the shell's four workloads (16.4 G guest instructions)
+and of Node.js's script (15.2 G), calls of kwemu's run loop:
+
+| | Shell, x64 | Shell, CIL | Node.js, x64 | Node.js, CIL |
+|---|---|---|---|---|
+| A slice with nothing left at its entry | 296 | 305 | 973 | 1,052 |
+| An interrupt waiting at the entry | 8 | 9 | 1,106 | 888 |
+| The last instructions of a slice, to end it exactly | 890 | 870 | 1,966 | 1,826 |
+| No code at the pc (a page that is not there for it) | 1,823 | 1,823 | 7,481 | 7,460 |
+| An instruction without a translation | 0 | 0 | 140 | 0 |
+| An instruction handed back | 0 | 0 | 8,355 | 10,273 |
+| Code not made yet that the engine's interpreter did not run | – | 32,518 | – | 1,104,973 |
+
+On machine code nearly all of it is events: of Node.js's 15.2 G instructions kwemu interpreted 1,488. Seven in
+eight of the instructions handed back are accesses in two pages of which one faults, the others FP whose result
+is a NaN. On CIL the first tier's interpreter, which had integer code only, left 20.8 M instructions to kwemu.
+
+**What was built** (`CpuEngine.Interpreter*.cs`, `SoftFloat.cs`; 3,000 lines), from the Arm ARM and from kwemu's
+interface (`include/kw_emu.h`), with none of kwemu's code read or copied:
+
+- **The whole instruction set in the engine's interpreter**: ARMv8.0-A at EL0 with FP and AdvSIMD and the
+  optional features of the contract (AES, PMULL, SHA-1, SHA-2, SHA-512, SHA-3, CRC32, the LSE atomics). The loop
+  that ran integer code for blocks made as CIL is as it was; everything else is one call an instruction
+  (`Rare`): system instructions, exclusives of one register and of pairs, acquire and release, CAS and CASP, the
+  atomics, the structures of vectors (LD1 to LD4, ST1 to ST4), loads and stores whose bytes lie in two pages,
+  scalar FP, and every class of AdvSIMD lane by lane on copies of the registers. An instruction changes nothing
+  unless it retires: its pages are found first.
+- **The guest's floating point in software** (`SoftFloat`): a number as a sign, an integer and a power of two;
+  a result exact in up to 128 bits and one bit for what is below; then rounded as the Arm ARM's `FPRound` does,
+  by any of the rounding modes, with FZ, DN and AHP, the underflow that is found before rounding, and the
+  cumulative flags. NaNs are made as A64 makes them, whatever the host's are. Managed code has no way to read
+  the host's FP flags, so nothing here uses the host's arithmetic for a result.
+- **Every back end falls back on it** (`CpuEngineOptions.Complete`, which the kernel's host sets): an instruction
+  without a translation, one that hands itself back, an access in two pages that faults, the last instructions
+  of a slice that no block fits into (a slice now ends where its budget does, to the instruction). The engine
+  comes back with a stop, a system call, a fault (of code too), an illegal instruction, a breakpoint or a
+  misaligned access, and the host makes the kernel's event of each as kwemu's contract has them.
+- **What the CPU says of itself** is what kwemu's says, read in a guest by a program that tries every MRS of the
+  system register space and prints what does not trap: the ID registers that EL0 may read (all zero but
+  MIDR_EL1, MPIDR_EL1, ID_AA64PFR0_EL1, ID_AA64DFR0_EL1, ID_AA64ISAR0_EL1 and ID_AA64MMFR0_EL1), CTR_EL0 and
+  DCZID_EL0, a counter of a gigahertz that counts the guest's instructions (CNTVCT_EL0: a loop of 600,012
+  instructions moves it by as many, on kwemu and on the engine), TPIDRRO_EL0 as zero. The same program has an
+  atomic, an acquiring and an exclusive access at an odd address, a BRK and an undefined word: SIGBUS, SIGTRAP
+  and SIGILL on both. Its output on the engine is kwemu's, line for line.
+- **An engine that makes no blocks** (`CpuBackend.None`, `NUNKERNEL_CPU_BACKEND=none`): the interpreter from one
+  page of code to the next, for a process that can have neither the engine's machine code nor dynamic methods.
+  Without it such a process would have no CPU once kwemu is gone.
+
+**Checked against Unicorn** (`eng/a64x --fuzz` with `FUZZ_OWN=1`: each test by the interpreter; `FUZZ_ANY=1`:
+any random word a test's instruction, not only one that the engine makes code for; `FUZZ_FPCR=1`: FPCR's
+rounding mode, FZ, DN and AHP at random; `--fpsr`: FPSR compared):
+
+- Nearly two million tests, of every class and of the FP and SIMD class alone, for one CPU and as one of
+  several: no difference in a register, a flag, FPSR or a byte of memory. With the rounding mode deliberately
+  ignored, 167 of 50,000 tests differ: the tests do reach what they are meant to.
+- A word that the interpreter has for no instruction is then given to Unicorn. It ran 25,000 of a million such
+  words, and every one is of an extension that the guest's CPU has not: arithmetic of halves, RDM, FCMA, FHM,
+  the dot products, SM3 and SM4, LOR, RCPC2, FlagM, pointer authentication, FRINT32 and its kin, JSCVT (sorted by
+  their encodings, none left over). The other way round, a word that the interpreter runs and Unicorn does not,
+  would be a difference, and there is none.
+- Golden files of such runs are unit tests (`fuzz-own.txt`, `fuzz-own-vectors.txt`: 100,000 tests each).
+  `WholeEngineTests` has the events (what EL0 may not run, a BRK, a misaligned exclusive or atomic access, a pc
+  that is not aligned or not code, a store in two pages of which one is not there, a slice ended at its budget,
+  an interrupt that waits), and the programs of the other tests on each back end against the interpreter alone:
+  the same registers, flags, FPSR and data. With the arm64 back end on an emulated CPU the same tests pass.
+
+**Under the kernel**, kwemu's run loop is not called: in a boot and the shell's workloads, with one CPU and two;
+in Node.js's script (its eleven steps with the output they had); in the SDK's script (28.8 G instructions); on
+machine code and on CIL. `-v` prints the calls by reason, should there be any. Times, once each:
+
+| | With kwemu behind the blocks | The engine alone |
+|---|---|---|
+| Node.js's script, x64 | 8 to 10 s | 9.1 s |
+| Node.js's script, CIL | 35.0 s | 29.1 s |
+| The SDK's script, x64 | 46.3 s | 43.3 s |
+| The shell's awk and sort, x64 | 0.55 and 0.29 s | 0.57 and 0.29 s |
+| The shell's awk and sort, CIL | 1.39 and 0.52 s | 1.28 and 0.54 s |
+
+On CIL the first tier now runs everything of code that is not hot: the 1.1 M ways out to kwemu and back are
+what Node.js gains.
+
+**The interpreter alone** (`NUNKERNEL_CPU_BACKEND=none`) runs the shell's four workloads in 157.6 s of `kw_run`
+for 16.45 G instructions, 9.6 ns each: the shell loop 3.4 s, awk 23.2, sort 10.1, gzip 2.5, where kwemu's
+interpreter alone (`--no-jit`) takes 2.0, 12.7, 4.3 and 1.3. Two thirds of the time is the loop over the words
+itself: kwemu decodes a block once into operations and runs those, and this decodes every word every time,
+which is right for code that runs a few times and not for a CPU's only tier. A decoded form would be the next
+thing for a host that has nothing else.
+
+**What is weaker, or other, than kwemu.** A store into code takes effect as before (The engine as built). CASP of
+two 64-bit registers and STXP of two, with several CPUs, are atomic among themselves and not against a plain
+store between their compare and their store: the runtime has no instruction for 128 bits. A slice ends exactly
+at its budget now, as kwemu's does. A fault's address is some byte of the page that is not there, as the
+contract says, and need not be the byte kwemu names.
+
+**What is left of kwemu.** Its code is in the kernel's file. Its run loop and its JIT do not run; `kw_cpu_init` (which clears the 32 MiB of a CPU's structure), `kw_set_isa` and the flushes of its
+TLBs do, each of the flushes after the engine's own. Without them the kernel must be built with the contract's
+functions as imports in kwemu's place (`eng/build-kernel.sh` with one more patch), which the engine's side then
+answers; `kw_set_isa` is where an instruction set option that the kernel switches off would be switched off in
+the engine, which it is not.
 
 ## What is left
 
@@ -1601,7 +1716,8 @@ it):
    slots and its invalidation to be safe between threads.
 6. **The instructions still interpreted** (What it runs, above): 12,000 calls in a Speedometer run (CRC32
    first among them), a few hundred in the SDK's and Node's scripts. What is handed back is ten times that in
-   Speedometer: FP results that are NaNs, which JavaScript has many of.
+   Speedometer: FP results that are NaNs, which JavaScript has many of. (The interpreter is the engine's own
+   now, reached without leaving the engine: The engine alone.)
 7. **Other hosts**: on arm64 what the first stage leaves, and what it gives on an arm64 machine, in time
    (below, An arm64 host). On Windows x64 (The engine on Windows, above): a run on a Windows machine; and, where
    the process has a shadow stack, the host's calls and returns for the guest's all the same, with the shadow

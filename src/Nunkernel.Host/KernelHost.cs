@@ -244,6 +244,7 @@ public sealed class KernelHost : IDisposable
                 _cpu = new GuestCpuHost(severalCpus: Cpus > 1);
                 _cpuSeat = _cpu.NewSeat();
                 if (_cpu.MakesCil) Log("[host] the guest CPU engine makes its blocks as CIL for the runtime's JIT");
+                if (_cpu.Interprets) Log("[host] the guest CPU engine makes no blocks: it interprets the guest's code");
                 if (GuestCpuHost.ReturnsAreChecked) Log("[host] this process has a shadow stack: the guest CPU engine makes the guest's calls and returns jumps");
             }
         }

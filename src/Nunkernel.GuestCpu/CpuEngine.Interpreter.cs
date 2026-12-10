@@ -330,7 +330,7 @@ public sealed unsafe partial class CpuEngine
         byte* state = _state;
         ulong pc = x[32], start = pc;
         // (NZCV as four bits, N to V: what blocks made as CIL keep; the machine code's form is the host's)
-        uint f = _il is not null ? *(uint*)(state + SFlags) & 15 : NzcvFromFlags(Flags) >> 28;
+        uint f = _managed ? *(uint*)(state + SFlags) & 15 : NzcvFromFlags(Flags) >> 28;
         int ran = 0, further = 0;
         ushort hot = _hotLess1;
         left = Left.Done;
@@ -812,7 +812,14 @@ public sealed unsafe partial class CpuEngine
             // A branch was taken, and a stretch ends. On with the next where that is in this page, has no block and
             // is not to have one now, and nothing waits for the run loop (which counts as this does: Heat)
             ran++;
-            if (heat is null || ran >= count || ((pc ^ start) & ~0xFFFUL) != 0 || (pc & 3) != 0) break;
+            if (ran >= count || ((pc ^ start) & ~0xFFFUL) != 0 || (pc & 3) != 0) break;
+            if (heat is null)
+            {
+                // (an engine that makes no blocks goes on in the page, unless something waits for the run loop)
+                if (!_alone || **(uint**)(state + SIrq) != 0 || *(int*)(state + SPoll) != 0) break;
+                further++;
+                continue;
+            }
             ref ushort reached = ref heat[(int)(pc >> 2) & 0x3FF];
             if (reached >= hot || **(uint**)(state + SIrq) != 0 || *(int*)(state + SPoll) != 0) break;
             reached++;
@@ -821,7 +828,7 @@ public sealed unsafe partial class CpuEngine
     done:
         _ownMore = further;
         x[32] = pc;
-        if (_il is not null) *(uint*)(state + SFlags) = f;
+        if (_managed) *(uint*)(state + SFlags) = f;
         else Flags = FlagsFromNzcv(f << 28);
         return ran;
     }

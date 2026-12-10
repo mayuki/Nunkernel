@@ -64,6 +64,13 @@ The host speaks to the kernel's drivers (`arch/wasm`, `drivers/block/kwblk.c`, `
 GPL upstream; Nunkernel implements the interfaces and copies none of their code. The comments name them as the other
 end of each interface.
 
+`src/Nunkernel.GuestCpu`, the engine that runs the guest's code (docs/guest-cpu-engine.md), is the other end of
+kwemu's contract with the kernel (upstream's `include/kw_emu.h`, GPL): the register file, the events and the page
+tables are as that header describes them. Its translators, its interpreter of the whole instruction set and its
+floating-point arithmetic are written from the architecture's description (the Arm ARM); none of kwemu's code was
+read for them or copied. What the guest's CPU says of itself (the values of the ID registers, the counter) is what
+kwemu's says, found by running a program in a guest that reads them.
+
 `src/Nunkernel.Wayland` is the other end of the guest's Wayland relay, wlandr from wland
 (<https://github.com/pithings/wland>): it implements the link protocol wland documents (`protocol/STREAM.md`, MIT, ©
 Pooya Parsa) and the Wayland protocols, and copies no code of wland's compositor or relay (MPL-2.0).

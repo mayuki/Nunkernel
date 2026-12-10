@@ -13,6 +13,11 @@ public enum CpuBackend
     Native,
     /// <summary>CIL in a dynamic method, which the runtime's JIT compiles (IlTranslator.cs).</summary>
     Il,
+    /// <summary>
+    /// No blocks: the engine's interpreter runs everything (CpuEngine.Interpreter.cs), for a process that can have
+    /// neither machine code of the engine's nor dynamic methods. With <see cref="CpuEngineOptions.Complete"/>.
+    /// </summary>
+    None,
 }
 
 // The engine with blocks made as CIL (CpuEngineOptions.Backend): the same pages, slots, TLBs and jump cache; a

@@ -186,7 +186,7 @@ public sealed class CpuEngineOptions
     /// What blocks are made as: x64 machine code, or CIL that the runtime's JIT compiles (IlTranslator.cs;
     /// <c>NUNKERNEL_CPU_BACKEND=il</c>), for one CPU and integer code: FP and SIMD arithmetic is the interpreter's there.
     /// </summary>
-    public CpuBackend Backend { get; init; } = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_BACKEND") == "il" ? CpuBackend.Il : CpuBackend.Native;
+    public CpuBackend Backend { get; init; } = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_BACKEND") switch { "il" => CpuBackend.Il, "none" => CpuBackend.None, _ => CpuBackend.Native };
     /// <summary>
     /// Blocks made as CIL: how often the code at a pc is reached before its block is made, which the runtime's JIT
     /// then compiles in the background; until then, and while it compiles, it is interpreted: by the engine itself
@@ -461,6 +461,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     // A call with the runtime's transition out of managed code: generated code runs for as long as a slice lasts and
     // touches no managed memory, so a garbage collection must not wait for it (which SuppressGCTransition would have
     // it do: that is for calls of under a microsecond)
+    private readonly bool _managed, _alone; // no machine code of the engine's own: blocks made as CIL, or no blocks at all
     private readonly ITranslator _translator;
     private readonly Translator? _classes; // (the x64 translator, for what it knows of every instruction: not on arm64)
     private readonly PageCode?[] _slotPage = new PageCode?[SlotCount];
@@ -492,6 +493,12 @@ public sealed unsafe partial class CpuEngine : IDisposable
     /// architecture: a 64-bit runtime that compiles dynamic methods.
     /// </summary>
     public static bool IlSupported => Environment.Is64BitProcess && RuntimeFeature.IsDynamicCodeCompiled && IlTranslator.Available;
+
+    /// <summary>
+    /// Whether this process can have an engine that makes no blocks and interprets everything
+    /// (<see cref="CpuBackend.None"/>): any 64-bit process.
+    /// </summary>
+    public static bool AloneSupported => Environment.Is64BitProcess;
 
     public static bool IsSupported => Supports(DefaultHost);
 
@@ -559,16 +566,19 @@ public sealed unsafe partial class CpuEngine : IDisposable
     public CpuEngine(CpuEngineOptions options, IGuestPages pages)
     {
         bool il = options.Backend == CpuBackend.Il;
-        if (il ? !IlSupported : !Supports(options.HostArchitecture))
-            throw new PlatformNotSupportedException(il ? "blocks made as CIL need a 64-bit runtime that compiles dynamic methods" : "the guest CPU engine makes x64 code (with AVX2, LZCNT, BMI1) or arm64 code, for Linux and Windows");
-        // (blocks made as CIL: no code of either instruction set)
-        Arm = !il && options.HostArchitecture == Architecture.Arm64;
+        _alone = options.Backend == CpuBackend.None;
+        _managed = il || _alone;
+        if (_alone ? !AloneSupported : il ? !IlSupported : !Supports(options.HostArchitecture))
+            throw new PlatformNotSupportedException(_alone ? "the guest CPU engine needs a 64-bit process" : il ? "blocks made as CIL need a 64-bit runtime that compiles dynamic methods" : "the guest CPU engine makes x64 code (with AVX2, LZCNT, BMI1) or arm64 code, for Linux and Windows");
+        if (_alone && (!options.Complete || options.FixedOffset)) throw new ArgumentException("an engine that makes no blocks runs everything itself, on the TLB (Complete, and not FixedOffset)");
+        // (blocks made as CIL, or none: no code of either instruction set)
+        Arm = !_managed && options.HostArchitecture == Architecture.Arm64;
         if (options.TlbEntries is < 16 or > TlbSize || (options.TlbEntries & (options.TlbEntries - 1)) != 0) throw new ArgumentException("the TLB's entries: a power of two from 16 to 65536");
         Opt = options;
         _pages = pages;
         _ageRead = new byte[Opt.TlbEntries]; _ageWrite = new byte[Opt.TlbEntries];
         _lifeRead = new byte[Opt.TlbEntries]; _lifeWrite = new byte[Opt.TlbEntries];
-        if (il)
+        if (_managed)
         {
             // Blocks made as CIL: no machine code of the engine's own, so no cache for it and no ways in and out,
             // nothing of x64 or arm64 (CpuEngine.Il.cs). The one register map is a name for the pages' code.
@@ -628,7 +638,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     }
 
     /// <summary>Where generated code is, for a profiler's samples: the address and the bytes.</summary>
-    public (nint Address, long Bytes) CodeRange => _il is not null ? (0, 0) : ((nint)_code, _codeBytes);
+    public (nint Address, long Bytes) CodeRange => _managed ? (0, 0) : ((nint)_code, _codeBytes);
 
     /// <summary>
     /// Diagnostics: the generated code as it is now (path.hot, path.cold: raw bytes from <see cref="CodeRange"/>'s
@@ -637,7 +647,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     /// </summary>
     public void DumpCode(string path)
     {
-        if (_il is not null) return; // (blocks made as CIL: the runtime has their code)
+        if (_managed) return; // (blocks made as CIL: the runtime has their code)
         File.WriteAllBytes(path + ".hot", new ReadOnlySpan<byte>(_code, (int)(HotP - _code)));
         File.WriteAllBytes(path + ".cold", new ReadOnlySpan<byte>(_hotEnd, (int)(ColdP - _hotEnd)));
         File.WriteAllLines(path + ".blocks", _pageCodes.Values.SelectMany(p => p.Blocks).Where(b => b.Entry != 0).OrderBy(b => b.Entry)
@@ -676,10 +686,10 @@ public sealed unsafe partial class CpuEngine : IDisposable
     public ushort Flags
     {
         // (arm64: NZCV is the host's own while generated code runs, and is kept as it is in between)
-        get => _il is not null ? FlagsFromNzcv(*(uint*)(_state + SFlags) << 28) : Arm ? FlagsFromNzcv(*(uint*)(_state + SFlags)) : *(ushort*)(_state + SFlags);
+        get => _managed ? FlagsFromNzcv(*(uint*)(_state + SFlags) << 28) : Arm ? FlagsFromNzcv(*(uint*)(_state + SFlags)) : *(ushort*)(_state + SFlags);
         set
         {
-            if (_il is not null) *(uint*)(_state + SFlags) = NzcvFromFlags(value) >> 28;
+            if (_managed) *(uint*)(_state + SFlags) = NzcvFromFlags(value) >> 28;
             else if (Arm) *(uint*)(_state + SFlags) = NzcvFromFlags(value);
             else *(ushort*)(_state + SFlags) = value;
         }
@@ -986,7 +996,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     public CpuExit Run(byte* regs, ref long budget)
     {
         long before = _runBudget = budget;
-        CpuExit exit = _il is not null ? RunBlocksIl(regs, ref budget) : RunBlocks(regs, ref budget);
+        CpuExit exit = _alone ? RunAlone(regs, ref budget) : _il is not null ? RunBlocksIl(regs, ref budget) : RunBlocks(regs, ref budget);
         _lives.Ran += before - budget;
         return exit;
     }
@@ -1004,6 +1014,19 @@ public sealed unsafe partial class CpuEngine : IDisposable
         FaultExec = true;
         _faults++;
         return CpuExit.Fault;
+    }
+
+    /// <summary>The engine that makes no blocks (<see cref="CpuBackend.None"/>): its interpreter, from one page of code to the next.</summary>
+    private CpuExit RunAlone(byte* regs, ref long budget)
+    {
+        ulong* x = (ulong*)regs;
+        while (true)
+        {
+            if (budget <= 0 || **(uint**)(_state + SIrq) != 0) return CpuExit.Stop;
+            if (*(int*)(_state + SPoll) != 0) TakeAnnounced();
+            if (!Step(x, ref budget, budget, out CpuExit way)) return way;
+            if (Opt.NoChain) return CpuExit.Block;
+        }
     }
 
     private CpuExit RunBlocks(byte* regs, ref long budget)
@@ -1534,7 +1557,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         return TranslateResult.Native;
     }
 
-    private bool CacheFull => _il is not null ? _ilBlocks >= IlBlocksMost : _hotEnd - HotP < 1 << 16 || _codeEnd - ColdP < 1 << 16 || (Arm && !RoomArm64);
+    private bool CacheFull => !_alone && (_il is not null ? _ilBlocks >= IlBlocksMost : _hotEnd - HotP < 1 << 16 || _codeEnd - ColdP < 1 << 16 || (Arm && !RoomArm64));
 
     private byte* _hotCommitted, _coldCommitted;
 
@@ -2201,7 +2224,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         FreeSnapshots();
         DisposeIl();
         Emulated?.Dispose();
-        if (_il is not null) { NativeMemory.AlignedFree(_state); return; }
+        if (_managed) { NativeMemory.AlignedFree(_state); return; }
         UnmapMemory((nint)_state, StateSize);
         UnmapMemory((nint)_code, (nuint)_codeBytes);
     }
