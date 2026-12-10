@@ -96,11 +96,22 @@ internal sealed unsafe class GuestCpuHost : IDisposable
         };
     }
 
-    /// <summary>Whether this process can have the engine: it makes x64 code, for Linux and for Windows.</summary>
+    /// <summary>
+    /// Whether this process can have the engine: it makes x64 code and arm64 code, for Linux and for Windows, and
+    /// elsewhere its blocks as CIL, wherever the runtime compiles dynamic methods.
+    /// </summary>
     public static bool IsSupported => CpuEngine.IsSupported || CpuEngine.IlSupported;
 
-    /// <summary>Whether the engine's blocks are CIL for the runtime's JIT here (<see cref="CpuBackend.Il"/>), and not x64 code of its own.</summary>
+    /// <summary>Whether the engine's blocks are CIL for the runtime's JIT here (<see cref="CpuBackend.Il"/>), and not machine code of its own.</summary>
     public bool MakesCil => _options.Backend == CpuBackend.Il;
+
+    /// <summary>
+    /// The engine in a few words, for a log: the instruction set of the code it makes, and whether an emulated CPU
+    /// runs that code (NUNKERNEL_CPU_HOST, for testing).
+    /// </summary>
+    public static string Description
+        => $"the guest CPU engine, {(CpuEngine.DefaultHost == System.Runtime.InteropServices.Architecture.Arm64 ? "arm64" : "x64")} code"
+            + (CpuEngine.DefaultHostIsEmulated ? " on an emulated CPU (NUNKERNEL_CPU_HOST)" : "");
 
     /// <summary>
     /// Whether the host checks returns against a shadow stack (Windows, on CPUs that have one): the engine then

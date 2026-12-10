@@ -186,6 +186,22 @@ internal unsafe sealed partial class Translator
         }
     }
 
+    /// <summary>
+    /// For the arm64 back end, which finds a block's groups as this one does: the groups of a block's words, by
+    /// instruction its group (or -1) and its base register less the group's base.
+    /// </summary>
+    internal void FindGroups(ReadOnlySpan<uint> words, int[] groupOf, int[] groupRel)
+    {
+        words.CopyTo(_insn);
+        _count = words.Length;
+        FindGroups();
+        Array.Copy(_groupOf, groupOf, _count);
+        Array.Copy(_groupRel, groupRel, _count);
+    }
+
+    /// <summary>A group found last: the bytes it spans, its first instruction, and whether it stores.</summary>
+    internal (int Lo, int Hi, int First, bool Stores) GroupAt(int g) => (_groups[g].Lo, _groups[g].Hi, _groups[g].First, _groups[g].FirstStore >= 0);
+
     /// <summary>The access of an instruction that is of a group.</summary>
     private void GroupedAccess(uint w, ulong pc)
     {

@@ -87,7 +87,7 @@ public sealed unsafe partial class CpuEngine
         for (ulong p = pc, end = (pc | 0xFFF) + 1; p < end && n < Opt.MaxBlock; p += 4)
         {
             n++;
-            if ((_translator.ClassOf(*(uint*)(source + (p & 0xFFF))) & (Fc.Jump | Fc.End)) != 0) break;
+            if ((_classes!.ClassOf(*(uint*)(source + (p & 0xFFF))) & (Fc.Jump | Fc.End)) != 0) break;
         }
         return Math.Max(n, s_stretch);
     }

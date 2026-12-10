@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Reflection;
 using System.Text;
 using Nunkernel.Devices;
 using Nunkernel.Networking;
@@ -96,8 +97,8 @@ public sealed record KernelOptions
     /// Run the guest's code on the host's own engine (experimental, off by default; docs/guest-cpu-engine.md):
     /// AArch64 translated straight to machine code the first time it is reached, with kwemu's interpreter for what
     /// has no translation and kwemu's JIT off. The kernel must have been prepared for it
-    /// (<see cref="KernelCpuHooks.Rewrite"/>, which LinuxMachine does); x64 only (Linux and Windows, with AVX2), and
-    /// ignored elsewhere. With an SMP kernel every CPU has an engine of its own.
+    /// (<see cref="KernelCpuHooks.Rewrite"/>, which LinuxMachine does); x64 (with AVX2) and arm64, on Linux and
+    /// Windows, and ignored elsewhere. With an SMP kernel every CPU has an engine of its own.
     /// </summary>
     public bool EnableGuestCpu { get; init; }
     /// <summary>
@@ -123,6 +124,21 @@ public sealed record KernelOptions
     /// reports. False, or where the address space cannot be reserved: every access is checked.
     /// </summary>
     public bool GuardedMemory { get; init; } = true;
+    /// <summary>
+    /// Resume this snapshot (<see cref="KernelHost.SnapshotAsync"/>) instead of booting: the same kernel build, the same
+    /// disks unchanged (<see cref="DiskSnapshots.Mismatch"/>), the same devices configured (vsock, network with the same
+    /// MAC, shm; no graphics card) and the same number of CPUs. The memory size, command line and initramfs are the
+    /// snapshot's: <see cref="MemoryMiB"/>, <see cref="CommandLine"/> and <see cref="Initrd"/> do not apply.
+    /// </summary>
+    public KernelSnapshot? Restore { get; init; }
+
+    /// <summary>
+    /// With <see cref="Restore"/>: the host directory for each mount the snapshot has (<see cref="VsockSnapshot.Mounts"/>),
+    /// by guest path and read-only as it was. Each mount continues on it with its open files opened again by path
+    /// (<see cref="KernelHost.RestoredMounts"/>); a restore without one for each mount of the snapshot, or with one for
+    /// a path the snapshot has nothing mounted at, is refused.
+    /// </summary>
+    public IReadOnlyList<HostMount> RestoreMounts { get; init; } = [];
 }
 
 /// <summary>The time spent in each start-up phase.</summary>
@@ -141,11 +157,15 @@ public sealed class KernelHost : IDisposable
     public const int IrqNet = 2;
     public const int IrqBlock = 3;
     public const int IrqSync = 4;
+    /// <summary>Park every task and call wasm_snapshot_point (<see cref="SnapshotAsync"/>).</summary>
+    public const int IrqSnapshot = 8;
+    /// <summary>With <see cref="IrqSnapshot"/>: sync and drop the file caches before that snapshot.</summary>
+    public const int IrqDropCaches = 11;
 
     /// <summary>The most CPUs the SMP kernel runs on (its NR_CPUS).</summary>
     public const int MaxCpus = 16;
 
-    private const int ENODEV = 19, ENOSYS = 38;
+    private const int EBUSY = 16, ENODEV = 19, ENOSYS = 38;
 
     private readonly KernelOptions _options;
     private readonly WasmModule _module;
@@ -179,6 +199,22 @@ public sealed class KernelHost : IDisposable
     private readonly List<SecondaryCpu> _secondaries = [];
     private readonly Lock _consoleLock = new();
     private Task<CompiledModule>[] _kernelCopies = [];
+    // Snapshots: the one asked for, until the kernel's consistent point; one in progress (until it ends); whether this
+    // kernel was started from a snapshot (its other CPUs then resume rather than start)
+    private SnapshotWaiter? _snapshotWaiter;
+    private int _snapshotting;
+    private bool _restored;
+    // The 9p server of host directories mounted in the guest (MountAsync), made on first use
+    private readonly Lock _fileServerLock = new();
+    private P9Server? _fileServer;
+    private readonly List<P9Export> _restoredMounts = [];
+    // CPU 0's compiled kernel, and the file it was loaded from (null when it was compiled here): at a tear-down the
+    // file's assemblies go back for the next machine of the process
+    private CompiledModule? _compiled;
+    private string? _kernelAssemblyPath;
+    private readonly KernelThreads _threads = new();
+    private readonly Lock _teardownLock = new();
+    private Task<bool>? _teardown;
 
     public KernelHost(WasmModule module, KernelOptions options)
     {
@@ -201,7 +237,7 @@ public sealed class KernelHost : IDisposable
         }
         if (options.EnableGuestCpu)
         {
-            if (!GuestCpuHost.IsSupported) Log("[host] the guest CPU engine needs a 64-bit runtime that compiles dynamic methods (or makes x64 code, with AVX2, LZCNT, BMI1): kwemu runs the guest's code");
+            if (!GuestCpuHost.IsSupported) Log($"[host] the guest CPU engine makes x64 code (with AVX2, LZCNT, BMI1) and arm64 code, for Linux and Windows, or CIL where the runtime compiles dynamic methods, and this process is {System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture} on {System.Runtime.InteropServices.RuntimeInformation.OSDescription}: kwemu runs the guest's code");
             else if (!module.Exports.Any(e => e.Name == KernelCpuHooks.RunExport)) Log("[host] the kernel is not prepared for the guest CPU engine (KernelCpuHooks.Rewrite): kwemu runs the guest's code");
             else
             {
@@ -236,6 +272,13 @@ public sealed class KernelHost : IDisposable
     {
         get { lock (_secondaries) return [.. _secondaries]; }
     }
+
+    /// <summary>
+    /// What runs the guest's code, in a few words: the guest CPU engine and the instruction set of its code
+    /// (<see cref="KernelOptions.EnableGuestCpu"/>; what it has no translation for is kwemu's interpreter's), kwemu's
+    /// JIT and what its modules are compiled to, or kwemu's interpreter alone. Known once the kernel is loaded.
+    /// </summary>
+    public string GuestCodeRunner => _cpu is not null ? GuestCpuHost.Description : _jit.Description;
 
     /// <summary>Counters of the guest CPU engine, of all CPUs together, or null when kwemu runs the guest's code (<see cref="KernelOptions.EnableGuestCpu"/>).</summary>
     public GuestCpuStatistics? GuestCpuStatistics => _cpu?.Statistics;
@@ -278,6 +321,19 @@ public sealed class KernelHost : IDisposable
 
     public void Log(string message) => (_options.Log ?? (m => Console.Error.WriteLine(m)))(message);
 
+    /// <summary>The 9p server of the host directories mounted in the guest (vsock port 564), started on first use.</summary>
+    internal P9Server FileServer
+    {
+        get
+        {
+            var vsock = Vsock ?? throw new InvalidOperationException("host directories need the vsock device (EnableVsock)");
+            lock (_fileServerLock) return _fileServer ??= new P9Server(vsock, m => _options.Log?.Invoke(m));
+        }
+    }
+
+    /// <summary>The mounts a restore continued (<see cref="KernelOptions.RestoreMounts"/>), in the snapshot's order.</summary>
+    internal IReadOnlyList<P9Export> RestoredMounts => _restoredMounts;
+
     internal void Trace(string message) => _options.Trace?.Invoke(message);
 
     /// <summary>The bundled initramfs and command line (custom sections written by bundle.mjs).</summary>
@@ -307,8 +363,10 @@ public sealed class KernelHost : IDisposable
     public Task<ExitResult> StartAsync(string? precompiledKernelPath = null)
     {
         var sw = Stopwatch.StartNew();
+        var restore = _options.Restore;
+        if (restore is not null) CheckRestore(restore);
         var bundled = GetBundledBoot(_module);
-        byte[]? initrd = _options.Initrd ?? bundled.Initrd;
+        byte[]? initrd = restore is not null ? null : _options.Initrd ?? bundled.Initrd;
         if (initrd is { Length: 0 }) initrd = null;
         string cmdline = _options.CommandLine ?? bundled.CommandLine ?? "";
         if (!string.IsNullOrWhiteSpace(_options.ExtraCommandLine)) cmdline = $"{cmdline} {_options.ExtraCommandLine}".Trim();
@@ -320,7 +378,7 @@ public sealed class KernelHost : IDisposable
             throw new NotSupportedException("the memory64 kernel is not supported; use the lowered vmlinux32.wasm or the bundle");
 
         // The memory first: whether it is guarded decides how the kernel is compiled
-        ulong pages = (ulong)_options.MemoryMiB * 1024 * 1024 / LinearMemory.PageSize;
+        ulong pages = restore is not null ? (ulong)restore.Memory.Size / LinearMemory.PageSize : (ulong)_options.MemoryMiB * 1024 * 1024 / LinearMemory.PageSize;
         if (_options.GuardedMemory)
         {
             _memory = LinearMemory.TryAllocateGuarded(pages);
@@ -337,6 +395,7 @@ public sealed class KernelHost : IDisposable
                 compiled = KernelLoadContext.Load(_module, precompiledKernelPath);
                 if (compiled.GuardedMemory && !_memory.IsGuarded)
                 {
+                    KernelLoadContext.Return(compiled, precompiledKernelPath); // never instantiated: as good as new for the next machine
                     compiled = null;
                     Log($"[host] the precompiled kernel {precompiledKernelPath} needs a guarded memory; compiling the kernel instead");
                 }
@@ -352,6 +411,7 @@ public sealed class KernelHost : IDisposable
         Func<CompiledModule> another;
         if (compiled is not null)
         {
+            _kernelAssemblyPath = precompiledKernelPath;
             another = () => KernelLoadContext.Load(_module, precompiledKernelPath!);
         }
         else
@@ -361,7 +421,7 @@ public sealed class KernelHost : IDisposable
             another = () => WasmCompiler.Compile(_module, compilerOptions);
         }
         _kernelCopies = [.. Enumerable.Range(1, Cpus - 1).Select(_ => Task.Run(another))];
-        compiled ??= another();
+        _compiled = compiled ??= another();
         var compile = sw.Elapsed - parse;
 
         var args = string.IsNullOrEmpty(cmdline) ? new[] { "vmlinux" } : ["vmlinux", cmdline];
@@ -381,6 +441,7 @@ public sealed class KernelHost : IDisposable
         DeliverPendingIrqs();
         if (_instance.HasExport("linux_banner"))
             Banner = _memory.ReadCString((ulong)Convert.ToInt64(_instance.GetGlobal("linux_banner")), 512).Trim();
+        if (restore is not null) LoadSnapshot(restore);
 
         if (initrd is not null)
         {
@@ -392,16 +453,19 @@ public sealed class KernelHost : IDisposable
         }
 
         var retFromFork = _instance.GetFunction<Action<long, long>>("ret_from_fork");
-        _tasks = new TaskSwitcher(retFromFork, OnTrap, Fatal, _options.TaskStackSize, _options.PlaceTasks);
-        var start0 = _instance.GetFunction<Action>("_start");
+        _tasks = new TaskSwitcher(retFromFork, OnTrap, Fatal, _options.TaskStackSize, _options.PlaceTasks, threads: _threads);
+        // A restored snapshot enters at kw_resume: CPU 0's idle task on a fresh stack
+        string entry = restore is null ? "_start" : "kw_resume";
+        var start0 = _instance.GetFunction<Action>(entry);
         Timings = new BootTimings(parse, compile, sw.Elapsed - parse - compile, precompiled);
 
+        if (!_threads.TryEnter()) return _exited.Task; // stopped while it started
         var thread = new Thread(() =>
         {
             try
             {
                 start0();
-                Fatal("_start returned");
+                Fatal($"{entry} returned");
             }
             catch (StackDroppedException)
             {
@@ -410,13 +474,25 @@ public sealed class KernelHost : IDisposable
             {
                 OnTrap(ex);
             }
+            finally
+            {
+                _threads.Leave();
+            }
         }, Math.Max(_options.TaskStackSize, 64 * 1024 * 1024))
         {
             IsBackground = true,
-            Name = "kernel _start",
+            Name = $"kernel {entry}",
         };
         HostProfile.Start();
-        thread.Start();
+        try
+        {
+            thread.Start();
+        }
+        catch
+        {
+            _threads.Leave();
+            throw;
+        }
         return _exited.Task;
     }
 
@@ -425,9 +501,12 @@ public sealed class KernelHost : IDisposable
     public void Exit(ExitResult result)
     {
         if (Interlocked.CompareExchange(ref _result, result, null) != null) return;
+        if (Interlocked.Exchange(ref _snapshotWaiter, null) is { } waiter)
+            FailSnapshot(waiter, new SnapshotException($"snapshot: the kernel ended before its consistent point ({result.Reason})"));
         _tasks?.Stop();
         _jit.Stop();
         foreach (var cpu in Secondaries) cpu.Stop();
+        _threads.Close(); // (after the task switchers stop: they start no thread any more)
         _jitCompilers.Stop();
         WakeCpu0();
         _vsockDevice.Close();
@@ -540,15 +619,18 @@ public sealed class KernelHost : IDisposable
     /// An SMP kernel's other CPUs set bits in that word too (their interrupts for CPU 0), atomically, and CPU 0 waits
     /// on it: there the bit is set at once, atomically, and the word's waiters are notified.
     /// </remarks>
-    public void RaiseIrq(int bit)
+    public void RaiseIrq(int bit) => RaiseIrqs(1 << bit);
+
+    /// <summary>Raises several host IRQ bits at once: the kernel takes them together.</summary>
+    private void RaiseIrqs(int bits)
     {
         if (_smp && Volatile.Read(ref _irqAddr) != 0 && _memory is { } memory)
         {
-            memory.AtomicOr32(_irqAddr, 1u << bit);
+            memory.AtomicOr32(_irqAddr, (uint)bits);
             WakeCpu0();
             return;
         }
-        Interlocked.Or(ref _pendingIrqs, 1 << bit);
+        Interlocked.Or(ref _pendingIrqs, bits);
         _wake.Set();
     }
 
@@ -596,6 +678,278 @@ public sealed class KernelHost : IDisposable
         if (HostProfile.Enabled) HostProfile.Idle(start);
     }
 
+    // ---- Snapshots ----
+
+    /// <summary>A <see cref="SnapshotAsync"/> waiting for the kernel's consistent point.</summary>
+    private sealed class SnapshotWaiter(SnapshotOptions options)
+    {
+        public SnapshotOptions Options { get; } = options;
+        public TaskCompletionSource<KernelSnapshot> Done { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    /// <summary>Whether this kernel can resume a snapshot (it exports <c>kw_resume</c>), and so take one. Known once started.</summary>
+    public bool SupportsSnapshots => _instance?.HasExport("kw_resume") ?? _module.Exports.Any(e => e.Name == "kw_resume");
+
+    /// <summary>
+    /// Saves the machine (upstream's Kernel.snapshot()): the kernel parks every task (arch/wasm/kernel/park.c) and, at
+    /// the point where all its state is in memory, the host copies the memory, leaving out the pages the kernel
+    /// reports free, and seals every disk (<see cref="ISnapshotBlockDevice.Seal"/>: its content becomes durable and the
+    /// snapshot records its identity and write generation; disks are not copied). Without
+    /// <see cref="SnapshotOptions.Stop"/> the guest keeps running, and its next write to a disk makes the snapshot
+    /// unrestorable with that disk; with it the kernel never runs again after the copy. Fails
+    /// (<see cref="SnapshotException"/>) if a task does not park within 2 s (the message names it), if block or shm
+    /// requests are in flight at that point, or if a disk cannot be in a snapshot; the kernel then runs on.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The kernel is not running, or a snapshot is in progress.</exception>
+    /// <exception cref="NotSupportedException">This kernel or machine cannot be in a snapshot (no <c>kw_resume</c>, or a graphics card).</exception>
+    /// <exception cref="SnapshotException">A disk cannot be in a snapshot.</exception>
+    public Task<KernelSnapshot> SnapshotAsync(SnapshotOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        options ??= new SnapshotOptions();
+        if (_instance is null || Result is not null) throw new InvalidOperationException("snapshot: the kernel is not running");
+        if (!SupportsSnapshots) throw new NotSupportedException("snapshot: this kernel cannot resume one (no kw_resume)");
+        // virtio-gpu keeps resources and 3D contexts on the host, which a snapshot does not save
+        if (Gpu is not null) throw new NotSupportedException("snapshot: a machine with a graphics card cannot be in a snapshot");
+        for (int i = 0; i < _options.Disks.Count; i++)
+        {
+            string? why = _options.Disks[i] is ISnapshotBlockDevice ? null : "it does not support snapshots";
+            try
+            {
+                (_options.Disks[i] as ISnapshotBlockDevice)?.GetSnapshotState();
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException)
+            {
+                why = ex.Message;
+            }
+            if (why is not null) throw new SnapshotException($"snapshot: disk wd{(char)('a' + i)}: {why}");
+        }
+        if (Interlocked.CompareExchange(ref _snapshotting, 1, 0) != 0) throw new InvalidOperationException("snapshot: one is in progress");
+        var waiter = new SnapshotWaiter(options);
+        Volatile.Write(ref _snapshotWaiter, waiter);
+        if (cancellationToken.CanBeCanceled)
+        {
+            // Given up before the consistent point: the kernel's cycle runs on and its snapshot point finds no waiter
+            var registration = cancellationToken.Register(() =>
+            {
+                if (Interlocked.CompareExchange(ref _snapshotWaiter, null, waiter) == waiter)
+                    FailSnapshot(waiter, new OperationCanceledException(cancellationToken));
+            });
+            waiter.Done.Task.ContinueWith(_ => registration.Dispose(), TaskScheduler.Default);
+        }
+        if (Result is not null && Interlocked.CompareExchange(ref _snapshotWaiter, null, waiter) == waiter)
+            FailSnapshot(waiter, new SnapshotException("snapshot: the kernel is not running"));
+        else
+        {
+            bool dropCaches = options.DropCaches ?? (options.Stop || options.Commit is not null);
+            RaiseIrqs(1 << IrqSnapshot | (dropCaches ? 1 << IrqDropCaches : 0));
+        }
+        return waiter.Done.Task;
+    }
+
+    private void FinishSnapshot(SnapshotWaiter waiter, KernelSnapshot snapshot)
+    {
+        Volatile.Write(ref _snapshotting, 0);
+        waiter.Done.TrySetResult(snapshot);
+    }
+
+    private void FailSnapshot(SnapshotWaiter waiter, Exception error)
+    {
+        Volatile.Write(ref _snapshotting, 0);
+        if (error is OperationCanceledException oce) waiter.Done.TrySetCanceled(oce.CancellationToken);
+        else waiter.Done.TrySetException(error);
+    }
+
+    /// <summary>
+    /// unkernel.wasm_snapshot_point(result, blocker, free_map, free_bits): the end of a snapshot cycle. With result 0
+    /// the kernel is at its consistent point (every task parked; on SMP every other CPU held), where the memory is
+    /// copied during the call; otherwise result is the error and blocker names the task that did not park. Returns 0,
+    /// or -EBUSY if the host cannot save the machine there; the kernel then resumes everything.
+    /// </summary>
+    private int SnapshotPoint(int result, long blocker, long freeMap, long freeBits)
+    {
+        var waiter = Interlocked.Exchange(ref _snapshotWaiter, null);
+        if (waiter is null)
+        {
+            Trace("[host] wasm_snapshot_point without a snapshot asked for");
+            return -EBUSY;
+        }
+        string who = blocker != 0 ? Memory.ReadCString((ulong)blocker, 64) : "";
+        if (result != 0)
+        {
+            FailSnapshot(waiter, new SnapshotException($"snapshot: errno {-result}{(who is { Length: > 0 } and not "-" ? $", {who} did not park" : "")}"));
+            return 0;
+        }
+        // A mount's connection survives the restore, so neither it nor the packets queued for the guest may hold data
+        var fileServer = Volatile.Read(ref _fileServer);
+        bool mounts = fileServer?.HasExports == true;
+        string[] busy = [.. new[]
+        {
+            _block.Busy ? "block requests in flight" : null,
+            _shm.SnapshotBlocker() is { } shm ? $"{shm} in flight" : null,
+            mounts ? fileServer!.SnapshotBlocker() : null,
+            mounts && _vsockDevice.HasQueued ? "vsock packets on the way to the guest" : null,
+        }.OfType<string>()];
+        if (busy.Length > 0)
+        {
+            FailSnapshot(waiter, new SnapshotException($"snapshot: {string.Join(", ", busy)}"));
+            return -EBUSY;
+        }
+        long start = Stopwatch.GetTimestamp();
+        // The disks' content at this point (no request in flight) becomes durable; their next writes start a new generation
+        var disks = new List<DiskSnapshotState>(_options.Disks.Count);
+        try
+        {
+            foreach (var disk in _options.Disks) disks.Add(((ISnapshotBlockDevice)disk).Seal());
+        }
+        catch (Exception ex)
+        {
+            FailSnapshot(waiter, new SnapshotException($"snapshot: disk wd{(char)('a' + disks.Count)}: {ex.Message}", ex));
+            return -EBUSY;
+        }
+        ReadOnlySpan<byte> free = freeMap != 0 && freeBits > 0 ? Memory.GetSpan((ulong)freeMap, (int)((freeBits + 7) / 8)) : default;
+        var snapshot = new KernelSnapshot
+        {
+            Fingerprint = Banner ?? "",
+            Cpus = Cpus,
+            Memory = SnapshotMemory.Copy(Memory, free, freeBits, out long freeBytes),
+            FreeBytes = freeBytes,
+            MonotonicNanoseconds = _wasi!.MonotonicNs(),
+            ConsoleSize = Volatile.Read(ref _consoleSize),
+            Input = PendingConsoleInput(),
+            Disks = disks,
+            Devices = new DeviceSnapshots
+            {
+                Vsock = _vsockDevice.SaveState() is { } vsock && mounts ? vsock with { Mounts = fileServer!.Save() } : _vsockDevice.SaveState(),
+                Network = _net.SaveState(),
+                Shm = _shm.SaveState(),
+            },
+        };
+        Trace($"[host] snapshot: {snapshot.Memory.StoredBytes / 1048576.0:F1} MiB of {snapshot.Memory.Size / 1048576} MiB kept ({freeBytes / 1048576.0:F1} MiB free left out), copied in {Stopwatch.GetElapsedTime(start).TotalMilliseconds:F0} ms");
+        if (waiter.Options.Commit is { } commit) return HoldForCommit(waiter, snapshot, commit);
+        if (waiter.Options.Stop)
+        {
+            // Nothing runs after the copy: this stack unwinds without running kernel code
+            Exit(new ExitResult(ExitResult.CodePowerOff, "stopped after a snapshot", ExitKind.Stopped));
+            FinishSnapshot(waiter, snapshot);
+            throw new StackDroppedException();
+        }
+        FinishSnapshot(waiter, snapshot);
+        return 0;
+    }
+
+    /// <summary>
+    /// <see cref="SnapshotOptions.Commit"/> at the consistent point: the kernel waits here, on this kernel thread,
+    /// until the snapshot is stored. Stored: the kernel stops here for good. Not stored (the commit failed or timed out):
+    /// answer 0, and the kernel resumes every task as after a snapshot without stop; its clocks have moved on by the
+    /// wait, as for a virtual machine its hypervisor paused. Host events meanwhile only queue or set IRQ bits.
+    /// </summary>
+    private int HoldForCommit(SnapshotWaiter waiter, KernelSnapshot snapshot, Func<KernelSnapshot, CancellationToken, Task> commit)
+    {
+        using var given = new CancellationTokenSource();
+        var timeout = waiter.Options.CommitTimeout;
+        Exception? error = null;
+        bool timedOut = false;
+        try
+        {
+            var task = Task.Run(() => commit(snapshot, given.Token));
+            if (!task.Wait(timeout < TimeSpan.Zero ? TimeSpan.Zero : timeout))
+            {
+                timedOut = true;
+                given.Cancel();
+                error = new TimeoutException($"the commit did not finish within {timeout.TotalSeconds:F0} s");
+            }
+        }
+        catch (AggregateException ex)
+        {
+            error = ex.InnerExceptions is [var one] ? one : ex;
+        }
+        if (error is null)
+        {
+            Exit(new ExitResult(ExitResult.CodePowerOff, "stopped after a snapshot", ExitKind.Stopped));
+            FinishSnapshot(waiter, snapshot);
+            throw new StackDroppedException();
+        }
+        string state = Result is { } r ? $"the kernel has ended ({r.Reason})" : "the kernel runs on";
+        FailSnapshot(waiter, new SnapshotCommitException($"snapshot: not committed ({error.Message}); {state}", timedOut, error));
+        ThrowIfExited();
+        return 0;
+    }
+
+    private byte[] PendingConsoleInput()
+    {
+        lock (_inputLock)
+        {
+            var input = new byte[_inputQueued];
+            int n = 0, offset = _inputOffset;
+            foreach (var chunk in _input)
+            {
+                chunk.AsSpan(offset).CopyTo(input.AsSpan(n));
+                n += chunk.Length - offset;
+                offset = 0;
+            }
+            return input;
+        }
+    }
+
+    /// <summary>What a restore needs before anything is allocated: the CPUs, disks and devices of the snapshot.</summary>
+    private void CheckRestore(KernelSnapshot snapshot)
+    {
+        if (snapshot.Cpus != Cpus)
+            throw new SnapshotException($"snapshot: the snapshot has {snapshot.Cpus} CPU{(snapshot.Cpus == 1 ? "" : "s")}, this machine has {Cpus}{(_smp ? "" : " (the kernel is not an SMP kernel)")}");
+        if (DiskSnapshots.Mismatch(snapshot.Disks, _options.Disks) is { } disks) throw new SnapshotException($"snapshot: {disks}");
+        var network = _options.Network;
+        if (snapshot.Devices.Mismatch(_options.EnableVsock, network is not null, network is not null ? network.MacAddress : default, _options.EnableShm) is { } devices)
+            throw new SnapshotException($"snapshot: {devices}");
+        if (_options.Gpu is not null) throw new SnapshotException("snapshot: the snapshot has no graphics card, but this machine is given one");
+        if (!SupportsSnapshots) throw new SnapshotException("snapshot: this kernel cannot resume one (no kw_resume)");
+        var saved = snapshot.Devices.Vsock?.Mounts ?? [];
+        foreach (var m in saved)
+        {
+            var given = _options.RestoreMounts.FirstOrDefault(g => g.GuestPath == m.GuestPath)
+                ?? throw new SnapshotException($"snapshot: the snapshot has {m.HostDirectory} mounted at {m.GuestPath}, which this machine is not given (RestoreMounts)");
+            if (given.ReadOnly != m.ReadOnly) throw new SnapshotException($"snapshot: the mount at {m.GuestPath} is {(m.ReadOnly ? "" : "not ")}read-only in the snapshot");
+            if (!Directory.Exists(given.HostDirectory)) throw new SnapshotException($"snapshot: the mount at {m.GuestPath}: {given.HostDirectory} is not a directory");
+        }
+        foreach (var g in _options.RestoreMounts)
+        {
+            if (!saved.Any(m => m.GuestPath == g.GuestPath)) throw new SnapshotException($"snapshot: nothing is mounted at {g.GuestPath} in the snapshot");
+        }
+    }
+
+    /// <summary>
+    /// Puts a snapshot into the fresh instance's memory (over the data that instantiation applied) and gives the host
+    /// side what the old kernel told it; the kernel then enters at kw_resume, never at _start.
+    /// </summary>
+    private void LoadSnapshot(KernelSnapshot snapshot)
+    {
+        if (snapshot.Fingerprint != Banner)
+            throw new SnapshotException($"snapshot: saved by another kernel build (\"{snapshot.Fingerprint}\", this one is \"{Banner}\")");
+        long end = _instance!.HasExport("_end") ? Convert.ToInt64(_instance.GetGlobal("_end")) : (long)_memory!.Size;
+        snapshot.Memory.RestoreInto(_memory!, end);
+        // Requests raised before the snapshot are gone; a console of another size makes hvc_wasm read the new one
+        int size = Volatile.Read(ref _consoleSize);
+        bool resized = size != 0 && size != snapshot.ConsoleSize;
+        if (size == 0) _consoleSize = snapshot.ConsoleSize;
+        _memory!.WriteU32(_irqAddr, resized ? 1u << IrqConsole : 0);
+        _wasi!.ContinueMonotonicFrom(snapshot.MonotonicNanoseconds);
+        if (snapshot.Devices.Vsock is { } vsock)
+        {
+            _vsockDevice.RestoreState(vsock);
+            // The mounts: the host ends of their connections, which the kernel keeps (it resets every other)
+            foreach (var m in vsock.Mounts)
+            {
+                var given = _options.RestoreMounts.First(g => g.GuestPath == m.GuestPath);
+                var fileSystem = new HostDirectoryFileSystem(given.HostDirectory);
+                _restoredMounts.Add(FileServer.Restore(m, fileSystem, Vsock!.Adopt(m.Connection)));
+            }
+            _vsockDevice.KeepConnections(vsock.Mounts.Select(m => (m.Connection.RemotePort, m.Connection.LocalPort)));
+        }
+        if (snapshot.Devices.Network is { } network) _net.RestoreState(network);
+        if (snapshot.Devices.Shm is { } shm) _shm.RestoreState(shm);
+        if (snapshot.Input.Length > 0) SendInput(snapshot.Input);
+        _restored = true;
+    }
+
     // ---- unkernel imports ----
 
     private void RegisterUnkernelImports(WasmImports imports)
@@ -606,11 +960,7 @@ public sealed class KernelHost : IDisposable
             ThrowIfExited();
             return _tasks!.SwitchTo(prev, next, isNew, prevDead);
         }));
-        imports.AddFunction(M, "wasm_snapshot_point", new Func<int, long, long, long, int>((result, blocker, freeMap, freeBits) =>
-        {
-            Trace("[host] wasm_snapshot_point called without a snapshot in progress");
-            return 0;
-        }));
+        imports.AddFunction(M, "wasm_snapshot_point", new Func<int, long, long, long, int>(SnapshotPoint));
         imports.AddFunction(M, "wasm_dump_stacktrace", new Action<long, long>(DumpStackTrace));
         // An SMP kernel: the address of the word that says whether the data segments are initialised, the CPUs it
         // may bring up, and their start
@@ -683,9 +1033,11 @@ public sealed class KernelHost : IDisposable
     private int StartCpu(int cpu, long idle)
     {
         if (!_smp || cpu < 1 || cpu >= Cpus || Result is not null) return -ENOSYS;
-        var secondary = new SecondaryCpu(this, _wasi!, _options, cpu, idle, NewJitHost());
+        if (!_threads.TryEnter()) return -ENOSYS; // the kernel has exited
+        var secondary = new SecondaryCpu(this, _wasi!, _options, cpu, idle, NewJitHost(), _threads);
         lock (_secondaries) _secondaries.Add(secondary);
-        secondary.Start(_kernelCopies[cpu - 1], InitFlag());
+        // A restored kernel starts its CPUs only to resume them (__kw_resume)
+        secondary.Start(_kernelCopies[cpu - 1], InitFlag(), resume: _restored);
         return 0;
     }
 
@@ -710,11 +1062,155 @@ public sealed class KernelHost : IDisposable
             Trace($"[host] imports without a device (trap if called): {stubbed.Count}");
     }
 
+    /// <summary>How long <see cref="TearDownAsync"/> waits for the kernel's threads by default.</summary>
+    public static readonly TimeSpan DefaultTearDownTimeout = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// The kernel assemblies of this process: loaded, taken again from machines that were taken apart
+    /// (<see cref="TearDownAsync"/>), and waiting for the next machine.
+    /// </summary>
+    public static KernelReuseStatistics ReuseStatistics => new(KernelLoadContext.Loads, KernelLoadContext.Reuses, KernelLoadContext.Pooled);
+
+    /// <summary>The machine has been taken apart (<see cref="TearDownAsync"/>): its memory is freed.</summary>
+    public bool IsTornDown => _teardown is { IsCompletedSuccessfully: true, Result: true };
+
+    /// <summary>
+    /// Takes the machine apart, stopping it first if it runs: waits until no thread runs the kernel's code (a task's
+    /// thread unwinds at its next call into the host, which the clock makes every few milliseconds), no block request
+    /// is in flight and kwemu's JIT has stopped compiling; then releases the kernel's instances (the static fields of
+    /// their generated code, so that this host and all it reaches can be collected), hands a kernel loaded from an
+    /// assembly back for the next machine of the process, and frees the guest CPU engine's code and the guest's
+    /// memory. A process then keeps nothing of a machine that has ended, and the next machine skips loading the kernel.
+    /// </summary>
+    /// <remarks>
+    /// The memory stays (as it did before there was a tear-down) when the machine has a graphics card or kwshm, whose
+    /// host sides read it from the host's own threads, and when a thread does not unwind within the timeout.
+    /// </remarks>
+    /// <returns>Whether the machine was taken apart.</returns>
+    public Task<bool> TearDownAsync(TimeSpan? timeout = null)
+    {
+        if (Result is null) Stop("torn down");
+        lock (_teardownLock) return _teardown ??= TearDownCoreAsync(timeout ?? DefaultTearDownTimeout);
+    }
+
+    private async Task<bool> TearDownCoreAsync(TimeSpan timeout)
+    {
+        var waited = Stopwatch.StartNew();
+        TimeSpan Left() => timeout - waited.Elapsed is var left && left > TimeSpan.Zero ? left : TimeSpan.Zero;
+        bool Gave(string what)
+        {
+            Trace($"[host] tear-down: {what} after {waited.Elapsed.TotalSeconds:F1} s; the machine keeps its memory");
+            return false;
+        }
+
+        // A thread unwinds at its next call into the host. A secondary CPU that idles waits in the kernel itself, on a
+        // word of its own and with its timer's timeout, which may be none: it is woken where the host can find the word
+        while (await Task.WhenAny(_threads.None, Task.Delay(TimeSpan.FromMilliseconds(100) < Left() ? TimeSpan.FromMilliseconds(100) : Left())).ConfigureAwait(false) != _threads.None)
+        {
+            if (Left() == TimeSpan.Zero) return Gave($"{_threads.Count} kernel threads still run");
+            if (_smp) WakeWaitsInMemory();
+        }
+        while (_block.InFlight > 0)
+        {
+            if (Left() == TimeSpan.Zero) return Gave($"{_block.InFlight} block requests are still in flight");
+            await Task.Delay(5).ConfigureAwait(false);
+        }
+        foreach (var copy in _kernelCopies)
+            if (await Task.WhenAny(copy, Task.Delay(Left())).ConfigureAwait(false) != copy) return Gave("a copy of the kernel is still being loaded");
+        if (!_jitCompilers.Join(Left()) || !_jit.Join(Left()) || Secondaries.Any(cpu => !cpu.Jit.Join(Left())))
+            return Gave("kwemu's JIT still compiles");
+
+        // Nothing runs the kernel's code any more, on any CPU
+        var kernels = new List<CompiledModule>();
+        if (_compiled is not null) kernels.Add(_compiled);
+        kernels.AddRange(_kernelCopies.Where(copy => copy.IsCompletedSuccessfully).Select(copy => copy.Result));
+        foreach (var kernel in kernels.Distinct())
+        {
+            ReleaseState(kernel);
+            if (_kernelAssemblyPath is { } path) KernelLoadContext.Return(kernel, path);
+        }
+        _cpu?.Dispose();
+        if (Gpu is null && !_shm.Enabled)
+        {
+            Volatile.Write(ref _irqAddr, 0); // a late interrupt from the host (console input) no longer writes the word
+            _memory?.Dispose();
+        }
+        Trace($"[host] tear-down: done in {waited.Elapsed.TotalMilliseconds:F0} ms");
+        return true;
+    }
+
+    /// <summary>
+    /// Wakes this process's threads that wait in <c>memory.atomic.wait32</c> on a word of the guest's memory (Linux,
+    /// where such a wait is a futex on the memory itself: a thread's <c>/proc/self/task/ID/syscall</c> names the
+    /// address it waits on). An idle secondary CPU waits on a word of its own that the kernel does not export; after
+    /// the wake it reads the clock, and unwinds there. Elsewhere such a CPU ends its wait when its timer is due.
+    /// </summary>
+    private unsafe void WakeWaitsInMemory()
+    {
+        if (!OperatingSystem.IsLinux() || !AtomicWaiters.UsesFutex || _memory is not { } memory) return;
+        string futex = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture switch
+        {
+            System.Runtime.InteropServices.Architecture.X64 => "202",
+            System.Runtime.InteropServices.Architecture.Arm64 => "98",
+            _ => "",
+        };
+        if (futex.Length == 0) return;
+        ulong start = (ulong)memory.Pointer, end = start + memory.Size;
+        try
+        {
+            foreach (string task in Directory.EnumerateDirectories("/proc/self/task"))
+            {
+                string[] call;
+                try
+                {
+                    call = File.ReadAllText(Path.Combine(task, "syscall")).Split(' ');
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    continue; // the thread has ended, or the file cannot be read
+                }
+                if (call.Length < 2 || call[0] != futex || !call[1].StartsWith("0x", StringComparison.Ordinal)) continue;
+                ulong address = Convert.ToUInt64(call[1][2..], 16);
+                if (address >= start && address < end && address % 4 == 0)
+                {
+                    Trace($"[host] tear-down: waking a wait at 0x{address - start:x} in the guest's memory");
+                    // The kernel waits again while the word is 0, so the word must say something: every bit, taken
+                    // for interrupts, whose handling calls the host (the clock at least), where the thread unwinds
+                    Interlocked.Or(ref *(int*)address, -1);
+                    AtomicWaiters.Notify((void*)address, int.MaxValue);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // No /proc: the wait ends when its timer is due
+        }
+    }
+
+    /// <summary>
+    /// Clears the static fields that a compiled module's generated code keeps its instance's state in (the memory's
+    /// address and size, the imports, the table, the globals): what the imports reach can then be collected, and the
+    /// module can be bound for another instance (<see cref="WasmCompiler.Load"/>; instantiation sets every one of
+    /// them again). No thread may run the module's code.
+    /// </summary>
+    internal static unsafe void ReleaseState(CompiledModule compiled)
+    {
+        foreach (var type in (IEnumerable<Type>)[compiled.StateType, .. compiled.FunctionClasses])
+            foreach (var field in type.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.DeclaredOnly))
+            {
+                if (field.IsLiteral || field.IsInitOnly) continue;
+                object? empty = field.FieldType.IsPointer ? Pointer.Box(null, field.FieldType)
+                    : field.FieldType.IsValueType ? Activator.CreateInstance(field.FieldType)
+                    : null;
+                field.SetValue(null, empty);
+            }
+    }
+
     public void Dispose()
     {
         if (Result is null) Stop("disposed");
         // Its renderer, if it has one, is for the next machine of the process
         Gpu?.Dispose();
-        // Kernel threads may still be running, so the memory and the wait handle live until the process exits
+        // Kernel threads may still be running, so the memory lives on unless the machine is taken apart (TearDownAsync)
     }
 }

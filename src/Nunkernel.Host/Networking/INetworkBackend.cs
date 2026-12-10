@@ -62,6 +62,13 @@ public interface INetworkBackend : IDisposable
     INetworkDatagramSocket? OpenUdp(string host, int port, INetworkDatagramEvents events);
 
     /// <summary>
+    /// A UDP flow from the guest's <paramref name="guestPort"/> (what <see cref="NetStack"/> calls), for a backend that
+    /// passes the guest's port on (as the source port of a flow into another guest); by default
+    /// <see cref="OpenUdp(string, int, INetworkDatagramEvents)"/>.
+    /// </summary>
+    INetworkDatagramSocket? OpenUdp(string host, int port, int guestPort, INetworkDatagramEvents events) => OpenUdp(host, port, events);
+
+    /// <summary>
     /// IPv4 addresses of <paramref name="name"/>. Throw a <see cref="System.Net.Sockets.SocketException"/> with
     /// <see cref="System.Net.Sockets.SocketError.HostNotFound"/> for NXDOMAIN; anything else becomes SERVFAIL.
     /// </summary>

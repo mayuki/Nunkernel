@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <ProjectReference Include="..\Nunkernel\Nunkernel.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The guest agent's shell scripts (LF line ends whatever the checkout has; the loader drops CRs too) -->
+    <EmbeddedResource Include="Sandboxes\Agent\*.sh" LogicalName="agent/%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Nunkernel.Containers.Test" />
+  </ItemGroup>
+
+</Project>

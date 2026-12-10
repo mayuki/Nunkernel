@@ -37,7 +37,8 @@ Milestones M0–M7 of the design document work, and the precompiled kernel of M8
 - **vsock**: the host end of virtio-vsock. On top of it, guest programs run from the host with their stdin, stdout,
   stderr and exit status (the guest's kwtty server), and TCP ports on the guest's loopback are reachable from the host
   (port forwarding).
-- **Network** (kwnet): a user-mode NAT of TCP and UDP over host sockets, with DHCP, DNS and ping to the gateway.
+- **Network** (kwnet): a user-mode NAT of TCP and UDP over host sockets, with DHCP, DNS and ping to the gateway; UDP
+  ports of the guest are reachable from the host too (UDP port forwarding).
 - **Host directories** in the guest: a 9P2000.L server over vsock, read-write or read-only.
 - **A graphics card** (virtio-gpu over kwvirtio, optional): the guest's stock `virtio_gpu` driver gets a card with one
   display, whose picture the host reads. On Windows (x64 and arm64) the card can do 3D: the guest's Mesa renders on
@@ -53,6 +54,8 @@ Milestones M0–M7 of the design document work, and the precompiled kernel of M8
   straight to x64 machine code the first time it runs, in place of kwemu's JIT and of nearly all its interpreter
   does: the .NET SDK's commands, Node.js and shell workloads run 3 to 4 times as fast, a headless Chromium's
   layout and painting more, on one guest CPU or several (see [docs/guest-cpu-engine.md](docs/guest-cpu-engine.md)).
+  For arm64 hosts it has a back end of its own, which copies most of the guest's instructions: built to a first
+  stage, and run on emulated arm64 CPUs and on Windows on Arm (nothing is timed there yet).
 - **.NET in the guest**: CoreCLR apps (threads, GC, P/Invoke, sockets, `Process.Start`, ...), Native AOT apps,
   ASP.NET Core (Kestrel, reached from the host through a forwarded port) and even the .NET SDK (`dotnet new`,
   `dotnet build`, `dotnet run`) run on the Debian image as linux-arm64 programs.
@@ -62,10 +65,14 @@ Milestones M0–M7 of the design document work, and the precompiled kernel of M8
   its own, with menus and popups, the keyboard and mouse, high DPI and window controls. foot, GTK 3 and weston's
   clients run, and with the graphics card's 3D, GL apps render on the host's GPU (linux-dmabuf): Chromium composites
   and rasterizes there.
+- **Snapshots**: a running machine is saved (its memory without the pages the kernel reports free: 23 MiB of a
+  256 MiB base shell, in 25 ms) and resumed in another machine or process, its programs where they were, host
+  directories still mounted with the files the guest has open. Disks are not copied but checked: a restore refuses a
+  disk written since the snapshot.
 - A public API, `LinuxMachine`.
 
 Not supported yet: host commands run by the guest, pty sessions over vsock, sound and the other devices,
-the memory64 kernel, snapshots; the Windows clipboard and input methods for GUI apps. The 3D of the graphics card is
+the memory64 kernel, guest programs, port forwards and connections across a snapshot's restore; the Windows clipboard and input methods for GUI apps. The 3D of the graphics card is
 built for Windows on arm64 as for x64, but has only run on x64.
 See [docs/architecture.md](docs/architecture.md).
 
@@ -141,15 +148,16 @@ As upstream's CLI, it boots Alpine with networking by default. Started from a te
 | `--jit-threads N` | Background threads compiling the guest JIT's code (default: the processors less one, four at most) |
 | `--jit-local-registers` | Compiled guest code copies the guest's registers into locals when it is entered and back when it is left, as kwemu emits it (slower; by default it works on kwemu's register file directly) |
 | `--no-jit-simd` | The guest's vector and crypto instructions (AdvSIMD, AES, SHA) run through kwemu's interpreter, as without SIMD in the host (by default they are compiled too) |
-| `--cpu-native` | Guest code runs as x64 machine code that the host translates straight from the guest's AArch64 instructions, with kwemu for what is left (experimental; x64 with AVX2, on Linux and, run under Wine but not yet on a Windows machine, Windows; ignored elsewhere; with `--cpus` every CPU has an engine of its own; 3 to 4 times as fast as the default on the .NET SDK, Node.js and shell workloads, more on a browser: see docs/guest-cpu-engine.md) |
+| `--cpu-native` | Guest code runs as x64 machine code that the host translates straight from the guest's AArch64 instructions, with kwemu for what is left (experimental; x64 with AVX2, on Linux and, run under Wine but not yet on a Windows machine, Windows; arm64 code for arm64 hosts, run on emulated CPUs and on Windows on Arm; ignored elsewhere; with `--cpus` every CPU has an engine of its own; 3 to 4 times as fast as the default on the .NET SDK, Node.js and shell workloads, more on a browser: see docs/guest-cpu-engine.md) |
 | `--jit-native` | Compile the guest JIT's code straight to x64 machine code on a thread of its own instead of to CIL (a spike: more than ten times faster to compile, 7–20% slower code; `NUNKERNEL_JIT_NATIVE_SYNC=1` compiles inside the guest's request; x64 Linux only; see docs/architecture.md, Native compilation) |
 | `--jit-tiered` | The guest JIT's code runs as x64 machine code first, compiled on a thread of its own, and its hot modules are compiled to CIL in the background and replace it (a spike; x64 Linux only; on the .NET SDK workload no faster than the default, see docs/dotnet-guest-performance.md) |
 | `--no-kernel-split` | Compile every function of the kernel in one method: the JIT then leaves the largest unoptimized, kwemu's interpreter among them (by default they are split; a precompiled kernel has them whole either way, crossgen2 optimizes them whatever their size) |
 | `--precompile` | Run the kernel precompiled to native code (ReadyToRun): guest code runs about 5% faster without the guest JIT and, with it, a tenth faster right after the start and 3% once warm, and the kernel boots in a second. The first run builds the image (about 10 s) and downloads crossgen2 once; the image is cached per kernel |
 | `--checked-memory` | Check every guest memory access against the bounds. By default 8 GiB of address space is reserved behind the guest memory and accesses are unchecked, which is markedly faster; an access out of bounds (a kernel or JIT bug) then ends the process with an access violation instead of the "trap" exit |
-| `--input "TEXT"` | Text to type into the console. `\n` is Enter, `^C` is Ctrl-C, `{N}` waits N seconds |
+| `--input "TEXT"` | Text to type into the console. `\n` is Enter, `^C` is Ctrl-C, `{N}` waits N seconds, `{save=FILE}` saves a snapshot of the machine to FILE and lets it run on, `{suspend=FILE}` saves one and stops the machine once the file is written |
+| `--restore FILE` | Resume a snapshot instead of booting. It needs the same kernel, `--disk` and `--data` images unchanged since, the same devices (`--no-net`, `--no-vsock`, `--shm`), the snapshot's CPUs, and a `--mount` for each of its mounts (the same guest path, `:ro` as it was; other `--mount`s are mounted as at boot); the distro image is the one the snapshot names unless `--distro` is given; `--mem`, `--initrd` and `--append` do not apply |
 | `--timeout SECONDS` | Stop after SECONDS (exit code 124) |
-| `-v`, `--verbose` | Timings, statistics (the guest JIT's too) and host diagnostics |
+| `-v`, `--verbose` | Timings, statistics (the guest JIT's too) and host diagnostics; and what runs the guest's code, at the start and at the end (`[host] guest code: kwemu's JIT, compiled to CIL`, `the guest CPU engine, x64 code`, ...) |
 | `--save-assembly PATH` | Compile the kernel to CIL, save it as an assembly and exit (what `eng/update-kernel` does for `kernel/unkernel.cil.dll`); with `--no-kernel-split`, with every function whole; with `--cpus` above 1, the SMP kernel (`kernel/unkernel.smp.cil.dll`) |
 
 ```bash
@@ -163,6 +171,17 @@ dotnet run --project src/Nunkernel.Cli -c Release -- --distro none --data data.i
 ```bash
 dotnet run --project src/Nunkernel.Cli -c Release -- --mount .:/work --exec 'ls -la /work'
 ```
+
+```bash
+dotnet run --project src/Nunkernel.Cli -c Release -- --data data.img --mount work:/work --input 'echo hello > /tmp/note\n{4}{suspend=alpine.snap}'
+dotnet run --project src/Nunkernel.Cli -c Release -- --data data.img --mount work:/work --restore alpine.snap --exec 'cat /tmp/note; ls /work'
+```
+
+A writable `--disk` or `--data` image gets an `IMAGE.kwsnap` next to it with its write generation, the first time a
+snapshot includes it; the guest's first write after a snapshot or restore starts a new generation, and the snapshot
+can no longer be restored with that image. Mounts survive a restore, given their directories again, with the files
+the guest has open; `--exec` sessions, port forwards and the guest's TCP connections do not (the guest's ends are
+reset).
 
 The exit codes match the upstream CLI: 0 power off, 1 halt, 2 restart, 124 timeout, 253 panic, 254 trap, 255 host error.
 With `--exec` the exit code is the command's.
@@ -218,6 +237,7 @@ rasterization on `virgl`. Without the library, or with `--no-gl`, apps render in
 
 ```csharp
 using Nunkernel;
+using Nunkernel.Host;
 using Nunkernel.Networking;
 
 string alpine = await DistroImages.FetchAsync("alpine");
@@ -249,7 +269,17 @@ using var forward = machine.ForwardPort(8080, 80);
 await using var mount = await machine.MountAsync(".", "/work", readOnly: true);
 Console.WriteLine((await machine.ExecuteAsync("ls", ["/work"])).StandardOutput);
 
-await machine.StopAsync();
+// Save the machine and stop it; resume it later, in this process or another
+var snapshot = await machine.SnapshotAsync(new SnapshotOptions { Commit = (s, ct) => s.SaveAsync("alpine.snap", ct) });
+await using var restored = LinuxMachine.Create(new LinuxMachineOptions
+{
+    KernelPath = "kernel/unkernel.wasm",
+    DistroImage = alpine,
+    DataDiskPath = "data.img",
+    Network = network,
+    Restore = await KernelSnapshot.LoadAsync("alpine.snap"),
+});
+await restored.StartAsync();
 ```
 
 `StartAsync` runs the kernel's saved assembly (`unkernel.cil.dll` next to the kernel, `KernelAssembly`) when it is
@@ -266,8 +296,83 @@ runtime's compile of kwemu's interpreter does better without (6% off the same bo
 your own gets that by setting the property in its project.
 Disks are `IBlockDevice`s: `FileBlockDevice`, `MemoryBlockDevice` (also a copy-on-write overlay over another device) or your own.
 The console API (`SendConsoleInput`, `WaitForConsoleOutputAsync`) automates the console expect-style.
+`SnapshotAsync` saves the running machine: without options it runs on (its next disk write makes the snapshot
+unrestorable with that disk), with `Stop` it stops right after the copy, and with `Commit` it waits at the snapshot
+point while the snapshot is stored and stops only once that succeeded (a failed or timed-out commit throws
+`SnapshotCommitException` and the machine runs on). Disks in a snapshot are `ISnapshotBlockDevice`s: `FileBlockDevice`,
+and a `MemoryBlockDevice` as long as nothing wrote it. A restore continues the snapshot's mounts on the directories
+given in `RestoreMounts` (`new HostMount(hostDirectory, guestPath)`), listed in `machine.Mounts`.
 `Gpu = new VirtioGpuOptions { Virgl = VirglMode.Preferred }` offers the guest a graphics card, with 3D where the host
 can (`machine.Gpu`: the display's picture and its frames, a resource's picture read back from the GPU, counters).
+
+## Containers (in progress)
+
+Pulling OCI (Docker) images and running them, each container in a Linux machine of its own, with a .NET API, a
+Docker Engine API daemon (for the docker CLI, Testcontainers and Aspire) and a Docker-like CLI, `nunc`: the design,
+what was checked on the guest kernel and the milestones are in [docs/containers.md](docs/containers.md). So far
+images are pulled (their linux/arm64 variants, from Docker Hub, ghcr.io, mcr.microsoft.com and other registries,
+with the credentials of `docker login`) and kept in a store (`NUNKERNEL_CONTAINERS_DIR`, default
+`~/.local/share/nunkernel/containers`), each layer made an erofs image that every container's root shares (under
+an overlay), and containers run, each in a helper process of its own (so they outlive the command that starts
+them), with volumes, bind mounts and tmpfs, files copied in and out, published TCP and UDP ports, networks on which
+containers reach each other by name, alias and address (TCP and UDP), terminals (`-it`), health checks and restart policies; the daemon serves the Docker Engine API to the `docker` CLI,
+to Testcontainers and to Aspire:
+
+```bash
+alias nunc='dotnet run --project src/Nunkernel.Containers.Cli -c Release --'
+nunc pull redis:7-alpine
+nunc images
+nunc run --rm alpine sh -c 'cat /etc/os-release; id'
+nunc run --rm -it alpine                    # a shell on a terminal; Ctrl+P Ctrl+Q detaches (nunc attach to return)
+nunc run --rm -e POSTGRES_PASSWORD=pw -p 5432:5432 postgres:17-alpine    # Ctrl+C stops it
+nunc run -d --name cache -p 6379:6379 --restart unless-stopped --health-cmd 'redis-cli ping' redis:7-alpine
+nunc exec cache redis-cli ping
+nunc exec -it cache redis-cli
+nunc ps; nunc logs cache; nunc stop cache; nunc rm cache          # ps shows "Up 10 seconds (healthy)"
+nunc run -d --name db -e POSTGRES_PASSWORD=pw -v pgdata:/var/lib/postgresql/data postgres:17-alpine
+nunc run --rm -v "$PWD":/src:ro alpine ls /src
+nunc cp ./init.sql db:/tmp/; nunc cp db:/var/lib/postgresql/data/postgresql.conf .
+nunc volume ls
+nunc network create app
+nunc run -d --name api --network app --network-alias backend nginx:alpine
+nunc run --rm --network app alpine wget -qO- http://backend/ | head -4    # by alias, name or address
+nunc run --rm alpine wget -qO- http://host.docker.internal:8000/            # a server on the host's loopback
+```
+
+The Docker Engine API (1.48, as Docker 28), for the `docker` CLI and Testcontainers (Testcontainers' Ryuk is served
+by the daemon itself):
+
+```bash
+nunc daemon &                  # prints DOCKER_HOST, keeps a helper with the kernel loaded ready; containers go on after it ends
+export DOCKER_HOST=unix://$HOME/.local/share/nunkernel/containers/run/docker.sock
+docker run --rm -p 8080:80 -d --name web nginx:alpine && curl -s localhost:8080 | head -4
+docker exec web nginx -v; docker logs web; docker rm -f web
+dotnet test                    # Testcontainers finds the daemon through DOCKER_HOST
+```
+
+Aspire, through the `docker` CLI pointed at the daemon, with the container tunnel off (containers reach the host's
+processes at `host.docker.internal`); `samples/Nunkernel.Containers.AspireCheck` is an AppHost that checks Redis,
+PostgreSQL, nginx and name resolution between its containers by itself:
+
+```bash
+export ASPIRE_CONTAINER_RUNTIME=docker ASPIRE_ENABLE_CONTAINER_TUNNEL=false
+cd samples/Nunkernel.Containers.AspireCheck && aspire run
+```
+
+From .NET:
+
+```csharp
+await using var engine = await ContainerEngine.OpenAsync();
+await engine.Images.PullAsync("redis:7-alpine");
+await using var redis = await engine.Containers.CreateAsync(new ContainerSpec
+{
+    Image = "redis:7-alpine",
+    Ports = [new PortBinding(6379)],         // a free host port
+});
+await redis.StartAsync();
+int port = redis.GetHostPort(6379);
+var ping = await redis.ExecAsync(["redis-cli", "ping"]);
+```
 
 ## Layout
 
@@ -277,12 +382,17 @@ can (`machine.Gpu`: the display's picture and its frames, a resource's picture r
 | `src/Nunkernel.Host` | The kernel host: WASI, unkernel imports, task switching, IRQs, console, devices (block, vsock, 9p, network, shared memory, virtio-gpu) |
 | `src/Nunkernel` | The public API: `LinuxMachine`, guest programs, port forwarding, mounts, distro images, the kernel precompiler |
 | `src/Nunkernel.Cli` | The console CLI |
+| `src/Nunkernel.Containers` | Containers (docs/containers.md): image references, the registry client, the image store, sandboxes (a machine per container) and its guest agent, volumes, networks |
+| `src/Nunkernel.Containers.Cli` | `nunc`, the Docker-like CLI for containers (images, containers, volumes, networks, `cp`, `daemon`) |
+| `src/Nunkernel.Containers.DockerApi` | The Docker Engine API daemon (an HTTP/1.1 server of its own on a Unix socket, a named pipe or TCP), with Testcontainers' Ryuk emulated |
 | `src/Nunkernel.Wayland` | A Wayland compositor for the apps behind the guest's relay: the relay's link protocol, the Wayland protocols, buffers, input; platform-independent, no UI |
 | `src/Nunkernel.Desktop.Windows` | The desktop app for Windows (WPF): boots the guest, serves its Wayland relay, a window per app window |
 | `src/Nunkernel.Tools.Inspect` | Prints the imports, exports and instruction statistics of a Wasm module as JSON |
 | `tests/Nunkernel.Runtime.Test` | Compiler unit tests (Wasm modules built in C#) |
-| `tests/Nunkernel.Host.Test` | Task switcher, block device, vsock, 9p backend, network stack, virtio transport and graphics card unit tests |
+| `tests/Nunkernel.Host.Test` | Task switcher, block device, vsock, 9p backend, network stack, virtio transport, graphics card and snapshot format unit tests |
 | `tests/Nunkernel.Test` | Integration tests that boot the kernel (skipped without the kernel) |
+| `tests/Nunkernel.Containers.Test` | Containers tests: references, credentials, pulls against a registry in memory, containers in real machines, networks, the Docker Engine API with raw requests and Testcontainers (skipped without the kernel) |
+| `samples/Nunkernel.Containers.AspireCheck` | An Aspire AppHost that checks itself against `nunc daemon` (not in the solution: it needs the Aspire CLI and the `docker` CLI) |
 | `tests/Nunkernel.Wayland.Test` | Compositor unit tests against a scripted relay (no guest) |
 | `tests/guest` | .NET programs for the guest (runtime checks, an ASP.NET Core app), built into `artifacts/guest` |
 | `kernel/` | The kernel (`unkernel.wasm`: upstream's, built with the patches in `patches/`) and its CIL (`unkernel.cil.dll`, and `unkernel.smp.cil.dll` for several CPUs), GPL-2.0, with where their source is (`SOURCE.md`) |

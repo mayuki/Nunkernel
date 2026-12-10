@@ -17,7 +17,7 @@ namespace Nunkernel.GuestCpu;
 /// Exits are exact: wherever generated code is left, the register file holds what the instructions before the pc it
 /// names have done, and NZCV is stored unless nothing can read it before it is set again.
 /// </remarks>
-internal unsafe sealed partial class Translator
+internal unsafe sealed partial class Translator : ITranslator
 {
     [Flags]
     internal enum Fc
@@ -55,9 +55,19 @@ internal unsafe sealed partial class Translator
     private byte* _insnStart;                        // where the code of the instruction being emitted starts
     private readonly int _rb;                        // the host register that counts the budget down
 
-    public Translator(CpuEngine e)
+    /// <param name="everything">
+    /// As on a host that has every extension the translations use. For the arm64 back end, which asks this
+    /// translator only what it knows of an instruction (<see cref="Supported"/>) and makes no x64 code.
+    /// </param>
+    public Translator(CpuEngine e, bool everything = false)
     {
         _e = e; a = e.A; _opt = e.Opt; _soft = !e.Opt.FixedOffset; _shared = e.Opt.Peers is not null; _rb = e.BudgetReg;
+        _fma = everything || System.Runtime.Intrinsics.X86.Fma.IsSupported;
+        _avx2 = everything || System.Runtime.Intrinsics.X86.Avx2.IsSupported;
+        _bmi2 = everything || (System.Runtime.Intrinsics.X86.Bmi2.X64.IsSupported && Environment.GetEnvironmentVariable("NUNKERNEL_CPU_BMI2") != "0");
+        _aes = everything || System.Runtime.Intrinsics.X86.Aes.IsSupported;
+        _clmul = everything || System.Runtime.Intrinsics.X86.Pclmulqdq.IsSupported;
+        _sha = everything || (System.Runtime.Intrinsics.X86.X86Base.IsSupported && (System.Runtime.Intrinsics.X86.X86Base.CpuId(7, 0).Ebx & 1 << 29) != 0);
     }
 
     /// <summary>An instruction of the block's page; elsewhere 0, which no reader takes for more than "unknown".</summary>

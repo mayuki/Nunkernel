@@ -152,6 +152,21 @@ internal sealed class JitHost
         }
 
         public void Stop() => _queue.Writer.TryComplete();
+
+        /// <summary>Waits for the threads to end, after <see cref="Stop"/>: they finish the modules queued first.</summary>
+        public bool Join(TimeSpan timeout)
+        {
+            Thread[] compilers;
+            lock (_lock) compilers = _compilers ?? [];
+            var waited = Stopwatch.StartNew();
+            foreach (var thread in compilers)
+            {
+                if (thread.ThreadState.HasFlag(System.Threading.ThreadState.Unstarted)) continue;
+                var left = timeout - waited.Elapsed;
+                if (!thread.Join(left > TimeSpan.Zero ? left : TimeSpan.Zero)) return false;
+            }
+            return true;
+        }
     }
 
     private readonly bool _enabled, _chaining, _registerHomes, _simd, _nativeRequested, _tiered;
@@ -228,6 +243,17 @@ internal sealed class JitHost
         }
     }
 
+    /// <summary>
+    /// What runs the guest's code with this host, in a few words: kwemu's interpreter alone, or its JIT and what
+    /// the JIT's modules are compiled to. Known once the kernel is attached. (Whether the kernel's kwemu ever asks
+    /// for the JIT that is offered is known only afterwards: <see cref="JitStatistics.Requested"/>.)
+    /// </summary>
+    public string Description
+        => !_enabled ? "kwemu's interpreter"
+            : _native is null ? "kwemu's JIT, compiled to CIL"
+            : _tiered ? "kwemu's JIT, compiled to machine code first and to CIL where it is hot"
+            : "kwemu's JIT, compiled to machine code";
+
     /// <summary>The kernel exited: stop compiling.</summary>
     public void Stop()
     {
@@ -242,6 +268,15 @@ internal sealed class JitHost
         _extraQueue.Writer.TryComplete();
         if (s_extraCompiles > 0)
             Console.Error.WriteLine(FormattableString.Invariant($"[host] jit extra: {Interlocked.Read(ref _extraCount)} modules compiled {s_extraCompiles} more times, {Interlocked.Read(ref _extraTicks) * 1000.0 / Stopwatch.Frequency:F0} ms"));
+    }
+
+    /// <summary>Waits for this host's own threads (native compiles; the compilers if it has a pool of its own) to end, after <see cref="Stop"/>.</summary>
+    public bool Join(TimeSpan timeout)
+    {
+        var waited = Stopwatch.StartNew();
+        if (Volatile.Read(ref _nativeThread) is { } native && !native.Join(timeout)) return false;
+        var left = timeout - waited.Elapsed;
+        return !_ownsPool || _pool.Join(left > TimeSpan.Zero ? left : TimeSpan.Zero);
     }
 
     public JitStatistics Statistics

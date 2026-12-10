@@ -20,7 +20,19 @@ public sealed record GuestProcessOptions
     public ReadOnlyMemory<byte> StandardInput { get; init; }
     /// <summary><see cref="LinuxMachine.ExecuteAsync"/>: how long the program may run before it is killed (SIGKILL).</summary>
     public TimeSpan? Timeout { get; init; }
+    /// <summary>
+    /// Run the program on a pseudo-terminal of this size instead of pipes: what it writes to stdout and stderr both comes
+    /// on <see cref="GuestProcess.StandardOutput"/>, its input goes through the terminal (Ctrl-C is SIGINT for its
+    /// foreground process group), and <see cref="GuestProcess.ResizeAsync"/> changes the size.
+    /// </summary>
+    public GuestTerminal? Terminal { get; init; }
 }
+
+/// <summary>A pseudo-terminal for a guest program (<see cref="GuestProcessOptions.Terminal"/>).</summary>
+/// <param name="Columns">Its width in characters.</param>
+/// <param name="Rows">Its height in lines.</param>
+/// <param name="Term">The program's TERM; null for the guest's default (<c>xterm-256color</c>).</param>
+public sealed record GuestTerminal(int Columns = 80, int Rows = 24, string? Term = null);
 
 /// <summary>How a guest program ended: its exit code, or the signal that killed it.</summary>
 public sealed record GuestExitStatus(int? ExitCode, string? Signal, bool CoreDumped)
@@ -45,9 +57,11 @@ public sealed class GuestProcessException(string code, string message, Exception
 }
 
 /// <summary>
-/// A program running in the guest on pipes, started through the guest's kwtty server (upstream js/core/tty.ts).
-/// <see cref="StandardInput"/> is written to the program's stdin (disposing it closes stdin);
-/// <see cref="StandardOutput"/> and <see cref="StandardError"/> must both be read, as with an OS process.
+/// A program running in the guest on pipes or on a pseudo-terminal (<see cref="GuestProcessOptions.Terminal"/>),
+/// started through the guest's kwtty server (upstream js/core/tty.ts). <see cref="StandardInput"/> is written to the
+/// program's stdin (disposing it closes stdin; on a terminal, which has no end of input, it does nothing and the
+/// stream stays writable: a program that reads lines takes Ctrl-D, 0x04, for the end); <see cref="StandardOutput"/> and
+/// <see cref="StandardError"/> must both be read, as with an OS process.
 /// </summary>
 public sealed class GuestProcess : IAsyncDisposable
 {
@@ -57,10 +71,11 @@ public sealed class GuestProcess : IAsyncDisposable
     private readonly TaskCompletionSource<GuestExitStatus> _exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly SemaphoreSlim _sendLock = new(1, 1);
 
-    private GuestProcess(VsockConnection connection, Kwtty.FrameReader reader, int pid)
+    private GuestProcess(VsockConnection connection, Kwtty.FrameReader reader, int pid, bool terminal)
     {
         _connection = connection;
         Pid = pid;
+        IsTerminal = terminal;
         StandardInput = new InputStream(this);
         StandardOutput = new ChannelStream(_stdout.Reader);
         StandardError = new ChannelStream(_stderr.Reader);
@@ -69,6 +84,9 @@ public sealed class GuestProcess : IAsyncDisposable
 
     /// <summary>The guest process id.</summary>
     public int Pid { get; }
+
+    /// <summary>Whether it runs on a pseudo-terminal (its stderr then comes on <see cref="StandardOutput"/>).</summary>
+    public bool IsTerminal { get; }
 
     public Stream StandardInput { get; }
 
@@ -83,12 +101,12 @@ public sealed class GuestProcess : IAsyncDisposable
     {
         var open = Kwtty.EncodeOpen(file, args, options);
         var (connection, reader, opened) = await Kwtty.OpenSessionAsync(vsock, open, options.ConnectTimeout, cancellationToken).ConfigureAwait(false);
-        if ((opened.Features & Kwtty.FeaturePipes) == 0)
+        if (options.Terminal is null && (opened.Features & Kwtty.FeaturePipes) == 0)
         {
             connection.Reset();
             throw new GuestProcessException("EREMOTE", "kwtty: the guest does not support pipes");
         }
-        return new GuestProcess(connection, reader, (int)opened.Pid);
+        return new GuestProcess(connection, reader, (int)opened.Pid, options.Terminal is not null);
     }
 
     private async Task PumpAsync(Kwtty.FrameReader reader)
@@ -147,6 +165,14 @@ public sealed class GuestProcess : IAsyncDisposable
         }
     }
 
+    /// <summary>Changes the size of the program's terminal (the program gets SIGWINCH).</summary>
+    /// <exception cref="InvalidOperationException">It runs on pipes.</exception>
+    public Task ResizeAsync(int columns, int rows, CancellationToken cancellationToken = default)
+    {
+        if (!IsTerminal) throw new InvalidOperationException("the program runs on pipes, not a terminal");
+        return SendAsync(Kwtty.EncodeFrame(Kwtty.Resize, Kwtty.EncodeSize(columns, rows)), cancellationToken);
+    }
+
     /// <summary>Sends a signal ("TERM", "SIGKILL", ...) to the program.</summary>
     public Task KillAsync(string signal = "TERM", CancellationToken cancellationToken = default)
     {
@@ -194,7 +220,7 @@ public sealed class GuestProcess : IAsyncDisposable
 
         public override async ValueTask DisposeAsync()
         {
-            if (!_closed)
+            if (!_closed && !process.IsTerminal)
             {
                 _closed = true;
                 try { await process.SendAsync(Kwtty.EncodeFrame(Kwtty.Eof)).ConfigureAwait(false); }
@@ -205,7 +231,7 @@ public sealed class GuestProcess : IAsyncDisposable
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing && !_closed)
+            if (disposing && !_closed && !process.IsTerminal)
             {
                 _closed = true;
                 try { process.SendAsync(Kwtty.EncodeFrame(Kwtty.Eof)).GetAwaiter().GetResult(); }
@@ -367,15 +393,27 @@ internal static class Kwtty
         return f;
     }
 
-    /// <summary>OPEN's payload for a program on pipes.</summary>
+    /// <summary>A terminal's size as OPEN and RESIZE carry it: u16 rows, cols, xpixel, ypixel.</summary>
+    public static byte[] EncodeSize(int columns, int rows)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(columns, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(rows, 1);
+        var b = new byte[8];
+        BinaryPrimitives.WriteUInt16LittleEndian(b, (ushort)Math.Min(rows, 0xFFFF));
+        BinaryPrimitives.WriteUInt16LittleEndian(b.AsSpan(2), (ushort)Math.Min(columns, 0xFFFF));
+        return b;
+    }
+
+    /// <summary>OPEN's payload for a program on pipes, or on a terminal (<see cref="GuestProcessOptions.Terminal"/>).</summary>
     public static byte[] EncodeOpen(string file, IReadOnlyList<string> args, GuestProcessOptions options)
     {
         if (string.IsNullOrEmpty(file)) throw new ArgumentException("the program name is empty", nameof(file));
         var b = new List<byte>();
-        Span<byte> head = stackalloc byte[10];
+        Span<byte> head = stackalloc byte[2];
         BinaryPrimitives.WriteUInt16LittleEndian(head, Version);
-        // rows, cols, xpixel, ypixel: no terminal
         b.AddRange(head);
+        // rows, cols, xpixel, ypixel: zero for no terminal
+        b.AddRange(options.Terminal is { } t ? EncodeSize(t.Columns, t.Rows) : new byte[8]);
 
         void Opt(int tag, ReadOnlySpan<byte> value)
         {
@@ -402,7 +440,13 @@ internal static class Kwtty
             if (cwd.Length == 0 || cwd.Contains('\0')) throw new ArgumentException("the working directory is empty or contains NUL");
             Opt(OptCwd | OptCritical, Encoding.UTF8.GetBytes(cwd));
         }
-        Opt(OptPipes | OptCritical, []);
+        if (options.Terminal is { Term: { } term })
+        {
+            if (term.Length is 0 or > 64 || !term.All(c => c is > ' ' and < (char)0x7F))
+                throw new ArgumentException("TERM must be 1 to 64 printable ASCII characters");
+            Opt(OptTerm, Encoding.ASCII.GetBytes(term));
+        }
+        if (options.Terminal is null) Opt(OptPipes | OptCritical, []);
         // USER: always sent, empty for the guest's default user. A guest from before USER runs everything as root,
         // so only a request for another user is critical.
         string user = options.User ?? "";

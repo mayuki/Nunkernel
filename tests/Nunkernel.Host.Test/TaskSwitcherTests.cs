@@ -18,14 +18,15 @@ public class TaskSwitcherTests
     }
 
     /// <summary>Like the host, stops every task on a fatal error or a task exception.</summary>
-    private static TaskSwitcher Create(Action<TaskSwitcher, long, long> retFromFork, Faults faults, bool placeTasks = true, bool portableWaits = false)
+    private static TaskSwitcher Create(Action<TaskSwitcher, long, long> retFromFork, Faults faults, bool placeTasks = true, bool portableWaits = false,
+        KernelThreads? threads = null)
     {
         TaskSwitcher? switcher = null;
         switcher = new TaskSwitcher(
             (prev, next) => retFromFork(switcher!, prev, next),
             ex => { lock (faults) faults.TaskFaults.Add(ex); switcher!.Stop(); },
             msg => { lock (faults) faults.Fatal.Add(msg); switcher!.Stop(); },
-            StackSize, placeTasks, portableWaits);
+            StackSize, placeTasks, portableWaits, threads);
         return switcher;
     }
 
@@ -342,6 +343,43 @@ public class TaskSwitcherTests
         switcher.Stop();
         Assert.Equal(0, switcher.IdleThreads);
         Assert.All(threads, t => Assert.True(t.Join(Timeout)));
+        Assert.Empty(faults.Fatal);
+        Assert.Empty(faults.TaskFaults);
+    }
+
+    /// <summary>
+    /// The host takes a machine apart only once no thread runs the kernel's code (<see cref="KernelThreads"/>): task
+    /// threads count from their start until they end, parked and idle ones included, and none starts once the kernel
+    /// has exited.
+    /// </summary>
+    [Fact]
+    public async Task TheKernelsThreadsAreCountedUntilTheyEnd()
+    {
+        var faults = new Faults();
+        var threads = new KernelThreads();
+        var switcher = Create((s, prev, next) =>
+        {
+            if (next < 4) s.SwitchTo(next, next + 1, isNew: 1, 0); // tasks 2 and 3 park on the way
+            else s.SwitchTo(next, 1, 0, prevDead: 1); // task 4 dies: its thread waits for a new task
+            s.SwitchTo(next, 1, 0, prevDead: 1);
+        }, faults, threads: threads);
+
+        Assert.True(threads.TryEnter()); // the test thread, as the host counts the kernel's first thread
+        await RunOnThread(() =>
+        {
+            Assert.Equal(4, switcher.SwitchTo(1, 2, isNew: 1, 0));
+            Assert.True(SpinWait.SpinUntil(() => switcher.IdleThreads == 1, Timeout));
+        });
+        Assert.Equal(4, threads.Count); // this thread, two parked tasks and an idle thread
+        Assert.False(threads.None.IsCompleted);
+
+        switcher.Stop();
+        threads.Close();
+        Assert.False(threads.TryEnter()); // the kernel has exited: no thread starts
+        Assert.False(threads.None.IsCompleted); // this thread still counts
+        threads.Leave();
+        await threads.None.WaitAsync(Timeout, TestContext.Current.CancellationToken);
+        Assert.Equal(0, threads.Count);
         Assert.Empty(faults.Fatal);
         Assert.Empty(faults.TaskFaults);
     }

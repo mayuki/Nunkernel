@@ -34,3 +34,10 @@ public sealed class StackDroppedException : Exception
 {
     public StackDroppedException() : base("kernel task stack dropped") { }
 }
+
+/// <summary>
+/// The kernel assemblies of a process (<see cref="KernelHost.ReuseStatistics"/>): how many were loaded (each in a load
+/// context of its own, which is never unloaded), how many times one handed back by a machine that was taken apart was
+/// taken again by the next machine instead, and how many wait to be taken.
+/// </summary>
+public sealed record KernelReuseStatistics(int Loads, int Reuses, int Pooled);

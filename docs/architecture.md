@@ -230,8 +230,9 @@ forward):
   the generated code keeps its state in static fields, so every instance needs its own copy, and the runtime ignores
   ReadyToRun code in collectible contexts (the whole kernel would be JIT-compiled again, slower than a dynamic
   assembly). Instances started this way stay loaded until the process exits (a kernel compiled at start-up is not
-  collectible either); the code pages are mapped from the image and shared. An image that cannot be loaded or bound is
-  reported, and the kernel is compiled at start-up instead.
+  collectible either); the code pages are mapped from the image and shared. A machine that is taken apart hands its
+  assembly back for the next machine, which then loads nothing (see Exit, Tear-down). An image that cannot be loaded
+  or bound is reported, and the kernel is compiled at start-up instead.
 - `LinuxMachine` does all this when asked (`LinuxMachineOptions.Precompile`, CLI `--precompile`): the first start of
   a kernel builds the image, later ones load it in about 40 ms instead of compiling for 2 s. If the image cannot be
   built (no network for crossgen2, a single-file app, an unsupported platform), the kernel is compiled at start-up.
@@ -339,7 +340,7 @@ and 18 µs to unwind the stack of a dead task, together a tenth of the loop's ti
 | `wasm_switch_to` | `TaskSwitcher.SwitchTo` |
 | `wasm_driver_console_size` | The terminal size (rows << 16 \| columns) |
 | `wasm_dump_stacktrace` | The CLR stack trace (generated method names = kernel function names) |
-| `wasm_snapshot_point` | Returns 0 (no snapshot support) |
+| `wasm_snapshot_point` | A snapshot's consistent point: the host copies the memory there (see Snapshots) |
 | `kw_host_jit_caps` / `kw_host_jit_compile` / `kw_host_jit_free` | The guest JIT: `JitHost` (below) |
 | `wasm_driver_block_*` | kwblk: `BlockHost` (below) |
 | `wasm_driver_vsock_*` | kwvsock: `VsockDevice` (below) |
@@ -351,7 +352,7 @@ and 18 µs to unwind the stack of a dead task, together a tenth of the loop's ti
 
 ### IRQs and console input
 
-The kernel takes pending IRQs from a 32-bit word at `wasm_host_irqs` (bit 1 console, 2 net, 3 block, 4 sync, 6 vsock, 7 shm, 10 virtio).
+The kernel takes pending IRQs from a 32-bit word at `wasm_host_irqs` (bit 1 console, 2 net, 3 block, 4 sync, 6 vsock, 7 shm, 8 snapshot, 10 virtio, 11 drop caches).
 The UP kernel reads and writes the word non-atomically, so writing it from a host thread could lose updates.
 The host keeps its own pending bits instead and copies them into the word when a kernel thread enters the host (`clock_time_get`, `sched_yield`, `poll_oneoff`).
 New input wakes a waiting `poll_oneoff` through an `AutoResetEvent`.
@@ -367,9 +368,48 @@ Console input is a byte queue; the guest tty echoes and edits lines. The interac
 | Panic | 253 | `proc_exit(253)` |
 | Trap | 254 | A trap or exception in generated code |
 | Host error | 255 | A switch to an unknown task, returning from `_start` or `ret_from_fork`, ... |
-| Stop request | (0 in the CLI) | `LinuxMachine.StopAsync` / Ctrl-] |
+| Stop request | (0 in the CLI) | `LinuxMachine.StopAsync` / Ctrl-], or a snapshot that stops the machine ("stopped after a snapshot") |
 
-Task threads do not necessarily stop at once after a stop (they unwind the next time they call the host), so the linear memory is not freed before the process exits.
+Task threads do not necessarily stop at once after a stop: they unwind the next time they call the host.
+
+### Tear-down
+
+A process that runs machine after machine (a test run, the containers' daemon) kept everything of every machine it had
+run: some 85 MiB each, 8 GiB of address space each for the guarded memory, and the kernel's code compiled again for
+each (with a precompiled image, by the JIT from the 17th machine on). The generated code keeps its instance's state in static fields of an
+assembly that is never unloaded (see The saved kernel assembly), and those fields reach the host through the imports'
+delegates, and the host everything else. `KernelHost.TearDownAsync`, which `LinuxMachine.DisposeAsync` calls, takes a
+machine apart once nothing can touch it any more:
+
+- **Threads.** `KernelThreads` counts the threads that run the kernel's code: CPU 0's first thread, every CPU's task
+  threads (`TaskSwitcher` counts its own from their start until they end, parked and idle ones included) and the
+  other CPUs' first threads. The count closes when the kernel exits, after the task switchers have stopped, so no
+  thread is started afterwards; the tear-down waits until it is 0. A task's thread unwinds at its next call into
+  the host, which the clock makes every few milliseconds. An idle secondary CPU waits in the kernel itself, on a
+  word of its own that the kernel does not export, and with its timer's timeout, which may be none: on Linux, where
+  such a wait is a futex on the guest's memory, the tear-down reads the address that each of the process's threads
+  waits on (`/proc/self/task/ID/syscall`), sets every bit of a word in this machine's memory and wakes it; the
+  kernel takes the bits for interrupts and reads the clock, and the thread unwinds there.
+- **The rest.** It also waits until no block request is in flight (an asynchronous read writes into guest memory
+  from a pool thread), the copies of the kernel for other CPUs are loaded, and kwemu's JIT compilers have ended.
+- **Then** it clears every static field of the kernels' generated code (`KernelHost.ReleaseState`: the memory's
+  address, the imports, the table, the globals), so the host, the machine and all they reach become garbage,
+  kwemu's JIT modules (collectible assemblies) included; hands a kernel loaded from an assembly (the saved one or a
+  precompiled image) back to `KernelLoadContext`, whose next load of that file binds the same assembly again
+  (`WasmCompiler.Load`, which checks that it is of this kernel; instantiation sets every static field again) instead
+  of loading another copy; disposes the guest CPU engine's code; and frees the guest's memory. A kernel compiled at
+  start-up is released but not reused (its assembly is not one `WasmCompiler.Load` takes).
+- **What stays.** The memory, when the machine has a graphics card or kwshm (their host sides read it from the
+  host's threads, through objects the application holds), or when a thread has not unwound within the timeout (10 s;
+  reported in the trace). The machine then keeps it, as every machine did before.
+
+None of it is in `Nunkernel.Runtime`, whose source the saved kernel assembly's compilation ID hashes: the host
+clears the fields through the compiled module's public types, and binds a fresh `CompiledModule` to the assembly for
+each instance. Starting and disposing machines one after another (`kw.root=base`, 256 MiB, `true` run in each, the
+saved assembly): the process held 117 MiB after the first and 134 MiB after the 24th, where it held 570 MiB after the
+6th before, and each machine after the first started and ran in 0.18 s instead of 1.3–1.45 s, its kernel's code
+compiled and tiered up already. Three machines at once take three assemblies, which the next three take again; two
+2-CPU machines at once four (an assembly per CPU).
 
 ## Devices (M5)
 
@@ -416,6 +456,12 @@ with stdin, stdout and stderr streams; `ExecuteAsync` collects the output (with 
 is retried while the server is not listening yet, so these calls also wait for the guest to finish booting. kwtty's
 CONNECT option makes the guest connect to a port on its own loopback and turns the session into a raw byte stream:
 `ConnectGuestAsync` and `PortForward` (`--forward`) build on it, without any network device.
+Without PIPES the guest runs the program on a pseudo-terminal (forkpty) of the size OPEN carries, with TERM from its
+TERM option (`xterm-256color` when absent): `GuestProcessOptions.Terminal` (`GuestTerminal`: columns, rows, `Term`)
+asks for that, the program's stdout and stderr then arrive as one stream (the terminal's), Ctrl-C and the other
+control characters on stdin become signals as on any terminal, and `GuestProcess.ResizeAsync` sends kwtty's RESIZE
+(the program gets SIGWINCH). A terminal has no end of input, so disposing its stdin stream leaves it open, and the
+session ends when the program (the session leader) ends.
 
 ### Host directories (9P2000.L over vsock)
 
@@ -426,7 +472,7 @@ client talks to the server directly (`cache=readahead`, `metatimeout=1000`: host
 writes reach the host before they return). The first connection that attaches to an export owns it.
 
 Departures from upstream: each connection is served one request at a time, in order (the host calls are short), so
-there is no request window, no Tflush of a running request and no per-request timeout; there are no snapshots; and
+there is no request window, no Tflush of a running request and no per-request timeout; and
 .NET gives no inode numbers or hard links, so qid paths are hashes of the path and Tlink answers EPERM.
 
 `HostDirectoryFileSystem` (upstream nodeFs) never follows a symlink on the host: symlinks are listed and read as
@@ -452,7 +498,12 @@ zero-window probes, flow control both ways: the guest's window shrinks while the
 backend is paused while too much waits for the guest) and bridged to an `INetworkBackend` connection; UDP datagrams go
 through per-flow backend sockets that expire after 60 s idle. `SocketNetworkBackend` uses this machine's sockets and
 resolver: the guest reaches what this process can reach. ICMP echo to other hosts, IPv6, IP fragments and inbound
-connections are not supported (port forwarding goes through vsock instead).
+TCP connections are not supported (TCP port forwarding goes through vsock instead). UDP comes in on flows the host
+opens (`NetStack.OpenInboundUdp`): datagrams reach a port of the guest from a source the host picks (the gateway, or
+an address outside the subnet), and the guest's answers to that source come back to the host, not to the backend.
+`UdpPortForward` (`LinuxMachine.ForwardUdpPort`, `--forward HOSTPORT:GUESTPORT/udp`) is a host UDP socket that gives
+each client a flow of its own, from 10.0.2.2 and a port of its own (20000–59999); the flows expire as the guest's own
+do, after 60 s idle, and share their limit (256, the oldest dropped).
 
 ### Shared memory (kwshm)
 
@@ -982,6 +1033,95 @@ a second CPU.) The compiler threads are not what is short: three per CPU change 
 (76, 128 and 34 s), and neither does a single one on the UP kernel (52, 175 and 22 s). Four CPUs on four cores
 leave the compiler threads no core of their own.
 
+## Snapshots
+
+A running machine is saved and resumed in another machine, in the same process or another (upstream
+`js/core/snapshot.ts` and `kernel.ts`; the kernel side is upstream's and was in the kernel already). The kernel parks
+every task at a point where all of its state is in memory, so a snapshot is the guest's memory plus a few host values.
+
+- **Taking one.** `KernelHost.SnapshotAsync` (`LinuxMachine.SnapshotAsync`) checks what cannot be in one (a graphics
+  card, a kernel without the `kw_resume` export, a disk that is not an `ISnapshotBlockDevice` or cannot be in one
+  now) and raises IRQ 8, with IRQ 11 when the machine stops after it (`DropCaches`: the kernel drops its clean page
+  cache, which then counts as free). kwparkd parks every task (`arch/wasm/kernel/park.c`: user tasks frozen, kernel
+  threads at their park points, on SMP the other CPUs held) and calls `wasm_snapshot_point(result, blocker,
+  free_map, free_bits)` on its own thread: result 0 at the consistent point, with a bitmap of the free pages (a bit
+  per 4 KiB page), or an error and the name of the task that did not park. At the consistent point the host refuses
+  when requests are in flight (block requests not completed or completions not taken, a kwshm request) and answers
+  `-EBUSY`, which unparks the kernel, and the snapshot fails with a `SnapshotException` (so do a mount that is being
+  mounted, a 9p request not answered yet, and, with a mount, vsock packets queued for the guest: below). Otherwise it
+  seals the disks
+  (below) and copies the memory in 64 KiB chunks, leaving out the free pages (zero in the copy) and the chunks that
+  are zero, then records the monotonic clock, the console size, the console input the guest had not read and the
+  devices' host side. Then:
+  - without options, it returns 0 and the kernel unparks and runs on;
+  - with `Stop`, the host ends the machine ("stopped after a snapshot") and throws `StackDroppedException` out of
+    the import, so the thread unwinds without running another instruction of the kernel and no task writes a disk
+    after the seal;
+  - with `Commit`, the kernel's thread waits at the consistent point while the commit stores the snapshot (on SMP the
+    other CPUs stay held), up to `CommitTimeout` (30 s). Done, the machine stops as with `Stop`; failed or timed
+    out, the commit's token is cancelled, the snapshot fails with a `SnapshotCommitException` and the kernel runs
+    on, so a failed save never loses the machine. The CLI's `{suspend=FILE}` is a commit that writes the file.
+- **Resuming one.** `KernelOptions.Restore` (`LinuxMachineOptions.Restore`, CLI `--restore`): before anything runs,
+  the host checks the CPUs (as many as the snapshot's: each task is held on its CPU), the disks, the devices and the
+  kernel (the `kw_resume` export, and its `linux_banner` against the snapshot's fingerprint). The memory has the
+  snapshot's size. After instantiation, which writes the data segments, the snapshot's chunks are copied in and the
+  others below `_end` cleared; above `_end` the fresh memory is zero already, so the pages the snapshot does not
+  have stay uncommitted. The host then enters `kw_resume` instead of `_start`; on SMP the kernel starts the other
+  CPUs with `wasm_cpu_start` as at boot, and they enter `kw_secondary_resume`. The monotonic clock goes on from the
+  snapshot's (an offset in `WasiHost`), the unread console input is queued again, the console size is the
+  snapshot's when the new machine has none. The kernel does the rest: kwemu forgets its JIT code (`kw_host_reset`)
+  and asks the host's capabilities again, so the restored machine may compile with another engine (`--cpu-native`
+  or not); kwvsock resets its connections; kwparkd steps the realtime clock and reseeds the random generator
+  (`random: crng reseeded due to virtual machine fork`).
+- **Devices.** `DeviceSnapshots` keeps what the kernel told a device's host side once and does not tell a restored
+  host again: kwvsock's guest CID and largest packet, kwnet's MAC (the network is attached to the restored device),
+  kwshm's exports with their pages (the kernel keeps the pages held), and the mounts (below). A device is in the snapshot when it was
+  configured, null inside when its driver had not started (it starts after the restore, as at boot); a restore needs
+  the same devices configured. The graphics card is refused.
+- **Disks** are not copied. `ISnapshotBlockDevice` gives each disk's identity, write generation and stamp
+  (`DiskSnapshotState`), which a restore compares (`DiskSnapshots.Mismatch`): a disk written since would not match
+  the restored kernel's caches. A writable `FileBlockDevice` keeps a sidecar, `IMAGE.kwsnap` (`{"uid", "gen"}`):
+  the first snapshot gives the image a random uid; the first write after the disk is opened or sealed raises the
+  generation, and the sidecar is written before the data. So a restore refuses the image after the guest ran on
+  past the snapshot and wrote it, after a restore of the snapshot wrote it, after a boot wrote it, and a copy of it
+  (no uid). Sealing flushes the image to the device. A read-only image is known by its size and the SHA-256 of its
+  first 64 KiB, with its size and modification time as the stamp (another program wrote it). The distro image's
+  identity starts with `distro`, so that the CLI finds the image a snapshot was taken with by its path. A
+  `MemoryBlockDevice` can be in one only until it is written, its blocks not being saved (an overlay over a
+  read-only image that nothing wrote yet). A restore with a missing data disk is refused rather than given a new one.
+- **Format.** Upstream's (`KernelSnapshot.WriteTo`): `KWSNAP1\n`, a u32 header length, a JSON header (version,
+  fingerprint, CPUs, memory size, free bytes, monotonic clock, console size, input length, chunk count, disks,
+  devices, and `host: "nunkernel"`), the unread input, then each kept chunk as a u32 index and its 64 KiB,
+  little-endian. Readers ignore header fields they do not know. A snapshot resumes only on the kernel build it came
+  from, and the repository's kernel carries Nunkernel's patches, so upstream's snapshots and Nunkernel's do not
+  cross in practice.
+
+- **Mounts** survive a restore, as upstream's (`mounts.ts`, `9p.ts`). At the consistent point every 9p session must
+  be quiet: its reader has answered every byte the guest sent (`P9Server` counts the bytes of the requests it
+  answered against the bytes the vsock connection received), nothing waits in the connection either way, and no vsock
+  packet waits for the guest, since the kernel keeps these connections and a packet lost would break the session.
+  The snapshot keeps each mount's guest path, directory and read-only flag (`VsockSnapshot.Mounts`), its export name,
+  message size and fids (each fid's path and type, how its file was opened, whether the guest removed its path, a
+  directory listing being read) and its connection's ports and credit counters. A restore is given the directory for
+  each guest path again (`RestoreMounts`, CLI `--mount`) and refuses without; before the kernel runs it takes the
+  connection over (`VsockHost.Adopt`) and serves the session on it, its files opened again by path (a file gone, no
+  longer a file, or unlinked by the guest while open answers ESTALE), and tells the kernel to keep exactly these
+  sockets when kwvsock's restore notifier asks (`wasm_driver_vsock_keep`); it resets every other. A mount the guest
+  unmounted by itself is left out. The guest's attribute cache (a second) runs on the restored clock, so a file the
+  host changed meanwhile shows as it does without a snapshot: at the next open, or once its attributes are a second
+  old.
+
+Departures from upstream: guest programs, port forwards and the guest's TCP connections do not survive a restore.
+Network frames, and without a mount vsock packets, queued for the guest do not make a snapshot fail as upstream's
+do: the restored machine starts without them, which is a frame lost on the network and nothing on vsock, whose
+other connections are reset. Upstream's detachable terminal sessions (`tty.ts`) and the devices
+Nunkernel has no host side for (display, input, sound, camera, serial, USB, Bluetooth) are not there either.
+
+Measured on the 4-core container that runs the tests (Release, the precompiled kernel): a snapshot of Alpine with
+the network and vsock, 256 MiB, stores 26.6 MiB (209 MiB of free pages left out), parked and copied in 27 ms and
+written in 25 ms; the base shell's 22.5 MiB, two CPUs' 34.9 MiB. `--restore` and an `--exec` that reads a file the
+guest wrote before the snapshot take 0.73 s, a boot and the same `--exec` 1.6 s.
+
 ## .NET in the guest (M7)
 
 The runtime tests of section 12 of the design document all pass. Nothing in the host had to change for them: the
@@ -1161,8 +1301,13 @@ another day): the emulated CPU is what all of Chromium's threads wait for.
 - `ExtraCommandLine`: parameters appended to the kernel command line (`kw.wayland=1` starts the guest's Wayland relay).
 - Guest programs: `SpawnAsync`, `ExecuteAsync` (the design document's `ExecuteAsync`), `ConnectGuestAsync`, `ForwardPort`.
 - Host directories: `MountAsync` (a `GuestMount` to unmount).
-- `GuestProcessOptions.User` runs a guest program as another user (CLI `--user`).
-- A stopped machine cannot be restarted; create a new instance.
+- Snapshots: `SnapshotAsync(SnapshotOptions)`, `LinuxMachineOptions.Restore` (`KernelSnapshot`: `SaveAsync`,
+  `LoadAsync`, `WriteTo`, `ReadFrom`) and `RestoreMounts` (the restored mounts are in `Mounts`); see Snapshots.
+- `GuestProcessOptions.User` runs a guest program as another user (CLI `--user`); `GuestProcessOptions.Terminal` on
+  a pseudo-terminal (`GuestProcess.IsTerminal`, `ResizeAsync`).
+- A stopped machine cannot be restarted; create a new instance. `DisposeAsync` takes the machine apart (see Exit,
+  Tear-down; `IsTornDown`), and `LinuxMachine.KernelReuse` counts the compiled kernels loaded, taken again and kept.
+  Machines of one kernel file share its parse (once per process and file version).
 
 Departure from the plan: `StartAsync` completes when the kernel starts, not when the guest is ready. The guest programs
 API waits for the guest's kwtty server instead, which is up once the guest has booted.
@@ -1215,7 +1360,13 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
   a reset. And its 3D on this machine's OpenGL, skipped where virglrenderer was not fetched or there is no OpenGL:
   the capsets, a texture's pixels to the GPU and back, another channel order, a context's commands that clear a
   render target with the fenced command answered when the GPU is done, that picture on the scanout read back at a
-  flush, a reset, and that one device of a process has the renderer at a time.
+  flush, a reset, and that one device of a process has the renderer at a time. Snapshots without a kernel: the
+  memory copy (free pages and zero chunks left out, a restore clearing what instantiation wrote), the file format
+  through a round trip and damaged files refused, a writable image's generations in its sidecar (one per seal,
+  stored before the data, another process seeing them), a read-only image known by its content and stamp, an
+  in-memory overlay only until written, and the checks of disks and devices against a snapshot; a vsock connection
+  kept by a snapshot only while quiet and taken over by another host with its counters, and the connections a
+  restored kernel keeps.
 - `tests/Nunkernel.Wayland.Test` runs the compositor against a scripted relay (`FakeRelay`: link frames in, the
   events and frames that come back), without a guest: the wire and the link's frames, surfaces, xdg-shell and
   positioners, and for linux-dmabuf that the global is offered only where its buffers can be shown, the feedback
@@ -1237,6 +1388,14 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
   functions of nested blocks, loops and ifs with branches to the labels around them, in both orders and cut into
   sequences (each rule of the liveness pass left out fails one of these); the whole suite also
   passes with every block and loop, or every few instructions, split off (`NUNKERNEL_TEST_SPLIT=1` or `seq`).
+- `tests/Nunkernel.Test` snapshots a booted machine and resumes it: a file in `/tmp`, a background job, the memory
+  size and the console's shell there after a stop and a restore through the file format, with the monotonic clock
+  going on from the snapshot; a machine that runs on after one and its snapshot resumed next to it; a commit that
+  stops the machine, and a failed and a timed-out one that leave it running; the data disk restored twice while
+  unwritten and then refused (written since, missing, a copy); another kernel build or other devices refused; two
+  CPUs busy at the snapshot resumed on two; and a mount with a file the console's shell holds open and works in,
+  restored on its directory (and refused without it, read-only, or with one more), the file reading on, requests both
+  ways, another mount next to it, the restored one unmounted, and one the guest unmounted itself left out.
 - `tests/Nunkernel.Test` boots the kernel and runs `uname -a`, `cat /proc/meminfo`, `echo`, a pipe into awk, Ctrl-C (`$?` = 130) and `poweroff`
   on the console; runs guest programs (output, exit codes, stdin, signals, timeouts, streaming, guest ports); mounts host directories
   read-write and read-only; keeps a file on the data disk
@@ -1496,7 +1655,8 @@ Performance:
 
 - The guest CPU engine (`--cpu-native`, `Nunkernel.GuestCpu`): AArch64 translated straight to the host's machine
   code, in place of kwemu's Wasm modules and of nearly all its interpreter runs. It is there for x64 Linux (and for
-  x64 Windows, run under Wine and not yet on a Windows machine), with an engine for every guest CPU, 3 to 4 times as fast as the default on the .NET SDK workload, on Node.js and on
+  x64 Windows, run under Wine and not yet on a Windows machine; for arm64 hosts a first stage of a back end that
+  copies most instructions, run on emulated CPUs and on Windows on Arm), with an engine for every guest CPU, 3 to 4 times as fast as the default on the .NET SDK workload, on Node.js and on
   the shell workloads above, and 7 times on a headless Chromium; [guest-cpu-engine.md](guest-cpu-engine.md) has
   its design, its measurements and what is left
   (the size of its code, an optimizing tier, code shared by the CPUs, other hosts).
@@ -1544,5 +1704,6 @@ Features:
   API gives its picture), and the cursor queue is ignored.
 - Disks over HTTP (range requests) and persistent copy-on-write overlays.
 - The memory64 kernel.
-- Snapshots (`wasm_snapshot_point`).
+- Guest programs and port forwards across a snapshot's restore (upstream keeps its detachable terminal sessions: see
+  Snapshots).
 - Windows x64 / Arm64 testing and CI.

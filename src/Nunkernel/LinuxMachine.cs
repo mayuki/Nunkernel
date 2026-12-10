@@ -170,6 +170,26 @@ public sealed record LinuxMachineOptions
     /// so does a process that cannot reserve the address space.
     /// </summary>
     public bool GuardedMemory { get; init; } = true;
+    /// <summary>
+    /// Resume this snapshot (<see cref="LinuxMachine.SnapshotAsync"/>) instead of booting. It needs the same kernel, the
+    /// same disks unchanged (<see cref="DistroImage"/>, <see cref="Disks"/> and <see cref="DataDiskPath"/> as they were;
+    /// <see cref="KernelSnapshot.DistroDisk"/> names the distro image) and the same devices (<see cref="EnableVsock"/>,
+    /// <see cref="Network"/> with the same MAC, <see cref="EnableShm"/>; no <see cref="Gpu"/>), and runs on the
+    /// snapshot's CPUs: <see cref="Cpus"/>, <see cref="MemoryMiB"/>, <see cref="CommandLine"/>,
+    /// <see cref="ExtraCommandLine"/> and <see cref="Initrd"/> do not apply. <see cref="LinuxMachine.StartAsync"/> fails
+    /// with a <see cref="SnapshotException"/> naming what does not match. Mounts survive, given their directories again
+    /// (<see cref="RestoreMounts"/>); programs and port forwards of the old machine do not (their vsock connections are
+    /// reset in the guest), nor do the guest's TCP connections.
+    /// </summary>
+    public KernelSnapshot? Restore { get; init; }
+    /// <summary>
+    /// With <see cref="Restore"/>: the host directory for each mount the snapshot has (<see cref="VsockSnapshot.Mounts"/>),
+    /// by guest path and read-only as it was. Each continues where it was, with the guest's open files opened again by
+    /// path, and is in <see cref="LinuxMachine.Mounts"/> once the machine started. A restore without one for each mount of
+    /// the snapshot, or with one for a path the snapshot has nothing mounted at, is refused (<see cref="LinuxMachine.MountAsync"/>
+    /// mounts more).
+    /// </summary>
+    public IReadOnlyList<HostMount> RestoreMounts { get; init; } = [];
 }
 
 /// <summary>Statistics of the running kernel.</summary>
@@ -210,36 +230,27 @@ public sealed class LinuxMachine : IAsyncDisposable
     {
         _options = options;
         KernelPath = kernelPath;
-        byte[] kernel = File.ReadAllBytes(kernelPath);
-        if (options.Cpus > 1)
-        {
-            // The SMP kernel of the bundle: its kernel patched, with the bundle's initramfs, command line and data disk
-            if (KernelPatch.SmpKernelFromBundle(kernel) is { } smp)
-            {
-                kernel = smp;
-                _patched = true;
-            }
-            else options.Trace?.Invoke($"[host] {kernelPath} carries no SMP kernel");
-        }
-        if (options.EnableGuestCpu)
-        {
-            // The host's engine for guest code is reached from functions of the kernel that are rewritten for it
-            if (KernelCpuHooks.Rewrite(kernel, out string? reason) is { } rewritten) kernel = rewritten;
-            else (options.Log ?? (_ => { }))($"[host] the guest CPU engine cannot be put into {kernelPath}: {reason}");
-        }
-        var module = _module = WasmModule.Parse(kernel);
+        // A restored machine runs on the snapshot's CPUs (each task is held on the CPU it ran on)
+        int cpus = options.Restore?.Cpus ?? options.Cpus;
+        var kernel = ParsedKernel.For(kernelPath, options);
+        _patched = kernel.Patched;
+        foreach (string message in kernel.Traces) options.Trace?.Invoke(message);
+        foreach (string message in kernel.Logs) options.Log?.Invoke(message);
+        var module = _module = kernel.Module;
         var disks = new List<IBlockDevice>();
         try
         {
             if (options.DistroImage is { } distro)
             {
-                var image = new FileBlockDevice(distro, readOnly: true);
+                var image = new FileBlockDevice(distro, readOnly: true) { SnapshotKind = "distro" };
                 _ownedDisks.Add(image);
                 disks.Add(image);
             }
             disks.AddRange(options.Disks);
             if (options.DataDiskPath is { } data)
             {
+                if (!File.Exists(data) && options.Restore is not null)
+                    throw new SnapshotException($"snapshot: the data disk {data} does not exist");
                 if (!File.Exists(data))
                 {
                     var template = KernelHost.GetBundledDataDiskTemplate(module)
@@ -260,7 +271,7 @@ public sealed class LinuxMachine : IAsyncDisposable
         _host = new KernelHost(module, new KernelOptions
         {
             MemoryMiB = options.MemoryMiB,
-            Cpus = options.Cpus,
+            Cpus = cpus,
             CommandLine = options.CommandLine,
             ExtraCommandLine = options.ExtraCommandLine,
             Initrd = options.Initrd,
@@ -284,6 +295,8 @@ public sealed class LinuxMachine : IAsyncDisposable
             JitCompilerThreads = options.JitCompilerThreads,
             PlaceTasks = options.PlaceTasks,
             GuardedMemory = options.GuardedMemory,
+            Restore = options.Restore,
+            RestoreMounts = options.RestoreMounts,
         });
     }
 
@@ -343,6 +356,13 @@ public sealed class LinuxMachine : IAsyncDisposable
 
     /// <summary>Counters of the guest JIT.</summary>
     public JitStatistics JitStatistics => _host.JitStatistics;
+
+    /// <summary>
+    /// What runs the guest's code, in a few words, for a log: "the guest CPU engine, x64 code" (or arm64), "kwemu's
+    /// JIT, compiled to CIL" (or to machine code), or "kwemu's interpreter". What was asked for and could not be had
+    /// is not it: the engine on a host without one leaves kwemu's JIT. Known once the machine has started.
+    /// </summary>
+    public string GuestCodeRunner => _host.GuestCodeRunner;
 
     /// <summary>Counters of the guest CPU engine, or null when kwemu runs the guest's code (<see cref="LinuxMachineOptions.EnableGuestCpu"/>).</summary>
     public GuestCpuStatistics? GuestCpuStatistics => _host.GuestCpuStatistics;
@@ -412,6 +432,15 @@ public sealed class LinuxMachine : IAsyncDisposable
             throw;
         }
 
+        if (_host.RestoredMounts.Count > 0)
+        {
+            var server = _host.FileServer;
+            lock (_mountLock)
+            {
+                foreach (var export in _host.RestoredMounts)
+                    _mounts.Add(new GuestMount(this, server, export, ((HostDirectoryFileSystem)export.FileSystem).Root, export.GuestPath!));
+            }
+        }
         lock (_lock)
         {
             if (_state == LinuxMachineState.Starting) _state = LinuxMachineState.Running;
@@ -419,6 +448,23 @@ public sealed class LinuxMachine : IAsyncDisposable
         StateChanged?.Invoke(this, LinuxMachineState.Running);
         _ = exited.ContinueWith(t => Complete(t.Result), CancellationToken.None,
             TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+    }
+
+    /// <summary>
+    /// Saves the running machine (<see cref="KernelHost.SnapshotAsync"/>): the kernel parks every task and the host
+    /// copies the guest's memory and seals the disks at the point where all the guest's state is in memory. Without
+    /// <see cref="SnapshotOptions.Stop"/> or <see cref="SnapshotOptions.Commit"/> the machine runs on, and its next write
+    /// to a disk makes the snapshot unrestorable with that disk; with either, it stops after the snapshot
+    /// (<see cref="LinuxMachineState.Stopped"/>). <see cref="KernelSnapshot.SaveAsync"/> writes it to a file, and
+    /// <see cref="LinuxMachineOptions.Restore"/> resumes it in a new machine.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The machine is not running, or a snapshot is in progress.</exception>
+    /// <exception cref="NotSupportedException">The machine cannot be in a snapshot (a graphics card, or a kernel without kw_resume).</exception>
+    /// <exception cref="SnapshotException">The snapshot failed (a disk that cannot be in one, a task that did not park, I/O in flight); the machine runs on.</exception>
+    public Task<KernelSnapshot> SnapshotAsync(SnapshotOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        if (State != LinuxMachineState.Running) throw new InvalidOperationException($"snapshot: the machine is {State}");
+        return _host.SnapshotAsync(options, cancellationToken);
     }
 
     /// <summary>Stops the kernel and waits for it to end (the guest does not shut down cleanly).</summary>
@@ -460,12 +506,82 @@ public sealed class LinuxMachine : IAsyncDisposable
         return await _completion.Task.ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Stops the machine if it runs and takes it apart: once its threads have unwound, its memory is freed and its
+    /// compiled kernel is kept for the next machine of the process (<see cref="KernelHost.TearDownAsync"/>), so a
+    /// process that runs machine after machine does not grow, and the next machine starts without loading the kernel.
+    /// </summary>
     public async ValueTask DisposeAsync()
     {
         if (!_completion.Task.IsCompleted) await StopAsync().ConfigureAwait(false);
+        await _host.TearDownAsync().ConfigureAwait(false);
         _host.Dispose();
         // A request still running fails with EIO; the kernel is gone anyway
         foreach (var d in _ownedDisks) d.Dispose();
+    }
+
+    /// <summary>The machine has been taken apart by <see cref="DisposeAsync"/>: its memory is freed and its kernel kept for the next machine.</summary>
+    public bool IsTornDown => _host.IsTornDown;
+
+    /// <summary>
+    /// The compiled kernels of this process: loaded, taken again by a machine from one that was disposed, and kept for
+    /// the next machine (<see cref="KernelHost.ReuseStatistics"/>).
+    /// </summary>
+    public static KernelReuseStatistics KernelReuse => KernelHost.ReuseStatistics;
+
+    /// <summary>
+    /// A kernel file as machines run it, parsed once per process: the file's own kernel or the SMP kernel it carries
+    /// (<see cref="LinuxMachineOptions.Cpus"/>, or a restored snapshot's CPUs), rewritten for the guest CPU engine or not. A machine's compiled kernel is
+    /// bound to the module it was parsed into, and kept for the next machine of the same module, so machines share
+    /// the module as well as the time and the memory its parse takes. A file that changes is parsed again.
+    /// </summary>
+    private sealed record ParsedKernel(WasmModule Module, bool Patched, string[] Traces, string[] Logs)
+    {
+        private const int Kept = 4;
+        private static readonly Lock s_lock = new();
+        private static readonly List<(string Key, ParsedKernel Kernel)> s_parsed = [];
+
+        public static ParsedKernel For(string path, LinuxMachineOptions options)
+        {
+            var file = new FileInfo(path);
+            // The kernel is rewritten for the guest CPU engine only where there is an engine: a rewritten kernel
+            // without one has nothing behind its calls, and the guest's first instruction is then one that nothing
+            // runs (KernelHost says why there is none).
+            bool smp = (options.Restore?.Cpus ?? options.Cpus) > 1, cpu = options.EnableGuestCpu && GuestCpuHost.IsSupported;
+            string key = $"{file.FullName}|{file.Length}|{file.LastWriteTimeUtc.Ticks}|smp={smp}|cpu={cpu}";
+            lock (s_lock)
+            {
+                if (s_parsed.FindIndex(p => p.Key == key) is var found and >= 0) return s_parsed[found].Kernel;
+                var kernel = Parse(path, smp, cpu);
+                if (s_parsed.Count == Kept) s_parsed.RemoveAt(0);
+                s_parsed.Add((key, kernel));
+                return kernel;
+            }
+        }
+
+        private static ParsedKernel Parse(string path, bool smp, bool cpu)
+        {
+            byte[] kernel = File.ReadAllBytes(path);
+            bool patched = false;
+            List<string> traces = [], logs = [];
+            if (smp)
+            {
+                // The SMP kernel of the bundle: its kernel patched, with the bundle's initramfs, command line and data disk
+                if (KernelPatch.SmpKernelFromBundle(kernel) is { } patchedKernel)
+                {
+                    kernel = patchedKernel;
+                    patched = true;
+                }
+                else traces.Add($"[host] {path} carries no SMP kernel");
+            }
+            if (cpu)
+            {
+                // The host's engine for guest code is reached from functions of the kernel that are rewritten for it
+                if (KernelCpuHooks.Rewrite(kernel, out string? reason) is { } rewritten) kernel = rewritten;
+                else logs.Add($"[host] the guest CPU engine cannot be put into {path}: {reason}");
+            }
+            return new ParsedKernel(WasmModule.Parse(kernel), patched, [.. traces], [.. logs]);
+        }
     }
 
     // ---- Guest programs ----
@@ -532,8 +648,32 @@ public sealed class LinuxMachine : IAsyncDisposable
         return new PortForward(this, new System.Net.IPEndPoint(bindAddress ?? System.Net.IPAddress.Loopback, hostPort), guestPort, _options.Log);
     }
 
+    /// <summary>
+    /// Listens for UDP on <paramref name="hostPort"/> (on 127.0.0.1 unless <paramref name="bindAddress"/> says otherwise;
+    /// 0 picks a free port) and forwards the datagrams to the guest's <paramref name="guestPort"/> on its network
+    /// (10.0.2.15), from the gateway: it needs <see cref="LinuxMachineOptions.Network"/> to be a
+    /// <see cref="Networking.NetStack"/> (see <see cref="Networking.UdpPortForward"/>).
+    /// </summary>
+    public Networking.UdpPortForward ForwardUdpPort(int hostPort, int guestPort, System.Net.IPAddress? bindAddress = null)
+    {
+        if (_options.Network is not Networking.NetStack stack)
+            throw new InvalidOperationException("UDP is forwarded through the machine's NetStack, and it has none");
+        return new Networking.UdpPortForward(stack, new System.Net.IPEndPoint(bindAddress ?? System.Net.IPAddress.Loopback, hostPort), guestPort, _options.Log);
+    }
+
     private readonly Lock _mountLock = new();
-    private P9Server? _p9;
+    private readonly List<GuestMount> _mounts = [];
+
+    /// <summary>The host directories mounted in the guest: by <see cref="MountAsync"/>, and those a restore continued (<see cref="LinuxMachineOptions.RestoreMounts"/>).</summary>
+    public IReadOnlyList<GuestMount> Mounts
+    {
+        get { lock (_mountLock) return [.. _mounts]; }
+    }
+
+    internal void Unmounted(GuestMount mount)
+    {
+        lock (_mountLock) _mounts.Remove(mount);
+    }
 
     /// <summary>
     /// Mounts the host directory <paramref name="hostDirectory"/> at <paramref name="guestPath"/> in the guest (9P2000.L
@@ -544,11 +684,10 @@ public sealed class LinuxMachine : IAsyncDisposable
     public async Task<GuestMount> MountAsync(string hostDirectory, string guestPath, bool readOnly = false, CancellationToken cancellationToken = default)
     {
         if (!guestPath.StartsWith('/') || guestPath.Contains('\0')) throw new ArgumentException($"bad guest path {guestPath}", nameof(guestPath));
-        var vsock = RequireVsock();
+        RequireVsock();
         var fileSystem = new HostDirectoryFileSystem(hostDirectory);
-        P9Server server;
-        lock (_mountLock) server = _p9 ??= new P9Server(vsock, _options.Log ?? (_ => { }));
-        var export = server.Add(fileSystem, readOnly);
+        var server = _host.FileServer;
+        var export = server.Add(fileSystem, readOnly, guestPath);
         try
         {
             string[] args = readOnly ? ["9p", export.Name, guestPath, "ro"] : ["9p", export.Name, guestPath];
@@ -570,7 +709,9 @@ public sealed class LinuxMachine : IAsyncDisposable
             server.Remove(export);
             throw;
         }
-        return new GuestMount(this, server, export, fileSystem.Root, guestPath);
+        var mount = new GuestMount(this, server, export, fileSystem.Root, guestPath);
+        lock (_mountLock) _mounts.Add(mount);
+        return mount;
     }
 
     /// <summary>Runs a guest program to completion and collects its output and exit status.</summary>

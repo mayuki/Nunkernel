@@ -22,8 +22,11 @@ internal sealed unsafe partial class Fuzz : IDisposable
     private readonly int _regCount;
     private readonly bool _lazyFlags, _fpsr;
     private readonly bool _words;
-    private readonly int[] _mapped;
+    private readonly int[]? _mapped;
     private readonly string? _show = Environment.GetEnvironmentVariable("FUZZ_SHOW");
+    private readonly bool _trace = Environment.GetEnvironmentVariable("FUZZ_TRACE") is not null;
+    // (FUZZ_ALONE=1: the engine runs the tests and nothing is compared: whether it gets through them at all)
+    private readonly bool _alone = Environment.GetEnvironmentVariable("FUZZ_ALONE") is not null;
     private readonly Dictionary<uint, (long Count, string First)> _mismatches = [];
     private readonly Dictionary<uint, long> _notNative = [];
     private long _tests, _native, _skipped, _handedBack, _bad, _instructions;
@@ -32,11 +35,11 @@ internal sealed unsafe partial class Fuzz : IDisposable
     // (FUZZ_OWN=1: the tests' instructions by the engine's own interpreter, for blocks made as CIL)
     private readonly bool _own = Environment.GetEnvironmentVariable("FUZZ_OWN") == "1";
 
-    public Fuzz(int seed, uint[]? words, bool lazyFlags, bool fpsr, int[] mapped, bool shared = false)
+    public Fuzz(int seed, uint[]? words, bool lazyFlags, bool fpsr, int[]? mapped, bool shared = false, Architecture? host = null)
     {
         _shared = shared;
         _cases = new FuzzCases(seed, words, single: Environment.GetEnvironmentVariable("FUZZ_SINGLE") is not null,
-            vectorsOnly: Environment.GetEnvironmentVariable("FUZZ_SIMD") is not null);
+            vectorsOnly: Environment.GetEnvironmentVariable("FUZZ_SIMD") is not null, host: host);
         _words = words is not null; _lazyFlags = lazyFlags; _fpsr = fpsr; _mapped = mapped;
         // Unicorn's registers, each read and written at its place in an image of struct kw_regs
         int n = 0;
@@ -74,6 +77,8 @@ internal sealed unsafe partial class Fuzz : IDisposable
         byte* ours = _cases.Regs, start = _cases.Start, data = _cases.Memory + DataBase;
         uint* code = (uint*)(_cases.Memory + pc0);
         ulong* x = (ulong*)ours;
+        // (FUZZ_TRACE=1: each test's words before it runs, for a test that takes the process down)
+        if (_trace) Console.Error.WriteLine($"[fuzz] {_tests}: " + string.Join(" ", Enumerable.Range(0, n).Select(i => $"{code[i]:x8}")));
         if (_cases.Run(e, pc0, _own ? n : 0) is not var (exit, ran))
         {
             _skipped++;
@@ -84,6 +89,7 @@ internal sealed unsafe partial class Fuzz : IDisposable
         if (ran == 0) { if (exit != CpuExit.HandBack) _skipped++; return; }
         _native++;
         _instructions += ran;
+        if (_alone) return;
 
         Buffer.MemoryCopy(start, _theirs, FuzzCases.RegsSize, FuzzCases.RegsSize);
         Check(uc_reg_write_batch(uc, _ids, _vals, _regCount - 1));
@@ -176,13 +182,16 @@ internal sealed unsafe partial class Fuzz : IDisposable
     /// The golden file of tests/Nunkernel.GuestCpu.Test: the digests of the same tests run by the engine alone, to
     /// write once Unicorn has agreed with every one of them.
     /// </summary>
-    public static void Record(string path, int seed, long count, bool vectorsOnly)
+    public static void Record(string path, int seed, long count, bool vectorsOnly, Architecture host)
     {
         const int Chunk = 1024;
-        using var cases = new FuzzCases(seed, vectorsOnly: vectorsOnly);
+        using var cases = new FuzzCases(seed, vectorsOnly: vectorsOnly, host: host);
         var digests = cases.Digests(count, Chunk, lazyFlags: false);
+        // (what the digests depend on beside the tests: the back end, and on x64 whether the host has FMA; blocks
+        // made as CIL are the same on every host)
         bool il = cases.Backend == CpuBackend.Il;
-        File.WriteAllLines(path, [$"seed={seed} tests={count} chunk={Chunk} vectors={(vectorsOnly ? 1 : 0)} fma={(System.Runtime.Intrinsics.X86.Fma.IsSupported ? 1 : 0)}{(il ? " il=1" : "")}", .. digests]);
+        string made = host == Architecture.Arm64 && !il ? "arm64=1" : $"fma={(System.Runtime.Intrinsics.X86.Fma.IsSupported ? 1 : 0)}";
+        File.WriteAllLines(path, [$"seed={seed} tests={count} chunk={Chunk} vectors={(vectorsOnly ? 1 : 0)} {made}{(il ? " il=1" : "")}", .. digests]);
         Console.Error.WriteLine($"[fuzz] {digests.Count} digests in {path}");
     }
 

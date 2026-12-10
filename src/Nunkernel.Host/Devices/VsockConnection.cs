@@ -435,6 +435,34 @@ public sealed class VsockConnection : IAsyncDisposable
         _closed.TrySetResult(reset ? VsockCloseReason.Reset : VsockCloseReason.Closed);
     }
 
+    // ---- Snapshots ----
+
+    /// <summary>
+    /// Why a snapshot cannot keep this connection now, or null: it must be established with nothing on the way, which
+    /// the guest's memory and the saved counters would not agree on, and its reader must have handled every byte the
+    /// guest sent (<paramref name="handled"/>, counted as the connection counts them, wrapping).
+    /// </summary>
+    internal string? SnapshotBlocker(uint handled)
+    {
+        lock (_host.Gate)
+        {
+            if (State != ConnState.Established) return $"the connection is {State.ToString().ToLowerInvariant()}";
+            if (_shutSent != 0 || _peerShutSend || _peerShutRcv || _closeWanted || _readDone) return "a shutdown on the way";
+            if (_rx.Count > 0 || _tx.Count > 0 || _rxCnt != handled) return "a request in flight";
+            return null;
+        }
+    }
+
+    /// <summary>The ports and credit counters a snapshot keeps (<see cref="SnapshotBlocker"/> was null).</summary>
+    internal VsockConnectionSnapshot SaveState()
+    {
+        lock (_host.Gate) return new(LocalPort, RemotePort, _rxCnt, _fwdCnt, _sentFwd, _peerBufAlloc, _peerFwdCnt, _txCnt);
+    }
+
+    /// <summary>A restore: the saved counters (the connection is established, nothing on the way).</summary>
+    internal void LoadLocked(VsockConnectionSnapshot s)
+        => (_rxCnt, _fwdCnt, _sentFwd, _peerBufAlloc, _peerFwdCnt, _txCnt) = (s.RxCnt, s.FwdCnt, s.SentFwd, s.PeerBufAlloc, s.PeerFwdCnt, s.TxCnt);
+
     /// <summary>A <see cref="Stream"/> over this connection; disposing it closes the connection.</summary>
     public Stream AsStream() => new VsockStream(this);
 
@@ -483,3 +511,6 @@ public sealed class VsockConnection : IAsyncDisposable
         }
     }
 }
+
+/// <summary>A vsock connection a snapshot keeps: its ports and virtio-vsock credit counters (upstream VsockConnSnapshot).</summary>
+internal sealed record VsockConnectionSnapshot(uint LocalPort, uint RemotePort, uint RxCnt, uint FwdCnt, uint SentFwd, uint PeerBufAlloc, uint PeerFwdCnt, uint TxCnt);
