@@ -18,8 +18,8 @@ Nunkernel without managed devices) registers nothing, and the driver
 does nothing: the kernel is the same as before for it.
 ---
  kernel/patches/linux/series                   |    1 +
- ...character-devices-served-by-the-host.patch | 1600 +++++++++++++++++
- 2 files changed, 1601 insertions(+)
+ ...character-devices-served-by-the-host.patch | 1672 +++++++++++++++++
+ 2 files changed, 1673 insertions(+)
  create mode 100644 kernel/patches/linux/wasm-rlcdev-character-devices-served-by-the-host.patch
 
 diff --git a/kernel/patches/linux/series b/kernel/patches/linux/series
@@ -33,10 +33,10 @@ index e3bd380..7fa5564 100644
 +wasm-rlcdev-character-devices-served-by-the-host.patch
 diff --git a/kernel/patches/linux/wasm-rlcdev-character-devices-served-by-the-host.patch b/kernel/patches/linux/wasm-rlcdev-character-devices-served-by-the-host.patch
 new file mode 100644
-index 0000000..5462245
+index 0000000..e8dab79
 --- /dev/null
 +++ b/kernel/patches/linux/wasm-rlcdev-character-devices-served-by-the-host.patch
-@@ -0,0 +1,1600 @@
+@@ -0,0 +1,1672 @@
 +From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 +From: Claude <noreply@anthropic.com>
 +Date: Thu, 10 Dec 2026 17:13:54 +0000
@@ -52,7 +52,10 @@ index 0000000..5462245
 +driver makes each one a device of the "rlcdev" class, whose node
 +devtmpfs creates as /dev/NAME with that mode and owner (a name may have
 +directories: '/' in the name is '!' in the device's), and answers with
-+NODE_STATUS: the device number, or why it could not. The nodes the host
++NODE_STATUS: the device number, or why it could not. device_add() does
++not report devtmpfs's failures, so the driver looks in devtmpfs itself
++before and after it adds the device, and refuses a name that /dev has
++already (another device's node, or a directory). The nodes the host
 +has when the driver starts exist before the probe returns, so before
 +init runs.
 +
@@ -72,10 +75,10 @@ index 0000000..5462245
 +
 +The driver picks each open file's handle, so the host's READY events,
 +which carry a file's readiness (EPOLL* bits) with a sequence number, can
-+name the file before OPEN's answer arrives; answers carry it too, and
-+the newer sequence number wins. poll() and O_ASYNC report it. Handles
-+go round the 32-bit space before one is used again, so an event for a
-+closed file cannot reach another.
++name the file before OPEN's answer arrives; answers carry it too,
++failed ones included, and the newer sequence number wins. poll() and
++O_ASYNC report it. Handles go round the 32-bit space before one is used
++again, so an event for a closed file cannot reach another.
 +
 +Without the host's device nothing is registered; kw_defconfig enables
 +the driver.
@@ -83,9 +86,9 @@ index 0000000..5462245
 + arch/wasm/configs/kw_defconfig     |    2 +
 + drivers/char/Kconfig               |   10 +
 + drivers/char/Makefile              |    1 +
-+ drivers/char/rlcdev.c              | 1370 ++++++++++++++++++++++++++++
++ drivers/char/rlcdev.c              | 1439 ++++++++++++++++++++++++++++
 + include/uapi/linux/virtio_rlcdev.h |  120 +++
-+ 5 files changed, 1503 insertions(+)
++ 5 files changed, 1572 insertions(+)
 + create mode 100644 drivers/char/rlcdev.c
 + create mode 100644 include/uapi/linux/virtio_rlcdev.h
 +
@@ -137,10 +140,10 @@ index 0000000..5462245
 + 
 +diff --git a/drivers/char/rlcdev.c b/drivers/char/rlcdev.c
 +new file mode 100644
-+index 000000000..276c7fcb7
++index 000000000..4103b9eb7
 +--- /dev/null
 ++++ b/drivers/char/rlcdev.c
-+@@ -0,0 +1,1370 @@
++@@ -0,0 +1,1439 @@
 ++// SPDX-License-Identifier: GPL-2.0
 ++/*
 ++ * rlcdev: character devices served by the host of an unkernel instance.
@@ -178,7 +181,9 @@ index 0000000..5462245
 ++#include <linux/kdev_t.h>
 ++#include <linux/kref.h>
 ++#include <linux/module.h>
+++#include <linux/mount.h>
 ++#include <linux/mutex.h>
+++#include <linux/namei.h>
 ++#include <linux/poll.h>
 ++#include <linux/sched.h>
 ++#include <linux/sched/signal.h>
@@ -201,6 +206,9 @@ index 0000000..5462245
 ++#define RLCDEV_MAX_NODES	256
 ++#define RLCDEV_MIN_IO		4096
 ++#define RLCDEV_MAX_IO		(1024 * 1024)
+++
+++/* devtmpfs, where a node's /dev entry is looked up before and after it is made; NULL without it. */
+++static struct vfsmount *rlcdev_devtmpfs;
 ++
 ++struct rlcdev {
 ++	struct virtio_device *vdev;
@@ -565,7 +573,13 @@ index 0000000..5462245
 ++
 ++	r->finished = true;
 ++	r->error = err ?: rlcdev_check(r, len);
-++	if (!r->error && r->file && !r->nowait && !r->abandoned && r->resp.events_seq) {
+++	/*
+++	 * An answer's readiness holds whether the call failed or not: the
+++	 * EAGAIN of a read that found nothing clears EPOLLIN, and the host
+++	 * sends no READY event for what an answer carried.
+++	 */
+++	if (!err && len >= sizeof(r->resp) && r->resp.id == r->hdr.id &&
+++	    r->file && !r->nowait && !r->abandoned && r->resp.events_seq) {
 ++		xa_lock_irqsave(&kc->files, flags);
 ++		rlcdev_update(r->file, le32_to_cpu(r->resp.events), le32_to_cpu(r->resp.events_seq));
 ++		xa_unlock_irqrestore(&kc->files, flags);
@@ -736,7 +750,11 @@ index 0000000..5462245
 ++	if (err)
 ++		goto fail;
 ++	if (le64_to_cpu(r->resp.value) != f->handle) {
-++		/* The host has the file, under another handle: release it. */
+++		/*
+++		 * A broken answer: OPEN's value echoes the handle. The host's
+++		 * file is the handle's all the same (OPEN gave it), so RELEASE
+++		 * of the handle closes it.
+++		 */
 ++		rlcdev_free_request(r);
 ++		rlcdev_release_file(kc, f);
 ++		return -EIO;
@@ -1045,10 +1063,37 @@ index 0000000..5462245
 ++	}
 ++}
 ++
+++/*
+++ * device_add() has devtmpfs make the node's entry but ignores its answer, so
+++ * a name that /dev has already (another device's node, a directory, or a
+++ * file where the name has a directory) would get none. With @devt 0, 0 if
+++ * devtmpfs has nothing at @nodename; else 0 if the entry is @devt's
+++ * character device. Otherwise why not (-EEXIST, -ENOTDIR, ...).
+++ */
+++static int rlcdev_devnode_entry(const char *nodename, dev_t devt)
+++{
+++	struct inode *inode;
+++	struct path path;
+++	int err;
+++
+++	if (!rlcdev_devtmpfs)
+++		return 0;
+++	err = vfs_path_lookup(rlcdev_devtmpfs->mnt_root, rlcdev_devtmpfs, nodename, 0, &path);
+++	if (err)
+++		return !devt && err == -ENOENT ? 0 : err;
+++	inode = d_inode(path.dentry);
+++	if (!devt || !S_ISCHR(inode->i_mode) || inode->i_rdev != devt)
+++		err = -EEXIST;
+++	path_put(&path);
+++	return err;
+++}
+++
+++static void rlcdev_node_destroy(struct rlcdev *kc, struct rlcdev_node *node);
+++
 ++/* NODE_ADD; nodes_lock held. */
 ++static int rlcdev_node_add(struct rlcdev *kc, const struct rlcdev_event *ev, dev_t *devt)
 ++{
-++	char name[RLCDEV_NAME_MAX];
+++	char name[RLCDEV_NAME_MAX], nodename[RLCDEV_NAME_MAX];
 ++	struct rlcdev_node *node;
 ++	unsigned long index;
 ++	unsigned int minor;
@@ -1060,11 +1105,16 @@ index 0000000..5462245
 ++		return -EINVAL;
 ++	if (xa_load(&kc->nodes, id))
 ++		return -EEXIST;
+++	strscpy(nodename, name);
 ++	strreplace(name, '/', '!');
 ++	xa_for_each(&kc->nodes, index, node) {
 ++		if (!strcmp(dev_name(&node->dev), name))
 ++			return -EEXIST;
 ++	}
+++	/* Before the device exists, so that no uevent names what /dev has */
+++	err = rlcdev_devnode_entry(nodename, 0);
+++	if (err)
+++		return err;
 ++	minor = find_first_zero_bit(kc->minors, kc->max_nodes);
 ++	if (minor >= kc->max_nodes)
 ++		return -ENOSPC;
@@ -1108,6 +1158,13 @@ index 0000000..5462245
 ++		return err;
 ++	}
 ++	set_bit(minor, kc->minors);
+++	/* And after: devtmpfs made the entry, not someone else in between */
+++	err = rlcdev_devnode_entry(nodename, node->dev.devt);
+++	if (err) {
+++		xa_erase(&kc->nodes, id);
+++		rlcdev_node_destroy(kc, node);
+++		return err;
+++	}
 ++	*devt = node->dev.devt;
 ++	return 0;
 ++}
@@ -1490,13 +1547,26 @@ index 0000000..5462245
 ++
 ++static int __init rlcdev_init(void)
 ++{
+++	struct file_system_type *type;
 ++	int err = class_register(&rlcdev_class);
 ++
 ++	if (err)
 ++		return err;
+++	/* A mount of the one devtmpfs, the tree every mount of it shows */
+++	type = get_fs_type("devtmpfs");
+++	if (type) {
+++		struct vfsmount *mnt = vfs_kern_mount(type, SB_KERNMOUNT, type->name, NULL);
+++
+++		put_filesystem(type);
+++		if (!IS_ERR(mnt))
+++			rlcdev_devtmpfs = mnt;
+++	}
 ++	err = register_virtio_driver(&rlcdev_driver);
-++	if (err)
+++	if (err) {
+++		if (rlcdev_devtmpfs)
+++			kern_unmount(rlcdev_devtmpfs);
 ++		class_unregister(&rlcdev_class);
+++	}
 ++	return err;
 ++}
 ++module_init(rlcdev_init);
@@ -1504,6 +1574,8 @@ index 0000000..5462245
 ++static void __exit rlcdev_exit(void)
 ++{
 ++	unregister_virtio_driver(&rlcdev_driver);
+++	if (rlcdev_devtmpfs)
+++		kern_unmount(rlcdev_devtmpfs);
 ++	class_unregister(&rlcdev_class);
 ++}
 ++module_exit(rlcdev_exit);

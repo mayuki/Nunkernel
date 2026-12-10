@@ -46,7 +46,10 @@ public sealed class ManagedDeviceCollection : IReadOnlyCollection<ManagedDeviceN
     /// <exception cref="ArgumentException">The definition is not valid (its name, mode or size).</exception>
     /// <exception cref="InvalidOperationException">A node of that name exists already, or there are <see cref="ManagedDevicesOptions.MaxNodes"/> nodes.</exception>
     /// <exception cref="ManagedDeviceUnavailableException">The guest's kernel has no rlcdev driver.</exception>
-    /// <exception cref="DeviceException">The guest refused the node (EEXIST: the name is another node of the driver's; ENOMEM, ...).</exception>
+    /// <exception cref="DeviceException">
+    /// The guest refused the node: EEXIST, its /dev has the name already (another device's node, or a directory);
+    /// ENOTDIR, a directory of the name is a file there; ENOMEM, ...
+    /// </exception>
     /// <exception cref="ObjectDisposedException">The machine has ended.</exception>
     public async ValueTask<ManagedDeviceNode> AddAsync(ManagedDeviceDefinition definition, CancellationToken cancellationToken = default)
     {

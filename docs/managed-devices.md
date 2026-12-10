@@ -239,7 +239,11 @@ request queue, and the host's `AddAsync` completes: when it returns, `/dev/NAME`
 segments of `[A-Za-z0-9._-]` joined by `/` (devtmpfs makes the directories: `managed/sensor0` is
 `/dev/managed/sensor0`; in sysfs, where a name has no `/`, it is `/sys/class/rlcdev/managed!sensor0`), at most 63
 bytes, with no `.` or `..` segment; the driver refuses one that another node of its own has (`EEXIST`) or that is
-malformed (`EINVAL`), and the host refuses those before it sends anything.
+malformed (`EINVAL`), and the host refuses those before it sends anything. The driver also refuses a name that the
+guest's `/dev` has already: `EEXIST` for another device's node (`null`) or a directory (`managed` once
+`managed/sensor0` exists), `ENOTDIR` where a directory of the name is a node (`null/x`). `device_add()` ignores
+what devtmpfs answers, so the driver looks the name up in devtmpfs itself (through a mount of its own): before it
+adds the device, so that no uevent names what `/dev` has, and after, to see that the entry is the node's.
 
 `NODE_REMOVE` takes the node away (`cdev_device_del()`): the name disappears from `/dev` (and the directories
 devtmpfs made for it, once empty). Open files of the node stay open and become dead (below); they keep the node's
@@ -293,13 +297,15 @@ interrupt, and its answer comes with the next one.
 
 ### Readiness: poll, select, epoll and SIGIO
 
-Each open file keeps a readiness mask (`EPOLLIN`, `EPOLLOUT`, `EPOLLPRI`, `EPOLLERR`, `EPOLLHUP`, `EPOLLRDHUP`;
-the driver adds `EPOLLRDNORM`/`EPOLLWRNORM` to `EPOLLIN`/`EPOLLOUT`) with a sequence number. The host sets it in
-the answer to OPEN, may set it in any answer (the answer to a READ that took the last bytes clears `EPOLLIN` in the
-same message) and sends `READY` events whenever it changes otherwise. The driver takes a mask only when its sequence
-number is newer than the one it has (serial number arithmetic: 32 bits that wrap), since answers and events come on
-different queues and can pass each other; a newer mask wakes the file's wait queue (poll, select and epoll) and,
-when it gains `EPOLLIN`, `EPOLLOUT` or `EPOLLHUP`, sends `SIGIO` to the file's owner.
+Each open file keeps a readiness mask (`EPOLLIN`, `EPOLLOUT`, `EPOLLPRI`, `EPOLLERR`, `EPOLLHUP`, `EPOLLRDHUP`; the
+driver adds `EPOLLRDNORM`/`EPOLLWRNORM` to `EPOLLIN`/`EPOLLOUT`) with a sequence number. The host sets it in the
+answer to OPEN, may set it in any answer, a failed one's included (the answer to a READ that took the last bytes, or
+to one that found none and fails with `EAGAIN`, clears `EPOLLIN` in the same message), and sends `READY` events
+whenever it changes otherwise. The driver takes an answer's mask whether the call succeeded or not: the host sends no
+`READY` event for a change that an answer carried. It takes a mask only when its sequence number is newer than the one
+it has (serial number arithmetic: 32 bits that wrap), since answers and events come on different queues and can pass
+each other; a newer mask wakes the file's wait queue (poll, select and epoll) and, when it gains `EPOLLIN`, `EPOLLOUT`
+or `EPOLLHUP`, sends `SIGIO` to the file's owner.
 
 The driver, not the host, picks each open file's handle (an `xarray` that allocates them cyclically from 1, so a
 handle comes back only after the other 2³² − 1 have been used), and OPEN carries it: a `READY` event the host sends
@@ -773,7 +779,7 @@ Why these shapes:
 | The handler | The guest's call |
 |---|---|
 | returns | the value (bytes, the ioctl's value) |
-| throws `DeviceException(e)` | fails with `e` |
+| throws `DeviceException(e)` | fails with `e` (1 to 511; larger ones are the kernel's own, and are `EIO`, logged) |
 | throws `OperationCanceledException` after the guest's signal | `EINTR`, restarted under `SA_RESTART` |
 | throws `NotSupportedException` | `ENOTTY` for an ioctl, else `EINVAL` |
 | throws anything else | `EIO` (and the exception is logged) |
@@ -842,8 +848,9 @@ registered under a name), added to the sandbox's machine and, since the containe
   on two, for the nodes at boot, their modes, owners and device numbers (`stat`), reads at an offset (`cat`, `dd
   skip=`), writes, an `_IOR` ioctl (`blockdev --getsize64`, `BLKGETSIZE64`), poll (the shell's `read -t`, which
   polls before each byte) on a node that becomes readable later and on one that never does, a `FromPipe` echo, and
-  a signal during a read the host holds (`timeout`); nodes added and removed while the guest runs, one of them
-  removed while a shell holds it open.
+  a signal during a read the host holds (`timeout`); a read that fails with `EAGAIN` while every event buffer is
+  used, whose answer alone clears `EPOLLIN`; nodes added and removed while the guest runs, one of them removed while
+  a shell holds it open, and names that `/dev` has already refused.
 
 ## Milestones
 

@@ -204,9 +204,15 @@ public enum DeviceOpenFlags
     Path = 0x200000,
 }
 
-/// <summary>An errno for the guest: thrown by a handler, it is what the guest's call fails with.</summary>
+/// <summary>
+/// An errno for the guest: thrown by a handler, it is what the guest's call fails with. Its value is 1 to
+/// <see cref="MaxError"/>; another fails the call with EIO, and is logged.
+/// </summary>
 public sealed class DeviceException(LinuxErrno error, string? message = null) : IOException(message ?? error.ToString())
 {
+    /// <summary>The largest errno a guest program can get (larger ones are the kernel's own, as ERESTARTSYS).</summary>
+    public const LinuxErrno MaxError = (LinuxErrno)511;
+
     public LinuxErrno Error { get; } = error;
 }
 

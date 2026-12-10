@@ -112,6 +112,28 @@ public class ManagedDeviceTests
         return status;
     }
 
+    /// <summary>
+    /// The answer to a read that fails takes the file's readiness to the guest as one that succeeds does: here a
+    /// read drops EPOLLIN and fails with EAGAIN while every event buffer is used (an inline handler, which the guest
+    /// cannot take events during, changes the readiness more often than there are buffers), so the host sends the
+    /// change in the answer alone and spares the READY event. The next poll sees no EPOLLIN and does not read.
+    /// </summary>
+    [Fact]
+    public async Task AFailedReadTakesTheReadinessToTheGuest()
+    {
+        var file = new DrainedFile();
+        await using var machine = await StartAsync(1,
+            new ManagedDeviceDefinition("rltest/drained", ManagedDevice.Create(_ => file)) { Dispatch = ManagedDeviceDispatch.Inline });
+        string output = await ShellAsync(machine, """
+            exec 3</dev/rltest/drained
+            read -t 20 -n 1 line <&3; echo "first: $?"
+            read -t 1 -n 1 line <&3; echo "second: $? [$line]"
+            exec 3<&-
+            """);
+        Assert.Matches(@"^first: [1-9][0-9]*\nsecond: [1-9][0-9]* \[\]\n$", output);
+        Assert.Equal(1, Volatile.Read(ref file.Reads));
+    }
+
     /// <summary>Nodes added and removed while the guest runs; a file open on a removed node fails, and is released.</summary>
     [Fact]
     public async Task NodesComeAndGoWhileTheMachineRuns()
@@ -126,6 +148,15 @@ public class ManagedDeviceTests
         // A name the guest has already is refused
         var duplicate = await Assert.ThrowsAsync<InvalidOperationException>(async () => await devices.AddAsync("hot/plug", ManagedDevice.Create(_ => new TextFile(Greeting)), Token));
         Assert.Contains("already", duplicate.Message);
+
+        // Names the guest's /dev has already: another device's node, the directory of a node, a node as a directory
+        foreach (var (name, error) in new[] { ("null", LinuxErrno.EEXIST), ("hot", LinuxErrno.EEXIST), ("null/x", LinuxErrno.ENOTDIR) })
+        {
+            var refused = await Assert.ThrowsAsync<DeviceException>(async () => await devices.AddAsync(name, ManagedDevice.Create(_ => new TextFile(Greeting)), Token));
+            Assert.Equal(error, refused.Error);
+            Assert.Null(devices.Find(name));
+        }
+        Assert.Equal("crw-rw-rw- 1:3\nhot!plug\n", await ShellAsync(machine, "stat -c '%A %t:%T' /dev/null; ls /sys/class/rlcdev"));
 
         // Remove it while a shell holds it open
         var holder = machine.ExecuteAsync("sh", ["-c", "exec 3</dev/hot/plug; echo opened; sleep 3; cat <&3; echo rc=$?"],
@@ -240,6 +271,27 @@ public class ManagedDeviceTests
             }
             if (_bytes.Reader.Count == 0) Readiness = PollEvents.Out;
             return n;
+        }
+    }
+
+    /// <summary>
+    /// Readable until its first read, which changes its readiness twice as often as there are event buffers (64),
+    /// drops EPOLLIN and fails with EAGAIN; a later read gets a byte.
+    /// </summary>
+    private sealed class DrainedFile : ManagedDeviceFile
+    {
+        public int Reads;
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, DeviceIoContext io, CancellationToken cancellationToken)
+        {
+            if (Interlocked.Increment(ref Reads) > 1)
+            {
+                buffer.Span[0] = (byte)'x';
+                return ValueTask.FromResult(1);
+            }
+            for (int i = 0; i < 128; i++) Readiness = PollEvents.In | PollEvents.Out | (i % 2 == 0 ? PollEvents.Priority : 0);
+            Readiness = PollEvents.Out;
+            throw new DeviceException(LinuxErrno.EAGAIN);
         }
     }
 

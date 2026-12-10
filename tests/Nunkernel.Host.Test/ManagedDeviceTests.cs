@@ -473,6 +473,8 @@ public sealed class ManagedDeviceTests : IDisposable
                 3 => throw new InvalidOperationException("boom"),
                 4 => ValueTask.FromResult(-1L),
                 5 => ValueTask.FromResult((long)ioctl.ReadInput<long>()),
+                6 => throw new DeviceException(DeviceException.MaxError),
+                7 => throw new DeviceException(DeviceException.MaxError + 1),
                 _ => throw new DeviceException((LinuxErrno)5000),
             },
         };
@@ -485,7 +487,11 @@ public sealed class ManagedDeviceTests : IDisposable
         Assert.Contains(Logged, l => l.Contains("/dev/dev0") && l.Contains("boom"));
         Assert.Equal(-EIO, Call(Rlcdev.OpIoctl, node.Id, handle, arg0: IoctlCommand.None('T', 4).Value).Error);
         Assert.Equal(-EINVAL, Call(Rlcdev.OpIoctl, node.Id, handle, arg0: IoctlCommand.Write<int>('T', 5).Value, payload: new byte[4]).Error);
-        Assert.Equal(-EIO, Call(Rlcdev.OpIoctl, node.Id, handle, arg0: IoctlCommand.None('T', 6).Value).Error);
+        // Up to 511: the errnos past it are the guest kernel's own (ERESTARTSYS, ...), which its driver makes EIO too
+        Assert.Equal(-511, Call(Rlcdev.OpIoctl, node.Id, handle, arg0: IoctlCommand.None('T', 6).Value).Error);
+        Assert.Equal(-EIO, Call(Rlcdev.OpIoctl, node.Id, handle, arg0: IoctlCommand.None('T', 7).Value).Error);
+        Assert.Contains(Logged, l => l.Contains("/dev/dev0") && l.Contains(nameof(DeviceException)));
+        Assert.Equal(-EIO, Call(Rlcdev.OpIoctl, node.Id, handle, arg0: IoctlCommand.None('T', 8).Value).Error);
         Assert.Equal(-EIO, Call(Rlcdev.OpRead, node.Id, handle, arg1: 4, room: 4).Error);
         Assert.Equal(-EINVAL, Call(Rlcdev.OpWrite, node.Id, handle, arg1: 1, payload: "x"u8).Error);
         // A failed answer has no payload

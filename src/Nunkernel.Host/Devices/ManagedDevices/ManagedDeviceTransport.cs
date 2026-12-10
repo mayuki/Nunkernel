@@ -468,7 +468,7 @@ internal sealed class ManagedDeviceTransport : IVirtioDevice
     {
         switch (ex)
         {
-            case DeviceException d when d.Error is > 0 and < (LinuxErrno)4096:
+            case DeviceException d when d.Error is > 0 and <= DeviceException.MaxError:
                 return -(int)d.Error;
             case OperationCanceledException when call.Cancellation.IsCancellationRequested:
                 return -EINTR;
