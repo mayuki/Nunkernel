@@ -8,7 +8,10 @@ could, with effort and difficulty left out of the question, and the account of w
 that translates the guest's AArch64 code straight to x64 machine code** (`kernel/cpu`, `--cpu-native`), first on
 the host's side with kwemu left in place for what the engine does not run, then a part of the kernel that runs
 everything itself (The engine alone, below), and now the only CPU of a kernel that is built without kwemu (A kernel
-without kwemu, below).
+without kwemu, below). What was built for the way there, and is named in the sections before those two, is gone
+again with kwemu: the option `--cpu-native` (the CLI takes and ignores it), the rewriting of a kernel with kwemu
+as it is loaded (`KernelCpuHooks`), kwemu's interpreter behind the blocks (`NUNKERNEL_CPU_KWEMU=1`), and on the
+host's side kwemu's JIT, which the comparisons are with.
 
 ## In short
 
@@ -93,9 +96,8 @@ kernel (Wasm → CIL)                               the kernel's CPU (kernel/cpu
          └── event (KW_EV_SYSCALL, _FAULT, _BUDGET, _ILLEGAL, ...) with regs exact
 ```
 
-**How it is put in.** (Into a kernel that has kwemu, as the repository's was when this was written and as
-upstream's is. The repository's kernel has none now and calls the engine by imports: A kernel without kwemu,
-below.) The kernel is `unkernel.wasm` as it is. With `--cpu-native`
+**How it is put in.** (How it was, into a kernel that had kwemu. The kernel has none now and calls the engine by
+imports: A kernel without kwemu, below.) The kernel is `unkernel.wasm` as it is. With `--cpu-native`
 (`LinuxMachineOptions.EnableGuestCpu`) its Wasm is rewritten before it is compiled (`KernelCpuHooks`, by function
 name): kwemu's run loop (`tier.run`) becomes a call to the host, with its own body kept as another function that
 the host calls when it wants kwemu to run something; `kw_set_pgd`, `kw_flush_tlb_all` and `kw_flush_tlb_range`
@@ -1699,19 +1701,21 @@ functions is a call of an import of the module `kw_emu` with the same name and a
 more: the size of a CPU's block and the version of the contract, which the kernel was built with). `kw_abi_version`
 stays a function that returns the header's number, which the kernel compares before it has a CPU and upstream's
 bundler reads out of the module, and `kw_debug_last_stop` (which of kwemu's tiers saw the last stop) says none.
-Nothing of upstream is changed: `eng/build-kernel.sh` runs upstream's own build of the pinned commit with that
-library, and needs no Zig for it (`--kwemu` builds the kernel with kwemu and Nunkernel's patches to it, as
-before). Binaryen, which lowers the kernel, puts most of the eleven into their callers, so that the kernel's
+`eng/build-kernel.sh` runs upstream's own build of the pinned commit with that library, and needs no Zig for it.
+Of upstream one number is changed, by the patch in `kernel/patches`: the size of a CPU's block in the kernel's
+memory, which is kwemu's 9 MiB upstream and one page here (the engine keeps its TLBs and its code outside the
+kernel's memory, and in the block 144 bytes), so that the guest has 9 MiB more for each CPU: 254,100K of 256 MiB
+where it had 244,888K. Binaryen, which lowers the kernel, puts most of the eleven into their callers, so that the kernel's
 functions call the imports themselves.
 
-| | With kwemu (and Nunkernel's patches) | Without |
+| | With kwemu (and Nunkernel's patches to it) | Without |
 |---|---|---|
-| `kernel/unkernel.wasm` | 12,924,251 bytes | 12,047,670 bytes |
+| `kernel/unkernel.wasm` | 12,924,251 bytes | 12,049,120 bytes |
 | The kernel's functions, and their code | 15,505; 7.22 MB | 14,119; 6.43 MB |
 | Functions too large for the JIT as one method | 9 | 4 |
 | `kernel/unkernel.cil.dll` | 12.1 MiB | 10.9 MiB |
 | Imports of the CPU's | `kw_host_jit_caps`, `_compile`, `_free` | the nine of `kw_emu` |
-| A CPU's block (`KW_CPU_SIZE`) | 32 MiB | 9 MiB, of which 144 bytes are used |
+| A CPU's block (`KW_CPU_SIZE`) | 32 MiB | 4 KiB, of which 144 bytes are used |
 
 **The engine's end** (`KernelCpu.Seat.Imports`) is the whole contract:
 
@@ -1730,23 +1734,28 @@ functions call the imports themselves.
   those parts, which it reads back from the block: the engine of a restored machine is another process's.
 
 **The host** binds the imports of `kw_emu` to what the kernel's side gives for them, by name, and knows no more
-of them than that. A kernel with those imports has no other CPU: it runs on the engine whatever the options say
-(`--cpu-native` is for a kernel with kwemu), `--no-jit` has the engine make no code and interpret, the options of
-kwemu's JIT do nothing, and without the kernel side's assembly the machine does not start. Nothing is rewritten
-when such a kernel is loaded, so its saved assembly (`kernel/unkernel.cil.dll`) is what runs: with `--cpu-native`
-the rewritten kernel was compiled at every start, a second or two.
+of them than that. `--no-jit` has the engine make no code and interpret. Nothing is rewritten when the kernel is
+loaded, so its saved assembly (`kernel/unkernel.cil.dll`) is what runs: with `--cpu-native` the rewritten kernel
+was compiled at every start, a second or two. Without the kernel side's assembly the machine does not start.
 
-**Checks.** The script builds the same file twice, byte for byte, and with `--kwemu` (Zig 0.16.0) the kernel the
-repository had before but for 172 bytes: the revision of the patched linker in the banner, which is another in
-every build of that linker, and what follows from it. That one runs on kwemu's JIT as before. The kernel without
+**kwemu's code is gone from the repository** with it: the host's `JitHost` (which compiled kwemu's Wasm modules
+to CIL) and `Nunkernel.Runtime.Native` (the spike that compiled them to x64), their options and tests; on the
+kernel's side `KernelCpuHooks` and every path of `KernelCpu` that called kwemu's run loop; and the six patches to
+kwemu in `kernel/patches`. A kernel that has kwemu in it (upstream's own) is refused by the host, which says why.
+What stays in `Nunkernel.Runtime` of the work for kwemu's modules is the compiler's own (modules linked to another
+module's memory, locals that mirror memory, tail calls, dispatch loops), with its tests.
+
+**Checks.** The script builds the same file twice, byte for byte. (While the script could still build the kernel
+with kwemu, it gave the kernel the repository had before but for 172 bytes: the revision of the patched linker in
+the banner, which is another in every build of that linker, and what follows from it.) The kernel without
 kwemu boots and says of itself what the other said (`/proc/cpuinfo`, the features of its banner line).
 The shell's workloads take what they took, on x64 code and on CIL, with one CPU and with two (awk 0.56 to 0.63 s
 and 1.27 to 1.38; the same instructions, 16.45 G); `--no-jit` runs them in the interpreter with no block made.
 Node.js's script prints the eleven hashes it printed on the kernel with kwemu, in 9.2 s on x64 code and 30.0 s on
-CIL, and the SDK's script ends every step with 0 in 40.7 s (28.8 G instructions). The kernel's tests pass (58 of
-66; the six of kwemu's JIT are skipped, and pass with `NUNKERNEL_KERNEL` set to the kernel with kwemu, as do the
-engine's and the SMP tests there, which is the rewritten kernel still running), snapshots among them: a machine
-restored from a snapshot goes on, with one CPU and with two. A test for each optional part, on every back
+CIL, and the SDK's script ends every step with 0 in 37 to 41 s (28.8 G instructions). The kernel's tests pass (58
+of 60, two skipped for what is not built here), snapshots among them: a machine restored from a snapshot goes on,
+with one CPU and with two. A browser in the guest has been run on it on Windows on Arm, on hardware (not among these checks: the repository's
+owner did). A test for each optional part, on every back
 end, has the part's instruction run, be no instruction once the part is left out (while one of the same class
 that is of no part runs on), and run again; the fuzz beside Unicorn has no difference in 500,000 tests on x64
 code, CIL and the interpreter. From the kernel's command line, `kw.isa=-crc32,-lse` takes `crc32` and `atomics`
@@ -1754,11 +1763,9 @@ out of `/proc/cpuinfo`, `ID_AA64ISAR0_EL1` reads 0x100002120 in a guest program,
 SWP are SIGILL where they were SIGBUS for their address, while LDAR, LDXR and STLR are as before; `kw.isa=armv8`
 leaves `fp asimd cpuid`.
 
-**What is left.** The CPU's block is still upstream's 9 MiB for each CPU, of which the engine uses 144 bytes: a
-smaller `KW_CPU_SIZE` would be a change of upstream's header. The engine is an assembly beside the kernel's, and
-the kernel reaches it through imports that the host binds: one assembly of both, with the imports resolved
-between them, is the step that is left (A part of the kernel, above). The host still has what serves kwemu's JIT
-(`JitHost`), for a kernel that has kwemu: upstream's own runs as before.
+**What is left.** The engine is an assembly beside the kernel's, and the kernel reaches it through imports that
+the host binds: one assembly of both, with the imports resolved between them, is the step that is left (A part of
+the kernel, above).
 
 ## What is left
 

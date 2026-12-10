@@ -46,7 +46,6 @@ internal sealed class ContainerHostRecord
     [JsonPropertyName("extraHosts")] public List<string> ExtraHosts { get; set; } = [];
     [JsonPropertyName("memoryMiB")] public int MemoryMiB { get; set; }
     [JsonPropertyName("cpus")] public int Cpus { get; set; } = 1;
-    [JsonPropertyName("guestCpu")] public bool GuestCpu { get; set; }
     [JsonPropertyName("autoRemove")] public bool AutoRemove { get; set; }
     [JsonPropertyName("mounts")] public List<MountRecord> Mounts { get; set; } = [];
 

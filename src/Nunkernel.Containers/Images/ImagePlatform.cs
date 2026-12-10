@@ -1,8 +1,8 @@
 namespace Nunkernel.Containers.Images;
 
 /// <summary>
-/// The platform containers run on: <c>linux/arm64</c>, since the guest's user space is aarch64 code (run by kwemu or
-/// the guest CPU engine) and neither runs x86 code.
+/// The platform containers run on: <c>linux/arm64</c>, since the guest's user space is aarch64 code, and the kernel's
+/// CPU engine runs no x86 code.
 /// </summary>
 public static class ImagePlatform
 {

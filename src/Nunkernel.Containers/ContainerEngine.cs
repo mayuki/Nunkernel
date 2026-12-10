@@ -31,12 +31,6 @@ public sealed record ContainerEngineOptions
     public Action<KernelPrecompileProgress>? PrecompileProgress { get; init; }
 
     /// <summary>
-    /// Run containers' guest code on the host's own engine (<see cref="LinuxMachineOptions.EnableGuestCpu"/>; experimental,
-    /// several times as fast where it runs) unless a container says otherwise. Default: <c>NUNKERNEL_CONTAINERS_CPU_NATIVE=1</c>.
-    /// </summary>
-    public bool GuestCpu { get; init; } = Environment.GetEnvironmentVariable("NUNKERNEL_CONTAINERS_CPU_NATIVE") is "1" or "true";
-
-    /// <summary>
     /// Make containers' roots of their image's layers, shared: each layer an erofs image (made as the image is pulled),
     /// mounted read-only under an overlay whose upper directory is on the container's disk, instead of unpacking the
     /// layers onto each container's disk. Containers made before keep the root they have. Default: true, unless

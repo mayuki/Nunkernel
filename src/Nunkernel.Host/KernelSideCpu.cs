@@ -5,12 +5,12 @@ using Nunkernel.Runtime.Execution;
 namespace Nunkernel.Host;
 
 /// <summary>
-/// The kernel's own CPU for guest code, which the kernel's side brings: the engine that stands where kwemu stands in
-/// the kernel (docs/guest-cpu-engine.md). It is a part of the kernel, under the kernel's license, in an assembly of
-/// the kernel's side (<see cref="AssemblyFile"/>, laid beside the application until it is one with the kernel's own
+/// The kernel's CPU for guest code, which the kernel's side brings: the engine that runs the guest's AArch64 code
+/// (docs/guest-cpu-engine.md). It is a part of the kernel, under the kernel's license, in an assembly of the
+/// kernel's side (<see cref="AssemblyFile"/>, laid beside the application until it is one with the kernel's own
 /// assembly), and the host has no reference to it and knows nothing of what it does. The host only hosts it: it
-/// finds the kernel side's type by name, hands it the kernel's module before that is compiled, each instance's
-/// memory, and the one import that its functions call, and it shows what it reports of itself.
+/// finds the kernel side's type by name, gives it each instance's memory, binds the kernel's imports of
+/// <see cref="ImportModule"/> to the functions it gives for them, and shows what it reports of itself.
 /// </summary>
 /// <remarks>
 /// What is asked of the kernel's side is the public members named here, of types of the runtime's own (see the
@@ -55,33 +55,13 @@ internal sealed class KernelSideCpu : IDisposable
     public static string Description => Static<string>("Description");
 
     /// <summary>
-    /// The module of the imports by which a kernel calls its CPU where the CPU is not in the kernel's file (the
-    /// repository's kernel, which is built without kwemu: kernel/cpu/kw_emu.c): each is bound to the function of
-    /// its name in <see cref="Seat.Imports"/>. Such a kernel has no other CPU for guest code than its side's.
+    /// The module of the imports by which the kernel calls its CPU, which is not in the kernel's file
+    /// (kernel/cpu/kw_emu.c): each is bound to the function of its name in <see cref="Seat.Imports"/>.
     /// </summary>
     public const string ImportModule = "kw_emu";
 
     /// <summary>Whether a kernel's CPU for guest code is outside its module: it imports the functions of <see cref="ImportModule"/>.</summary>
     public static bool IsOutside(Nunkernel.Runtime.Wasm.WasmModule kernel) => kernel.Imports.Any(i => i.Module == ImportModule);
-
-    /// <summary>The import of the kernel that a prepared kernel's functions call: bound to <see cref="Seat.Hook"/>.</summary>
-    public static string Import => (string)s_type.Value!.GetField("Import")!.GetRawConstantValue()!;
-
-    /// <summary>
-    /// The kernel's module as its side wants it compiled, with its CPU's functions coming to the kernel's side; null,
-    /// and why, where the module is not one it knows.
-    /// </summary>
-    public static byte[]? Prepare(byte[] kernel, out string? reason)
-    {
-        object?[] arguments = [kernel, null];
-        var prepared = (byte[]?)s_type.Value!.GetMethod("Prepare", BindingFlags.Public | BindingFlags.Static)!.Invoke(null, arguments);
-        reason = (string?)arguments[1];
-        return prepared;
-    }
-
-    /// <summary>Whether a module is one that <see cref="Prepare"/> made, by its exports.</summary>
-    public static bool IsPrepared(IEnumerable<string> exports)
-        => (bool)s_type.Value!.GetMethod("IsPrepared", BindingFlags.Public | BindingFlags.Static)!.Invoke(null, [exports])!;
 
     private readonly object _cpu;
     private readonly Func<object> _newSeat;
@@ -118,18 +98,13 @@ internal sealed class KernelSideCpu : IDisposable
     public sealed class Seat
     {
         private readonly object _seat;
-        private readonly Action<nint, ulong, Func<long, long, int>?, Action<long>?> _attach;
+        private readonly Action<nint, ulong> _attach;
 
         internal Seat(object seat)
         {
             _seat = seat;
-            Type type = seat.GetType();
-            _attach = type.GetMethod("Attach")!.CreateDelegate<Action<nint, ulong, Func<long, long, int>?, Action<long>?>>(seat);
-            Hook = type.GetMethod("Hook")!.CreateDelegate<Func<long, long, int, int>>(seat);
+            _attach = seat.GetType().GetMethod("Attach")!.CreateDelegate<Action<nint, ulong>>(seat);
         }
-
-        /// <summary>What the kernel's import is bound to: (a, b, slot) of a call from one of the prepared kernel's functions.</summary>
-        public Func<long, long, int, int> Hook { get; }
 
         /// <summary>The functions for the imports of <see cref="ImportModule"/>, by the imports' names.</summary>
         public IReadOnlyDictionary<string, Delegate> Imports
@@ -141,15 +116,7 @@ internal sealed class KernelSideCpu : IDisposable
             foreach (var (name, function) in Imports) imports.AddFunction(ImportModule, name, function);
         }
 
-        /// <summary>The instantiated kernel: its memory, and the exports the kernel's side asks for by name where the kernel has them.</summary>
-        public unsafe void Attach(WasmInstance instance)
-        {
-            Type type = _seat.GetType().DeclaringType!;
-            string run = (string)type.GetField("RunExport")!.GetRawConstantValue()!, flush = (string)type.GetField("FlushExport")!.GetRawConstantValue()!;
-            // (a kernel whose CPU is outside its file has no kwemu, and none of its exports)
-            _attach((nint)instance.Memory.Pointer, instance.Memory.Size,
-                instance.HasExport(run) ? instance.GetFunction<Func<long, long, int>>(run) : null,
-                instance.HasExport(flush) ? instance.GetFunction<Action<long>>(flush) : null);
-        }
+        /// <summary>The instantiated kernel: its memory.</summary>
+        public unsafe void Attach(WasmInstance instance) => _attach((nint)instance.Memory.Pointer, instance.Memory.Size);
     }
 }

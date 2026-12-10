@@ -44,8 +44,9 @@ internal sealed class ContainerFlags
     public readonly Option<string?> StopSignal = new("--stop-signal") { Description = "The signal that stops the container" };
     public readonly Option<int?> StopTimeout = new("--stop-timeout") { Description = "Seconds between the stop signal and SIGKILL" };
     public readonly Option<string?> Platform = new("--platform") { Description = "Only linux/arm64 runs (the guest is aarch64)" };
+    // (once the way to ask for the kernel's CPU engine, which now is the only CPU: taken and ignored)
+    public readonly Option<bool> CpuNative = new("--cpu-native") { Description = "Ignored: guest code always runs on the kernel's CPU engine", Hidden = true };
     public readonly Option<string?> Pull = new("--pull") { Description = "missing (default), always, never" };
-    public readonly Option<bool> CpuNative = new("--cpu-native") { Description = "Run the guest's code on the host's own engine (experimental; see docs/guest-cpu-engine.md)" };
 
     public readonly Argument<string> Image = ImageCommands.ImageArgument();
     public readonly Argument<string[]> Command = new("COMMAND") { Arity = ArgumentArity.ZeroOrMore, Description = "The command and its arguments (everything after IMAGE)" };
@@ -188,7 +189,6 @@ internal sealed class ContainerFlags
             StopTimeout = parse.GetValue(StopTimeout) is { } seconds ? TimeSpan.FromSeconds(seconds) : null,
             MemoryMiB = parse.GetValue(Memory) is { } memory ? ParseMemory(memory) : null,
             Cpus = parse.GetValue(Cpus) is { } cpus ? (int)Math.Ceiling(cpus) : null,
-            GuestCpu = parse.GetValue(CpuNative) ? true : null,
             AutoRemove = parse.GetValue(Remove),
             RestartPolicy = restartPolicy,
             HealthCheck = HealthCheckOf(parse),

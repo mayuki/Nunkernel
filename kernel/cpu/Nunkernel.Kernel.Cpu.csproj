@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <!--
-    The kernel's CPU for guest code (docs/guest-cpu-engine.md): kwemu's contract with the kernel answered by an
+    The kernel's CPU for guest code (docs/guest-cpu-engine.md): the kernel's contract with its CPU answered by an
     engine that translates the guest's AArch64 code to the host's machine code or to CIL, and interprets what is
     left. A part of the kernel, under its license (GPL-2.0-or-later: ../COPYING, ../../THIRD-PARTY.md), and not of
     the host: nothing of the host is referenced here, and the host has no reference to this assembly. It is laid

@@ -56,7 +56,7 @@ public sealed record KernelPrecompilerOptions
 /// <para>
 /// A kernel compiled at start-up is a dynamic assembly, which the runtime JIT-compiles function by function. CoreCLR's
 /// JIT does not optimize huge methods at run time (it falls back to MinOpts past about 60 KB of IL), and the functions
-/// that matter most are huge: kwemu's interpreter loop (kw_run) and its decoder. For the JIT they are split into
+/// largest of the kernel are huge (process creation, the device ioctls). For the JIT they are split into
 /// several methods (<see cref="KernelOptions.SplitKernelFunctions"/>); precompiled code is optimized whatever the
 /// size, so here they stay whole, which is a little faster still, and the kernel needs neither compilation at
 /// start-up nor the JIT while the first programs run.
@@ -73,7 +73,7 @@ public static class KernelPrecompiler
 {
     // Codegen options for crossgen2. The JIT tracks (keeps in registers, analyses) at most 1024 locals of a method by
     // default; once the JIT has added its temporaries the kernel's biggest functions have more, and the untracked ones
-    // live on the stack: kwemu's interpreter runs about twice as fast with a higher limit.
+    // live on the stack. (Measured with kwemu's interpreter, when the kernel had it: about twice as fast with a higher limit.)
     private static readonly string[] s_codegenOptions = ["JitMaxLocalsToTrack=16384"];
     // Bump when the way images are built changes
     // 2: the helpers of Nunkernel.Runtime are inlined (--opt-cross-module)
@@ -168,8 +168,8 @@ public static class KernelPrecompiler
                     "--parallelism", Math.Max(1, options?.Parallelism ?? Environment.ProcessorCount).ToString(),
                     // Let the compiler inline Nunkernel.Runtime's code (WasmOps: select, bit counts, rotations...),
                     // which is outside the image's version bubble. Otherwise each use is a call through an import
-                    // cell and the runtime's stub for the method, in code that is rarely recompiled: kwemu's
-                    // interpreter stays in the image's code for good. The runtime checks the helpers' IL against
+                    // cell and the runtime's stub for the method, in code that is rarely recompiled: the kernel's
+                    // hot loops stay in the image's code for good. The runtime checks the helpers' IL against
                     // what was inlined when it loads a method; the image is built for this build of Nunkernel.Runtime
                     // anyway (runtimeBuild in GetImagePath), which is loaded before it, as the option requires.
                     $"--opt-cross-module:{Path.GetFileNameWithoutExtension(runtimeAssembly)}",

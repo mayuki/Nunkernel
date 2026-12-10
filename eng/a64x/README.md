@@ -31,7 +31,7 @@ With `NUNKERNEL_CPU_BACKEND=il` the tests below, as `--il` the programs, run the
 (docs/guest-cpu-engine.md, Blocks made as CIL); the words drawn are then those that backend has.
 
 `--fuzz N` runs N tests of one to eight instructions: random words that the engine has translations for (or, with
-`--words FILE`, the words of a file such as `NUNKERNEL_CPU_UNTRANSLATED` writes), and sequences of accesses as code
+`--words FILE`, the words of a file, a word in hex a line), and sequences of accesses as code
 makes them of a frame. Each test has random registers and runs on random memory, in the engine and in Unicorn's `max`
 CPU; afterwards every register, flag and byte must be the same. What the engine hands back to the interpreter is not
 run (the count says how much of a set of words is covered). `--lazy-flags` tests with NZCV stored only where a

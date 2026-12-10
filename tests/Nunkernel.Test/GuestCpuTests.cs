@@ -3,8 +3,8 @@ using Nunkernel.Networking;
 namespace Nunkernel.Test;
 
 /// <summary>
-/// The guest CPU engine (docs/guest-cpu-engine.md): the guest's code as the host's machine code instead of kwemu's
-/// interpreter and JIT. Skipped where there is no engine (it makes x64 code and arm64 code, for Linux and Windows).
+/// The kernel's CPU engine under the kernel (docs/guest-cpu-engine.md): the guest's code as the host's machine code
+/// or as CIL, and by the engine's interpreter.
 /// </summary>
 public class GuestCpuTests
 {
@@ -23,9 +23,9 @@ public class GuestCpuTests
     private static TimeSpan Minutes(int minutes) => TimeSpan.FromMinutes(minutes * Slow);
 
     // What ran outside the blocks because the blocks do not hold it: instructions without a translation, hand-backs,
-    // the ends of slices, and anything left to kwemu. (The first tier of the CIL back end, an interpreter for code
+    // the ends of slices. (The first tier of the CIL back end, an interpreter for code
     // whose block is not made yet, is not among them: "instructionsInterpreted" has both.)
-    private static long NotInBlocks(IReadOnlyDictionary<string, long> cpu) => cpu["instructionsNotInBlocks"] + cpu["instructionsByKwemu"];
+    private static long NotInBlocks(IReadOnlyDictionary<string, long> cpu) => cpu["instructionsNotInBlocks"];
 
     // Floating point, integer arithmetic, string processing and pipes (the workload of JitTests)
     private static readonly string Workload = BootedMachine.Script("""
@@ -36,7 +36,7 @@ public class GuestCpuTests
 
     private static async Task<(string Output, IReadOnlyDictionary<string, long>? Cpu)> RunAsync(bool engine)
     {
-        await using var m = BootedMachine.CreateOrSkip(o => o with { EnableJit = false, EnableGuestCpu = engine });
+        await using var m = BootedMachine.CreateOrSkip(o => o with { EnableJit = engine });
         await m.StartAsync(Token);
         var r = await m.ExecuteAsync("sh", ["-c", Workload], new GuestProcessOptions { Timeout = Minutes(3) }, Token);
         Assert.Equal(0, r.ExitCode);
@@ -55,15 +55,12 @@ public class GuestCpuTests
         Assert.True(NotInBlocks(cpu) * 100 < cpu["instructionsInBlocks"], $"{NotInBlocks(cpu):N0} instructions ran outside the blocks, of {cpu["instructionsInBlocks"]:N0}");
         Assert.StartsWith("421.208834342082 1.782438e+05\n", translated.Output);
 
-        // The interpreter: the engine's own, which is all there is in the repository's kernel (it makes no blocks
-        // then); kwemu's in a kernel that has kwemu, which the engine then has no part in
+        // The engine's interpreter alone: it makes no blocks then
         var interpreted = await RunAsync(engine: false);
-        if (interpreted.Cpu is { } alone)
-        {
-            Assert.Equal(0, alone["blocks"]);
-            Assert.Equal(0, alone["instructionsInBlocks"]);
-            Assert.True(alone["instructionsInterpreted"] > 100_000_000, $"only {alone["instructionsInterpreted"]:N0} instructions were interpreted");
-        }
+        var alone = interpreted.Cpu!;
+        Assert.Equal(0, alone["blocks"]);
+        Assert.Equal(0, alone["instructionsInBlocks"]);
+        Assert.True(alone["instructionsInterpreted"] > 100_000_000, $"only {alone["instructionsInterpreted"]:N0} instructions were interpreted");
         Assert.Equal(interpreted.Output, translated.Output);
     }
 
@@ -83,7 +80,7 @@ public class GuestCpuTests
     {
         async Task<(string Output, IReadOnlyDictionary<string, long>? Cpu, int Cpus)> RunAsync(int cpus)
         {
-            await using var m = BootedMachine.CreateOrSkip(o => o with { EnableJit = false, EnableGuestCpu = true, Cpus = cpus });
+            await using var m = BootedMachine.CreateOrSkip(o => o with { Cpus = cpus });
             await m.StartAsync(Token);
             var options = new GuestProcessOptions { Timeout = Minutes(3), ConnectTimeout = Minutes(3) };
             var r = await m.ExecuteAsync("sh", ["-c", Together], options, Token);
@@ -127,7 +124,7 @@ public class GuestCpuTests
         using var network = new NetStack(new NetStackOptions { HostLoopback = true });
         await using var machine = LinuxMachine.Create(new LinuxMachineOptions
         {
-            KernelPath = kernel!, DistroImage = debian, MemoryMiB = 1024, Network = network, EnableGuestCpu = true, Cpus = cpus,
+            KernelPath = kernel!, DistroImage = debian, MemoryMiB = 1024, Network = network, Cpus = cpus,
         });
         await machine.StartAsync(Token);
         Assert.SkipWhen(machine.GuestCpuCounters is null, "no guest CPU engine on this host");

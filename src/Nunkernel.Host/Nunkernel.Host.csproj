@@ -2,7 +2,6 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Nunkernel.Runtime\Nunkernel.Runtime.csproj" />
-    <ProjectReference Include="..\Nunkernel.Runtime.Native\Nunkernel.Runtime.Native.csproj" />
   </ItemGroup>
 
   <!-- The kernel's own CPU for guest code (kernel/cpu, GPL-2.0-or-later) is a part of the kernel and no reference

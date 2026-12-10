@@ -197,13 +197,7 @@ await using var machine = LinuxMachine.Create(new LinuxMachineOptions
     EnableShm = opts.Shm,
     Gpu = opts.Gl ? new VirtioGpuOptions { Virgl = VirglMode.Preferred } : opts.Gpu ? new VirtioGpuOptions() : null,
     EnableJit = !opts.NoJit,
-    JitCompilerThreads = opts.JitThreads,
     Cpus = opts.Cpus,
-    EnableJitRegisterHomes = !opts.JitLocalRegisters,
-    EnableJitSimd = !opts.NoJitSimd,
-    EnableJitNative = opts.JitNative,
-    EnableJitTiered = opts.JitTiered,
-    EnableGuestCpu = opts.CpuNative,
     SplitKernelFunctions = !opts.NoKernelSplit,
     Precompile = opts.Precompile,
     PrecompilerOptions = new KernelPrecompilerOptions { Progress = PrecompileProgress() },
@@ -359,15 +353,7 @@ static void PrintStatistics(LinuxMachine machine, Stopwatch sw)
     var st = machine.Statistics;
     Console.Error.WriteLine($"[host] {sw.Elapsed.TotalSeconds:F2} s, {st.TaskSwitches} task switches, {st.TasksStarted} tasks on {st.TaskThreads} threads, {st.Idles} idles"
         + (machine.Cpus > 1 ? $", {machine.CpusStarted} of {machine.Cpus} CPUs" : ""));
-    var j = machine.JitStatistics;
-    // (a kernel whose kwemu never asked for the JIT it was offered ran on the interpreter alone)
-    Console.Error.WriteLine($"[host] guest code: {machine.GuestCodeRunner}"
-        + (j.Enabled && !j.Requested && machine.GuestCpuCounters is null ? ", which the kernel never asked for: kwemu's interpreter ran it" : ""));
-    if (j.Requested)
-        Console.Error.WriteLine($"[host] jit: {j.Compiled} compiled ({j.Bytes / 1024} KiB of Wasm, {j.ILBytes / 1024} KiB of IL, {j.Split} split into {j.SplitRegions} regions, {j.Recompiled} recompiled, {j.Unoptimized} unoptimized, {j.Chained} chained, {j.Simd} with SIMD, {j.RegistersInMemory} registers in memory, {j.CompileMilliseconds:F0} ms in the background, max {j.MaxCompileMilliseconds:F1} ms), " +
-            $"{j.Live} live (max {j.MaxLive}), {j.Freed} freed, {j.Discarded} discarded, {j.Unloaded} unloaded, {j.Failed} failed");
-    if (j.NativeCompiled + j.NativeFallbacks > 0)
-        Console.Error.WriteLine($"[host] jit: {j.NativeCompiled} compiled to machine code ({j.NativeCodeBytes / 1024} KiB, {j.NativeMilliseconds:F0} ms, max {j.MaxNativeMilliseconds:F2} ms), {j.NativeFallbacks} to CIL, {j.Promoted} promoted to CIL");
+    Console.Error.WriteLine($"[host] guest code: {machine.GuestCodeRunner}");
     // (what the kernel's CPU reports of itself, as its side words it)
     if (machine.GuestCpuReport is { } cpuLines)
         foreach (string line in cpuLines) Console.Error.WriteLine(line);
@@ -434,13 +420,7 @@ internal sealed record CliOptions
     public bool Gl { get; init; }
     public bool NoNet { get; init; }
     public bool NoJit { get; init; }
-    public int JitThreads { get; init; }
     public int Cpus { get; init; } = 1;
-    public bool JitLocalRegisters { get; init; }
-    public bool NoJitSimd { get; init; }
-    public bool JitNative { get; init; }
-    public bool JitTiered { get; init; }
-    public bool CpuNative { get; init; }
     public bool NoKernelSplit { get; init; }
     public bool Precompile { get; init; }
     public bool CheckedMemory { get; init; }
@@ -473,28 +453,12 @@ internal sealed record CliOptions
           --gl               that device with 3D: the guest's Mesa (its virtio_gpu driver) renders on the host's
                              OpenGL through virglrenderer (Windows; eng/fetch-virglrenderer gets the native library).
                              Without it, or without OpenGL, the device is as with --gpu
-          --no-jit           interpret guest code only (by default code is made for it: the kernel's CPU translates
-                             it to machine code or to CIL; in a kernel with kwemu, kwemu's JIT tier compiles hot code)
+          --no-jit           interpret guest code only (by default the kernel's CPU engine translates it to machine
+                             code, or to CIL where it makes none)
           --cpus N           the guest's CPUs (default 1; at most 16). More than one run the bundle's SMP kernel, a
                              CPU on threads of its own each: guest programs run at the same time
-          --jit-threads N    kwemu's JIT, in a kernel that has it: background threads compiling its code (default:
-                             the processors less one, four at most). So are the other --jit options
-          --jit-local-registers
-                             compiled guest code copies the guest's registers into locals when it is entered and
-                             back when it is left, as kwemu emits it (slower; by default it works on kwemu's
-                             register file directly)
-          --no-jit-simd      the guest's vector and crypto instructions (AdvSIMD, AES, SHA) run through kwemu's
-                             interpreter, as without SIMD in the host (by default they are compiled too)
-          --jit-native       compile the guest JIT's code straight to x64 machine code, on a thread of its own
-                             (a spike; x64 Linux only; by default it is compiled to CIL in the background)
-          --jit-tiered       the guest JIT's code runs as machine code first, and its hot modules are compiled to
-                             CIL in the background (a spike; x64 Linux only)
-          --cpu-native       for a kernel that has kwemu in it (upstream's; the repository's has none and runs on
-                             its own CPU engine always): run the guest's code on that engine instead of kwemu's
-                             JIT, AArch64 translated straight to machine code or to CIL and interpreted where it
-                             is not (with --cpus every CPU has an engine of its own)
           --no-kernel-split  compile every function of the kernel in one method: the JIT then leaves the largest
-                             unoptimized, kwemu's interpreter among them (by default they are split; a precompiled
+                             unoptimized, process creation among them (by default they are split; a precompiled
                              kernel has them whole either way, crossgen2 optimizes them whatever their size)
           --precompile       run the kernel precompiled to native code by crossgen2 (faster guest code and boot;
                              the first run builds the image, about 10 s, and downloads crossgen2 once; the image
@@ -564,13 +528,8 @@ internal sealed record CliOptions
                     "--gl" => o with { Gl = true },
                     "--no-net" => o with { NoNet = true },
                     "--no-jit" => o with { NoJit = true },
-                    "--jit-threads" => o with { JitThreads = int.Parse(Next()) },
+                    "--cpu-native" => o, // (once the way to ask for the kernel's CPU engine, which now is the only CPU: taken and ignored)
                     "--cpus" => o with { Cpus = int.Parse(Next()), CpusGiven = true },
-                    "--jit-local-registers" => o with { JitLocalRegisters = true },
-                    "--no-jit-simd" => o with { NoJitSimd = true },
-                    "--jit-native" => o with { JitNative = true },
-                    "--jit-tiered" => o with { JitTiered = true },
-                    "--cpu-native" => o with { CpuNative = true },
                     "--no-kernel-split" => o with { NoKernelSplit = true },
                     "--precompile" => o with { Precompile = true },
                     "--checked-memory" => o with { CheckedMemory = true },

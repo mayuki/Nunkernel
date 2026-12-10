@@ -85,49 +85,14 @@ public sealed record LinuxMachineOptions
     /// </summary>
     public INetworkDevice? Network { get; init; }
     /// <summary>
-    /// Make code for the guest's code; false interprets only. The repository's kernel runs the guest's code on the
-    /// kernel's own CPU engine (kernel/cpu), which translates it to machine code or to CIL. A kernel that has kwemu
-    /// in it (upstream's) is offered kwemu's JIT tier: hot guest code translated to Wasm, then compiled to CIL.
+    /// Make code for the guest's code; false interprets only. The guest's code runs on the kernel's CPU engine
+    /// (kernel/cpu, docs/guest-cpu-engine.md), which translates it to machine code or to CIL the first time it is
+    /// reached.
     /// </summary>
     public bool EnableJit { get; init; } = true;
     /// <summary>
-    /// With the JIT: compiled blocks enter one another by tail calls instead of returning to kwemu's run loop for every
-    /// transfer (upstream's chaining), which is what branchy guest code spends much of its time on. On by default.
-    /// </summary>
-    public bool EnableJitChaining { get; init; } = true;
-    /// <summary>
-    /// With the JIT: compiled guest code works on kwemu's register file directly instead of copying the guest's
-    /// registers into locals when a module is entered and back when it is left, which is what kwemu emits and is
-    /// slower here: see <see cref="KernelOptions.EnableJitRegisterHomes"/>. On by default.
-    /// </summary>
-    public bool EnableJitRegisterHomes { get; init; } = true;
-    /// <summary>
-    /// With the JIT: the guest's vector and crypto instructions (AdvSIMD, AES, SHA, PMULL) are compiled too, to
-    /// <see cref="System.Runtime.Intrinsics.Vector128{T}"/> operations; false leaves them to kwemu's interpreter. On by default.
-    /// </summary>
-    public bool EnableJitSimd { get; init; } = true;
-    /// <summary>
-    /// For a kernel that has kwemu in it: run the guest's code on the kernel's own CPU engine instead of kwemu's
-    /// JIT (off by default): AArch64 translated straight to machine code or to CIL, and interpreted where it is
-    /// not. See <see cref="KernelOptions.EnableGuestCpu"/>. The kernel's side brings the engine and rewrites such a
-    /// kernel for it (kernel/cpu), so the kernel's saved assembly is not used. The repository's kernel has no
-    /// kwemu and no other CPU than the engine: there this only says that code is to be made whatever
-    /// <see cref="EnableJit"/> says.
-    /// </summary>
-    public bool EnableGuestCpu { get; init; }
-    /// <summary>
-    /// With the JIT (a spike, off by default): the guest's hot code is compiled straight to x64 machine code where the
-    /// native compiler can, instead of to CIL: see <see cref="KernelOptions.EnableJitNative"/>.
-    /// </summary>
-    public bool EnableJitNative { get; init; }
-    /// <summary>
-    /// With the JIT (a spike, off by default): native code first, and the hot modules compiled to CIL in the
-    /// background: see <see cref="KernelOptions.EnableJitTiered"/>.
-    /// </summary>
-    public bool EnableJitTiered { get; init; }
-    /// <summary>
-    /// The kernel's functions that are too large for CoreCLR's JIT to optimize are compiled in several methods,
-    /// kwemu's interpreter among them: see <see cref="KernelOptions.SplitKernelFunctions"/>. On by default. False
+    /// The kernel's functions that are too large for CoreCLR's JIT to optimize are compiled in several methods:
+    /// see <see cref="KernelOptions.SplitKernelFunctions"/>. On by default. False
     /// runs the kernel with every function whole (to compare): a saved assembly (<see cref="UseKernelAssembly"/>) is
     /// only used then if it was saved so. A precompiled kernel (<see cref="Precompile"/>) has whole functions
     /// either way: crossgen2 optimizes them whatever their size.
@@ -140,12 +105,6 @@ public sealed record LinuxMachineOptions
     /// host's processors. A kernel file without the patch runs on one CPU (unless it is an SMP kernel itself).
     /// </summary>
     public int Cpus { get; init; } = 1;
-    /// <summary>
-    /// The threads that compile the guest JIT's modules in the background (guest code runs interpreted until its
-    /// module is compiled). 0, the default: the machine's processors less one for the kernel, four at most. The
-    /// CPUs of an SMP kernel share them.
-    /// </summary>
-    public int JitCompilerThreads { get; init; }
     /// <summary>
     /// Wake a guest task's thread on the processor of the task that hands over to it (Linux; ignored elsewhere): see
     /// <see cref="KernelOptions.PlaceTasks"/>. On by default.
@@ -169,8 +128,8 @@ public sealed record LinuxMachineOptions
     /// <summary>Where precompiled kernels are kept, where crossgen2 comes from, progress.</summary>
     public KernelPrecompilerOptions? PrecompilerOptions { get; init; }
     /// <summary>
-    /// Run the guest on a guarded memory: address space is reserved behind it (8 GiB, inaccessible), and the kernel and
-    /// the guest JIT's code access memory without bounds checks, which makes guest code markedly faster. An access out
+    /// Run the guest on a guarded memory: address space is reserved behind it (8 GiB, inaccessible), and the kernel's
+    /// code accesses memory without bounds checks, which is markedly faster. An access out
     /// of bounds (a bug in the kernel or in generated code) then stops the whole process with an access violation,
     /// where a checked access ends the machine with a trap (<see cref="ExitKind.Trap"/>). False checks every access;
     /// so does a process that cannot reserve the address space.
@@ -291,14 +250,7 @@ public sealed class LinuxMachine : IAsyncDisposable
             Gpu = options.Gpu,
             Network = options.Network,
             EnableJit = options.EnableJit,
-            EnableJitChaining = options.EnableJitChaining,
-            EnableJitRegisterHomes = options.EnableJitRegisterHomes,
-            EnableJitSimd = options.EnableJitSimd,
-            EnableJitNative = options.EnableJitNative,
-            EnableJitTiered = options.EnableJitTiered,
-            EnableGuestCpu = options.EnableGuestCpu,
             SplitKernelFunctions = options.SplitKernelFunctions,
-            JitCompilerThreads = options.JitCompilerThreads,
             PlaceTasks = options.PlaceTasks,
             GuardedMemory = options.GuardedMemory,
             Restore = options.Restore,
@@ -360,24 +312,13 @@ public sealed class LinuxMachine : IAsyncDisposable
 
     public LinuxMachineStatistics Statistics => new(_host.TaskSwitches, _host.TaskThreads, _host.Idles, _host.TasksStarted);
 
-    /// <summary>Counters of the guest JIT.</summary>
-    public JitStatistics JitStatistics => _host.JitStatistics;
-
-    /// <summary>
-    /// What runs the guest's code, in a few words, for a log: "the guest CPU engine, x64 code" (or arm64), "kwemu's
-    /// JIT, compiled to CIL" (or to machine code), or "kwemu's interpreter". What was asked for and could not be had
-    /// is not it: the engine on a host without one leaves kwemu's JIT. Known once the machine has started.
-    /// </summary>
+    /// <summary>What runs the guest's code, in a few words, for a log: "the guest CPU engine, x64 code" (or arm64). Known once the machine has started.</summary>
     public string GuestCodeRunner => _host.GuestCodeRunner;
 
-    /// <summary>
-    /// What the kernel's own CPU engine counts, by the names its side gives them ("instructions", "blocks",
-    /// "kwemuCalls", ...: kernel/cpu), or null when kwemu runs the guest's code
-    /// (<see cref="LinuxMachineOptions.EnableGuestCpu"/>).
-    /// </summary>
+    /// <summary>What the kernel's CPU engine counts, by the names its side gives them ("instructions", "blocks", ...: kernel/cpu).</summary>
     public IReadOnlyDictionary<string, long>? GuestCpuCounters => _host.GuestCpuCounters;
 
-    /// <summary>What the kernel's own CPU engine did, as its side words it for a log; null when kwemu runs the guest's code.</summary>
+    /// <summary>What the kernel's CPU engine did, as its side words it for a log.</summary>
     public IReadOnlyList<string>? GuestCpuReport => _host.GuestCpuReport;
 
     /// <summary>The guest's CPUs: one unless the kernel is an SMP kernel (<see cref="LinuxMachineOptions.Cpus"/>).</summary>
@@ -544,7 +485,7 @@ public sealed class LinuxMachine : IAsyncDisposable
 
     /// <summary>
     /// A kernel file as machines run it, parsed once per process: the file's own kernel or the SMP kernel it carries
-    /// (<see cref="LinuxMachineOptions.Cpus"/>, or a restored snapshot's CPUs), rewritten for the guest CPU engine or not. A machine's compiled kernel is
+    /// (<see cref="LinuxMachineOptions.Cpus"/>, or a restored snapshot's CPUs). A machine's compiled kernel is
     /// bound to the module it was parsed into, and kept for the next machine of the same module, so machines share
     /// the module as well as the time and the memory its parse takes. A file that changes is parsed again.
     /// </summary>
@@ -557,22 +498,19 @@ public sealed class LinuxMachine : IAsyncDisposable
         public static ParsedKernel For(string path, LinuxMachineOptions options)
         {
             var file = new FileInfo(path);
-            // The kernel is rewritten for the guest CPU engine only where there is an engine: a rewritten kernel
-            // without one has nothing behind its calls, and the guest's first instruction is then one that nothing
-            // runs (KernelHost says why there is none).
-            bool smp = (options.Restore?.Cpus ?? options.Cpus) > 1, cpu = options.EnableGuestCpu && KernelSideCpu.IsSupported;
-            string key = $"{file.FullName}|{file.Length}|{file.LastWriteTimeUtc.Ticks}|smp={smp}|cpu={cpu}";
+            bool smp = (options.Restore?.Cpus ?? options.Cpus) > 1;
+            string key = $"{file.FullName}|{file.Length}|{file.LastWriteTimeUtc.Ticks}|smp={smp}";
             lock (s_lock)
             {
                 if (s_parsed.FindIndex(p => p.Key == key) is var found and >= 0) return s_parsed[found].Kernel;
-                var kernel = Parse(path, smp, cpu);
+                var kernel = Parse(path, smp);
                 if (s_parsed.Count == Kept) s_parsed.RemoveAt(0);
                 s_parsed.Add((key, kernel));
                 return kernel;
             }
         }
 
-        private static ParsedKernel Parse(string path, bool smp, bool cpu)
+        private static ParsedKernel Parse(string path, bool smp)
         {
             byte[] kernel = File.ReadAllBytes(path);
             bool patched = false;
@@ -586,12 +524,6 @@ public sealed class LinuxMachine : IAsyncDisposable
                     patched = true;
                 }
                 else traces.Add($"[host] {path} carries no SMP kernel");
-            }
-            if (cpu)
-            {
-                // The kernel's own CPU engine is reached from functions of the kernel that its side rewrites for it
-                if (KernelSideCpu.Prepare(kernel, out string? reason) is { } rewritten) kernel = rewritten;
-                else logs.Add($"[host] the guest CPU engine cannot be put into {path}: {reason}");
             }
             return new ParsedKernel(WasmModule.Parse(kernel), patched, [.. traces], [.. logs]);
         }

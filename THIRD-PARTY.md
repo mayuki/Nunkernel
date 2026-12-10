@@ -10,7 +10,7 @@ downloads, and under which license each is.
 | `src/Nunkernel.Host`, `src/Nunkernel` (the parts listed [below](#ports-of-unkernels-javascript-sdk)) | Ports of upstream unkernel's JavaScript SDK to C# | MIT: Nunkernel's and unkernel's notices ([below](#ports-of-unkernels-javascript-sdk)) |
 | `kernel/unkernel.wasm` | The upstream unkernel kernel, built from source without its emulator of the guest's CPU (kwemu), with `kernel/cpu/kw_emu.c` linked in its place | GPL-2.0-only as a whole ([kernel/COPYING](kernel/COPYING)) |
 | `kernel/unkernel.cil.dll`, `kernel/unkernel.smp.cil.dll` | `kernel/unkernel.wasm`, and the SMP kernel it carries as a patch, compiled to CIL by Nunkernel's compiler | GPL-2.0-only, as the kernels they are translated from |
-| `kernel/patches/` | Nunkernel's changes to unkernel's kwemu and to the step of its build that lowers the kernel, as patches: for a kernel with kwemu (`eng/build-kernel.sh --kwemu`), not for the repository's | GPL-2.0-or-later, as the files of unkernel they change |
+| `kernel/patches/` | Nunkernel's change to unkernel's sources, as a patch: the size of a CPU's block in the contract's header (`include/kw_emu.h`) | GPL-2.0-or-later, as the file of unkernel it changes |
 | `kernel/cpu/` | The kernel's CPU for guest code: Nunkernel's engine in kwemu's place (docs/guest-cpu-engine.md), built as `Nunkernel.Kernel.Cpu.dll`, and the file by which the kernel calls it (`kw_emu.c`, linked into `kernel/unkernel.wasm`) | GPL-2.0-or-later ([kernel/COPYING](kernel/COPYING)): a part of the kernel, © Mayuki Sawatari |
 | `upstream/manifest.json` | The upstream commit and release the kernel is built from, and hashes | Facts about upstream; MIT as the rest |
 | `eng/a64x/bench/kb.c` | Micro-benchmarks for the translator prototype; four of its kernels are from upstream unkernel's `test/guest/kbench.c` and one from `test/guest/a64/bench.c` | GPL-2.0-or-later, as the files they come from |
@@ -22,7 +22,7 @@ The host of the kernel is a C# rewrite of the host in upstream unkernel's JavaSc
 their documentation comments:
 
 - `src/Nunkernel.Host/WasiHost.cs` (`js/core/wasi.ts`), `KernelHost.cs` and `KernelTypes.cs` (`js/core/kernel.ts`),
-  `JitHost.cs` (`js/core/jit.ts`), `SecondaryCpu.cs` (`js/core/cpu.ts`), `KernelPatch.cs` (`js/core/kpatch.ts`,
+  `SecondaryCpu.cs` (`js/core/cpu.ts`), `KernelPatch.cs` (`js/core/kpatch.ts`,
   `js/core/kremap.ts`)
 - `src/Nunkernel.Host/Devices/`: `BlockHost.cs` (`js/core/block.ts`), `VsockHost.cs`, `VsockDevice.cs`
   (`js/core/vsock.ts`), `P9Server.cs` (`js/core/9p.ts`), `P9FileSystem.cs` (the SDK's `node/nodefs.ts`),
@@ -85,7 +85,7 @@ Pooya Parsa) and the Wayland protocols, and copies no code of wland's compositor
 ## The kernel (`kernel/`)
 
 `kernel/unkernel.wasm` is upstream unkernel's kernel, built by `eng/build-kernel.sh` from unkernel's source at the
-commit pinned in [upstream/manifest.json](upstream/manifest.json), without kwemu (unkernel's emulator of the
+commit pinned in [upstream/manifest.json](upstream/manifest.json) with the patch in `kernel/patches/` applied, without kwemu (unkernel's emulator of the
 guest's CPU, which upstream links into its kernel): `kernel/cpu/kw_emu.c` is linked in its place, and through it
 the kernel calls the CPU of `kernel/cpu` ([kernel/SOURCE.md](kernel/SOURCE.md)). It is bundled with
 the base initramfs, the command line and the data disk template of the upstream release pinned there (taken as they
@@ -98,8 +98,7 @@ its kernel:
 - **`kernel/cpu/kw_emu.c`**, Nunkernel's, GPL-2.0-or-later: the functions of unkernel's contract between the
   kernel and its CPU (`include/kw_emu.h`, GPL-2.0-or-later, whose declarations and constants it is compiled with)
   as calls of imports. (kwemu, unkernel's aarch64 user-mode emulator and its JIT, GPL-2.0-or-later, is in
-  upstream's kernel and in one built with `eng/build-kernel.sh --kwemu`, there with Nunkernel's patches of
-  `kernel/patches/`; it is not in this file.)
+  upstream's kernel; it is not in this file.)
 - the base initramfs: **BusyBox** 1.37.0 (Alpine Linux's `busybox-static`), GPL-2.0, and unkernel's own guest tools,
   GPL-2.0-or-later
 - the kernel command line and the data disk template

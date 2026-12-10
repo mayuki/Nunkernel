@@ -47,7 +47,7 @@ public class KernelAssemblyTests
             using (var pe = new PEReader(File.OpenRead(assembly)))
             {
                 var md = pe.GetMetadataReader();
-                // (a function of Linux that is too large as one method, in every kernel; in a kernel with kwemu, kwemu's decoder too)
+                // (a function of Linux that is too large as one method)
                 Assert.Contains(md.MethodDefinitions, h => md.GetString(md.GetMethodDefinition(h).Name).StartsWith("ZSTD_decompressBlock_internal$region", StringComparison.Ordinal));
             }
 

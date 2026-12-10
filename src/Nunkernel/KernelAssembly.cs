@@ -39,7 +39,7 @@ public enum KernelAssemblyStatus
 /// (the default, <see cref="LinuxMachineOptions.GuardedMemory"/>); with checked memory the kernel is compiled.
 /// </para>
 /// <para>
-/// The assembly is a translation of the kernel (Linux, kwemu, the base initramfs): it is under the kernel's license,
+/// The assembly is a translation of the kernel (Linux, the base initramfs): it is under the kernel's license,
 /// GPL-2.0. See THIRD-PARTY.md.
 /// </para>
 /// </remarks>

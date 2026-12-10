@@ -13,11 +13,11 @@ $ dotnet run --project src/Nunkernel.Cli -c Release
 [    0.752467] erofs (device wda): mounted with root inode @ nid 128.
 Welcome to Alpine Linux v3.24 on unkernel (aarch64)
 ~ ⇒ uname -a
-Linux unkernel 7.3.8+ #0b19bf8e5def Sun Dec  6 00:19:17 UTC 2026 aarch64 Linux
+Linux unkernel 7.3.8+ #f1ffc885cd96 Sun Dec  6 00:19:17 UTC 2026 aarch64 Linux
 ```
 
 The guest user space is aarch64 (Alpine, Debian or the BusyBox base shell). Upstream's kernel executes it with kwemu,
-an aarch64 user-mode emulator linked into the kernel; the repository's kernel is built without kwemu and executes it
+an aarch64 user-mode emulator linked into the kernel; the kernel here is built without kwemu and executes it
 with a CPU engine of its own (`kernel/cpu`, C#), which translates the guest's code to the host's machine code or to
 CIL.
 
@@ -29,8 +29,7 @@ Milestones M0–M7 of the design document work, and the precompiled kernel of M8
   compiled (`kernel/unkernel.cil.dll`), so it starts without compiling; when that is stale, it is compiled at start-up
   (about a second).
   Four of its functions are too large for CoreCLR's JIT to optimize (the kernel's start, process creation, the
-  device ioctls and Zstandard's block decoder): those are compiled in several methods each. (With kwemu in it the
-  kernel had nine: kwemu's decoder and its JIT's emitters were the other five.)
+  device ioctls and Zstandard's block decoder): those are compiled in several methods each.
   Optionally (`--precompile`) the kernel is precompiled to native code once (ReadyToRun, with crossgen2; about 11 s,
   then cached), so that it starts in a second and runs faster still: its functions whole, and optimized from the start.
 - **Console**: interactive (terminal keys go to the guest tty), scripted or piped input.
@@ -53,17 +52,9 @@ Milestones M0–M7 of the design document work, and the precompiled kernel of M8
   interpreter of every instruction behind that: the .NET SDK's commands, Node.js and shell workloads run 3 to 4
   times as fast as with kwemu's JIT, a headless Chromium's layout and painting more, on one guest CPU or several
   (see [docs/guest-cpu-engine.md](docs/guest-cpu-engine.md)). The arm64 back end copies most of the guest's
-  instructions: built to a first stage, and run on emulated arm64 CPUs and on Windows on Arm (nothing is timed
-  there yet). The engine is a part of the kernel, under the kernel's license (GPL-2.0-or-later), in an assembly
+  instructions: built to a first stage, and run on emulated arm64 CPUs and on Windows on Arm, where a browser
+  in the guest has been run on it (nothing is timed there yet). The engine is a part of the kernel, under the kernel's license (GPL-2.0-or-later), in an assembly
   that the host has no reference to.
-- **kwemu's guest JIT**, for a kernel that has kwemu in it (upstream's own, which `--kernel` takes): kwemu
-  translates hot guest code into Wasm modules, which the host compiles to CIL in the background and
-  installs in the kernel's function table; functions too big for the JIT to optimize are split into several methods;
-  released code is unloaded. The guest's vector and crypto instructions (AdvSIMD, AES, SHA) are compiled too, to
-  `Vector128` operations: OpenSSL's AES and SHA run 7 to 60 times as fast as through kwemu's interpreter. A spike
-  (`--jit-native`) compiles the modules straight to x64 machine code instead: ten times faster to compile, slower to
-  run (see [docs/architecture.md](docs/architecture.md), Native compilation). Such a kernel runs on the engine too
-  (`--cpu-native`).
 - **.NET in the guest**: CoreCLR apps (threads, GC, P/Invoke, sockets, `Process.Start`, ...), Native AOT apps,
   ASP.NET Core (Kestrel, reached from the host through a forwarded port) and even the .NET SDK (`dotnet new`,
   `dotnet build`, `dotnet run`) run on the Debian image as linux-arm64 programs.
@@ -96,8 +87,7 @@ The kernel is in the repository: `kernel/unkernel.wasm`, upstream unkernel's ker
 of the same build, which the kernel file carries as a patch and `--cpus` above 1 runs; `eng/update-kernel` saves
 both). They are GPL-2.0 (see [License](#license)).
 `eng/build-kernel.sh` builds the kernel from source (Linux; see [kernel/SOURCE.md](kernel/SOURCE.md)). Upstream's own
-kernel runs too: `eng/fetch-unkernel.sh` (or `.ps1`) downloads the release's to `artifacts/upstream/unkernel.wasm`,
-for `--kernel`.
+kernel, which has kwemu in it and asks its host to serve kwemu's JIT, does not run on this host any more.
 
 The saved CIL is tied to the source of `src/Nunkernel.Runtime`. After that changes, the kernel is compiled at
 start-up as before, until `eng/update-kernel.sh` (or `eng/update-kernel.ps1`) saves it again.
@@ -150,21 +140,16 @@ As upstream's CLI, it boots Alpine with networking by default. Started from a te
 | `--shm` | Offer kwshm (`/dev/kwshm`: guest shared memory files the host reads in place; the Wayland relay needs it) |
 | `--gpu` | Offer a graphics card (virtio-gpu: `/dev/dri/card0` and `renderD128` in the guest, KMS on one display of 1280×800). The guest renders in software |
 | `--gl` | That card with 3D: the guest's Mesa (its `virtio_gpu` driver) renders on the host's OpenGL through virglrenderer (Windows; `eng/fetch-virglrenderer` gets the native library). Where the library or OpenGL is missing, the card is as with `--gpu` |
-| `--no-jit` | Interpret guest code only (by default code is made for it: the kernel's CPU engine translates it to machine code or to CIL; in a kernel with kwemu, kwemu's JIT tier compiles hot code) |
+| `--no-jit` | Interpret guest code only (by default the kernel's CPU engine translates it to machine code, or to CIL where it makes none) |
 | `--cpus N` | The guest's CPUs (default 1, at most 16). More than one run the bundle's SMP kernel, every CPU on threads of its own: the guest's programs run at the same time (two CPU-bound jobs in half the time), while a program that starts and stops takes longer, since every CPU compiles the guest code it runs for itself |
-| `--jit-threads N` | Background threads compiling the guest JIT's code (default: the processors less one, four at most) |
-| `--jit-local-registers` | Compiled guest code copies the guest's registers into locals when it is entered and back when it is left, as kwemu emits it (slower; by default it works on kwemu's register file directly) |
-| `--no-jit-simd` | The guest's vector and crypto instructions (AdvSIMD, AES, SHA) run through kwemu's interpreter, as without SIMD in the host (by default they are compiled too) |
-| `--cpu-native` | For a kernel that has kwemu in it (upstream's; the repository's has none and always runs on its own CPU engine): guest code runs on that engine instead of kwemu's JIT, as machine code that is translated straight from the guest's AArch64 instructions (x64 with AVX2, on Linux and, run under Wine but not yet on a Windows machine, Windows; arm64 code for arm64 hosts, run on emulated CPUs and on Windows on Arm; CIL elsewhere; with `--cpus` every CPU has an engine of its own; 3 to 4 times as fast as kwemu's JIT on the .NET SDK, Node.js and shell workloads, more on a browser: see docs/guest-cpu-engine.md) |
-| `--jit-native` | Compile the guest JIT's code straight to x64 machine code on a thread of its own instead of to CIL (a spike: more than ten times faster to compile, 7–20% slower code; `NUNKERNEL_JIT_NATIVE_SYNC=1` compiles inside the guest's request; x64 Linux only; see docs/architecture.md, Native compilation) |
-| `--jit-tiered` | The guest JIT's code runs as x64 machine code first, compiled on a thread of its own, and its hot modules are compiled to CIL in the background and replace it (a spike; x64 Linux only; on the .NET SDK workload no faster than the default, see docs/dotnet-guest-performance.md) |
-| `--no-kernel-split` | Compile every function of the kernel in one method: the JIT then leaves the largest unoptimized (process creation and the device ioctls among them; in a kernel with kwemu, kwemu's interpreter too; by default they are split; a precompiled kernel has them whole either way, crossgen2 optimizes them whatever their size) |
-| `--precompile` | Run the kernel precompiled to native code (ReadyToRun): guest code runs about 5% faster without the guest JIT and, with it, a tenth faster right after the start and 3% once warm, and the kernel boots in a second. The first run builds the image (about 10 s) and downloads crossgen2 once; the image is cached per kernel |
+| `--cpu-native` | Ignored: it asked for the kernel's CPU engine when the kernel had another CPU beside it (kwemu). Guest code always runs on the engine now |
+| `--no-kernel-split` | Compile every function of the kernel in one method: the JIT then leaves the largest unoptimized (process creation and the device ioctls among them; by default they are split; a precompiled kernel has them whole either way, crossgen2 optimizes them whatever their size) |
+| `--precompile` | Run the kernel precompiled to native code (ReadyToRun): the kernel's own code is optimized whatever a function's size, and the kernel boots in a second. The first run builds the image (about 10 s) and downloads crossgen2 once; the image is cached per kernel |
 | `--checked-memory` | Check every guest memory access against the bounds. By default 8 GiB of address space is reserved behind the guest memory and accesses are unchecked, which is markedly faster; an access out of bounds (a kernel or JIT bug) then ends the process with an access violation instead of the "trap" exit |
 | `--input "TEXT"` | Text to type into the console. `\n` is Enter, `^C` is Ctrl-C, `{N}` waits N seconds, `{save=FILE}` saves a snapshot of the machine to FILE and lets it run on, `{suspend=FILE}` saves one and stops the machine once the file is written |
 | `--restore FILE` | Resume a snapshot instead of booting. It needs the same kernel, `--disk` and `--data` images unchanged since, the same devices (`--no-net`, `--no-vsock`, `--shm`), the snapshot's CPUs, and a `--mount` for each of its mounts (the same guest path, `:ro` as it was; other `--mount`s are mounted as at boot); the distro image is the one the snapshot names unless `--distro` is given; `--mem`, `--initrd` and `--append` do not apply |
 | `--timeout SECONDS` | Stop after SECONDS (exit code 124) |
-| `-v`, `--verbose` | Timings, statistics (the guest JIT's too) and host diagnostics; and what runs the guest's code, at the start and at the end (`[host] guest code: the guest CPU engine, x64 code`; with a kernel that has kwemu, `kwemu's JIT, compiled to CIL`, ...) |
+| `-v`, `--verbose` | Timings, statistics (the CPU engine's too) and host diagnostics; and what runs the guest's code, at the start and at the end (`[host] guest code: the guest CPU engine, x64 code`) |
 | `--save-assembly PATH` | Compile the kernel to CIL, save it as an assembly and exit (what `eng/update-kernel` does for `kernel/unkernel.cil.dll`); with `--no-kernel-split`, with every function whole; with `--cpus` above 1, the SMP kernel (`kernel/unkernel.smp.cil.dll`) |
 
 ```bash
@@ -236,7 +221,7 @@ rasterization on `virgl`. Without the library, or with `--no-gl`, apps render in
 | `--data FILE` | The data disk (default above) |
 | `--no-precompile` | Run the kernel compiled at start-up instead of the precompiled one |
 | `--no-gl` | No graphics card for the guest: GL apps render in software (by default they render on the host's GPU when virglrenderer is there) |
-| `--cpu-native` | As the CLI's `--cpu-native`: for a kernel that has kwemu in it, guest code runs on the kernel's CPU engine instead of kwemu's JIT (the repository's kernel always does; the log says what runs the guest's code, and what the engine did when the app closes; see docs/guest-cpu-engine.md, The engine on Windows) |
+| `--cpu-native` | Ignored, as by the CLI: guest code always runs on the kernel's CPU engine (the log says what the engine did when the app closes; see docs/guest-cpu-engine.md, The engine on Windows) |
 | `--verbose` | Log the compositor's protocol traces (window, pointer and state changes) |
 | `--control` | Listen on the named pipe `nunkernel-desktop` for commands from scripts: `run`, `exec CMD`, `windows`, `screenshot DIR`, `stats`, `counters`, `type TEXT`, `key NAME`, `click X Y`, `wheel X Y VALUE120 [COUNT [INTERVAL]]` |
 

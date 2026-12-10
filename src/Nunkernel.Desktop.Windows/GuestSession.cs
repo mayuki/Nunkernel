@@ -24,12 +24,6 @@ internal sealed record SessionOptions
     /// there (virglrenderer; without it, or without this, there is no card and GL apps render in software).
     /// </summary>
     public bool Gl { get; init; } = true;
-    /// <summary>
-    /// The guest's code runs on the host's own engine instead of kwemu's JIT, as with the CLI's <c>--cpu-native</c>
-    /// (<see cref="LinuxMachineOptions.EnableGuestCpu"/>, docs/guest-cpu-engine.md): AArch64 translated straight
-    /// to x64 machine code, with an engine for every guest CPU. Experimental, and off unless asked for.
-    /// </summary>
-    public bool CpuNative { get; init; }
 }
 
 /// <summary>
@@ -77,7 +71,6 @@ internal sealed class GuestSession(CompositorHost host) : IAsyncDisposable
             EnableShm = true,
             // 3D or no card at all: a card without it would only be a display nothing shows
             Gpu = options.Gl ? new VirtioGpuOptions { Virgl = VirglMode.Required } : null,
-            EnableGuestCpu = options.CpuNative,
             Precompile = options.Precompile,
             PrecompilerOptions = new KernelPrecompilerOptions { Progress = p => Log?.Invoke($"[host] precompile: {p.Stage}") },
             Network = _network,
@@ -96,8 +89,7 @@ internal sealed class GuestSession(CompositorHost host) : IAsyncDisposable
         Log?.Invoke($"[host] booting ({options.MemoryMiB} MiB, {_machine.Cpus} CPU{(_machine.Cpus == 1 ? "" : "s")}, data disk {dataDisk})");
         await _machine.StartAsync(cancellationToken).ConfigureAwait(false);
         Log?.Invoke($"[host] {_machine.Banner}");
-        // What runs the guest's code: the engine and its instruction set, or kwemu's JIT. (Where the engine was
-        // asked for and there is none, the kernel's host has said why.)
+        // What runs the guest's code: the kernel's CPU engine and its instruction set
         Log?.Invoke($"[host] guest code: {_machine.GuestCodeRunner}");
 
         var shm = _machine.Shm ?? throw new InvalidOperationException("the kernel has no kwshm device");

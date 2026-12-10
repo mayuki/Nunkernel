@@ -6,7 +6,7 @@ This document describes the implementation of milestones M0–M7 (and the precom
 ## Overview
 
 ```text
-unkernel.wasm (kernel/unkernel.wasm: upstream's kernel, built with kernel/patches)
+unkernel.wasm (kernel/unkernel.wasm: upstream's kernel, built without kwemu and with kernel/patches)
   │  WasmModule.Parse              … sections, names, custom sections
   ▼
 WasmCompiler.Compile               … every function to CIL with Reflection.Emit (about 2 s), or
@@ -20,7 +20,7 @@ KernelHost                         … runs _start on a dedicated thread; WASI a
   │                                   every wasm_switch_to wakes a task thread and parks the caller
   │                                   devices: kwblk (BlockHost), kwvsock (VsockDevice/VsockHost, P9Server), kwnet (NetDevice),
   │                                   kwshm (ShmDevice), kwvirtio (VirtioHost) with a graphics card (VirtioGpu, VirglRenderer)
-  │                                   guest JIT (JitHost): kwemu's Wasm modules → CompileLinked → the kernel's table
+  │                                   the kernel's CPU for guest code (KernelSideCpu → kernel/cpu): the imports of kw_emu
   ▼
 LinuxMachine / Nunkernel.Cli       … lifecycle, console, guest programs (kwtty), port forwarding, mounts, distro images
 ```
@@ -37,14 +37,10 @@ The repository carries the kernel as `kernel/unkernel.wasm`, with its CIL (see
 kernel: `kernel/cpu/kw_emu.c` is linked in its place, in which the functions of the kernel's contract with its CPU
 are calls of imports (the module `kw_emu`), and the CPU itself is the engine of `kernel/cpu`
 ([guest-cpu-engine.md](guest-cpu-engine.md)), which the host finds beside the application and binds those imports
-to. What this document says of kwemu (its interpreter, the kernel's functions that are too large, the guest JIT and
-`JitHost`) is of a kernel that has kwemu in it: upstream's own, which runs as before, or one built with
-`eng/build-kernel.sh --kwemu` and the patches in `kernel/patches/` (kwemu's nursery of decoded blocks and its
-block table four times larger, its compile threshold 2^18 instructions instead of 2^17, the interpreter's loop kept
-apart from its cold paths, an exec TLB of 4,096 sets instead of 256, the next block's table entry read ahead, and
-in compiled code one data-TLB lookup for a block's accesses through the same base register; why:
-[dotnet-guest-performance.md](dotnet-guest-performance.md)), which is what the repository's kernel was when those
-parts were written and measured. `kernel/SOURCE.md` says where the GPL source is and how
+to. `kernel/patches/` has the one change of upstream that this needs: a CPU's block in the kernel's memory, which
+kwemu fills with its tables (9 MiB), is one page. What this document says of kwemu (its interpreter, the kernel's
+functions that were too large because of it, its JIT) was written and measured when the kernel had kwemu in it and
+the host served its JIT: Performance and Next steps above all, which are left as they were measured. `kernel/SOURCE.md` says where the GPL source is and how
 the file is built. It has the layout of upstream's `dist/unkernel.wasm`: the UP `vmlinux32.wasm` (32-bit memory and
 table, i64 pointers in the code) with these custom sections:
 
@@ -57,8 +53,8 @@ table, i64 pointers in the code) with these custom sections:
 
 The release's bundle has the same four. Its patch fits only the kernel it was made from, so the repository's kernel
 carries one of its own: `eng/build-kernel.sh` builds the SMP kernel from the same patched tree, and upstream's
-bundler (`kernel/tools/bundle.mjs`) makes the patch from the two. Upstream's own bundle runs as well (`--kernel`;
-`eng/fetch-unkernel` downloads the release's).
+bundler (`kernel/tools/bundle.mjs`) makes the patch from the two. Upstream's own bundle, whose kernel has kwemu in
+it, does not run on this host (`eng/fetch-unkernel` downloads it for the parts of it that the build takes).
 
 `Nunkernel.Tools.Inspect` reports 15,398 defined functions, 83 imported functions plus the memory, 369 types, a table of 8,615 elements and 7.0 MB of code.
 The code uses the MVP instructions, sign extension, non-trapping float-to-int conversions and bulk memory (`memory.copy` / `memory.fill`).
@@ -168,6 +164,10 @@ reserved and committed in one step, are never paged out and need the privilege t
 is committed inside a larger reservation.
 
 ### Huge functions: split for the JIT, whole for crossgen2
+
+(Written when the kernel had kwemu in it: five of the nine functions named here, and the measurements of
+interpreted guest code, are kwemu's. The kernel has four such functions now: `ZSTD_decompressBlock_internal`,
+`_start`, `dev_ioctl` and `kernel_clone`, `copy_process` in the SMP kernel. The mechanism is as described.)
 
 CoreCLR's JIT compiles methods with too much IL (over 60,000 bytes or 20,000 instructions), too many basic blocks or
 too many references to locals with MinOpts instead of optimizing them, and the release runtime offers no setting to
@@ -348,7 +348,6 @@ and 18 µs to unwind the stack of a dead task, together a tenth of the loop's ti
 | `wasm_driver_console_size` | The terminal size (rows << 16 \| columns) |
 | `wasm_dump_stacktrace` | The CLR stack trace (generated method names = kernel function names) |
 | `wasm_snapshot_point` | A snapshot's consistent point: the host copies the memory there (see Snapshots) |
-| `kw_host_jit_caps` / `kw_host_jit_compile` / `kw_host_jit_free` | The guest JIT: `JitHost` (below) |
 | `wasm_driver_block_*` | kwblk: `BlockHost` (below) |
 | `wasm_driver_vsock_*` | kwvsock: `VsockDevice` (below) |
 | `wasm_driver_net_*` | kwnet: `NetDevice` (below) |
@@ -398,10 +397,10 @@ machine apart once nothing can touch it any more:
   waits on (`/proc/self/task/ID/syscall`), sets every bit of a word in this machine's memory and wakes it; the
   kernel takes the bits for interrupts and reads the clock, and the thread unwinds there.
 - **The rest.** It also waits until no block request is in flight (an asynchronous read writes into guest memory
-  from a pool thread), the copies of the kernel for other CPUs are loaded, and kwemu's JIT compilers have ended.
+  from a pool thread), and the copies of the kernel for other CPUs are loaded.
 - **Then** it clears every static field of the kernels' generated code (`KernelHost.ReleaseState`: the memory's
-  address, the imports, the table, the globals), so the host, the machine and all they reach become garbage,
-  kwemu's JIT modules (collectible assemblies) included; hands a kernel loaded from an assembly (the saved one or a
+  address, the imports, the table, the globals), so the host, the machine and all they reach become garbage;
+  hands a kernel loaded from an assembly (the saved one or a
   precompiled image) back to `KernelLoadContext`, whose next load of that file binds the same assembly again
   (`WasmCompiler.Load`, which checks that it is of this kernel; instantiation sets every static field again) instead
   of loading another copy; disposes the guest CPU engine's code; and frees the guest's memory. A kernel compiled at
@@ -598,355 +597,22 @@ nothing of it has run: the libraries are fetched and packaged as for x64 and the
 architecture, but which OpenGL such a machine offers the renderer (its driver's, or the OpenGL Compatibility Pack's
 on Direct3D 12), and whether virglrenderer is content with it, is not known.
 
-## Guest JIT (M6)
+## The guest's CPU
 
-(For a kernel with kwemu. The repository's kernel has none: its guest code runs on the kernel's own CPU engine,
-[guest-cpu-engine.md](guest-cpu-engine.md).)
+The kernel calls its CPU for guest code through the nine imports of the module `kw_emu` (`kernel/cpu/kw_emu.c`,
+linked into the kernel: the functions of upstream's `include/kw_emu.h`). The host binds them to what the kernel's
+side gives for them (`KernelSideCpu`: the type `Nunkernel.GuestCpu.KernelCpu` of `Nunkernel.Kernel.Cpu.dll`, found
+by name beside the application) and knows nothing of what is behind them: [guest-cpu-engine.md](guest-cpu-engine.md)
+is the engine's document. `LinuxMachineOptions.EnableJit` false (`--no-jit`) has the engine interpret only.
 
-kwemu, the aarch64 emulator inside upstream's kernel, has a JIT tier: it translates hot blocks of guest code (regions of up
-to 16 blocks) into small Wasm modules and asks the host to install each one in a slot of the kernel's function table;
-it then enters the block through `call_indirect` instead of interpreting it. The modules import `env.memory` and
-`env.table` from the kernel and export `f(x, cpu, irqp, jl) -> i64`. `JitHost` implements the three imports
-(contract in upstream src/emu/jitcore.zig, host in js/core/jit.ts):
-
-| Import | Implementation |
-|---|---|
-| `kw_host_jit_caps` | Available, 32-bit memory, the kernel's table offered as `env.table`, SIMD with fused multiply-adds, tail calls and chaining (module format v1) |
-| `kw_host_jit_compile(ptr, len, slot, flags)` | Copies the module, queues it for a background compiler thread and answers 2: "installed, and compiles are costly here", for which kwemu doubles its compile threshold (to 2^19 instructions with the repository's kernel, built with 2^18, and to 2^18 with upstream's own; `NUNKERNEL_JIT_COST` sets another answer, 0 for none) |
-| `kw_host_jit_free(slot)` | Puts the slot's stub back and drops the module (discarding a compile still in progress) |
-
-`WasmCompiler.CompileLinked` compiles a module against the kernel's compiled module: the generated code reads the
-kernel's static fields for the memory pointer, its bounds and the function table directly (so the module shares the
-kernel's memory and table, and its own `call_indirect`s reach kwemu's helper functions; on a guarded memory it checks
-no bounds either), and it takes its canonical
-type IDs from the kernel's `WasmTypeRegistry`, so type checks agree in both directions. Only its globals are its own.
-The modules go into collectible assemblies, sixteen that a compiler thread compiles one after another into each
-(`LinkedAssembly`; the runtime gives every collectible assembly heaps, a block of code and memory mappings of its
-own, and with an assembly per module a boot of the .NET SDK benchmark had eight times the mappings, 200 MiB more
-memory and took 3% longer: dotnet-guest-performance.md, Modules that share an assembly), with their functions
-marked `AggressiveOptimization`. An assembly holds the modules of one kernel instance: the copies of the kernel that
-several CPUs run are assemblies of one name, and a dynamic assembly binds every reference to an assembly of that
-name to the first one it referenced. A module's entry point (`RuntimeMethodHandle.GetFunctionPointer`) replaces the
-entry point of the slot's entry in the kernel's
-function table (a pointer-sized store; the entry's type stays, and the module's must be the same).
-
-The entry point is taken after the code is compiled (`LinkedModule.Prepare`, then `EntryPoint`). For a method that
-has no code yet the runtime answers with the address of a stub of its own, which jumps through a pointer to the code
-once there is some; for one that has code, with the code's address. Both are valid for good, but through the stub
-every entry into a module, from kwemu's run loop or from a chained module, pays a second indirect jump through a
-pointer on another page: entering the code directly made the shell loop of the benchmark 20% faster, awk 15% and
-sort 7% (see Performance). For the same reason `Prepare`
-compiles the regions split off a function before the function: the JIT turns a call to a method that has code into
-a call to the code, and a call to one that has none yet into a call to its stub.
-
-**Chaining.** A block of guest code is short, and branchy code leaves a module after a block or two: in a shell loop
-two thirds of the entries into compiled code run one block and leave, and an entry runs 17 guest instructions on
-average. Returning to kwemu's run loop for each of those transfers (the block lookup, the checks, a `call_indirect`
-back in) took about a third of the guest's time. With the tail-call and chaining capabilities kwemu ends each module
-with that fast path itself and a `return_call_indirect` into the next block's slot. `FunctionCompiler` compiles
-`return_call` and `return_call_indirect` to CIL tail calls (`tail.` `call`/`calli`, `ret`), which the JIT turns into
-a jump when the arguments fit the caller's own argument area, as they do between functions of one signature: the
-chained modules share one frame and return to the run loop only when the chain ends. The table's type check stays. A
-slot whose code has not arrived from the background compiler still holds its stub, which hands the block back to the
-interpreter exactly as it does when the run loop enters it. `EnableJitChaining` (on by default) turns it off;
-`JitStatistics.Chained` counts the modules compiled with a chained exit. In the benchmark below it takes another
-10–20% off the transfer-heavy workloads.
-
-**SIMD.** Offered SIMD (upstream's cap_simd), kwemu translates the guest's AdvSIMD instructions and its crypto
-extensions (AES, SHA1, SHA2, SHA512, PMULL) to Wasm SIMD; without it they go through the interpreter even inside
-compiled code. With cap_fma, which promises that the relaxed
-multiply-adds are fused, its fused multiply-adds use them too. `JitHost` offers both (`EnableJitSimd`, on by
-default; CLI `--no-jit-simd`), and the compiler has every SIMD instruction (see Generated code; the relaxed
-multiply-adds are `Vector128.FusedMultiplyAdd`, fused on every processor). kwemu keeps the vector registers in v128
-locals that it loads from and stores to the register file, as it does the others; the register homes are for i64
-locals only, so these stay locals (their accesses through the register file use its address base, and a vector
-store over a scalar register's home keeps that register in a local). Its translations of the crypto instructions
-work lane by lane: in OpenSSL's SHA-256, a third of the SIMD instructions are `i32x4.extract_lane`, then shifts,
-`replace_lane`, ors and shuffles; the JIT compiles each to one or two instructions (`pextrd`, `pinsrd`, `pshufb` for
-a shuffle, whose indices are constants). `JitStatistics.Simd` counts the modules that use SIMD.
-
-**Transfers inside a module.** A region is a state machine: its loop starts with a `br_table` on a local, with a
-target per member, and a member that goes on to another one assigns the local a constant and branches to the loop.
-Compiled as written, every such hop loads the local and jumps through the table, an indirect jump that the
-processor predicts badly (the next member depends on where the guest's code went). `FunctionCompiler` recognizes a
-loop whose body is nothing but blocks, the index's `local.get` and the table (`EmitBranchTable`), keeps the labels
-of the table's targets with the loop, and compiles a `br` to the loop that follows a constant assigned to the
-index local into a branch to that constant's target (`EmitDispatchedBranch`). Only the first dispatch of an entry,
-whose member comes from kwemu's state, still uses the table. The shell loop of the benchmark runs 14% faster with
-it; the other workloads change within the noise.
-
-**Registers in the register file.** kwemu's code works on the guest's registers in Wasm locals. A module's prologue
-loads every register its region uses from the register file (`x`, the first parameter, plus a constant), its exit
-stores those the region writes, and around a call of a helper it stores what it has written and loads everything
-again. That suits an engine built around Wasm's locals. Here the registers of a region (twenty on average) are
-twenty values alive across the whole dispatch loop for a JIT with fourteen machine registers: it keeps most of them
-in the frame, so the prologue copies them from the register file to the frame and the exit copies them back, and the
-code between loads them from the frame and stores them to it, while an entry runs a block or two of the region's
-sixteen. With `registerHomes`, `CompileLinked` gives such a local no local of the method at all
-(`FunctionCompiler.PlanHomes`): a `local.get` is a load from the register file and a `local.set` a store to it, and
-the loads and stores between the local and the register file, the prologue's and the exit's included, are left out.
-
-- A candidate is an i64 local whose first load is from a never-assigned parameter's address plus a constant, its
-  "home" (`local.get p`, `i32.wrap_i64`, `i64.load`, `local.set`), with no other local at that home and no other
-  access through the parameter that overlaps it.
-- A local that one member of the region uses more than sixteen times keeps its local: the working registers of a
-  long straight-line computation (md5's rounds), where a load and a store per use cost more than the entry and the
-  exit do. Measured, md5sum takes 36% longer without this limit and the same as before with it, at a small part of
-  what the others gain (gzip 19% instead of 22%).
-- The change must be nothing that a call or the caller can see. A pass over the function (`CheckHomes`) follows two
-  facts per candidate, for the function as written: whether the local holds what its home will hold at this point,
-  and whether the home as written holds that too. A `local.get` needs the first; a call (which may read and write
-  the whole register file) and every way out of the function need the second; after a call no local holds until it
-  is loaded again; where paths join, what holds on each holds, and a branch back to a loop must bring what the loop
-  started with. A register that is not written back before some call or exit, or is used after a call without being
-  loaded again, keeps its local. So do the registers a region writes when it has one of kwemu's slow paths for a
-  floating-point instruction, which writes back only what its helper reads: about a sixth of the candidates.
-- What the pass cannot see, the host promises: while a module runs, nothing reads or writes a home but the module's
-  own loads and stores of that form and the helpers it calls. kwemu's code keeps to that for the registers it holds
-  in locals; it could not hold them otherwise.
-- The IL of a load or store through the parameter's address base is larger than a local's (2–4 instructions for
-  one), and what was left out makes up for it only in part: 3% more IL over a run's modules. A function that fits
-  the JIT's limits must still fit them, so near the limits the candidates that add most keep their locals.
-- A store to the register file takes its value from a temporary of that register's own, and a `local.get` of the
-  register that follows in the same straight stretch of code reads the temporary: no load, and no wait for a store
-  that has only just been issued (kwemu's code often increments a register and uses it as an address at once). A
-  stretch ends where other code can come in (a loop's start, an `else`, an `end`) and at a call, which may write
-  the register file. It costs no IL (a `ldloc` for a load). A function that uses SIMD keeps one temporary for all
-  its stores and loads as before: the JIT's inlined vector code gives its method more locals than the JIT tracks
-  (SHA-512's most), and past that number a temporary per register makes the code worse (1–3% more instructions
-  with the limit lowered to try it). Measured with `openssl speed` (5 s each, six rounds of both in turns), a
-  temporary per register in those functions made SHA-512, SHA-256 and AES-128-CBC 1.5–3% slower (± 1.4–1.8%) and
-  SHA-1 and AES-128-GCM 1–3% faster (± 2.7%), ChaCha20 the same: nothing to gain there.
-
-Of the 2,977 register locals in the 157 modules of a run, 2,350 stay in the register file (in 143 modules), and the
-methods have a third fewer locals. `EnableJitRegisterHomes` (on by default; CLI `--jit-local-registers`) turns it
-off, and `JitStatistics.RegistersInMemory` counts the registers. See Performance for what it gains.
-
-Departures from upstream's host:
-
-- **Background compilation.** Compiling these modules takes about 1.3 ms per KiB of Wasm with the three compiler
-  threads of a four-core machine at work beside the kernel's (1.0 ms on one thread alone; a 10 KiB module gives about
-  15 KiB of IL and takes about 13 ms), some twenty times slower than a browser's Wasm compilers. Nearly all of it is
-  the JIT's own time, which is proportional to the IL (about 1.5 µs per IL instruction, whatever the method's size);
-  see Performance for what was done about the rest and what cannot be had. Compiling inside `kw_host_jit_compile` would stall the guest,
-  so the import only copies the module and answers at once, and up to four background threads compile it and then swap
-  the entry point in (a pointer-sized store: a kernel thread entering the slot sees the stub or the code). The contract
-  allows this: kwemu's stubs answer "handed back at op 0", so until the code arrives the interpreter runs the block as
-  before. A generation per slot discards a result whose slot was freed or recompiled meanwhile.
-- **Releasing code.** The only strong reference to a module is the host's record of the slot. A free puts the stub back
-  and drops it; the runtime unloads the module's collectible assembly once all of its modules are released and no
-  thread runs their code. That includes a kernel task parked in `wasm_switch_to` in the middle of a compiled block
-  (it may have called into the kernel through a helper): a method on any thread's stack keeps its collectible
-  assembly loaded, as JSPI's suspended stacks keep a Wasm instance alive upstream.
-- **Fitting big modules into the JIT's limits.** A region is one function: its members' code in a `loop` over a
-  `br_table`, each member a `loop` of its own, the guest registers in locals. The JIT does not optimize a method past
-  60,000 bytes of IL, 20,000 IL instructions, 2,000 basic blocks or 8,000 local references (`ILCost`), and
-  `AggressiveOptimization` does not lift that; kwemu's regions go up to 32 KB of Wasm, 17,000 instructions. Compiled
-  naively that is up to 120 KB of IL and 25,000 instructions, and such functions had to be split
-  (`FunctionSplitOptions`, below), which costs most where it hurts most: the big regions are the hot ones (in a shell
-  loop, 40 split modules of 186 took 68% of the time spent in compiled code, 164 ns per entry against 47 ns for
-  small ones). So the compiler keeps the IL small first, for the shapes kwemu emits most:
-  - no bounds checks on a guarded memory (above): 4–6 instructions per access instead of 13–15, no basic blocks;
-  - an integer compare followed by `if` or `br_if` becomes that branch (`blt.un` instead of `clt.un`, `brtrue`; up
-    to four instructions become one);
-  - a constant followed by a shift (a fifth of kwemu's instructions are constants, a third of those shift amounts)
-    becomes the shift's `ldc.i4` operand, already reduced to the operand's width: two instructions instead of five;
-  - an address relative to a parameter that is never assigned is computed once: kwemu addresses most of what it
-    loads and stores through `cpu` and the pointer to the registers (`local.get`, `i32.wrap_i64`, the access). The
-    method keeps base + parameter in a local (`FunctionCompiler.Scan` finds the parameters and marks the accesses), and
-    such a load is `ldloc`, `ldc`, `add`, `ldind` instead of eight instructions.
-
-  A region then takes about 1.2 IL instructions per Wasm instruction and 1.5 times its bytes, so that a region of
-  the largest size kwemu emits comes to about 17,500 IL instructions, within the limits. In the benchmark below no
-  module of 600 is split, where it was 40 of 186. kwemu's own module format v2 (one function
-  per strongly connected group of members, `cap_v2`) would not help: a loop over several members stays one function,
-  and upstream measured it slower.
-
-### Splitting huge functions
-
-`FunctionCompiler` can compile parts of a function into methods of their own ("regions"):
-
-- A region is a block or loop without parameters, or a sequence of instructions of a body between two points where
-  the body's part of the operand stack is empty (statement boundaries, found by tracking the stack height).
-- The region method has locals of its own for the Wasm locals the region uses, and its call passes only what is
-  live. A backwards pass over the function's structure (`FindLiveness`) finds the locals that are live where each
-  region starts and where it leaves for: its end, and the labels its branches go to (a loop's label is live with the
-  loop's head, so the pass repeats until those sets hold, once more per level of nested loops at most). A local
-  live at the start is an argument, by value. One that the region assigns and that is live afterwards comes back
-  through a reference to a copy the caller makes for the call. Whatever else the region uses is the region method's
-  alone. The caller's own locals never have their addresses taken, so the JIT keeps them in registers around the
-  calls; values on the operand stack below the region stay on the caller's evaluation stack.
-- It returns 0 when the region ends, or k when it leaves by a branch to a label outside it (or a return); the caller
-  `switch`es on that to take the branch. The values that leave with it, and the region's results, go through
-  references to locals of the caller. With locals to give back, a region's exits share one block that stores them.
-- One scan of a function before anything is emitted (`FunctionCompiler.Scan`) estimates the IL of every Wasm
-  instruction in the units of the JIT's limits. The estimate mirrors the emitter instruction for instruction and skips
-  unreachable code as the emitter does (a test compiles kwemu-shaped functions and holds it to within 10% above the
-  measured IL, never below; for kwemu's real modules its instruction count is exact). Only a function past 98% of a
-  limit (`Threshold`) is planned at all: the planner builds a tree of the function's blocks with the cost of each, and
-  the function gives up regions until 88% remains (`Target`). Each region costs a call per entry, so a function that
-  fits is left whole and one that does not gives up as little as it can. Of a program's functions (not a linked
-  module's) only those are estimated whose code is large enough to reach the threshold: a byte of Wasm comes to
-  1/1500 of a limit at most, and nearly all of a kernel's 15,000 functions are far smaller.
-- The candidates move out in the order of `FunctionSplitOptions.Order`. `LeavesFirst`, for kwemu's modules: those
-  that contain no other candidate, the largest first. kwemu's members are such loops, while the blocks around them
-  hold the dispatch, which must stay in the caller so that branches between the members that stay remain jumps.
-  `OutsideLoopsFirst` (`FunctionSplitOptions.OutsideLoops`), for the kernel: those inside the fewest loops, the
-  largest first, so that a function gives up what it runs once per call, in a few large parts, and keeps its inner
-  loops whole.
-- A function that is split is compiled optimized at its first call, its regions too
-  (`MethodImplAttributes.AggressiveOptimization`; a linked module's methods all are). Whole, the JIT compiled it
-  once, without tiers and without optimizing it. Through the tiers, its parts would run instrumented until the
-  runtime gets round to optimizing methods of this size in the background, and with an interpreter's loop among
-  them that is the slowest code for seconds (see Huge functions for what it cost).
-- A block that contains a tail call is never a region: its method would have a frame of its own, and the tail call
-  would replace that one, not the function's.
-- `CompileLinked` then measures the IL it produced (`ILCost.Measure`, which counts what the JIT's first pass counts)
-  and, should a method be past a limit after all, compiles the module again with the limits lowered by the factor
-  the estimate was off (`LinkedModule.Attempts`; `JitStatistics.Recompiled` and `Unoptimized` count such modules:
-  none in the benchmark).
-- `LinkedModule.Prepare` compiles the region methods too, on the background thread.
-
-The nine functions of upstream's kernel past the limits give up 44 regions (`emitOp` 29, the decoder 7, `fpFast`
-2, the others one each; in the repository's kernel 16: `emitOp` 4, the decoder 3, `fpFast` and the vector emitter
-2 each), none above 0.52 of a limit, and what remains of each is within 0.89. `kw_run` gives up one block of 0.45
-that its outer loop runs before the instruction loop (ten arguments by value, three references), and the instruction
-loop stays whole. Two things had kept the kernel whole before:
-
-- Leaves first, `kw_run` gave up twenty small blocks out of its inner loops and was still past the limits, like
-  three other functions (336 regions in the kernel). Run that way, the interpreter is no faster than whole
-  (1.03 ± 0.01 of the time).
-- A region used to take every local it used by reference, copy all of them in and store those it assigned back at
-  each of its exits. A function that gave up a single region then had those locals in memory everywhere, and with
-  the largest regions first, which fits every method, the interpreter ran 12% slower than whole and unoptimized (a
-  shell loop of 1.5 million iterations: 347 s against 309).
-
-The JIT is on by default, as upstream's (`EnableJit`, CLI `--no-jit`); `-v` prints its counters. Results match the
-interpreter's (tests compare the output of floating-point, integer and string workloads with and without the JIT, and
-with the registers in locals), and
-in a long run most released modules are unloaded (238 freed, 216 unloaded in the benchmark below).
-
-### Native compilation (a spike)
-
-`--jit-native` (`KernelOptions.EnableJitNative`, `LinuxMachineOptions.EnableJitNative`; off by default) compiles
-kwemu's modules straight to x64 machine code instead of to CIL for CoreCLR's JIT: `Nunkernel.Runtime.Native`, a
-project of its own so that the compiler source hash of `Nunkernel.Runtime`, and with it the saved kernel assembly,
-stays as it is. The question was whether skipping Wasm → CIL → RyuJIT makes the guest faster. The answer of the
-spike: it makes compiling more than ten times faster, so that a module is installed inside `kw_host_jit_compile`
-itself, but the code runs 7–20% slower than RyuJIT's once warm, and the guest workloads are no faster at any point.
-
-**Entering native code from CoreCLR.** A native module never calls managed code, so it needs no GC transition and no
-unwinding through it:
-
-- Every table slot that holds native code holds a trampoline of its own instead (`NativeJit`): a RefEmit method
-  `long Enter(long, long, long, long)`, compiled optimized at once, that calls the code through a
-  `delegate* unmanaged[SuppressGCTransition]` (`NativeRuntime.Run`, inlined into it) with a 3 KiB frame buffer of its
-  own (`NativeRuntime.FrameBuffer`, an inline array, not zeroed) for the native code's locals and spills. Compiled
-  kernel code and other modules call the slot like any function. Measured in a prototype, entering native code so
-  costs 1.4 ns more than a managed `calli` (3.1 ns against 1.7); a normal P/Invoke transition costs 5–7 ns, a reverse
-  P/Invoke into managed code more.
-- A `call_indirect` (kwemu's helpers) stores the target and the arguments in the frame's header, saves the locals that
-  live in registers and returns to the trampoline with status 1; the trampoline makes the call as managed code and
-  resumes the native code through a shared stub (`NativeRuntime.ResumeStub`) at the address the header holds. No
-  native frame is on the stack while managed code runs: a GC, an exception and a task switch inside a helper see a
-  managed stack only. In return a GC waits until native code returns to its trampoline; kwemu bounds that, since every
-  block of a region counts `jl` down and checks `irqp`.
-- A `return_call_indirect` checks the table entry as the CIL does, then looks at the slot's record in a table of the
-  JIT's own (16 bytes per table entry: the native entry point and the chained entry, or zeros): native code there is
-  entered by a jump to its chained entry, which takes its parameters from the frame's header (the frame and the
-  callee-saved registers stay); anything else (a stub, a module compiled to CIL) is called by the trampoline (status
-  2), so that a chain into CIL code keeps the trampoline's frame until it returns.
-- A trap returns status 3 and its kind; the trampoline throws the same `WasmTrapException` as the CIL code.
-- Machine code goes into executable chunks that are never freed (a parked kernel task may return into a module that
-  was freed); the trampolines, one per slot, stay too. Linux x64 only (the System V calling convention), with SSE4.1,
-  SSSE3, POPCNT, LZCNT and BMI1, FMA for the relaxed multiply-adds, and a guarded memory.
-
-**The compiler** (`X64Compiler`) takes one function in one pass over its instructions, after an analysis pass:
-
-- The operand stack is lazy: constants, locals and comparisons become code only where an instruction uses them, so
-  most operands are immediates, registers or memory operands of that instruction, and a comparison feeds the `if`,
-  `br_if` or `select` after it through the flags (`cmov` for a `select`).
-- The eight most used locals (uses weighted by loop depth) live in callee-saved registers for the whole function; a
-  parameter that is never assigned and used as an address gets a register for its low half (a "view"). The other
-  locals live in the frame.
-- The CIL backend's register homes (above), with its check ported (`X64Compiler.Homes`): a register's home in kwemu's
-  register file, addressed as `[membase + view + offset]`, is as cheap as a frame slot, so a local that passes the
-  check simply lives there and its loads and stores in the prologue, the exits and around calls are left out. The
-  locals that get machine registers keep their loads and stores.
-- A local in memory (a home or a frame slot) that a `local.set` takes from a scratch register stays cached in it:
-  reads take the register, and the store waits until the register is wanted or the code reaches a branch, a label,
-  a call or a way out (write-back). Labels that only forward branches reach keep what every branch to them agrees on
-  (kwemu's side exits, `if ... br exit end`, are everywhere); a loop's head forgets all. A local that holds a known
-  constant is that constant (kwemu builds constants with `mov` and `movk`), so they fold.
-- An i64 operation followed by `i64.const 0xFFFFFFFF; i64.and` (kwemu's 32-bit operations) is one 32-bit operation;
-  the mask alone is a 32-bit move. The dispatch of a region's loop becomes direct branches after a constant
-  transition, as in the CIL backend.
-- Floats in xmm registers with Wasm's semantics (NaN and -0 in `min` and `max`, trapping truncations), and the SIMD
-  instructions kwemu emits (v128 loads and stores, `load32_zero` and `load64_zero`, `i64x2` lanes and splats,
-  shuffles and swizzles with `pshufb`, `i32x4.eq` and `max_u`, `i64x2.add` and `sub`, the bitwise operations, the fused
-  `relaxed_madd`). A module with anything else (another SIMD instruction, `i64.trunc_f*_u`, a call type other than
-  kwemu's, a table other than table 0) throws `NotSupportedException`, and `JitHost` compiles it to CIL as before.
-
-Of the 485 modules of a recorded run (`NUNKERNEL_JIT_DUMP`), all compile, in 0.6–0.8 ms each on average (0.12 ms per
-KiB of Wasm), to 1.5 times their bytes; RyuJIT takes about 1.3 ms per KiB. In a run of the workloads below, the CIL
-backend compiled about 395 modules in 2.8–3.3 s of background time (7–8 ms each, at most 67–114 ms); the native one
-compiled them in 0.42–0.44 s inside `kw_host_jit_compile` (now `NUNKERNEL_JIT_NATIVE_SYNC=1`; by default native
-compiles run on a thread of their own), at most 37 ms, which is its first module: the compiler is itself managed code
-that the JIT compiles in tiers.
-
-**Speed.** The base shell's workloads (the table under Performance; seconds of guest time):
-
-| | shell loop | awk | sort | md5sum |
-|---|---|---|---|---|
-| CIL, first run after the start (two runs) | 0.82–0.84 | 3.33–3.39 | 1.46–1.48 | 0.17–0.19 |
-| native, first run after the start (two runs) | 1.05–1.18 | 4.19–4.35 | 1.75–1.80 | 0.17–0.21 |
-| CIL, best of three in one session | 0.81 | 3.39 | 1.44 | 0.15 |
-| native, best of three in one session | 0.88 | 4.05 | 1.68 | 0.16 |
-
-The native code was up to 50% slower than the CIL at first (awk 5.4 s against 3.8, the shell loop 1.25 against
-0.85), and a sampling profile guided what followed. With no
-`perf` in the container, a script of a few dozen lines opened a software CPU-clock event per thread of the process
-(`perf_event_open`, user space only) and attributed the samples through the runtime's perf map (`DOTNET_PerfMapEnabled`)
-and one the native JIT writes of its own code (`NUNKERNEL_JIT_NATIVE_MAP`). What it showed:
-
-- Native code ran 85% of the guest thread's time, the kernel's CIL 6%. Counters in the code
-  (`NUNKERNEL_JIT_NATIVE_COUNT`) put 149 million chained entries against 4.5 million entries from managed code and
-  0.38 million helper calls in a run of the four workloads: the trampolines and the call protocol cost nothing that
-  shows; the chains and the modules' prologues and exits are the work.
-- Without register homes every chained entry copied the region's registers from the register file and back. With
-  them (single runs): the shell loop 1.25 → 1.09 s, awk 5.42 → 4.98, sort 2.20 → 1.80. Of the 5,960 candidates of
-  the 485 recorded modules, 5,580 pass the check and 4,983 stay in memory (the others get machine registers).
-- A home or a frame slot loaded right after it was stored (kwemu increments a register and uses it at once) waited
-  for the store: caching the stored value took awk 4.59 → 4.20 s, md5sum 0.30 → 0.22, the shell loop 1.13 → 1.03.
-- kwemu's 32-bit operations cost an extra zero extension each on md5's dependency chains: fusing the mask took
-  md5sum from 0.21 to 0.15–0.16 s, as fast as the CIL.
-- What did not show above the runs' spread (±5–10%): write-back in place of writing through, keeping the caches
-  over labels, constant stores weighing less when the registers are handed out, nine or ten locals in registers
-  instead of eight, other loop weights, a higher weight for the views.
-
-For the same modules, the native code has 12–30% more instructions than RyuJIT's and about as many memory accesses
-(compared on the JIT's disassembly, `DOTNET_JitDisasm`, of eight hot modules). The difference is the register
-allocator: one set of registers for a whole function against RyuJIT's allocation by live ranges, in functions with 40
-to 80 locals and sixteen members. That is the next step if the work goes on: registers per member of a region, with
-the locals written back where the member leaves (the write-back cache already does that for scratch registers, for
-straight stretches). A compiler that compiles fast and installs at once is also a natural first tier: native code at
-once, and the CIL backend in the background for the modules that turn out hot, swapped in as now.
-
-**Tiered: native code first** (`--jit-tiered`, `KernelOptions.EnableJitTiered`). Native compiles run on a thread of
-their own (`NUNKERNEL_JIT_NATIVE_SYNC=1` compiles inside `kw_host_jit_compile` instead), so a slot holds its stub for
-about a millisecond instead of the CIL compilers' 13–19 ms, and the kernel's thread does not wait. The native code
-counts its entries (chained ones too) in a cell of its own; every 10 ms the native JIT's thread sends the modules past
-`NUNKERNEL_JIT_PROMOTE` entries (100,000 by default; 0 sends every module) to the CIL compilers, and the CIL code
-replaces the native code as the slot's function: kwemu's run loop and the CIL modules enter it. Native modules still
-chain to the native code, whose record stays: a chain from native code into managed code is a call from the
-trampoline, which keeps its 3 KiB frame until the call returns, and native and CIL modules alternating along one
-chain would pile those frames up. On the .NET SDK workload of docs/dotnet-guest-performance.md the tier does not pay
-(see "A native first tier" there): what it can take away, the wait for a compiler and the compilers' work, is a few
-percent of that boot by now, and native code costs about as much while it runs.
-
-`tests/Nunkernel.Runtime.Native.Test` compiles every module both ways and runs both from the same table slot of a
-kernel-like host (see Verification). `NUNKERNEL_JIT_NATIVE_OPTS` turns the optimizations off one by one (`nohomes`,
-`noforward`, `nomerge`, `nofuse`, `nodispatch`, `regs=N`) and `-v` prints the native JIT's counters.
+Until the kernel was built without kwemu, the host served kwemu's JIT here (M6: `JitHost`, which compiled the Wasm
+modules that kwemu made of hot guest code to CIL and installed them in the kernel's function table, with chaining
+by tail calls, SIMD, the guest's registers kept in kwemu's register file, and a spike of a compiler straight to
+x64, `Nunkernel.Runtime.Native`). That code is gone with kwemu; the history of the repository and
+[dotnet-guest-performance.md](dotnet-guest-performance.md) have it and what it measured. What it left in
+`Nunkernel.Runtime` is the compiler's own: modules linked to another module's memory and table
+(`WasmCompiler.CompileLinked`), locals that mirror memory (register homes), tail calls, dispatch loops and the
+splitting of functions past the JIT's limits, each with its tests.
 
 ## Several CPUs (the SMP kernel)
 
@@ -1005,11 +671,10 @@ per CPU on one shared memory (upstream `.agents/kernel/smp.md`, `js/core/cpu.ts`
   own word, with its timer's timeout).
 - **Devices** stay with CPU 0: the kernel calls every device import there and queues what other CPUs want. A
   secondary's host serves the clocks (CPU 0's), randomness, console and panic output (the console under a lock,
-  in the order of the kernel's calls), the yields, the exit, task switches and the guest JIT; any other import
-  there is a kernel bug and ends the session.
-- **The guest JIT** is per CPU, as upstream's: each CPU's kwemu has its own block cache and compiles into its own
-  instance's function table through a `JitHost` of its own. The hosts share the compiler threads
-  (`JitHost.CompilerPool`), and `JitStatistics` adds them up.
+  in the order of the kernel's calls), the yields, the exit, task switches and the CPU for guest code; any other
+  import there is a kernel bug and ends the session.
+- **The CPU for guest code** is per CPU: each instance has a seat of its own at the kernel's CPU engine
+  (`KernelSideCpu.Seat`), with an engine, code and TLBs of its own.
 
 Measured on a 4-core host with upstream's kernels, one run each: the base shell's rows with the kernel compiled at
 start-up, and `dotnet`
@@ -1234,8 +899,7 @@ transfers through the relay's pipes). A protocol error ends the app's connection
   once per frame while an app waits for one).
 
 **The Windows desktop app** (`Nunkernel.Desktop.Windows`, WPF) boots Debian with the relay, kwshm and the network
-(`--cpus N` on the SMP kernel: see Several CPUs; `--cpu-native` for the guest CPU engine in place of kwemu's JIT:
-guest-cpu-engine.md) and, where the host can and `--no-gl` does not say otherwise, the
+(`--cpus N` on the SMP kernel: see Several CPUs) and, where the host can and `--no-gl` does not say otherwise, the
 graphics card with 3D (`VirglMode.Required`: without 3D the guest gets no card, and its init starts the relay
 without dmabufs, as before). It listens on vsock port 1023 and shows what the compositor maps:
 
@@ -1301,7 +965,7 @@ another day): the emulated CPU is what all of Chromium's threads wait for.
   not cached; completes once the kernel runs) → `Completion` (the exit result).
 - `Precompile` (default false) and `PrecompilerOptions`; `KernelPrecompiler` for building images ahead (`PrecompileAsync`, `FindCached`).
 - `GuardedMemory` (default true; the `GuardedMemory` property tells what the started machine got): see Guarded memory.
-- `EnableJit`, `EnableJitChaining` and `EnableJitRegisterHomes` (all default true), `JitCompilerThreads`; `JitStatistics`.
+- `EnableJit` (default true; false: the kernel's CPU engine interprets only); `GuestCodeRunner`, `GuestCpuCounters`, `GuestCpuReport`.
 - `PlaceTasks` (default true): see Task switching. `Statistics`: task switches, tasks started and the threads they ran on, idles.
 - Console: `SendConsoleInput`, `ConsoleText`, `WaitForConsoleOutputAsync(text, timeout)`, `SkipConsoleOutput`, `ResizeConsole`.
 - Devices: `DistroImage`, `Disks`, `DataDiskPath`, `EnableVsock`, `Network` options; `EnableShm` and `Shm` (kwshm);
@@ -1344,17 +1008,6 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
   modules through the host's table, and in a function that is split), the table's type check, operands left below the arguments. Guarded memories: the reservation's layout (from `/proc/self/maps` on Linux), accesses up to the
   last byte and above 2 GiB, saved and linked modules, and split regions; `NUNKERNEL_TEST_GUARDED=1` runs the whole suite on code compiled
   without bounds checks (and `NUNKERNEL_TEST_SPLIT=1` or `seq` with every function split).
-- `tests/Nunkernel.Runtime.Native.Test` compiles every module with the native compiler and with the CIL backend,
-  installs both in turn in the same table slot of a kernel-like host (a guarded memory, helpers in the table that
-  read and write the register file) and enters them through the table: results, memory and traps must agree.
-  Random regions shaped like kwemu's (with every optimization and with none; their computed accesses to the
-  register file break the promise register homes rest on, so homes are off in both backends there), chains between
-  native modules and from native code into CIL code, helper calls around which the registers are written back and
-  loaded again, traps in helpers and indirect calls to empty entries and past the table, every integer operation
-  (registers, immediates, constants first, masked to 32 bits), comparisons as values, branches and selects, memory
-  accesses of every size, f32 and f64 arithmetic, comparisons and conversions (NaNs compared as NaNs), the SIMD
-  instructions kwemu emits at unaligned addresses, and the modules the native compiler leaves to the CIL backend.
-  `NUNKERNEL_JIT_CORPUS` compiles a directory of modules recorded with `NUNKERNEL_JIT_DUMP`.
 - `tests/Nunkernel.Host.Test` checks that a round robin of tasks never runs two tasks at once, that stopped and re-forked tasks unwind their
   stacks, and fatal errors; that the thread of a dead task or of a dropped stack (a re-forked task's, or one the kernel moved to another CPU) runs the next new task, that only so many idle threads
   are kept and that they end when the kernel stops (with the futex and with the semaphore); on Linux, that a resumed task starts on the

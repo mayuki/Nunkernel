@@ -10,8 +10,8 @@ namespace Nunkernel.Host;
 /// the kernel on the same shared memory, in threads of its own. CPU 0 (<see cref="KernelHost"/>) keeps every device;
 /// this side serves only what any CPU needs: its tasks (a task's stack is a thread that runs this instance's code,
 /// so a task the kernel moves starts afresh on its new CPU, and the old CPU is told to drop the stack), the clocks,
-/// randomness, console output, and kwemu's JIT tier, which compiles into this instance's own function table (or the
-/// host's own engine for guest code, <see cref="KernelSideCpu"/>, where this CPU has an engine of its own). Its
+/// randomness, console output, and the kernel's CPU for guest code, of which this CPU has an engine of its own
+/// (<see cref="KernelSideCpu"/>). Its
 /// idle blocks in the kernel itself (memory.atomic.wait32 on its word of pending interrupts). Any other import is a
 /// kernel bug on this CPU and ends the session.
 /// </summary>
@@ -27,7 +27,7 @@ internal sealed class SecondaryCpu
     private readonly KernelSideCpu.Seat? _cpuSeat;
     private readonly KernelThreads _threads;
 
-    public SecondaryCpu(KernelHost host, WasiHost wasi, KernelOptions options, int number, long idle, JitHost jit, KernelThreads threads)
+    public SecondaryCpu(KernelHost host, WasiHost wasi, KernelOptions options, int number, long idle, KernelThreads threads)
     {
         _host = host;
         _threads = threads;
@@ -35,12 +35,10 @@ internal sealed class SecondaryCpu
         _options = options;
         Number = number;
         _idle = idle;
-        Jit = jit;
         _cpuSeat = host.GuestCpu?.NewSeat();
     }
 
     public int Number { get; }
-    public JitHost Jit { get; }
     public TaskSwitcher? Tasks => Volatile.Read(ref _tasks);
 
     /// <summary>
@@ -100,7 +98,6 @@ internal sealed class SecondaryCpu
             }
 
             var instance = WasmInstance.Instantiate(compiled, imports);
-            Jit.Attach(instance);
             _cpuSeat?.Attach(instance);
             Volatile.Write(ref _tasks, new TaskSwitcher(instance.GetFunction<Action<long, long>>("ret_from_fork"), _host.OnTrap, _host.Fatal,
                 _options.TaskStackSize, _options.PlaceTasks, threads: _threads));
@@ -137,17 +134,11 @@ internal sealed class SecondaryCpu
         // A task started on a fresh stack on another CPU: its old one here never runs again
         imports.AddFunction(M, "wasm_stack_drop", new Action<long>(task => _tasks!.DropStack(task)));
         imports.AddFunction(M, "wasm_dump_stacktrace", new Action<long, long>(_host.DumpStackTrace));
-        imports.AddFunction(M, "kw_host_jit_caps", new Func<int>(Jit.Caps));
-        // (with the host's own engine for guest code, the rewritten kernel calls the host through this import)
-        if (_cpuSeat is { } cpu) imports.AddFunction(M, KernelSideCpu.Import, new Func<long, long, int, int, int>((a, b, slot, flags) => cpu.Hook(a, b, slot)));
-        else imports.AddFunction(M, "kw_host_jit_compile", new Func<long, long, int, int, int>((ptr, len, slot, flags) => Jit.Compile(ptr, len, slot, flags, _host.Memory)));
-        imports.AddFunction(M, "kw_host_jit_free", new Action<int>(Jit.Free));
         _cpuSeat?.AddImports(imports);
     }
 
     public void Stop()
     {
         Tasks?.Stop();
-        Jit.Stop();
     }
 }
