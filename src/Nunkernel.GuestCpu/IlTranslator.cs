@@ -78,8 +78,8 @@ internal sealed unsafe partial class IlTranslator
         public uint[] Words = [];
         public int Count;
         public bool Ended, Unsupported;
-        public Label Label, Stop, Reload;
-        public bool HasStop, HasReload;
+        public Label Label, Stop, StopAfterCall, Reload;
+        public bool HasStop, HasStopAfterCall, HasReload;
     }
 
     public long IlBytes, JitTicks, EmitTicks;
@@ -179,7 +179,8 @@ internal sealed unsafe partial class IlTranslator
         _st[g] = 1;
     }
 
-    // (diagnostics: IL_WRITEBACK=1 stores a block's registers on its ways out instead, as many as it changed)
+    // (diagnostics: IL_WRITEBACK=1 stores a block's registers on its ways out instead, as many as it changed, in a
+    // region all it writes: under the kernel a fifth slower, its changed registers live up to every way out)
     private static readonly bool s_writeBack = Environment.GetEnvironmentVariable("IL_WRITEBACK") == "1";
     // (diagnostics: IL_NOLOOP=1 has a block's jump to its own start go out and in again, as any other)
     private static readonly bool s_noLoop = Environment.GetEnvironmentVariable("IL_NOLOOP") == "1";
@@ -478,8 +479,14 @@ internal sealed unsafe partial class IlTranslator
     private Fc Classify(uint w)
     {
         // FP and SIMD: this translator's own say, for the machine code's depends on the host's vector extensions
-        // (none on arm64). What it has of them neither reads NZCV nor ends a block, and FCMP sets it.
-        if (((w >> 25) & 7) == 7) return !Insn(w, emit: false) ? Fc.Unknown : (w & 0xFFA0FC07) == 0x1E202000 ? Fc.Sets : Fc.None;
+        // (none on arm64). What it has of them ends no block; FCMP sets NZCV,
+        // FCSEL reads NZCV, FCCMP reads and sets it.
+        if (((w >> 25) & 7) == 7)
+            return !Insn(w, emit: false) ? Fc.Unknown
+                : (w & 0xFFA0FC07) == 0x1E202000 ? Fc.Sets
+                : (w & 0xFFA00C00) == 0x1E200C00 ? Fc.Reads
+                : (w & 0xFFA00C00) == 0x1E200400 ? Fc.Reads | Fc.Sets
+                : Fc.None;
         Fc c = _native.ClassOf(w);
         if ((c & Fc.Unknown) != 0 || !Insn(w, emit: false)) return Fc.Unknown;
         return c;
@@ -511,7 +518,7 @@ internal sealed unsafe partial class IlTranslator
         long t0 = Stopwatch.GetTimestamp();
         _pc0 = pc; _page = page; _source = page.Source; _bounce = form == CpuEngine.Form.Bounced;
         _deps.Clear(); _live.Clear();
-        _calls = !s_writeBack && !s_noCalls && !_opt.NoChain && !_bounce;
+        _calls = !s_noCalls && !_opt.NoChain && !_bounce;
         _retiredBase = 0;
         Body head = Scan(pc);
         _headCount = head.Count;
@@ -532,7 +539,7 @@ internal sealed unsafe partial class IlTranslator
         }
         _bodies.Clear();
         _bodies.Add(head);
-        bool preloads = !s_writeBack && !_opt.NoChain && !_bounce;
+        bool preloads = !_opt.NoChain && !_bounce;
         if (preloads && RegionMost > 0) Grow();
         _region = preloads && (_bodies.Count > 1 || (!s_noLoop && Leads(head, pc)));
         if (!_region && _bodies.Count > 1) _bodies.RemoveRange(1, _bodies.Count - 1);
@@ -542,13 +549,15 @@ internal sealed unsafe partial class IlTranslator
 
         int instructions = 0;
         foreach (Body b in _bodies) instructions += b.Count;
+        _regionWrites = _region && s_writeBack ? RegionWrites() : 0;
         var dm = new DynamicMethod($"b_{pc:x}", typeof(int), s_sig, typeof(IlTranslator).Module, skipVisibility: true);
         il = dm.GetILGenerator(256 + instructions * 64);
         Array.Clear(_x); Array.Clear(_st);
         _fa = _fb = _fr = _fv = null; _t0 = _t1 = _t2 = _ea = _h = _te = _ti = _h2 = _ea2 = null;
+        Array.Clear(_gAdd); Array.Clear(_gOk);
         _cold.Clear(); _selfCells.Clear(); _linked.Clear(); _vtemps.Clear();
         _preload = 0;
-        foreach (Body b in _bodies) { b.Label = il.DefineLabel(); b.HasStop = b.HasReload = false; }
+        foreach (Body b in _bodies) { b.Label = il.DefineLabel(); b.HasStop = b.HasStopAfterCall = b.HasReload = false; }
 
         // Entry: the budget covers the whole block (and no interrupt is pending, nor anything from another CPU)
         Label stop = Cold(() => Exit(CpuEngine.ExitBudget, pc, new Snap(0, FK.Stored, true, 0)));
@@ -565,8 +574,10 @@ internal sealed unsafe partial class IlTranslator
             // (a block of a region is reached by more than one way: what an earlier block wrote is not on all of
             // them, so a register it reads is one loaded at the entry, which every write keeps the local of)
             Array.Clear(_st);
+            BodyEntry();
             b.Words.AsSpan(0, b.Count).CopyTo(_insn);
             _count = b.Count;
+            FindGroups();
             for (int i = 0; i < _count; i++)
             {
                 _index = i;
@@ -632,6 +643,37 @@ internal sealed unsafe partial class IlTranslator
     // (diagnostics: IL_REGION=n has regions of n instructions at most either way; 0: none, a block a method)
     private static readonly int? s_regionForced = int.TryParse(Environment.GetEnvironmentVariable("IL_REGION"), out int most) ? most : null;
     private int RegionMost => s_regionForced ?? (_opt.IlHot > 0 ? 256 : 0);
+
+    // Registers stored on the ways out, not as written (IL_WRITEBACK=1): in a region, those that any of its blocks
+    // writes are loaded at its entry and taken as changed at the start of each block, so that a branch between its
+    // blocks stores nothing and every way out stores them all.
+    private uint _regionWrites;
+
+    /// <summary>The general registers (bit 31: SP) that the region's instructions may write.</summary>
+    private uint RegionWrites()
+    {
+        uint m = 0;
+        foreach (Body b in _bodies)
+            for (int i = 0; i < b.Count; i++)
+            {
+                uint w = b.Words[i];
+                m |= Translator.Writes(w);
+                if (Translator.GroupAccess(w, out int rn, out _, out _, out _, out int writeBack) && writeBack != 0) m |= 1u << rn;
+            }
+        return m;
+    }
+
+    /// <summary>A block of a region begins: with write-back, the region's written registers as changed.</summary>
+    private void BodyEntry()
+    {
+        for (uint m = _regionWrites; m != 0; m &= m - 1)
+        {
+            int g = System.Numerics.BitOperations.TrailingZeroCount(m);
+            _x[g] ??= U8();
+            _preload |= 1u << g;
+            _st[g] = 2;
+        }
+    }
 
     private void LoadPreloaded()
     {
@@ -780,6 +822,7 @@ internal sealed unsafe partial class IlTranslator
     /// <summary>BL: the block at target called through the jump's cell.</summary>
     private void CallTo(ulong target, Snap snap, ulong ret)
     {
+        WriteBack(snap.Dirty);
         if (snap.Flags != FK.Stored && FlagsLiveAt(target)) StoreFlags(snap.Flags, snap.F64);
         bool across = target >> 12 != _pc0 >> 12;
         var (site, cell) = _e.NewIlSite(target, across);
@@ -814,6 +857,7 @@ internal sealed unsafe partial class IlTranslator
     /// <summary>BLR: the block at the pc in the local called, through the jump cache.</summary>
     private void CallIndirect(LocalBuilder target, Snap snap, ulong ret)
     {
+        WriteBack(snap.Dirty);
         if (snap.Flags != FK.Stored) StoreFlags(snap.Flags, snap.F64);
         Label miss = il.DefineLabel(), plain = il.DefineLabel(), after = il.DefineLabel();
         LocalBuilder fn = Cached(target, miss);
@@ -853,6 +897,7 @@ internal sealed unsafe partial class IlTranslator
     /// <summary>RET: a return from the method where the target is the return address on top of the stack, else a jump.</summary>
     private void Return(LocalBuilder target, Snap snap)
     {
+        WriteBack(snap.Dirty);
         if (snap.Flags != FK.Stored) StoreFlags(snap.Flags, snap.F64);
         Label other = il.DefineLabel();
         SAddr(CpuEngine.SRetDepth); E(OpCodes.Ldind_I4); St(Ti);
@@ -865,7 +910,7 @@ internal sealed unsafe partial class IlTranslator
         I4(CpuEngine.ExitReturn);
         E(OpCodes.Ret);
         il.MarkLabel(other);
-        Indirect(target, snap with { Flags = FK.Stored });
+        Indirect(target, snap with { Flags = FK.Stored, Dirty = 0 });
     }
 
     /// <summary>A way out unless the budget covers the block (and no interrupt is pending, nor anything from another CPU).</summary>
@@ -883,16 +928,24 @@ internal sealed unsafe partial class IlTranslator
     /// </summary>
     private void BranchIn(Body b, Snap snap, bool afterCall)
     {
-        WriteBack(snap.Dirty);
+        // (nothing to store: in a region what is changed stays so across its blocks, with write-back)
         if (snap.Flags != FK.Stored && FlagsLiveAt(b.Start)) StoreFlags(snap.Flags, snap.F64);
         if (snap.Retired != 0) { E(OpCodes.Ldarg_2); I8(snap.Retired); E(OpCodes.Sub); il.Emit(OpCodes.Starg_S, (byte)2); }
-        if (!b.HasStop)
+        // (out of budget the registers are stored as the block has them, with write-back the region's written ones;
+        // after a call none: the callee has stored them, and the locals are not read anew yet)
+        ulong start = b.Start;
+        if (afterCall && !b.HasStopAfterCall)
         {
-            ulong start = b.Start;
-            b.Stop = Cold(() => Exit(CpuEngine.ExitBudget, start, new Snap(0, FK.Stored, true, 0)));
+            b.StopAfterCall = Cold(() => Exit(CpuEngine.ExitBudget, start, new Snap(0, FK.Stored, true, 0)));
+            b.HasStopAfterCall = true;
+        }
+        else if (!afterCall && !b.HasStop)
+        {
+            uint dirty = _regionWrites;
+            b.Stop = Cold(() => Exit(CpuEngine.ExitBudget, start, new Snap(dirty, FK.Stored, true, 0)));
             b.HasStop = true;
         }
-        StopUnless(b.Stop, b.Count);
+        StopUnless(afterCall ? b.StopAfterCall : b.Stop, b.Count);
         if (afterCall)
         {
             if (!b.HasReload) { b.Reload = il.DefineLabel(); b.HasReload = true; }

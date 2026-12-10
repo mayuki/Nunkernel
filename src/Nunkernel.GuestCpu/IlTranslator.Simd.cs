@@ -36,6 +36,10 @@ internal sealed unsafe partial class IlTranslator
         }
         if ((w & 0xFFA0FC07) == 0x1E202000) return Fcmp(w, emit);
         if ((w & 0xFFA00C00) == 0x1E200800 && ((w >> 12) & 15) <= 3) return FpArith(w, emit);
+        if ((w & 0xFFA00C00) == 0x1E200800) return FpTwoSource(w, emit);
+        if ((w & 0xFFA07C00) == 0x1E204000) return FpOneSource(w, emit);
+        if ((w & 0xFFA00C00) == 0x1E200C00) return Fcsel(w, emit);
+        if ((w & 0xFFA00C00) == 0x1E200400) return Fccmp(w, emit);
         if ((w & 0xFF800000) == 0x1F000000) return FpFused(w, emit);
         if ((w & 0x9F20DC00) == 0x0E200C00 || (w & 0xDF20DC00) == 0x5E200C00) return SaturatingAddSub(w, emit);
         if ((w & 0x9FE08400) == 0x0E000400) return Copy(w, emit);
@@ -114,28 +118,30 @@ internal sealed unsafe partial class IlTranslator
         bool dbl = type == 1;
         if (rmode == 0 && opcode is 2 or 3)
         {
-            // SCVTF, UCVTF: from 32 bits to either, and signed from 64 to a double (where a host conversion rounds once)
+            // SCVTF, UCVTF: from 32 or 64 bits to either, rounded to nearest once
             bool unsigned = opcode == 3;
-            if (sf && (unsigned || !dbl)) return false;
             if (!emit) return true;
             Label rounding = HandBack();
             RAddr(RFpcr); E(OpCodes.Ldind_U4); I4(FpcrRMode); E(OpCodes.And); E(OpCodes.Brtrue, rounding);
             LdX(rn);
             if (!sf) { E(unsigned ? OpCodes.Conv_U4 : OpCodes.Conv_I4); E(unsigned ? OpCodes.Conv_U8 : OpCodes.Conv_I8); }
+            I4((dbl ? 1 : 0) | (unsigned ? 2 : 0));
             E(OpCodes.Ldarg_0);
-            Call(dbl ? s_toDouble : s_toSingle);
+            Call(s_intToFp);
             St(T1);
             StVec(rd, T1, null);
             return true;
         }
-        if (rmode == 3 && opcode is 0 or 1)
+        if (opcode is 0 or 1 || (rmode == 0 && opcode is 4 or 5))
         {
-            // FCVTZS, FCVTZU: toward zero, at the ends of the range the range's end and IOC, inexact IXC
+            // FCVTNS, FCVTPS, FCVTMS, FCVTZS, FCVTAS and their U: by the rounding, at the ends of the range the
+            // range's end and IOC, inexact IXC
             if (!emit) return true;
+            int mode = rmode switch { 0 => opcode >= 4 ? RoundA : RoundN, 1 => RoundP, 2 => RoundM, _ => RoundZ };
             Label flush = HandBack();
             RAddr(RFpcr); E(OpCodes.Ldind_U4); I4(FpcrFz); E(OpCodes.And); E(OpCodes.Brtrue, flush);
             LdElem(rn, dbl ? 3 : 2, 0);
-            I4((dbl ? 1 : 0) | (opcode == 1 ? 2 : 0) | (sf ? 4 : 0));
+            I4((dbl ? 1 : 0) | ((opcode & 1) == 1 ? 2 : 0) | (sf ? 4 : 0) | mode << 3);
             E(OpCodes.Ldarg_0);
             Call(s_toInteger);
             StX(rd);
@@ -144,30 +150,39 @@ internal sealed unsafe partial class IlTranslator
         return false;
     }
 
-    private static readonly MethodInfo s_toDouble = typeof(IlTranslator).GetMethod(nameof(ToDouble), BindingFlags.NonPublic | BindingFlags.Static)!;
-    private static readonly MethodInfo s_toSingle = typeof(IlTranslator).GetMethod(nameof(ToSingle), BindingFlags.NonPublic | BindingFlags.Static)!;
+    private static readonly MethodInfo s_intToFp = typeof(IlTranslator).GetMethod(nameof(IntToFp), BindingFlags.NonPublic | BindingFlags.Static)!;
     private static readonly MethodInfo s_toInteger = typeof(IlTranslator).GetMethod(nameof(ToInteger), BindingFlags.NonPublic | BindingFlags.Static)!;
     private static readonly MethodInfo s_compare = typeof(IlTranslator).GetMethod(nameof(Compare), BindingFlags.NonPublic | BindingFlags.Static, [typeof(ulong), typeof(ulong), typeof(int), typeof(byte*)])!;
 
-    // (The conversions' code: for an integer of 32 bits, either way; for 64, signed, to a double. The host rounds
-    // to nearest, as FPCR says here; what it rounds is inexact.)
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static ulong ToDouble(long value, byte* regs)
+    /// <summary>SCVTF, UCVTF: the integer (how bit 1: unsigned) to a double (bit 0) or a single, IXC where inexact.</summary>
+    private static ulong IntToFp(ulong value, int how, byte* regs)
     {
-        double d = value;
-        if (value is < -(1L << 53) or > 1L << 53 && (d >= 9223372036854775808.0 || (long)d != value)) *(uint*)(regs + RFpsr) |= FpsrIxc;
-        return BitConverter.DoubleToUInt64Bits(d);
+        ulong bits = IntToFpBits(value, (how & 2) != 0, (how & 1) != 0, out bool inexact);
+        if (inexact) *(uint*)(regs + RFpsr) |= FpsrIxc;
+        return bits;
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static ulong ToSingle(long value, byte* regs)
+    /// <summary>
+    /// An integer of 64 bits to a double or a single, rounded to nearest once: the host's conversion of a signed one
+    /// rounds once, and an unsigned one from 2^63 on is half of it (its last bit kept as a sticky one) doubled.
+    /// </summary>
+    private static ulong IntToFpBits(ulong value, bool unsigned, bool dbl, out bool inexact)
     {
-        float f = value;
-        if (value is < -(1L << 24) or > 1L << 24 && (long)f != value) *(uint*)(regs + RFpsr) |= FpsrIxc;
+        Int128 exact = unsigned ? value : (long)value;
+        bool big = unsigned && value >= 1UL << 63;
+        long half = (long)((value >> 1) | (value & 1));
+        if (dbl)
+        {
+            double d = big ? 2.0 * half : (long)value;
+            inexact = (Int128)d != exact;
+            return BitConverter.DoubleToUInt64Bits(d);
+        }
+        float f = big ? 2.0f * half : (long)value;
+        inexact = (Int128)f != exact;
         return BitConverter.SingleToUInt32Bits(f);
     }
 
-    /// <summary>FCVTZS and FCVTZU; how: bit 0 the source a double, bit 1 unsigned, bit 2 to 64 bits.</summary>
+    /// <summary>FCVT*S and FCVT*U; how: bit 0 the source a double, bit 1 unsigned, bit 2 to 64 bits, bits 3 to 5 the rounding.</summary>
     private static ulong ToInteger(ulong bits, int how, byte* regs)
     {
         double d = (how & 1) != 0 ? BitConverter.UInt64BitsToDouble(bits) : BitConverter.UInt32BitsToSingle((uint)bits);
@@ -176,7 +191,7 @@ internal sealed unsafe partial class IlTranslator
         double high = unsigned ? (wide ? 18446744073709551616.0 : 4294967296.0) : (wide ? 9223372036854775808.0 : 2147483648.0);
         ulong result;
         if (double.IsNaN(d)) { *(uint*)(regs + RFpsr) |= FpsrIoc; return 0; }
-        double t = Math.Truncate(d);
+        double t = RoundBy(d, (how >> 3) & 7);
         if (t < low || t >= high)
         {
             *(uint*)(regs + RFpsr) |= FpsrIoc;
@@ -316,8 +331,10 @@ internal sealed unsafe partial class IlTranslator
 
     /// <summary>
     /// FMADD, FMSUB, FNMADD, FNMSUB (how bits 0 and 1: o0, o1; bit 2 doubles): a + n * m with the signs that say,
-    /// rounded once. Made where the product is exact (so that the sum's error is the whole error); else, or for
-    /// what <see cref="Arith"/> leaves, <see cref="NotMade"/>.
+    /// rounded once (the host's fused multiply-add). Inexact where the exact value's error is not zero, which an
+    /// error-free transformation of the fused multiply-add gives (Boldo and Muller's ErrFma: the exact value is
+    /// the sum of the result and two more numbers) while no product is near tiny; else, or for what
+    /// <see cref="Arith"/> leaves, <see cref="NotMade"/>.
     /// </summary>
     private static ulong Fused(ulong n, ulong m, ulong a, int how, byte* regs)
     {
@@ -330,11 +347,10 @@ internal sealed unsafe partial class IlTranslator
             if (negProduct) x = -x;
             if (negAddend) c = -c;
             double p = x * y;
-            // (the product exact: its error, by a fused multiply-add, which is exact while the product is not near tiny)
-            if (!double.IsFinite(p) || (p == 0 ? x != 0 && y != 0 : Math.Abs(p) < SafeDouble || Math.FusedMultiplyAdd(x, y, -p) != 0)) return NotMade;
+            if (!double.IsFinite(p) || (p == 0 ? x != 0 && y != 0 : Math.Abs(p) < SafeDouble)) return NotMade;
             double r = Math.FusedMultiplyAdd(x, y, c);
             if (!double.IsFinite(r) || (r != 0 && Math.Abs(r) < DoubleMinNormal)) return NotMade;
-            inexact = Rounded(p, c, r);
+            inexact = p != 0 && FusedError(x, y, c, p, r);
             if (inexact) *(uint*)(regs + RFpsr) |= FpsrIxc;
             return BitConverter.DoubleToUInt64Bits(r);
         }
@@ -344,12 +360,48 @@ internal sealed unsafe partial class IlTranslator
             if (negProduct) x = -x;
             if (negAddend) c = -c;
             float p = x * y;
-            if (!float.IsFinite(p) || (p == 0 ? x != 0 && y != 0 : MathF.Abs(p) < SafeSingle || MathF.FusedMultiplyAdd(x, y, -p) != 0)) return NotMade;
+            if (!float.IsFinite(p) || (p == 0 ? x != 0 && y != 0 : MathF.Abs(p) < SafeSingle)) return NotMade;
             float r = MathF.FusedMultiplyAdd(x, y, c);
             if (!float.IsFinite(r) || (r != 0 && MathF.Abs(r) < SingleMinNormal)) return NotMade;
-            inexact = Rounded(p, c, r);
+            inexact = p != 0 && FusedError(x, y, c, p, r);
             if (inexact) *(uint*)(regs + RFpsr) |= FpsrIxc;
             return BitConverter.SingleToUInt32Bits(r);
+        }
+    }
+
+    /// <summary>
+    /// Whether x * y + c differs from r, its fused multiply-add (p the product rounded): ErrFma's two further terms
+    /// not both zero. The product's error is exact while p is far from tiny; the sums' errors are exact always.
+    /// </summary>
+    private static bool FusedError(double x, double y, double c, double p, double r)
+    {
+        double u2 = Math.FusedMultiplyAdd(x, y, -p);
+        var (a1, a2) = TwoSum(c, u2);
+        var (b1, b2) = TwoSum(p, a1);
+        double g = (b1 - r) + b2;
+        double r2 = g + a2, r3 = a2 - (r2 - g);
+        return r2 != 0 || r3 != 0;
+
+        static (double, double) TwoSum(double a, double b)
+        {
+            double s = a + b, bb = s - a;
+            return (s, (a - (s - bb)) + (b - bb));
+        }
+    }
+
+    private static bool FusedError(float x, float y, float c, float p, float r)
+    {
+        float u2 = MathF.FusedMultiplyAdd(x, y, -p);
+        var (a1, a2) = TwoSum(c, u2);
+        var (b1, b2) = TwoSum(p, a1);
+        float g = (b1 - r) + b2;
+        float r2 = g + a2, r3 = a2 - (r2 - g);
+        return r2 != 0 || r3 != 0;
+
+        static (float, float) TwoSum(float a, float b)
+        {
+            float s = a + b, bb = s - a;
+            return (s, (a - (s - bb)) + (b - bb));
         }
     }
 

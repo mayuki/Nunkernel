@@ -18,7 +18,7 @@ namespace Nunkernel.GuestCpu;
 internal unsafe sealed partial class Translator
 {
     /// <summary>The bytes that the accesses of a group may span.</summary>
-    private const int GroupSpan = 512;
+    internal const int GroupSpan = 512;
 
     private struct Group
     {
@@ -39,7 +39,7 @@ internal unsafe sealed partial class Translator
     private int _rcxGroup = -1, _rcxWas = -1;
 
     /// <summary>A load or store that can be of a group: through a base register at a constant offset.</summary>
-    private static bool GroupAccess(uint w, out int rn, out int offset, out int bytes, out bool store, out int writeBack)
+    internal static bool GroupAccess(uint w, out int rn, out int offset, out int bytes, out bool store, out int writeBack)
     {
         rn = (int)(w >> 5) & 31; offset = 0; bytes = 0; store = false; writeBack = 0;
         if (((w >> 25) & 5) != 4) return false;
@@ -73,7 +73,7 @@ internal unsafe sealed partial class Translator
     /// The general registers an instruction writes, as bits (bit 31: SP), other than the base register of a
     /// <see cref="GroupAccess"/> with writeback. All of them when in doubt.
     /// </summary>
-    private static uint Writes(uint w)
+    internal static uint Writes(uint w)
     {
         uint op0 = (w >> 25) & 0xF, rd = w & 31;
         uint Zr(uint r) => r == 31 ? 0 : 1u << (int)r;

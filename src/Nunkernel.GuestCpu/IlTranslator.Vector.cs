@@ -9,8 +9,8 @@ namespace Nunkernel.GuestCpu;
 // the register file and written back to it whole, the upper half zero for a 64-bit vector. Permutations are byte
 // shuffles of the two sources by tables made when the block is (Vector128.Shuffle: an index out of range gives
 // zero, as TBL's does). Across the lanes, halves are folded onto each other by such shuffles: a method of C# over
-// the lanes made a loop of UMAXV nineteen times as slow. What saturates or is FP is not here but for what
-// IlTranslator.Simd.cs has, nor are the shifts by a register.
+// the lanes made a loop of UMAXV nineteen times as slow. What saturates or shifts by a register is in
+// IlTranslator.Saturating.cs (and SQADD and its kin in IlTranslator.Simd.cs), what is FP in IlTranslator.Fp.cs.
 internal sealed unsafe partial class IlTranslator
 {
     private static readonly Type[] s_lane = [typeof(byte), typeof(ushort), typeof(uint), typeof(ulong)];
@@ -159,12 +159,13 @@ internal sealed unsafe partial class IlTranslator
     private bool AdvSimd(uint w, bool emit)
     {
         // (bit 28: the scalar forms, of the D registers: the vector's, its upper half zero)
-        if ((w & 0x9F200400) == 0x0E200400 || (w & 0xDF200400) == 0x5E200400) return ThreeSame(w, emit);
-        if ((w & 0x9F3E0C00) == 0x0E200800 || (w & 0xDF3E0C00) == 0x5E200800) return TwoMisc(w, emit);
-        if ((w & 0x9F3E0C00) == 0x0E300800) return AcrossLanes(w, emit);
-        if (((w & 0x9F800400) == 0x0F000400 || (w & 0xDF800400) == 0x5F000400) && ((w >> 19) & 15) != 0) return ShiftImmediate(w, emit);
+        if ((w & 0x9F200400) == 0x0E200400 || (w & 0xDF200400) == 0x5E200400) return ThreeSame(w, emit) || Fp3Same(w, emit) || IntShift3Same(w, emit);
+        if ((w & 0x9F3E0C00) == 0x0E200800 || (w & 0xDF3E0C00) == 0x5E200800) return TwoMisc(w, emit) || Fp2Misc(w, emit) || IntSat2Misc(w, emit);
+        if ((w & 0x9F3E0C00) == 0x0E300800) return AcrossLanes(w, emit) || FpAcrossLanes(w, emit);
+        if (((w & 0x9F800400) == 0x0F000400 || (w & 0xDF800400) == 0x5F000400) && ((w >> 19) & 15) != 0) return ShiftImmediate(w, emit) || IntShiftImmediate(w, emit);
         if ((w & 0x9F200C00) == 0x0E200000) return ThreeDifferent(w, emit);
-        if ((w & 0x9F000400) == 0x0F000000) return ByElement(w, emit);
+        if ((w & 0x9F000400) == 0x0F000000) return ByElement(w, emit) || FpByIndex(w, emit);
+        if ((w & 0xDF000400) == 0x5F000000) return FpByIndex(w, emit);
         if ((w & 0xFFFFFC00) == 0x5EF1B800)
         {
             // ADDP (scalar): the two elements of Vn's D
@@ -174,6 +175,7 @@ internal sealed unsafe partial class IlTranslator
             StVec((int)w & 31, T1, null);
             return true;
         }
+        if ((w & 0xDF3E0C00) == 0x5E300800) return FpPairwiseScalar(w, emit);
         if ((w & 0xBF208C00) == 0x0E000800) return Zip(w, emit);
         if ((w & 0xBFE08400) == 0x2E000000) return Ext(w, emit);
         if ((w & 0xBFE09C00) == 0x0E000000 || (w & 0xBFE09C00) == 0x0E001000) return Tbl(w, emit);

@@ -25,7 +25,133 @@ internal sealed unsafe partial class IlTranslator
             Ld(ea); E(OpCodes.Conv_I); Ptr(_opt.FixedOffsetBase); E(OpCodes.Add); St(H);
             return;
         }
-        Probe(ea, bytes, write, Miss(ea, bytes, write), H);
+        Label miss = Miss(ea, bytes, write);
+        if (_groupOf[_index] >= 0) Grouped(ea, write, miss, () => Probe(ea, bytes, write, miss, H));
+        else Probe(ea, bytes, write, miss, H);
+    }
+
+    // ---- accesses in groups (IL_GROUPS=1) ----
+    //
+    // An experiment, off by default: under the kernel it made no difference that could be measured (most groups are
+    // of two or three accesses, and the look-up of a range, the flag each access tests and the cold code cost about
+    // what the look-ups saved do). As the machine code has them (Translator.Groups.cs): the loads and stores of a block through one base register
+    // at small constant offsets (a frame through SP, an object) are a group, whose bytes are nearly always in one
+    // page, so one look into the TLB serves them all. The group's first access looks its whole range up (for stores
+    // if the group has one) and keeps what to add to a guest address; the others only add it. Where the group is no
+    // group this time each access looks itself up, in cold code: where its range is in two pages (rare), and where
+    // a load looks up for the group's stores and the TLB has no entry for them, so that a page that may be read but
+    // not yet written faults where the store is (whose miss also fills the entry for the next time). Any other miss
+    // leaves at the instruction that looked, with its own access, as without groups.
+
+    private readonly int[] _groupOf = new int[128], _groupRel = new int[128];
+    private readonly byte[] _check = new byte[128]; // by instruction: 1 looks its group's range up for loads, 2 for stores, 3 a load for stores
+    private readonly (int Lo, int Hi, int Count, int First, int FirstStore)[] _groups = new (int, int, int, int, int)[16];
+    private readonly int[] _regGroup = new int[32], _regDelta = new int[32];
+    private readonly LocalBuilder?[] _gAdd = new LocalBuilder?[16], _gOk = new LocalBuilder?[16];
+    private static readonly bool s_noGroups = Environment.GetEnvironmentVariable("IL_GROUPS") != "1";
+    // (diagnostics: IL_GROUP_LEAST=n, the fewest accesses of a group)
+    private static readonly int s_groupLeast = int.TryParse(Environment.GetEnvironmentVariable("IL_GROUP_LEAST"), out int least) ? least : 3;
+
+    /// <summary>The groups of the block in <see cref="_insn"/>: which instruction's access is of which, and which look.</summary>
+    private void FindGroups()
+    {
+        Array.Fill(_groupOf, -1, 0, _count);
+        Array.Clear(_check, 0, _count);
+        if (!_soft || _bounce || s_noGroups) return;
+        int accesses = 0;
+        for (int i = 0; i < _count; i++)
+            if (((_insn[i] >> 25) & 5) == 4 && ((_insn[i] >> 28) & 3) >= 2) accesses++;
+        if (accesses < 2) return;
+        int groups = 0;
+        Array.Fill(_regGroup, -1);
+        for (int i = 0; i < _count; i++)
+        {
+            uint w = _insn[i];
+            if (Translator.GroupAccess(w, out int rn, out int offset, out int bytes, out bool store, out int writeBack))
+            {
+                int g = _regGroup[rn], rel = _regDelta[rn] + offset;
+                if (g >= 0 && Math.Max(_groups[g].Hi, rel + bytes) - Math.Min(_groups[g].Lo, rel) > Translator.GroupSpan) g = -1;
+                if (g < 0)
+                {
+                    if (groups == _groups.Length) { ClearWritten(w); continue; }
+                    g = groups++;
+                    _groups[g] = (offset, offset + bytes, 0, i, -1);
+                    _regGroup[rn] = g; _regDelta[rn] = 0;
+                    rel = offset;
+                }
+                ref var group = ref _groups[g];
+                group.Lo = Math.Min(group.Lo, rel); group.Hi = Math.Max(group.Hi, rel + bytes);
+                group.Count++;
+                if (store && group.FirstStore < 0) group.FirstStore = i;
+                _groupOf[i] = g; _groupRel[i] = _regDelta[rn];
+                _regDelta[rn] += writeBack;
+                ClearWritten(w);
+                continue;
+            }
+            // A register that becomes another one's value plus a constant is of that one's group
+            int rd = (int)w & 31, rs = (int)(w >> 5) & 31, rm = (int)(w >> 16) & 31;
+            if ((w & 0xBF000000) == 0x91000000 && _regGroup[rs] >= 0 && ((w >> 22) & 2) == 0) // ADD and SUB of an immediate, 64 bits, no flags
+            {
+                int imm = (int)((w >> 10) & 0xFFF) << (((w >> 22) & 1) != 0 ? 12 : 0);
+                _regGroup[rd] = _regGroup[rs]; _regDelta[rd] = _regDelta[rs] + (((w >> 30) & 1) != 0 ? -imm : imm);
+                continue;
+            }
+            if ((w & 0xFFE0FFE0) == 0xAA0003E0 && rm != 31 && rd != 31 && _regGroup[rm] >= 0) // MOV Xd, Xm
+            {
+                _regGroup[rd] = _regGroup[rm]; _regDelta[rd] = _regDelta[rm];
+                continue;
+            }
+            ClearWritten(w);
+        }
+        for (int i = 0; i < _count; i++)
+        {
+            int g = _groupOf[i];
+            if (g < 0) continue;
+            var group = _groups[g];
+            if (group.Count < s_groupLeast) { _groupOf[i] = -1; continue; }
+            if (group.First == i) _check[i] = (byte)(group.FirstStore < 0 ? 1 : group.FirstStore == i ? 2 : 3);
+        }
+
+        void ClearWritten(uint word)
+        {
+            uint written = Translator.Writes(word);
+            if (written == uint.MaxValue) { Array.Fill(_regGroup, -1); return; }
+            for (; written != 0; written &= written - 1) _regGroup[System.Numerics.BitOperations.TrailingZeroCount(written)] = -1;
+        }
+    }
+
+    /// <summary>
+    /// <see cref="H"/> = ea plus what its group adds; where the instruction looks its group's range up, that first
+    /// (a miss: to miss). Where the group cannot serve, slow (cold) makes H.
+    /// </summary>
+    private void Grouped(LocalBuilder ea, bool write, Label miss, Action slow)
+    {
+        int i = _index, g = _groupOf[i];
+        LocalBuilder add = _gAdd[g] ??= il.DeclareLocal(typeof(nint)), ok = _gOk[g] ??= il.DeclareLocal(typeof(int));
+        Label resume = il.DefineLabel();
+        if (_check[i] != 0)
+        {
+            // The range's first byte; a range in two pages is no group this time
+            Translator.GroupAccess(_insn[i], out int rn, out _, out _, out _, out _);
+            var (lo, hi, _, _, _) = _groups[g];
+            int tlb = _check[i] == 1 ? CpuEngine.STlbR : CpuEngine.STlbW;
+            Label none = Cold(() => { I4(0); St(ok); slow(); E(OpCodes.Br, resume); });
+            LdX(rn, sp: true); I8(lo - _groupRel[i]); E(OpCodes.Add); St(T2);
+            Ld(T2); I8(hi - lo - 1); E(OpCodes.Add); Ld(T2); E(OpCodes.Xor); I8(-4096); E(OpCodes.And);
+            E(OpCodes.Brtrue, none);
+            E(OpCodes.Ldarg_1); Ld(T2); I4(8); E(OpCodes.Shr_Un); I8((long)(_opt.TlbEntries - 1) << 4); E(OpCodes.And); E(OpCodes.Conv_I); E(OpCodes.Add); St(Te);
+            Ld(T2); I8(-4096); E(OpCodes.And);
+            Ld(Te); I4(tlb); E(OpCodes.Add); E(OpCodes.Ldind_I8);
+            E(OpCodes.Bne_Un, _check[i] == 3 ? none : miss);
+            Ld(Te); I4(tlb + 8); E(OpCodes.Add); E(OpCodes.Ldind_I); St(add);
+            I4(1); St(ok);
+        }
+        else
+        {
+            Ld(ok); E(OpCodes.Brfalse, Cold(() => { slow(); E(OpCodes.Br, resume); }));
+        }
+        Ld(ea); E(OpCodes.Conv_I); Ld(add); E(OpCodes.Add); St(H);
+        il.MarkLabel(resume);
     }
 
     /// <summary>The TLB's look-up of a guest address: the host address into dst, or a branch to miss.</summary>
@@ -205,9 +331,10 @@ internal sealed unsafe partial class IlTranslator
             Ld(Ea); I8(bytes); E(OpCodes.Add); St(Ea2);
             Probe(Ea2, bytes, !load, missHigh, H2);
             Body();
-            Jump(next, after);
+            Jump(next, after with { Dirty = Dirty() }); // (with write-back, what the pair wrote is changed)
         });
-        Probe(Ea, 2 * bytes, !load, split, H);
+        if (_groupOf[_index] >= 0) Grouped(Ea, !load, missLow, () => Probe(Ea, 2 * bytes, !load, split, H));
+        else Probe(Ea, 2 * bytes, !load, split, H);
         Ld(H); I4(bytes); E(OpCodes.Add); St(H2);
         Body();
         return true;
