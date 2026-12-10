@@ -2,17 +2,18 @@
 
 This document is the design for character devices that the host adds to the guest and serves in C#: the host says
 "`mydevice0`", a node `/dev/mydevice0` appears in the guest, and every `open`, `read`, `write`, `ioctl`, `poll` and
-`close` a guest program makes on it is answered by a C# object of the host. Nothing of it is built yet; the
-[milestones](#milestones) say in which order it would be.
+`close` a guest program makes on it is answered by a C# object of the host. The first of the
+[milestones](#milestones) is built: the guest's driver (in the kernel Nunkernel carries, `kernel/patches/0007-*`),
+the host's device model and the public API, with the helpers of the second; the later ones are not.
 
 ## In short
 
 - **A virtio device of our own on kwvirtio, with a driver of its own in the guest kernel.** kwvirtio is the
   transport the graphics card already uses: any virtio device the host offers is bound by the kernel's driver for
-  that device ID. A new driver, `kwcdev` (`drivers/char/kwcdev.c`, about 1,000 lines), binds to a new device type,
+  that device ID. A new driver, `kwcdev` (`drivers/char/kwcdev.c`, about 1,100 lines), binds to a new device type,
   creates a character device for each node the host announces, and forwards the file operations to the host as
   requests on a virtqueue. No new host import, no guest program, no change to kwvirtio.
-- **The node is the kernel's own.** The driver creates it with `device_create()` in a class `kwcdev`, so devtmpfs
+- **The node is the kernel's own.** The driver adds it as a device of a class `kwcdev`, so devtmpfs
   (which the guest's `/dev` is) makes `/dev/NAME` at once, with the mode, owner and group the host gave. It is a
   real character device (a major number of its own, `/sys/class/kwcdev/NAME`): `open(2)`, `read(2)`,
   `write(2)`, `ioctl(2)`, `poll(2)`, `select(2)`, `epoll(7)`, `O_NONBLOCK`, `SIGIO`, `lseek(2)` where the host
@@ -205,8 +206,8 @@ binds to the device ID `VIRTIO_ID_KWCDEV`; kwvirtio matches drivers by device ID
 ### Device, features, queues and configuration
 
 - **Device ID** `0x4b570001` (`"KW"` and a number): a private ID far above the range the virtio specification
-  assigns (below 64 so far), so that no stock driver claims it. Were the device ever proposed to OASIS it
-  would get a real one.
+  assigns (below 64 so far), so that no stock driver claims it. The device is Nunkernel's own and is not proposed
+  to OASIS or to unkernel, so the ID stays private.
 - **Queues**: 0 `requestq` (requests and room for their answers, 256 entries), 1 `eventq` (empty buffers the host
   fills with events, 64 entries), 2 `cancelq` (cancellations, 16 entries: a queue of their own, so that a full
   request queue cannot hold one up, as virtio-fs's hiprio queue).
@@ -217,26 +218,31 @@ binds to the device ID `VIRTIO_ID_KWCDEV`; kwvirtio matches drivers by device ID
   `max_io` (the largest payload of one read or write request), `max_ioctl` (the largest argument copied in or out,
   at most `_IOC_SIZEMASK` = 16,383), `event_size` (the bytes of each event buffer).
 
-Probe: `alloc_chrdev_region()` for `max_nodes` minors under the name `kwcdev` (in `/proc/devices`), the class
-`kwcdev`, the three queues, `virtio_device_ready()`, then the event buffers made available and kicked. The host
-answers events during the kick (kwvirtio: an answer given inside the notify import is in the used ring when the
-import returns), so probe drains the event queue once before it returns: **the nodes the host gave at boot exist
-before the kernel runs init.**
+Probe: `alloc_chrdev_region()` for `max_nodes` minors under the name `kwcdev` (in `/proc/devices`; the class
+`kwcdev` is registered once, at init), the three queues, the event buffers made available, `virtio_device_ready()`.
+The host announces its nodes when the event queue is first notified, filling the buffers it has during the kick
+(kwvirtio: an answer given inside the notify import is in the used ring when the import returns; on an SMP kernel
+probe notifies through `kw_host_call()`, so on CPU 0). Probe then takes the events and applies them, and does it again
+until a round brings no node event (64 buffers, and up to 256 nodes): **the nodes the host gave at boot exist before
+the kernel runs init.**
 
 ### Nodes
 
 An event `NODE_ADD` names a node: the host's id for it, its name, mode, owner, group, whether it is seekable and its
 size. Node events are taken in the event queue's callback and handled by a work item, since creating a device
-sleeps (during probe's drain, in probe itself). The driver takes a free minor, `cdev_add()`s it and
-`device_create()`s it in the class, with a `struct device_type` whose `devnode()` gives devtmpfs the mode, owner
-and group (the class's `devnode()` has no owner or group). devtmpfs makes the node before `device_add()` returns, so the driver then sends `NODE_STATUS`
-(the result and the device number) back on the request queue, and the host's `AddAsync` completes: when it returns,
-`/dev/NAME` is there. A name is one or more segments of `[A-Za-z0-9._-]` joined by `/` (devtmpfs makes the
-directories: `managed/sensor0` is `/dev/managed/sensor0`), at most 63 bytes, with no `.` or `..` segment; the driver
-refuses one that another node of its own has (`EEXIST`), and the host refuses the rest before it sends anything.
+sleeps (the probe waits for it, with `flush_work()`). The node is a `struct device` of the class with a `struct
+cdev` beside it, added together (`cdev_device_add()`) on a free minor, with a `struct device_type` whose `devnode()`
+gives devtmpfs the mode, owner and group (the class's `devnode()` has no owner or group). devtmpfs makes the node
+before `device_add()` returns, so the driver then sends `NODE_STATUS` (the result and the device number) back on the
+request queue, and the host's `AddAsync` completes: when it returns, `/dev/NAME` is there. A name is one or more
+segments of `[A-Za-z0-9._-]` joined by `/` (devtmpfs makes the directories: `managed/sensor0` is
+`/dev/managed/sensor0`; in sysfs, where a name has no `/`, it is `/sys/class/kwcdev/managed!sensor0`), at most 63
+bytes, with no `.` or `..` segment; the driver refuses one that another node of its own has (`EEXIST`) or that is
+malformed (`EINVAL`), and the host refuses those before it sends anything.
 
-`NODE_REMOVE` takes the node away (`device_destroy()`, `cdev_del()`): the name disappears from `/dev`. Open files
-of the node stay open and become dead (below). The minor is free again once the last of them is closed.
+`NODE_REMOVE` takes the node away (`cdev_device_del()`): the name disappears from `/dev` (and the directories
+devtmpfs made for it, once empty). Open files of the node stay open and become dead (below); they keep the node's
+memory, its `struct cdev` included, so its minor is free again at once.
 
 No guest program is involved: no udev or mdev (the guest has neither), and the base's `rc` and kwhotplug, which set
 the modes of other drivers' nodes, have nothing to do.
@@ -245,14 +251,14 @@ the modes of other drivers' nodes, have nothing to do.
 
 | Operation | The driver | Request |
 |---|---|---|
-| `open` | `stream_open()` for a stream node (no position: `lseek`, `pread` and `pwrite` fail with `ESPIPE`); sends OPEN with the caller's tgid, tid, fsuid, fsgid, comm and the flags | OPEN → the host's handle of the file, its initial readiness |
+| `open` | picks the file's handle; `stream_open()` for a stream node (no position: `lseek`, `pread` and `pwrite` fail with `ESPIPE`); sends OPEN with the caller's tgid, tid, fsuid, fsgid, comm and the flags | OPEN (the handle) → the file's initial readiness |
 | `release` (the last close) | sends RELEASE and does not wait | RELEASE |
 | `flush` (every `close` of a descriptor) | only when the host asked for it at OPEN | FLUSH |
-| `read`, `read_iter` | at most `max_io` per request (a short read is a read); copies to the caller | READ (offset, length) → bytes |
-| `write`, `write_iter` | at most `max_io` per request (a short write is a write); copies from the caller | WRITE (offset, bytes) → count |
+| `read` | at most `max_io` per request (a short read is a read); copies to the caller | READ (offset, length) → bytes |
+| `write` | at most `max_io` per request (a short write is a write); copies from the caller | WRITE (offset, bytes) → count |
 | `unlocked_ioctl`, `compat_ioctl` | copies the argument in and out by the command's encoding (below) | IOCTL (command, argument, input) → value, output |
 | `poll` | `poll_wait()` on the file's queue, returns the mask it keeps; no request | — |
-| `fasync` | `fasync_helper()`; `kill_fasync()` when the mask gains `EPOLLIN`/`EPOLLOUT` | — |
+| `fasync` | `fasync_helper()`; `kill_fasync()` when the mask gains `EPOLLIN`, `EPOLLOUT` or `EPOLLHUP` | — |
 | `llseek` | stream: `-ESPIPE`; seekable: `fixed_size_llseek()` with the node's size (`SEEK_END` is relative to it) | — |
 | `fsync` | | FSYNC (whether data only) |
 | `mmap` (M3) | maps the node's shared region | — |
@@ -264,8 +270,10 @@ whether the caller may wait.
 
 A request is one descriptor chain: the request header and its payload (readable by the host), then the answer
 header and room for its payload (writable). The driver allocates both with the request, puts them in the request
-queue under the queue's lock, kicks, and waits on the request's completion with `wait_event_interruptible()`.
-When the queue is full it waits for room the same way.
+queue under the queue's lock, kicks, and waits on the request's completion with
+`wait_for_completion_interruptible()`. When the queue is full it waits for room (`wait_event_interruptible()`;
+nothing was sent, so a signal there just restarts the call). RELEASE and NODE_STATUS, which nobody waits for, wait
+for room in a list of the driver's instead, sent in order as answers free entries.
 
 The host may answer at once or much later: a blocking `read` of a device with no data is a request the host holds
 until it has some. **A signal** (the waiter wakes with `-ERESTARTSYS`) makes the driver send CANCEL with the
@@ -274,12 +282,12 @@ handler's `CancellationToken` is cancelled, and a handler that throws `Operation
 `-EINTR`. For a request it cancelled, the driver returns `-ERESTARTSYS` when the answer is `-EINTR` (so
 `SA_RESTART` restarts the call, as on any device; without a pending signal an `-EINTR` stays `-EINTR`), and
 whatever the host did for anything else: data that came with the answer is not lost. `SIGKILL` while waiting for a
-cancelled request abandons it: the driver frees the request when the host's answer comes, whenever that is. No
-request waits forever on a host that has gone (see [Removal](#removal-and-hang-up)).
+cancelled request abandons it: the driver frees the request when the host's answer comes, whenever that is (an
+OPEN that the host completes after it is released at once). No request waits forever on a host that has gone (see
+[Removal](#removal-and-hang-up)).
 
 An answer given inside the notify import (a handler that completes synchronously, below) is in the used ring when
-the kick returns: the driver looks for its answer before it sleeps, so such a request costs no interrupt and no
-sleep. That holds on the UP kernel and on CPU 0 of an SMP one; another CPU's kick reaches the host through CPU 0's
+the kick returns: the driver takes the answers there before it sleeps, so such a request costs no sleep. That holds on the UP kernel and on CPU 0 of an SMP one; another CPU's kick reaches the host through CPU 0's
 interrupt, and its answer comes with the next one.
 
 ### Readiness: poll, select, epoll and SIGIO
@@ -290,7 +298,12 @@ the answer to OPEN, may set it in any answer (the answer to a READ that took the
 same message) and sends `READY` events whenever it changes otherwise. The driver takes a mask only when its sequence
 number is newer than the one it has (serial number arithmetic: 32 bits that wrap), since answers and events come on
 different queues and can pass each other; a newer mask wakes the file's wait queue (poll, select and epoll) and,
-when it gains `EPOLLIN` or `EPOLLOUT`, sends `SIGIO` to the file's owner.
+when it gains `EPOLLIN`, `EPOLLOUT` or `EPOLLHUP`, sends `SIGIO` to the file's owner.
+
+The driver, not the host, picks each open file's handle (an `xarray` that allocates them cyclically from 1, so a
+handle comes back only after the other 2³² − 1 have been used), and OPEN carries it: a `READY` event the host sends
+just after its answer to OPEN names a file the driver knows, even when the event is taken before the answer. A
+handle is free again when the host has answered the file's RELEASE.
 
 So `poll` never asks the host and never sleeps in the driver, and no wake-up is lost: the host sends every change,
 and the latest wins. A device that does not manage readiness leaves the default, readable and writable, so that a
@@ -298,12 +311,12 @@ program that polls before a blocking read still works (the read then waits in th
 
 ### Reads and writes
 
-Payloads go through bounce buffers of the driver, page-sized pieces from a pool, each a descriptor of the chain:
-with no indirect descriptors (kwvirtio's host refuses them) a 64 KiB read takes 18 of the 256 entries, so some 14
-such reads can be in flight at once. Two later steps, both measured before they are taken: indirect descriptors in
-`Virtqueue.Pop` (a request then takes one entry), and the caller's pages pinned (`pin_user_pages_fast()`) as the
-payload's descriptors instead of a bounce buffer (the guest's user memory is in the linear memory too, so the host
-would read and write it in place).
+Payloads go through a bounce buffer of the driver, one `kmalloc()` of the request's size (at most `max_io`; when
+memory is short, halved down to a page, which makes a short read or write). A chain is at most four descriptors
+(the header, the payload, the answer's header, its payload): with no indirect descriptors (kwvirtio's host refuses
+them) 64 requests fit in the 256 entries. A later step, measured before it is taken: the caller's pages pinned
+(`pin_user_pages_fast()`) as the payload's descriptors instead of a bounce buffer (the guest's user memory is in the
+linear memory too, so the host would read and write it in place).
 
 The offset is passed for seekable nodes and is the file's position; the driver advances it by what the host
 answers. For stream nodes it is 0.
@@ -320,7 +333,7 @@ type, 14 bits size, 2 bits direction) says what to copy:
 | `_IOC_READ` | nothing | `_IOC_SIZE` bytes to the argument |
 | `_IOC_READ \| _IOC_WRITE` | `_IOC_SIZE` bytes from the argument | `_IOC_SIZE` bytes to the argument |
 
-A size above `max_ioctl` is `-EINVAL` in the driver, a fault in a copy `-EFAULT`. The host's answer gives the value
+A size above `max_ioctl` is `-ENOTTY` in the driver, a fault in a copy `-EFAULT`. The host's answer gives the value
 the syscall returns (≥ 0) or an errno. Commands that are not encoded this way (old ones that pass a pointer with
 direction and size 0) get their argument as a value; the host cannot follow such a pointer, nor one inside a
 structure, until **caller memory** (M3, `KWCDEV_F_CALLER_MEMORY`): during a request the host may send an event
@@ -342,12 +355,13 @@ that went away) sets `EPOLLHUP` in the file's mask and answers what it likes.
 Everything the driver does runs in process context except taking answers and events, which run in the queue
 callbacks (the kwvirtio interrupt, on CPU 0): an answer completes its request, a `READY` event updates a mask and
 wakes (`wake_up()` and `kill_fasync()` are fine there), and node events go to a work item. The queues are protected
-by spin locks, the node table by a mutex. kwvirtio sends notifications from other CPUs to CPU 0 itself. Nothing in
-the driver needs to know it runs on Wasm.
+by spin locks, the node table by a mutex, the readiness of the files by their table's lock. kwvirtio sends
+notifications from other CPUs to CPU 0 itself. Nothing in the driver needs to know it runs on Wasm but the probe's
+first notification, made on CPU 0 (`kw_host_call()`) so that the host's answer is there when it returns.
 
 ### Restore of a snapshot
 
-The driver registers a park restore notifier (`kw_park_register_restore_notifier()`, as kwvsock and kwserial do):
+Not in milestone 1, which refuses snapshots. For milestone 4, the driver registers a park restore notifier (`kw_park_register_restore_notifier()`, as kwvsock and kwserial do):
 after a restore, the host it talks to is a new one, which knows the nodes again (see [Snapshots](#snapshots)) but
 none of the open files. Every open file becomes dead as above (`EPOLLHUP`, `-ENODEV`), its RELEASE still sent.
 
@@ -375,7 +389,7 @@ struct kwcdev_req {
 	__le64 id;			/* unique among the driver's requests in flight (CANCEL names it) */
 	__le32 op;			/* KWCDEV_OP_* */
 	__le32 node;			/* the host's id of the node */
-	__le64 file;			/* the host's handle of the open file; 0 for OPEN and NODE_STATUS */
+	__le64 file;			/* the driver's handle of the open file (OPEN gives it); 0 for NODE_STATUS */
 	__le32 pid;			/* the caller's thread group, in the initial PID namespace */
 	__le32 f_flags;			/* the file's flags now (O_ACCMODE, O_NONBLOCK, O_APPEND, O_SYNC, ...) */
 	__le64 arg0;			/* per op, below */
@@ -412,18 +426,19 @@ struct kwcdev_resp {
 
 | op | Name | arg0 | arg1 | Payload to the host | Answer: value | Payload back |
 |---|---|---|---|---|---|---|
-| 1 | `OPEN` | | | `struct kwcdev_open` | the file's handle (≠ 0) | |
+| 1 | `OPEN` | | | `struct kwcdev_open` | the file's handle again | |
 | 2 | `RELEASE` | | | | | |
 | 3 | `READ` | offset | length (≤ `max_io`) | | bytes read (0: end of file) | the bytes |
 | 4 | `WRITE` | offset | length (≤ `max_io`) | the bytes | bytes written | |
 | 5 | `IOCTL` | command | argument (as passed) | `_IOC_SIZE` bytes when `_IOC_WRITE` | the syscall's return value (≥ 0) | `_IOC_SIZE` bytes when `_IOC_READ` |
 | 6 | `FLUSH` | | | | | |
 | 7 | `FSYNC` | 1: data only | | | | |
-| 8 | `NODE_STATUS` | 0 or -errno | the device number (`new_encode_dev`) | | | |
+| 8 | `NODE_STATUS` | the event it answers (`NODE_ADD`, `NODE_REMOVE`) | 0 or -errno (low 32 bits), the device number (`new_encode_dev`, high 32 bits) | | | |
 | 9 | `CALLER_DATA` (M3) | the request's id | 0 or -EFAULT | the bytes, for a copy from the caller | | |
 
 The host answers every chain it takes, `RELEASE` and `NODE_STATUS` included (a chain's descriptors are the
-driver's until then); errors there are ignored. An unknown op is answered `-ENOSYS`.
+driver's until then); errors there are ignored. An unknown op is answered `-ENOSYS`, an OPEN whose handle is 0 or
+names a file that is open or opening `-EINVAL`.
 
 ### Cancellations
 
@@ -446,7 +461,7 @@ struct kwcdev_event {
 	__le64 request;			/* CALLER_COPY: the request's id */
 	__le64 address;			/* CALLER_COPY: the caller's address */
 	__le32 length, direction;	/* CALLER_COPY: bytes; 0 from the caller, 1 to the caller */
-	char name[64];			/* NODE_ADD: NUL-terminated */
+	char name[64];			/* NODE_ADD: NUL-terminated, segments of [A-Za-z0-9._-] joined by '/' */
 };					/* 136 bytes */
 
 #define KWCDEV_EV_NODE_ADD		1
@@ -485,7 +500,7 @@ only then); with the graphics card both are offered, the card first.
   answer they give synchronously is in the used ring when the notify import returns (see
   [Requests](#requests-blocking-and-signals) for other CPUs). Only for handlers that never block (state, buffered
   data); one that does not complete synchronously goes on as a work item.
-- **State**: the nodes (id, name, definition, minor once the driver said), the open files (handle → the
+- **State**: the nodes (id, name, definition, device number once the driver said), the open files (handle → the
   application's `ManagedDeviceFile`, the number of its calls in flight, its readiness and sequence number), the
   requests in flight (id → handle, `CancellationTokenSource`), the event queue. One lock, held only to change them.
 - **Lifetimes.** RELEASE takes the file out of the table, cancels nothing (nothing of the guest's is in flight on a
@@ -500,8 +515,10 @@ only then); with the graphics card both are offered, the card first.
 - **Errors.** A handler's exception is the answer's errno (the [table](#errors)); an unexpected one is also logged
   through `LinuxMachineOptions.Log` with the node's name and the op. Nothing a handler or the guest does stops the
   machine.
-- **Driver missing.** The transport knows when the driver set `DRIVER_OK` (kwvirtio sets `ACKNOWLEDGE` when it
-  registers the device, a driver `DRIVER` when it binds). `LinuxMachine` fails `ManagedDevices.Ready` (and every
+- **Ready.** The transport counts the driver as up at its first notification of the event queue since a reset (the
+  driver makes its buffers available just after `DRIVER_OK`), and `ManagedDevices.Ready` completes once the driver
+  has answered `NODE_ADD` for each node announced then (the boot nodes, made before init runs).
+- **Driver missing.** `LinuxMachine` fails `ManagedDevices.Ready` (and every
   `AddAsync` waiting on it) with `ManagedDeviceUnavailableException` once the guest's user space is up without it:
   the guest's kwtty server answering, which the machine checks itself while something waits on `Ready` (as
   `SpawnAsync` waits for it). Built-in drivers bind during the initcalls, long before init starts kwtty, so a
@@ -685,7 +702,10 @@ public enum ManagedDeviceDispatch
 
 public sealed class ManagedDeviceCollection : IReadOnlyCollection<ManagedDeviceNode>
 {
-    /// <summary>Completes when the guest's driver is up; faults (ManagedDeviceUnavailableException) when the guest booted without it.</summary>
+    /// <summary>
+    /// Completes when the guest's driver is up and has made the nodes given at boot; faults
+    /// (ManagedDeviceUnavailableException) when the guest booted without it.
+    /// </summary>
     public Task Ready { get; }
     /// <summary>Adds a node; completes when /dev/NAME exists in the guest.</summary>
     public ValueTask<ManagedDeviceNode> AddAsync(ManagedDeviceDefinition definition, CancellationToken cancellationToken = default);
@@ -817,11 +837,12 @@ registered under a name), added to the sandbox's machine and, since the containe
   answered, a held READ answered after a CANCEL with `-EINTR` and with data, readiness events coalesced, sequence
   numbers, malformed requests (lengths, unknown handles, oversized payloads), removal with requests in flight,
   `DisposeAsync` after the last call, inline dispatch answering inside the kick.
-- **Integration tests** (`tests/Nunkernel.Test`, skipped without a kernel that has kwcdev): BusyBox in the base
-  shell for open, read, write, permissions, nodes at boot, hot-plug and removal (`cat`, `echo`, `dd`, `ls -l`,
-  `stat -c '%t %T'`, `timeout`); `ioctl`, `poll`, `O_NONBLOCK` and a signal during a blocking read from a check mode
-  of `tests/guest/Nunkernel.GuestApp` (P/Invoke to libc, as its other checks do); an SMP machine (`Cpus = 2`) with
-  readers and writers on both CPUs.
+- **Integration tests** (`tests/Nunkernel.Test/ManagedDeviceTests.cs`): BusyBox in the base shell, on one CPU and
+  on two, for the nodes at boot, their modes, owners and device numbers (`stat`), reads at an offset (`cat`, `dd
+  skip=`), writes, an `_IOR` ioctl (`blockdev --getsize64`, `BLKGETSIZE64`), poll (the shell's `read -t`, which
+  polls before each byte) on a node that becomes readable later and on one that never does, a `FromPipe` echo, and
+  a signal during a read the host holds (`timeout`); nodes added and removed while the guest runs, one of them
+  removed while a shell holds it open.
 
 ## Milestones
 
@@ -829,9 +850,9 @@ registered under a name), added to the sandbox's machine and, since the containe
    FSYNC, readiness and SIGIO, nodes at boot and hot-plugged, removal and hang-up; the patch in unkernel's Linux
    series (`kernel/patches/` gains a patch to unkernel that adds it, its defconfig line and the series entry), the
    kernel rebuilt (`eng/build-kernel.sh`, `eng/update-kernel.sh`); `ManagedDeviceTransport`, the public API without
-   the helpers, the unit and integration tests; snapshots refused. The patch is also a candidate for upstream.
-2. **The helpers and the CLI.** `ManagedDevice.Create`, `FromPipe`; a sample (`samples/`) with a device of each
-   kind; a CLI option for trying it (`--device NAME=echo`, a loopback device) and the measurements of
+   the helpers, the unit and integration tests; snapshots refused. Built, with the helpers of milestone 2.
+2. **The helpers and the CLI.** `ManagedDevice.Create`, `FromPipe` (built); a sample (`samples/`) with a device of
+   each kind; a CLI option for trying it (`--device NAME=echo`, a loopback device) and the measurements of
    [Performance](#performance).
 3. **Memory.** `KWCDEV_F_MMAP`: a node may have a shared region (its size in `NODE_ADD`), which the driver allocates
    from contiguous pages, gives the host by address (`ManagedDeviceNode.SharedMemory`: a `Memory<byte>` over guest
@@ -843,10 +864,9 @@ registered under a name), added to the sandbox's machine and, since the containe
 
 ## Open questions
 
-- The device ID: a private one as above, or one asked of OASIS's virtio TC if the device is proposed upstream.
 - Names that other drivers' nodes have (`null`, `tty`): devtmpfs keeps the existing node and `device_add()` does not
-  fail, so the driver cannot tell; the host could refuse a list of the kernel's names, or the driver could look the
-  name up in devtmpfs first.
+  fail, so the driver cannot tell (the node is then in sysfs but not in `/dev`); the host could refuse a list of the
+  kernel's names, or the driver could look the name up in devtmpfs first.
 - Whether the host should see each `close(2)` (FLUSH) by default: FUSE sends it always, a C driver rarely needs it.
 - uevent variables of the host's choosing (`KWCDEV_TAG=...` in `/sys/class/kwcdev/NAME/uevent`), for guests with
   rules of their own.

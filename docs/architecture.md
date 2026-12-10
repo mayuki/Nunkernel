@@ -591,6 +591,23 @@ nothing of it has run: the libraries are fetched and packaged as for x64 and the
 architecture, but which OpenGL such a machine offers the renderer (its driver's, or the OpenGL Compatibility Pack's
 on Direct3D 12), and whether virglrenderer is content with it, is not known.
 
+### Managed devices (kwcdev)
+
+Character devices of the guest served by C# objects of the host ([managed-devices.md](managed-devices.md) has the
+design, the wire protocol and the API): the host names a node, `/dev/NAME` appears, and the file operations a guest
+program makes on it (`open`, `read`, `write`, `ioctl`, `poll`, `fsync`, `close`) are answered by a `ManagedDevice`
+and the `ManagedDeviceFile`s it opens. The nodes are given at boot (`ManagedDevices` in `LinuxMachineOptions`; they
+exist before init runs) or added and removed while the machine runs (`LinuxMachine.ManagedDevices`).
+
+The guest's side is a driver of the kernel Nunkernel carries (`kernel/patches/0007-*`): kwcdev
+(`drivers/char/kwcdev.c`), bound to a virtio device of a private ID (`0x4b570001`) on kwvirtio. Each node is a device
+of the class `kwcdev` whose node devtmpfs makes with the host's mode and owner; each operation is a request on the
+device's request queue that the caller sleeps on, cancelled through a queue of its own when a signal comes; each open
+file has a readiness mask that the host sends with its answers and in events, and which `poll`, `select`, `epoll`
+and `SIGIO` use without asking it. `ManagedDeviceTransport` is the host's model: it copies each request out of the
+ring inside the notification and runs its handler on the thread pool (or inline, for handlers that never block),
+whose answer comes back at the kernel's next interrupt. Snapshots of a machine with managed devices are refused.
+
 ## Guest JIT (M6)
 
 kwemu, the aarch64 emulator inside the kernel, has a JIT tier: it translates hot blocks of guest code (regions of up
@@ -1693,9 +1710,8 @@ Performance:
 Features:
 
 - Host commands (programs of the host that the guest runs, vsock port 1020) and pty sessions (an interactive shell over vsock).
-- Managed devices: character devices of the guest (`/dev/NAME`) served by C# objects of the host, through a virtio
-  device of our own on kwvirtio and a driver for it in the guest kernel (kwcdev); designed in
-  [managed-devices.md](managed-devices.md).
+- Managed devices: `mmap` of a shared region, the caller's memory for pointers inside an ioctl's argument, snapshots,
+  and a CLI option (the later milestones of [managed-devices.md](managed-devices.md)).
 - GUI apps: the Windows clipboard (the relay announces its selection cache), input methods (text-input), primary
   selection, xdg-activation, drag and drop; showing the apps' pixels without copying them.
 - GL apps: the readback at each commit is what there is to gain next (see Wayland desktop). In steps: read only the
