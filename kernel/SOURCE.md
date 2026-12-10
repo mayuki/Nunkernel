@@ -2,7 +2,7 @@
 
 | File | What | License |
 |---|---|---|
-| `unkernel.wasm` | The kernel Nunkernel runs: upstream unkernel's kernel, built from source with Nunkernel's changes to kwemu (`patches/`), with the base initramfs, the command line and the data disk template of an upstream release, and the SMP kernel of the same build as a patch. The commits, the release and the SHA-256 are in [../upstream/manifest.json](../upstream/manifest.json) | GPL-2.0-only as a whole |
+| `unkernel.wasm` | The kernel Nunkernel runs: upstream unkernel's kernel, built from source with Nunkernel's changes to kwemu and a driver of its own (`patches/`), with the base initramfs, the command line and the data disk template of an upstream release, and the SMP kernel of the same build as a patch. The commits, the release and the SHA-256 are in [../upstream/manifest.json](../upstream/manifest.json) | GPL-2.0-only as a whole |
 | `unkernel.cil.dll` | `unkernel.wasm` compiled to CIL by Nunkernel's compiler (`KernelAssembly.SaveAsync`, for a guarded memory, the functions too large for the JIT split) | GPL-2.0-only |
 | `unkernel.smp.cil.dll` | The SMP kernel that `unkernel.wasm` carries as a patch (its custom section `unkernel.kernel.smp.kwpatch`, applied by `KernelPatch`), compiled to CIL the same way | GPL-2.0-only |
 | `patches/` | Nunkernel's changes to unkernel's sources, as patches to the pinned commit | GPL-2.0-or-later, as the files of unkernel they change |
@@ -14,7 +14,7 @@ The binaries are covered by the GNU General Public License, version 2 ([COPYING]
 ## What is changed, and why
 
 The kernel is upstream's except for kwemu, the aarch64 emulator linked into it, which `patches/` changes in six
-ways (each patch says what it does and what was measured):
+ways (each patch says what it does and what was measured), and one driver that `patches/` adds to Linux:
 
 - `0001`: the nursery of decoded blocks and the block table are four times larger (`KW_CPU_SIZE` grows from 9 to
   32 MiB of the kernel's static memory, so the guest has 23 MiB less), and the JIT core's member lists are 32 bits
@@ -37,6 +37,11 @@ ways (each patch says what it does and what was measured):
   share one lookup in the data TLB: the first looks up the bytes of all of them, and the others are at a constant
   from the host address it found. Where those bytes are on two pages, the first access is looked up alone and the
   block is left after it, so every access still goes back to the interpreter exactly where it did before.
+- `0007`: kwcdev, the guest's side of managed devices ([../docs/managed-devices.md](../docs/managed-devices.md)):
+  character devices that the host names and whose file operations its C# code answers. It adds a patch to
+  unkernel's Linux series (`kernel/patches/linux/`, after `kw_defconfig`) with the driver
+  (`drivers/char/kwcdev.c`), its wire format (`include/uapi/linux/virtio_kwcdev.h`) and `CONFIG_KWCDEV=y`. The
+  device is a virtio device of a private ID on kwvirtio; a host that does not offer it gets the kernel it had.
 
 The first two are for workloads that run a large amount of code a few times, the .NET SDK above all, on a host where
 each of kwemu's compiles is a RyuJIT compile: a boot that creates and builds a .NET project is a tenth shorter than
@@ -46,7 +51,8 @@ the same boot; Large pages, and the interpreter's loop). The fourth and fifth ar
 runs on, and were measured with the same boot (7% and 6% off it; The exec TLB, dynamic PGO and the next block). The
 sixth is for a guest that stays in its compiled code: a shell loop, awk, sort, md5sum and gzip take 7.6% less time
 together, and that boot, most of which is the interpreter's, takes what it took (Accesses that share a data-TLB
-lookup). Linux, the base initramfs and everything else are as upstream has them. Upstream's own kernel runs too:
+lookup). The seventh adds a device rather than changing one. Linux but that driver, the base initramfs and
+everything else are as upstream has them. Upstream's own kernel runs too:
 `eng/fetch-unkernel.sh` fetches the release's and `--kernel` takes it.
 
 ## Corresponding source

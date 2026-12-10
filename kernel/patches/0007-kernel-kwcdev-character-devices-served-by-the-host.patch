@@ -1,0 +1,1639 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 10 Dec 2026 17:14:21 +0000
+Subject: [PATCH] kernel: kwcdev, character devices served by the host
+
+Nunkernel's change to unkernel's Linux patches, for the kernel Nunkernel
+carries.
+
+Nunkernel lets a .NET application serve character devices to the guest
+(ManagedDevices: /dev/NAME, whose file operations its C# code answers).
+The guest's side is a driver for a virtio device of a private ID on
+kwvirtio, the transport to the host: drivers/char/kwcdev.c, its wire
+format in include/uapi/linux/virtio_kwcdev.h, and CONFIG_KWCDEV=y in
+kw_defconfig. The patch is the last of the series, after kw_defconfig.
+
+A host that offers no such device (unkernel's JavaScript host, or
+Nunkernel without managed devices) registers nothing, and the driver
+does nothing: the kernel is the same as before for it.
+---
+ kernel/patches/linux/series                   |    1 +
+ ...character-devices-served-by-the-host.patch | 1600 +++++++++++++++++
+ 2 files changed, 1601 insertions(+)
+ create mode 100644 kernel/patches/linux/wasm-kwcdev-character-devices-served-by-the-host.patch
+
+diff --git a/kernel/patches/linux/series b/kernel/patches/linux/series
+index e3bd380..4d4aa1a 100644
+--- a/kernel/patches/linux/series
++++ b/kernel/patches/linux/series
+@@ -41,3 +41,4 @@ wasm-kwserial-serial-ports-of-the-JavaScript-host.patch
+ wasm-kwbt-a-Bluetooth-HCI-transport-to-the-JavaScrip.patch
+ wasm-kwusb-a-USB-host-controller-served-by-the-JavaS.patch
+ wasm-add-kw_defconfig.patch
++wasm-kwcdev-character-devices-served-by-the-host.patch
+diff --git a/kernel/patches/linux/wasm-kwcdev-character-devices-served-by-the-host.patch b/kernel/patches/linux/wasm-kwcdev-character-devices-served-by-the-host.patch
+new file mode 100644
+index 0000000..d39e106
+--- /dev/null
++++ b/kernel/patches/linux/wasm-kwcdev-character-devices-served-by-the-host.patch
+@@ -0,0 +1,1600 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: Claude <noreply@anthropic.com>
++Date: Thu, 10 Dec 2026 17:13:54 +0000
++Subject: [PATCH] wasm: kwcdev, character devices served by the host
++
++kwcdev is a virtio device of a private ID (VIRTIO_ID_KWCDEV,
++0x4b570001) through which the host of an unkernel instance serves
++character devices: the host names the nodes, and their file operations
++are answered by the host's code.
++
++The host announces nodes on the event queue (NODE_ADD with a name, a
++mode, an owner and whether the node seeks; NODE_REMOVE; NODE_SIZE). The
++driver makes each one a device of the "kwcdev" class, whose node
++devtmpfs creates as /dev/NAME with that mode and owner (a name may have
++directories: '/' in the name is '!' in the device's), and answers with
++NODE_STATUS: the device number, or why it could not. The nodes the host
++has when the driver starts exist before the probe returns, so before
++init runs.
++
++open, read, write, ioctl, flush, fsync and the last close are requests
++on the request queue: a header (the request's id, the node, the file's
++handle, the caller's pid, the file's flags, two arguments) and the
++op's payload, with room for the answer (an error or a value, its
++payload, and the file's readiness). The caller sleeps until the host
++answers. A signal sends the request's id on the cancel queue, and the
++host finishes it soon (-EINTR, which restarts the call); SIGKILL leaves
++the request to finish on its own, and an open that the host completes
++after it is released. ioctl arguments of _IOC_WRITE go with the request
++and those of _IOC_READ come back with the answer (up to 16383 bytes);
++read and write move up to max_io bytes at a time (a short count past
++that). Seekable nodes take the file's offset and seek within the size
++the host gives; the others are streams.
++
++The driver picks each open file's handle, so the host's READY events,
++which carry a file's readiness (EPOLL* bits) with a sequence number, can
++name the file before OPEN's answer arrives; answers carry it too, and
++the newer sequence number wins. poll() and O_ASYNC report it. Handles
++go round the 32-bit space before one is used again, so an event for a
++closed file cannot reach another.
++
++Without the host's device nothing is registered; kw_defconfig enables
++the driver.
++---
++ arch/wasm/configs/kw_defconfig     |    2 +
++ drivers/char/Kconfig               |   10 +
++ drivers/char/Makefile              |    1 +
++ drivers/char/kwcdev.c              | 1370 ++++++++++++++++++++++++++++
++ include/uapi/linux/virtio_kwcdev.h |  120 +++
++ 5 files changed, 1503 insertions(+)
++ create mode 100644 drivers/char/kwcdev.c
++ create mode 100644 include/uapi/linux/virtio_kwcdev.h
++
++diff --git a/arch/wasm/configs/kw_defconfig b/arch/wasm/configs/kw_defconfig
++index 0a82876ae..a80ccfc24 100644
++--- a/arch/wasm/configs/kw_defconfig
+++++ b/arch/wasm/configs/kw_defconfig
++@@ -180,6 +180,8 @@ CONFIG_USB_SERIAL_PL2303=y
++ # offers them; no other virtio transport or device driver
++ CONFIG_VIRTIO_MENU=y
++ CONFIG_KWVIRTIO=y
+++# /dev nodes that the host serves (kwcdev), when it offers them
+++CONFIG_KWCDEV=y
++ # CONFIG_VIRTIO_BALLOON is not set
++ # CONFIG_VIRTIO_INPUT is not set
++ # CONFIG_VIRTIO_MMIO is not set
++diff --git a/drivers/char/Kconfig b/drivers/char/Kconfig
++index 9865227af..2c149a109 100644
++--- a/drivers/char/Kconfig
+++++ b/drivers/char/Kconfig
++@@ -110,6 +110,16 @@ config VIRTIO_CONSOLE
++ 	  the port which can be used by udev scripts to create a
++ 	  symlink to the device.
++ 
+++config KWCDEV
+++	bool "Character devices of the unkernel host"
+++	depends on KWVIRTIO
+++	help
+++	  Character devices that the host of an unkernel instance serves
+++	  (kwcdev, a virtio device of a private ID): each node the host
+++	  names appears as /dev/NAME through devtmpfs, and its file
+++	  operations (open, read, write, ioctl, poll, ...) are answered
+++	  by the host. Without the host's device nothing is registered.
+++
++ config IBM_BSR
++ 	tristate "IBM POWER Barrier Synchronization Register support"
++ 	depends on PPC_PSERIES
++diff --git a/drivers/char/Makefile b/drivers/char/Makefile
++index a46d7bf7c..6070085ea 100644
++--- a/drivers/char/Makefile
+++++ b/drivers/char/Makefile
++@@ -9,6 +9,7 @@ obj-y				+= misc.o
++ obj-$(CONFIG_TEST_MISC_MINOR)	+= misc_minor_kunit.o
++ obj-$(CONFIG_ATARI_DSP56K)	+= dsp56k.o
++ obj-$(CONFIG_VIRTIO_CONSOLE)	+= virtio_console.o
+++obj-$(CONFIG_KWCDEV)		+= kwcdev.o
++ obj-$(CONFIG_UV_MMTIMER)	+= uv_mmtimer.o
++ obj-$(CONFIG_IBM_BSR)		+= bsr.o
++ 
++diff --git a/drivers/char/kwcdev.c b/drivers/char/kwcdev.c
++new file mode 100644
++index 000000000..b659c82ce
++--- /dev/null
+++++ b/drivers/char/kwcdev.c
++@@ -0,0 +1,1370 @@
+++// SPDX-License-Identifier: GPL-2.0
+++/*
+++ * kwcdev: character devices served by the host of an unkernel instance.
+++ *
+++ * The host announces nodes on the event queue (NODE_ADD, NODE_REMOVE,
+++ * NODE_SIZE); each becomes a character device of the "kwcdev" class whose
+++ * node devtmpfs makes as /dev/NAME, with the mode and owner the host gives.
+++ * Every file operation on it is a request on the request queue that the
+++ * host answers: OPEN, READ, WRITE, IOCTL, FLUSH, FSYNC and RELEASE. The
+++ * caller sleeps until the answer comes; a signal sends the request's id on
+++ * the cancel queue so that the host finishes it soon (-EINTR, which
+++ * restarts the call), and SIGKILL leaves the request to finish on its own.
+++ *
+++ * The driver picks each open file's handle (OPEN carries it), so that the
+++ * host's READY events, which carry a file's readiness (EPOLL* bits with a
+++ * sequence number), can name the file before OPEN's answer arrives. Handles
+++ * go round the 32-bit space before one is used again. A file's readiness
+++ * is what poll() reports, and the host also sends it with every answer;
+++ * the newer sequence number wins.
+++ *
+++ * The node events are applied in a work item (making a device sleeps); the
+++ * probe waits for the ones the host has when the driver starts, so the
+++ * nodes given at boot exist before init runs. See
+++ * include/uapi/linux/virtio_kwcdev.h for the wire format.
+++ */
+++
+++#include <linux/bitmap.h>
+++#include <linux/cdev.h>
+++#include <linux/compat.h>
+++#include <linux/completion.h>
+++#include <linux/cred.h>
+++#include <linux/ctype.h>
+++#include <linux/device.h>
+++#include <linux/fs.h>
+++#include <linux/kdev_t.h>
+++#include <linux/kref.h>
+++#include <linux/module.h>
+++#include <linux/mutex.h>
+++#include <linux/poll.h>
+++#include <linux/sched.h>
+++#include <linux/sched/signal.h>
+++#include <linux/scatterlist.h>
+++#include <linux/slab.h>
+++#include <linux/spinlock.h>
+++#include <linux/string.h>
+++#include <linux/uaccess.h>
+++#include <linux/virtio.h>
+++#include <linux/virtio_config.h>
+++#include <linux/wait.h>
+++#include <linux/workqueue.h>
+++#include <linux/xarray.h>
+++#include <uapi/linux/virtio_kwcdev.h>
+++#ifdef CONFIG_SMP
+++#include <asm/wasm.h>
+++#endif
+++
+++#define KWCDEV_NAME_MAX		64
+++#define KWCDEV_MAX_NODES	256
+++#define KWCDEV_MIN_IO		4096
+++#define KWCDEV_MAX_IO		(1024 * 1024)
+++
+++struct kwcdev {
+++	struct virtio_device *vdev;
+++	struct kref ref;		/* the probe's, and one per node */
+++	struct virtqueue *reqq, *evq, *cancelq;
+++	u32 max_nodes, max_io, max_ioctl, event_size;
+++	dev_t devt;			/* the first of max_nodes minors */
+++
+++	/* Requests. broken is set under all three queue locks. */
+++	spinlock_t reqq_lock;		/* reqq, next_id, deferred, reap, request states */
+++	wait_queue_head_t reqq_wait;	/* room in reqq, or broken */
+++	struct list_head deferred;	/* nowait requests waiting for room */
+++	struct list_head reap;		/* requests that reap_work frees */
+++	u64 next_id;
+++	bool broken;			/* removed: nothing more goes to the host */
+++	struct work_struct reap_work;
+++
+++	/* Events */
+++	spinlock_t evq_lock;		/* evq, ev_pending, node_events */
+++	struct list_head ev_pending;	/* node events for node_work */
+++	unsigned long node_events;	/* node events taken, for the probe */
+++	struct work_struct node_work;
+++
+++	spinlock_t cancelq_lock;
+++
+++	struct mutex nodes_lock;	/* nodes, minors */
+++	struct xarray nodes;		/* the host's node id -> struct kwcdev_node */
+++	unsigned long *minors;
+++
+++	struct xarray files;		/* handle -> struct kwcdev_file; its lock guards readiness */
+++	u32 next_file;
+++};
+++
+++struct kwcdev_node {
+++	struct device dev;
+++	struct cdev cdev;
+++	struct kwcdev *kc;
+++	u32 id;				/* the host's */
+++	unsigned int minor;		/* offset from kc->devt */
+++	umode_t mode;
+++	kuid_t uid;
+++	kgid_t gid;
+++	bool seekable;
+++	bool dead;			/* removed: its files fail */
+++	atomic64_t size;		/* what SEEK_END is relative to */
+++};
+++
+++struct kwcdev_request;
+++
+++struct kwcdev_file {
+++	struct kwcdev_node *node;	/* holds a reference */
+++	u32 handle;
+++	u32 events, seq;		/* readiness, under kc->files' lock */
+++	bool flush;			/* the host wants FLUSH on every close */
+++	bool dead;
+++	wait_queue_head_t wait;
+++	struct fasync_struct *fasync;
+++	struct kwcdev_request *release;	/* made at open, so that release cannot fail */
+++};
+++
+++struct kwcdev_request {
+++	struct list_head list;		/* kc->deferred or kc->reap */
+++	struct kwcdev_file *file;
+++	struct completion done;
+++	bool nowait;			/* nobody waits: the reaper frees it */
+++	bool abandoned;			/* the waiter was killed: the reaper frees it */
+++	bool finished;			/* under reqq_lock */
+++	int error;			/* once finished: 0 or -errno */
+++	u32 got;			/* payload bytes the host wrote */
+++	void *in, *out;			/* payloads to the host and from it */
+++	u32 in_len, out_len;
+++	void *buf;			/* kmalloc'd: in, then out */
+++	struct kwcdev_req hdr;
+++	struct kwcdev_resp resp;
+++	struct kwcdev_open open;	/* OPEN's payload */
+++};
+++
+++struct kwcdev_evbuf {
+++	struct list_head list;		/* kc->ev_pending */
+++	u8 data[] __aligned(8);		/* event_size bytes */
+++};
+++
+++static const struct file_operations kwcdev_fops;
+++
+++/* ---- Requests ---- */
+++
+++static struct kwcdev_request *kwcdev_new_request(struct kwcdev_file *f, u32 op, u32 node, gfp_t gfp)
+++{
+++	struct kwcdev_request *r = kzalloc_obj(*r, gfp);
+++
+++	if (!r)
+++		return NULL;
+++	INIT_LIST_HEAD(&r->list);
+++	init_completion(&r->done);
+++	r->file = f;
+++	r->hdr.op = cpu_to_le32(op);
+++	r->hdr.node = cpu_to_le32(node);
+++	if (f)
+++		r->hdr.file = cpu_to_le64(f->handle);
+++	return r;
+++}
+++
+++/* Payload buffers: @in_len bytes to the host, then room for @out_len from it. */
+++static int kwcdev_request_buffer(struct kwcdev_request *r, u32 in_len, u32 out_len)
+++{
+++	if (!in_len && !out_len)
+++		return 0;
+++	r->buf = kmalloc((size_t)in_len + out_len, GFP_KERNEL);
+++	if (!r->buf)
+++		return -ENOMEM;
+++	r->in_len = in_len;
+++	r->out_len = out_len;
+++	r->in = in_len ? r->buf : NULL;
+++	r->out = out_len ? r->buf + in_len : NULL;
+++	return 0;
+++}
+++
+++/*
+++ * One buffer of up to *len bytes for READ or WRITE, smaller when memory is
+++ * short (a short read or write); *len is what it got.
+++ */
+++static int kwcdev_io_buffer(struct kwcdev_request *r, size_t *len, bool to_host)
+++{
+++	size_t n = *len;
+++
+++	for (;;) {
+++		gfp_t gfp = n > PAGE_SIZE ? GFP_KERNEL | __GFP_NOWARN | __GFP_NORETRY : GFP_KERNEL;
+++
+++		r->buf = kmalloc(n, gfp);
+++		if (r->buf)
+++			break;
+++		if (n <= PAGE_SIZE)
+++			return -ENOMEM;
+++		n = max_t(size_t, n / 2, PAGE_SIZE);
+++	}
+++	*len = n;
+++	if (to_host) {
+++		r->in = r->buf;
+++		r->in_len = n;
+++	} else {
+++		r->out = r->buf;
+++		r->out_len = n;
+++	}
+++	return 0;
+++}
+++
+++static void kwcdev_free_request(struct kwcdev_request *r)
+++{
+++	if (!r)
+++		return;
+++	kfree(r->buf);
+++	kfree(r);
+++}
+++
+++/* Puts @r on reqq; reqq_lock held. -ENOSPC when it has no room. */
+++static int kwcdev_add(struct kwcdev *kc, struct kwcdev_request *r)
+++{
+++	struct scatterlist hdr_sg, in_sg, resp_sg, out_sg, *sgs[4];
+++	unsigned int out = 0, in = 0;
+++
+++	if (!r->hdr.id)
+++		r->hdr.id = cpu_to_le64(++kc->next_id);
+++	sg_init_one(&hdr_sg, &r->hdr, sizeof(r->hdr));
+++	sgs[out++] = &hdr_sg;
+++	if (r->in_len) {
+++		sg_init_one(&in_sg, r->in, r->in_len);
+++		sgs[out++] = &in_sg;
+++	}
+++	sg_init_one(&resp_sg, &r->resp, sizeof(r->resp));
+++	sgs[out + in++] = &resp_sg;
+++	if (r->out_len) {
+++		sg_init_one(&out_sg, r->out, r->out_len);
+++		sgs[out + in++] = &out_sg;
+++	}
+++	return virtqueue_add_sgs(kc->reqq, sgs, out, in, r, GFP_ATOMIC);
+++}
+++
+++/* 0 when @r was added (and the queue notified), -ENOSPC, or -ENODEV. */
+++static int kwcdev_try_send(struct kwcdev *kc, struct kwcdev_request *r)
+++{
+++	unsigned long flags;
+++	bool kick = false;
+++	int err;
+++
+++	spin_lock_irqsave(&kc->reqq_lock, flags);
+++	if (kc->broken) {
+++		err = -ENODEV;
+++	} else {
+++		err = kwcdev_add(kc, r);
+++		if (!err)
+++			kick = virtqueue_kick_prepare(kc->reqq);
+++		else if (err != -ENOSPC)
+++			err = -ENODEV;
+++	}
+++	spin_unlock_irqrestore(&kc->reqq_lock, flags);
+++	if (kick)
+++		virtqueue_notify(kc->reqq);
+++	return err;
+++}
+++
+++/*
+++ * Sends a request that nobody waits for (RELEASE, NODE_STATUS): at once, or
+++ * once the queue has room. The reaper frees it. -ENODEV when the device is
+++ * gone; the caller still owns @r then.
+++ */
+++static int kwcdev_send_nowait(struct kwcdev *kc, struct kwcdev_request *r)
+++{
+++	unsigned long flags;
+++	bool kick = false;
+++	int err = 0;
+++
+++	r->nowait = true;
+++	spin_lock_irqsave(&kc->reqq_lock, flags);
+++	if (kc->broken)
+++		err = -ENODEV;
+++	else if (!list_empty(&kc->deferred) || kwcdev_add(kc, r))
+++		list_add_tail(&r->list, &kc->deferred);
+++	else
+++		kick = virtqueue_kick_prepare(kc->reqq);
+++	spin_unlock_irqrestore(&kc->reqq_lock, flags);
+++	if (kick)
+++		virtqueue_notify(kc->reqq);
+++	return err;
+++}
+++
+++static void kwcdev_cancel(struct kwcdev *kc, __le64 id)
+++{
+++	struct kwcdev_cancel *c = kmalloc_obj(*c);
+++	struct scatterlist sg;
+++	unsigned long flags;
+++	unsigned int len;
+++	bool kick = false;
+++	void *done;
+++
+++	if (!c)
+++		return;
+++	c->id = id;
+++	sg_init_one(&sg, c, sizeof(*c));
+++	spin_lock_irqsave(&kc->cancelq_lock, flags);
+++	if (!kc->broken) {
+++		/* The host takes cancels at once; their buffers come back here. */
+++		while ((done = virtqueue_get_buf(kc->cancelq, &len)))
+++			kfree(done);
+++		if (!virtqueue_add_outbuf(kc->cancelq, &sg, 1, c, GFP_ATOMIC)) {
+++			c = NULL;
+++			kick = virtqueue_kick_prepare(kc->cancelq);
+++		}
+++	}
+++	spin_unlock_irqrestore(&kc->cancelq_lock, flags);
+++	kfree(c);	/* advisory: dropped when the queue is full */
+++	if (kick)
+++		virtqueue_notify(kc->cancelq);
+++}
+++
+++static void kwcdev_answers(struct kwcdev *kc);
+++
+++/* For wait_event: true once @r was sent or cannot be (*err). */
+++static bool kwcdev_sent(struct kwcdev *kc, struct kwcdev_request *r, int *err)
+++{
+++	*err = kwcdev_try_send(kc, r);
+++	return *err != -ENOSPC;
+++}
+++
+++/*
+++ * Sends @r and waits for its answer: 0, -errno, or -ERESTARTSYS when a
+++ * signal came before the host took it or when the host gave it up for the
+++ * signal. On SIGKILL before the answer, the request is abandoned: *rp is
+++ * cleared, the reaper frees it, and -EINTR is returned.
+++ */
+++static int kwcdev_call(struct kwcdev *kc, struct kwcdev_request **rp)
+++{
+++	struct kwcdev_request *r = *rp;
+++	unsigned long flags;
+++	int err;
+++
+++	r->hdr.pid = cpu_to_le32(task_tgid_nr(current));
+++	if (wait_event_interruptible(kc->reqq_wait, kwcdev_sent(kc, r, &err)))
+++		return -ERESTARTSYS;
+++	if (err)
+++		return err;
+++	/*
+++	 * On CPU 0 the host takes the request during the kick, and an answer it
+++	 * gives at once is in the used ring already: no need to sleep for it.
+++	 */
+++	kwcdev_answers(kc);
+++	if (!wait_for_completion_interruptible(&r->done))
+++		return r->error;
+++
+++	/* A signal: the host should finish soon (-EINTR, or what it has). */
+++	kwcdev_cancel(kc, r->hdr.id);
+++	if (wait_for_completion_killable(&r->done)) {
+++		spin_lock_irqsave(&kc->reqq_lock, flags);
+++		if (!r->finished) {
+++			r->abandoned = true;
+++			spin_unlock_irqrestore(&kc->reqq_lock, flags);
+++			*rp = NULL;
+++			return -EINTR;
+++		}
+++		spin_unlock_irqrestore(&kc->reqq_lock, flags);
+++	}
+++	return r->error == -EINTR ? -ERESTARTSYS : r->error;
+++}
+++
+++/* An answer of @len bytes: 0, the host's -errno, or -EIO for a bad one. */
+++static int kwcdev_check(struct kwcdev_request *r, unsigned int len)
+++{
+++	u32 length;
+++	int err;
+++
+++	if (len < sizeof(r->resp) || r->resp.id != r->hdr.id)
+++		return -EIO;
+++	err = (s32)le32_to_cpu(r->resp.error);
+++	/* Values past 511 are the kernel's own (-ERESTARTSYS and the like). */
+++	if (err > 0 || err < -511)
+++		return -EIO;
+++	if (err)
+++		return err;
+++	length = le32_to_cpu(r->resp.length);
+++	if (length > r->out_len || length > len - sizeof(r->resp))
+++		return -EIO;
+++	r->got = length;
+++	return 0;
+++}
+++
+++static __poll_t kwcdev_mask(u32 events)
+++{
+++	__poll_t mask = (__force __poll_t)events &
+++		(EPOLLIN | EPOLLPRI | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLRDHUP);
+++
+++	if (mask & EPOLLIN)
+++		mask |= EPOLLRDNORM;
+++	if (mask & EPOLLOUT)
+++		mask |= EPOLLWRNORM;
+++	return mask;
+++}
+++
+++/* Readiness from the host, if newer than the file's; kc->files' lock held. */
+++static void kwcdev_update(struct kwcdev_file *f, u32 events, u32 seq)
+++{
+++	u32 rising;
+++
+++	if (!seq || (f->seq && (s32)(seq - f->seq) <= 0))
+++		return;
+++	rising = events & ~f->events;
+++	f->seq = seq;
+++	WRITE_ONCE(f->events, events);
+++	if (!rising)
+++		return;
+++	wake_up_interruptible_poll(&f->wait, kwcdev_mask(rising));
+++	if (rising & (EPOLLIN | EPOLLPRI))
+++		kill_fasync(&f->fasync, SIGIO, POLL_IN);
+++	if (rising & EPOLLOUT)
+++		kill_fasync(&f->fasync, SIGIO, POLL_OUT);
+++	if (rising & (EPOLLHUP | EPOLLERR))
+++		kill_fasync(&f->fasync, SIGIO, POLL_HUP);
+++}
+++
+++/* @r is answered (or the device went: @err); reqq_lock held. */
+++static void kwcdev_finish(struct kwcdev *kc, struct kwcdev_request *r, unsigned int len, int err)
+++{
+++	unsigned long flags;
+++
+++	r->finished = true;
+++	r->error = err ?: kwcdev_check(r, len);
+++	if (!r->error && r->file && !r->nowait && !r->abandoned && r->resp.events_seq) {
+++		xa_lock_irqsave(&kc->files, flags);
+++		kwcdev_update(r->file, le32_to_cpu(r->resp.events), le32_to_cpu(r->resp.events_seq));
+++		xa_unlock_irqrestore(&kc->files, flags);
+++	}
+++	if (r->nowait || r->abandoned) {
+++		list_add_tail(&r->list, &kc->reap);
+++		if (!kc->broken)
+++			schedule_work(&kc->reap_work);
+++	} else {
+++		complete(&r->done);
+++	}
+++}
+++
+++/* Deferred requests while reqq has room; reqq_lock held. True to notify. */
+++static bool kwcdev_send_deferred(struct kwcdev *kc)
+++{
+++	struct kwcdev_request *r, *n;
+++	bool added = false;
+++
+++	list_for_each_entry_safe(r, n, &kc->deferred, list) {
+++		if (kwcdev_add(kc, r))
+++			break;
+++		list_del_init(&r->list);
+++		added = true;
+++	}
+++	return added && virtqueue_kick_prepare(kc->reqq);
+++}
+++
+++/* Takes the answers in reqq: from its callback, and after a kick. */
+++static void kwcdev_answers(struct kwcdev *kc)
+++{
+++	struct kwcdev_request *r;
+++	unsigned long flags;
+++	bool freed = false, kick;
+++	unsigned int len;
+++
+++	spin_lock_irqsave(&kc->reqq_lock, flags);
+++	if (kc->broken) {
+++		/* kwcdev_drain() takes them; the queue may be gone */
+++		spin_unlock_irqrestore(&kc->reqq_lock, flags);
+++		return;
+++	}
+++	while ((r = virtqueue_get_buf(kc->reqq, &len))) {
+++		kwcdev_finish(kc, r, len, 0);
+++		freed = true;
+++	}
+++	kick = freed && kwcdev_send_deferred(kc);
+++	spin_unlock_irqrestore(&kc->reqq_lock, flags);
+++	if (kick)
+++		virtqueue_notify(kc->reqq);
+++	if (freed)
+++		wake_up_all(&kc->reqq_wait);
+++}
+++
+++static void kwcdev_reqq_done(struct virtqueue *vq)
+++{
+++	kwcdev_answers(vq->vdev->priv);
+++}
+++
+++/* ---- Files ---- */
+++
+++static void kwcdev_free_file(struct kwcdev *kc, struct kwcdev_file *f)
+++{
+++	xa_erase_irq(&kc->files, f->handle);
+++	kwcdev_free_request(f->release);
+++	put_device(&f->node->dev);
+++	kfree(f);
+++}
+++
+++/* The last close of @f: RELEASE, then the reaper frees it. */
+++static void kwcdev_release_file(struct kwcdev *kc, struct kwcdev_file *f)
+++{
+++	if (kwcdev_send_nowait(kc, f->release))
+++		kwcdev_free_file(kc, f);
+++}
+++
+++static void kwcdev_reap(struct kwcdev *kc, struct kwcdev_request *r)
+++{
+++	switch (le32_to_cpu(r->hdr.op)) {
+++	case KWCDEV_OP_OPEN:
+++		/* Abandoned: the file belongs to nobody now. */
+++		if (!r->error)
+++			kwcdev_release_file(kc, r->file);
+++		else
+++			kwcdev_free_file(kc, r->file);
+++		break;
+++	case KWCDEV_OP_RELEASE:
+++		r->file->release = NULL;
+++		kwcdev_free_file(kc, r->file);
+++		break;
+++	}
+++	kwcdev_free_request(r);
+++}
+++
+++static void kwcdev_reap_all(struct kwcdev *kc)
+++{
+++	struct kwcdev_request *r, *n;
+++	LIST_HEAD(list);
+++
+++	spin_lock_irq(&kc->reqq_lock);
+++	list_splice_init(&kc->reap, &list);
+++	spin_unlock_irq(&kc->reqq_lock);
+++	list_for_each_entry_safe(r, n, &list, list) {
+++		list_del_init(&r->list);
+++		kwcdev_reap(kc, r);
+++	}
+++}
+++
+++static void kwcdev_reap_work(struct work_struct *work)
+++{
+++	kwcdev_reap_all(container_of(work, struct kwcdev, reap_work));
+++}
+++
+++/* @f's node is gone; kc->files' lock held. */
+++static void kwcdev_kill_file(struct kwcdev_file *f)
+++{
+++	WRITE_ONCE(f->dead, true);
+++	wake_up_interruptible_poll(&f->wait, EPOLLHUP | EPOLLERR);
+++	kill_fasync(&f->fasync, SIGIO, POLL_HUP);
+++}
+++
+++static struct kwcdev_file *kwcdev_file_of(struct file *filp, int *err)
+++{
+++	struct kwcdev_file *f = filp->private_data;
+++
+++	*err = READ_ONCE(f->dead) ? -ENODEV : 0;
+++	return f;
+++}
+++
+++static int kwcdev_open(struct inode *inode, struct file *filp)
+++{
+++	struct kwcdev_node *node = container_of(inode->i_cdev, struct kwcdev_node, cdev);
+++	struct kwcdev *kc = node->kc;
+++	struct kwcdev_request *r = NULL;
+++	struct kwcdev_file *f;
+++	int err;
+++
+++	if (READ_ONCE(node->dead))
+++		return -ENODEV;
+++	f = kzalloc_obj(*f);
+++	if (!f)
+++		return -ENOMEM;
+++	init_waitqueue_head(&f->wait);
+++	f->node = node;
+++	get_device(&node->dev);
+++	err = xa_alloc_cyclic_irq(&kc->files, &f->handle, f, XA_LIMIT(1, U32_MAX), &kc->next_file, GFP_KERNEL);
+++	if (err < 0) {
+++		put_device(&node->dev);
+++		kfree(f);
+++		return err == -EBUSY ? -EMFILE : err;
+++	}
+++	err = -ENOMEM;
+++	f->release = kwcdev_new_request(f, KWCDEV_OP_RELEASE, node->id, GFP_KERNEL);
+++	r = kwcdev_new_request(f, KWCDEV_OP_OPEN, node->id, GFP_KERNEL);
+++	if (!f->release || !r)
+++		goto fail;
+++
+++	r->hdr.f_flags = cpu_to_le32(filp->f_flags);
+++	r->open.tid = cpu_to_le32(task_pid_nr(current));
+++	r->open.uid = cpu_to_le32(from_kuid_munged(&init_user_ns, current_fsuid()));
+++	r->open.gid = cpu_to_le32(from_kgid_munged(&init_user_ns, current_fsgid()));
+++	get_task_comm(r->open.comm, current);
+++	r->in = &r->open;
+++	r->in_len = sizeof(r->open);
+++	err = kwcdev_call(kc, &r);
+++	if (!r)
+++		return err;	/* abandoned: the reaper has f */
+++	if (err)
+++		goto fail;
+++	if (le64_to_cpu(r->resp.value) != f->handle) {
+++		/* The host has the file, under another handle: release it. */
+++		kwcdev_free_request(r);
+++		kwcdev_release_file(kc, f);
+++		return -EIO;
+++	}
+++	f->flush = le32_to_cpu(r->resp.open_flags) & KWCDEV_FOPEN_FLUSH;
+++	kwcdev_free_request(r);
+++	filp->private_data = f;
+++	if (!node->seekable)
+++		stream_open(inode, filp);
+++	return 0;
+++
+++fail:
+++	kwcdev_free_request(r);
+++	kwcdev_free_file(kc, f);
+++	return err;
+++}
+++
+++static int kwcdev_release(struct inode *inode, struct file *filp)
+++{
+++	struct kwcdev_file *f = filp->private_data;
+++
+++	kwcdev_release_file(f->node->kc, f);
+++	return 0;
+++}
+++
+++static struct kwcdev_request *kwcdev_file_request(struct kwcdev_file *f, struct file *filp, u32 op)
+++{
+++	struct kwcdev_request *r = kwcdev_new_request(f, op, f->node->id, GFP_KERNEL);
+++
+++	if (r)
+++		r->hdr.f_flags = cpu_to_le32(filp->f_flags);
+++	return r;
+++}
+++
+++static ssize_t kwcdev_read(struct file *filp, char __user *buf, size_t count, loff_t *ppos)
+++{
+++	struct kwcdev_file *f;
+++	struct kwcdev_request *r;
+++	struct kwcdev *kc;
+++	size_t len;
+++	u64 n;
+++	int err;
+++
+++	f = kwcdev_file_of(filp, &err);
+++	if (err)
+++		return err;
+++	if (!count)
+++		return 0;
+++	kc = f->node->kc;
+++	r = kwcdev_file_request(f, filp, KWCDEV_OP_READ);
+++	if (!r)
+++		return -ENOMEM;
+++	len = min_t(size_t, count, kc->max_io);
+++	err = kwcdev_io_buffer(r, &len, false);
+++	if (err)
+++		goto out;
+++	r->hdr.arg0 = cpu_to_le64(ppos ? *ppos : 0);
+++	r->hdr.arg1 = cpu_to_le64(len);
+++	err = kwcdev_call(kc, &r);
+++	if (err)
+++		goto out;
+++	n = le64_to_cpu(r->resp.value);
+++	if (n > r->got) {
+++		err = -EIO;
+++		goto out;
+++	}
+++	if (copy_to_user(buf, r->out, n)) {
+++		err = -EFAULT;
+++		goto out;
+++	}
+++	if (ppos)
+++		*ppos += n;
+++	kwcdev_free_request(r);
+++	return n;
+++out:
+++	kwcdev_free_request(r);
+++	return err;
+++}
+++
+++static ssize_t kwcdev_write(struct file *filp, const char __user *buf, size_t count, loff_t *ppos)
+++{
+++	struct kwcdev_file *f;
+++	struct kwcdev_request *r;
+++	struct kwcdev *kc;
+++	size_t len;
+++	u64 n;
+++	int err;
+++
+++	f = kwcdev_file_of(filp, &err);
+++	if (err)
+++		return err;
+++	if (!count)
+++		return 0;
+++	kc = f->node->kc;
+++	r = kwcdev_file_request(f, filp, KWCDEV_OP_WRITE);
+++	if (!r)
+++		return -ENOMEM;
+++	len = min_t(size_t, count, kc->max_io);
+++	err = kwcdev_io_buffer(r, &len, true);
+++	if (err)
+++		goto out;
+++	if (copy_from_user(r->in, buf, len)) {
+++		err = -EFAULT;
+++		goto out;
+++	}
+++	r->hdr.arg0 = cpu_to_le64(ppos ? *ppos : 0);
+++	r->hdr.arg1 = cpu_to_le64(len);
+++	err = kwcdev_call(kc, &r);
+++	if (err)
+++		goto out;
+++	n = le64_to_cpu(r->resp.value);
+++	if (n > len) {
+++		err = -EIO;
+++		goto out;
+++	}
+++	if (ppos)
+++		*ppos += n;
+++	kwcdev_free_request(r);
+++	return n;
+++out:
+++	kwcdev_free_request(r);
+++	return err;
+++}
+++
+++static long kwcdev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+++{
+++	unsigned int size = _IOC_SIZE(cmd), dir = _IOC_DIR(cmd);
+++	void __user *uarg = (void __user *)arg;
+++	struct kwcdev_file *f;
+++	struct kwcdev_request *r;
+++	struct kwcdev *kc;
+++	u64 value;
+++	int err;
+++
+++	f = kwcdev_file_of(filp, &err);
+++	if (err)
+++		return err;
+++	kc = f->node->kc;
+++	if (dir != _IOC_NONE && size > kc->max_ioctl)
+++		return -ENOTTY;
+++	r = kwcdev_file_request(f, filp, KWCDEV_OP_IOCTL);
+++	if (!r)
+++		return -ENOMEM;
+++	err = kwcdev_request_buffer(r, dir & _IOC_WRITE ? size : 0, dir & _IOC_READ ? size : 0);
+++	if (err)
+++		goto out;
+++	if (r->in_len && copy_from_user(r->in, uarg, r->in_len)) {
+++		err = -EFAULT;
+++		goto out;
+++	}
+++	r->hdr.arg0 = cpu_to_le64(cmd);
+++	r->hdr.arg1 = cpu_to_le64(arg);
+++	err = kwcdev_call(kc, &r);
+++	if (err)
+++		goto out;
+++	value = le64_to_cpu(r->resp.value);
+++	if (value > LONG_MAX || r->got != r->out_len) {
+++		err = -EIO;
+++		goto out;
+++	}
+++	if (r->out_len && copy_to_user(uarg, r->out, r->out_len)) {
+++		err = -EFAULT;
+++		goto out;
+++	}
+++	kwcdev_free_request(r);
+++	return value;
+++out:
+++	kwcdev_free_request(r);
+++	return err;
+++}
+++
+++static int kwcdev_simple(struct file *filp, u32 op, u64 arg0)
+++{
+++	struct kwcdev_file *f = filp->private_data;
+++	struct kwcdev_request *r;
+++	int err;
+++
+++	if (READ_ONCE(f->dead))
+++		return 0;
+++	r = kwcdev_file_request(f, filp, op);
+++	if (!r)
+++		return -ENOMEM;
+++	r->hdr.arg0 = cpu_to_le64(arg0);
+++	err = kwcdev_call(f->node->kc, &r);
+++	kwcdev_free_request(r);
+++	return err;
+++}
+++
+++static int kwcdev_flush(struct file *filp, fl_owner_t id)
+++{
+++	struct kwcdev_file *f = filp->private_data;
+++
+++	return f->flush ? kwcdev_simple(filp, KWCDEV_OP_FLUSH, 0) : 0;
+++}
+++
+++static int kwcdev_fsync(struct file *filp, loff_t start, loff_t end, int datasync)
+++{
+++	struct kwcdev_file *f = filp->private_data;
+++
+++	if (READ_ONCE(f->dead))
+++		return -ENODEV;
+++	return kwcdev_simple(filp, KWCDEV_OP_FSYNC, datasync ? 1 : 0);
+++}
+++
+++static __poll_t kwcdev_poll(struct file *filp, poll_table *wait)
+++{
+++	struct kwcdev_file *f = filp->private_data;
+++
+++	poll_wait(filp, &f->wait, wait);
+++	if (READ_ONCE(f->dead))
+++		return EPOLLHUP | EPOLLERR;
+++	return kwcdev_mask(READ_ONCE(f->events));
+++}
+++
+++static int kwcdev_fasync(int fd, struct file *filp, int on)
+++{
+++	struct kwcdev_file *f = filp->private_data;
+++
+++	return fasync_helper(fd, filp, on, &f->fasync);
+++}
+++
+++static loff_t kwcdev_llseek(struct file *filp, loff_t offset, int whence)
+++{
+++	struct kwcdev_file *f = filp->private_data;
+++
+++	return fixed_size_llseek(filp, offset, whence, atomic64_read(&f->node->size));
+++}
+++
+++static const struct file_operations kwcdev_fops = {
+++	.owner		= THIS_MODULE,
+++	.open		= kwcdev_open,
+++	.release	= kwcdev_release,
+++	.read		= kwcdev_read,
+++	.write		= kwcdev_write,
+++	.unlocked_ioctl	= kwcdev_ioctl,
+++	.compat_ioctl	= compat_ptr_ioctl,
+++	.flush		= kwcdev_flush,
+++	.fsync		= kwcdev_fsync,
+++	.poll		= kwcdev_poll,
+++	.fasync		= kwcdev_fasync,
+++	.llseek		= kwcdev_llseek,
+++};
+++
+++/* ---- Nodes ---- */
+++
+++static char *kwcdev_devnode(const struct device *dev, umode_t *mode, kuid_t *uid, kgid_t *gid)
+++{
+++	const struct kwcdev_node *node = container_of(dev, struct kwcdev_node, dev);
+++
+++	if (mode)
+++		*mode = node->mode;
+++	if (uid)
+++		*uid = node->uid;
+++	if (gid)
+++		*gid = node->gid;
+++	return NULL;	/* the device's name, '!' as '/' */
+++}
+++
+++static const struct device_type kwcdev_node_type = {
+++	.name		= "kwcdev",
+++	.devnode	= kwcdev_devnode,
+++};
+++
+++static const struct class kwcdev_class = {
+++	.name		= "kwcdev",
+++};
+++
+++static void kwcdev_free(struct kref *ref)
+++{
+++	struct kwcdev *kc = container_of(ref, struct kwcdev, ref);
+++
+++	if (kc->devt)
+++		unregister_chrdev_region(kc->devt, kc->max_nodes);
+++	bitmap_free(kc->minors);
+++	xa_destroy(&kc->files);
+++	xa_destroy(&kc->nodes);
+++	kfree(kc);
+++}
+++
+++static void kwcdev_node_release(struct device *dev)
+++{
+++	struct kwcdev_node *node = container_of(dev, struct kwcdev_node, dev);
+++	struct kwcdev *kc = node->kc;
+++
+++	kfree(node);
+++	kref_put(&kc->ref, kwcdev_free);
+++}
+++
+++/* Segments of [A-Za-z0-9._-] joined by '/', none of them "." or "..". */
+++static bool kwcdev_valid_name(const char *name)
+++{
+++	const char *seg = name, *s;
+++
+++	for (s = name;; s++) {
+++		if (*s == '/' || !*s) {
+++			size_t n = s - seg;
+++
+++			if (!n || (n == 1 && seg[0] == '.') || (n == 2 && seg[0] == '.' && seg[1] == '.'))
+++				return false;
+++			if (!*s)
+++				return true;
+++			seg = s + 1;
+++		} else if (!isalnum(*s) && *s != '.' && *s != '_' && *s != '-') {
+++			return false;
+++		}
+++	}
+++}
+++
+++/* NODE_ADD; nodes_lock held. */
+++static int kwcdev_node_add(struct kwcdev *kc, const struct kwcdev_event *ev, dev_t *devt)
+++{
+++	char name[KWCDEV_NAME_MAX];
+++	struct kwcdev_node *node;
+++	unsigned long index;
+++	unsigned int minor;
+++	u32 id = le32_to_cpu(ev->node);
+++	int err;
+++
+++	memcpy(name, ev->name, sizeof(name));
+++	if (!memchr(name, 0, sizeof(name)) || !kwcdev_valid_name(name))
+++		return -EINVAL;
+++	if (xa_load(&kc->nodes, id))
+++		return -EEXIST;
+++	strreplace(name, '/', '!');
+++	xa_for_each(&kc->nodes, index, node) {
+++		if (!strcmp(dev_name(&node->dev), name))
+++			return -EEXIST;
+++	}
+++	minor = find_first_zero_bit(kc->minors, kc->max_nodes);
+++	if (minor >= kc->max_nodes)
+++		return -ENOSPC;
+++
+++	node = kzalloc_obj(*node);
+++	if (!node)
+++		return -ENOMEM;
+++	node->kc = kc;
+++	node->id = id;
+++	node->minor = minor;
+++	node->mode = le32_to_cpu(ev->mode) & 07777;
+++	node->uid = make_kuid(&init_user_ns, le32_to_cpu(ev->uid));
+++	node->gid = make_kgid(&init_user_ns, le32_to_cpu(ev->gid));
+++	if (!uid_valid(node->uid))
+++		node->uid = GLOBAL_ROOT_UID;
+++	if (!gid_valid(node->gid))
+++		node->gid = GLOBAL_ROOT_GID;
+++	node->seekable = le32_to_cpu(ev->flags) & KWCDEV_NODE_SEEKABLE;
+++	atomic64_set(&node->size, (s64)min_t(u64, le64_to_cpu(ev->size), LLONG_MAX));
+++
+++	device_initialize(&node->dev);
+++	node->dev.class = &kwcdev_class;
+++	node->dev.type = &kwcdev_node_type;
+++	node->dev.parent = &kc->vdev->dev;
+++	node->dev.devt = MKDEV(MAJOR(kc->devt), MINOR(kc->devt) + minor);
+++	node->dev.release = kwcdev_node_release;
+++	kref_get(&kc->ref);	/* dropped by kwcdev_node_release() */
+++	cdev_init(&node->cdev, &kwcdev_fops);
+++	node->cdev.owner = THIS_MODULE;
+++	err = dev_set_name(&node->dev, "%s", name);
+++	if (!err)
+++		err = xa_err(xa_store(&kc->nodes, id, node, GFP_KERNEL));
+++	if (err) {
+++		put_device(&node->dev);
+++		return err;
+++	}
+++	err = cdev_device_add(&node->cdev, &node->dev);
+++	if (err) {
+++		xa_erase(&kc->nodes, id);
+++		put_device(&node->dev);
+++		return err;
+++	}
+++	set_bit(minor, kc->minors);
+++	*devt = node->dev.devt;
+++	return 0;
+++}
+++
+++/* The node goes: its files fail, its device number is free; nodes_lock held. */
+++static void kwcdev_node_destroy(struct kwcdev *kc, struct kwcdev_node *node)
+++{
+++	struct kwcdev_file *f;
+++	unsigned long index;
+++
+++	WRITE_ONCE(node->dead, true);
+++	xa_lock_irq(&kc->files);
+++	xa_for_each(&kc->files, index, f) {
+++		if (f->node == node)
+++			kwcdev_kill_file(f);
+++	}
+++	xa_unlock_irq(&kc->files);
+++	cdev_device_del(&node->cdev, &node->dev);
+++	clear_bit(node->minor, kc->minors);
+++	put_device(&node->dev);
+++}
+++
+++static void kwcdev_node_status(struct kwcdev *kc, u32 id, u32 event, int err, dev_t devt)
+++{
+++	struct kwcdev_request *r = kwcdev_new_request(NULL, KWCDEV_OP_NODE_STATUS, id, GFP_KERNEL | __GFP_NOFAIL);
+++
+++	r->hdr.arg0 = cpu_to_le64(event);
+++	r->hdr.arg1 = cpu_to_le64((u64)new_encode_dev(devt) << 32 | (u32)err);
+++	if (kwcdev_send_nowait(kc, r))
+++		kwcdev_free_request(r);
+++}
+++
+++static void kwcdev_node_event(struct kwcdev *kc, const struct kwcdev_event *ev)
+++{
+++	u32 id = le32_to_cpu(ev->node);
+++	struct kwcdev_node *node;
+++	dev_t devt = 0;
+++	int err;
+++
+++	mutex_lock(&kc->nodes_lock);
+++	switch (le32_to_cpu(ev->type)) {
+++	case KWCDEV_EV_NODE_ADD:
+++		err = kwcdev_node_add(kc, ev, &devt);
+++		if (err)
+++			dev_warn(&kc->vdev->dev, "node %u (%.*s): %d\n", id, KWCDEV_NAME_MAX, ev->name, err);
+++		kwcdev_node_status(kc, id, KWCDEV_EV_NODE_ADD, err, devt);
+++		break;
+++	case KWCDEV_EV_NODE_REMOVE:
+++		node = xa_erase(&kc->nodes, id);
+++		if (node)
+++			kwcdev_node_destroy(kc, node);
+++		kwcdev_node_status(kc, id, KWCDEV_EV_NODE_REMOVE, 0, 0);
+++		break;
+++	case KWCDEV_EV_NODE_SIZE:
+++		node = xa_load(&kc->nodes, id);
+++		if (node)
+++			atomic64_set(&node->size, (s64)min_t(u64, le64_to_cpu(ev->size), LLONG_MAX));
+++		break;
+++	}
+++	mutex_unlock(&kc->nodes_lock);
+++}
+++
+++/* ---- Events ---- */
+++
+++/* evq_lock held */
+++static int kwcdev_post_event(struct kwcdev *kc, struct kwcdev_evbuf *eb)
+++{
+++	struct scatterlist sg;
+++
+++	sg_init_one(&sg, eb->data, kc->event_size);
+++	return virtqueue_add_inbuf(kc->evq, &sg, 1, eb, GFP_ATOMIC);
+++}
+++
+++static void kwcdev_ready_event(struct kwcdev *kc, const struct kwcdev_event *ev)
+++{
+++	u64 handle = le64_to_cpu(ev->file);
+++	struct kwcdev_file *f;
+++	unsigned long flags;
+++
+++	if (!handle || handle > U32_MAX)
+++		return;
+++	xa_lock_irqsave(&kc->files, flags);
+++	f = xa_load(&kc->files, handle);
+++	if (f && f->node->id == le32_to_cpu(ev->node))
+++		kwcdev_update(f, le32_to_cpu(ev->events), le32_to_cpu(ev->events_seq));
+++	xa_unlock_irqrestore(&kc->files, flags);
+++}
+++
+++static void kwcdev_evq_done(struct virtqueue *vq)
+++{
+++	struct kwcdev *kc = vq->vdev->priv;
+++	struct kwcdev_evbuf *eb;
+++	unsigned long flags;
+++	bool kick = false;
+++	unsigned int len;
+++
+++	spin_lock_irqsave(&kc->evq_lock, flags);
+++	while ((eb = virtqueue_get_buf(vq, &len))) {
+++		const struct kwcdev_event *ev = (const void *)eb->data;
+++
+++		if (len >= sizeof(*ev)) {
+++			switch (le32_to_cpu(ev->type)) {
+++			case KWCDEV_EV_NODE_ADD:
+++			case KWCDEV_EV_NODE_REMOVE:
+++			case KWCDEV_EV_NODE_SIZE:
+++				/* Under the lock, for the probe's flush_work(). */
+++				list_add_tail(&eb->list, &kc->ev_pending);
+++				kc->node_events++;
+++				schedule_work(&kc->node_work);
+++				continue;
+++			case KWCDEV_EV_READY:
+++				kwcdev_ready_event(kc, ev);
+++				break;
+++			}
+++		} else {
+++			dev_warn_once(&vq->vdev->dev, "an event of %u bytes\n", len);
+++		}
+++		if (kc->broken || kwcdev_post_event(kc, eb))
+++			kfree(eb);
+++		else
+++			kick = true;
+++	}
+++	kick = kick && virtqueue_kick_prepare(vq);
+++	spin_unlock_irqrestore(&kc->evq_lock, flags);
+++	if (kick)
+++		virtqueue_notify(vq);
+++}
+++
+++static void kwcdev_node_work(struct work_struct *work)
+++{
+++	struct kwcdev *kc = container_of(work, struct kwcdev, node_work);
+++	struct kwcdev_evbuf *eb;
+++	bool kick;
+++
+++	for (;;) {
+++		spin_lock_irq(&kc->evq_lock);
+++		eb = list_first_entry_or_null(&kc->ev_pending, struct kwcdev_evbuf, list);
+++		if (eb)
+++			list_del(&eb->list);
+++		spin_unlock_irq(&kc->evq_lock);
+++		if (!eb)
+++			break;
+++
+++		kwcdev_node_event(kc, (const struct kwcdev_event *)eb->data);
+++
+++		kick = false;
+++		spin_lock_irq(&kc->evq_lock);
+++		if (kc->broken || kwcdev_post_event(kc, eb))
+++			kfree(eb);
+++		else
+++			kick = virtqueue_kick_prepare(kc->evq);
+++		spin_unlock_irq(&kc->evq_lock);
+++		if (kick)
+++			virtqueue_notify(kc->evq);
+++	}
+++}
+++
+++/* Notifies the event queue on CPU 0, where the host takes it at once. */
+++static long kwcdev_kick_events(void *arg)
+++{
+++	struct kwcdev *kc = arg;
+++
+++	spin_lock_irq(&kc->evq_lock);
+++	virtqueue_kick_prepare(kc->evq);
+++	spin_unlock_irq(&kc->evq_lock);
+++	virtqueue_notify(kc->evq);
+++	return 0;
+++}
+++
+++/*
+++ * The host announces its nodes when the driver first notifies the event
+++ * queue, filling the buffers it has. Until a round brings no node event,
+++ * notify, take the events and apply them (which gives their buffers back).
+++ */
+++static void kwcdev_first_nodes(struct kwcdev *kc)
+++{
+++	unsigned long seen;
+++	bool more;
+++
+++	do {
+++		spin_lock_irq(&kc->evq_lock);
+++		seen = kc->node_events;
+++		spin_unlock_irq(&kc->evq_lock);
+++#ifdef CONFIG_SMP
+++		kw_host_call(kwcdev_kick_events, kc);
+++#else
+++		kwcdev_kick_events(kc);
+++#endif
+++		kwcdev_evq_done(kc->evq);
+++		flush_work(&kc->node_work);
+++		spin_lock_irq(&kc->evq_lock);
+++		more = kc->node_events != seen;
+++		spin_unlock_irq(&kc->evq_lock);
+++	} while (more);
+++}
+++
+++/* ---- The device ---- */
+++
+++static void kwcdev_set_broken(struct kwcdev *kc)
+++{
+++	spin_lock_irq(&kc->reqq_lock);
+++	spin_lock(&kc->evq_lock);
+++	spin_lock(&kc->cancelq_lock);
+++	kc->broken = true;
+++	spin_unlock(&kc->cancelq_lock);
+++	spin_unlock(&kc->evq_lock);
+++	spin_unlock_irq(&kc->reqq_lock);
+++}
+++
+++/* After a reset: the buffers the queues still hold. */
+++static void kwcdev_drain(struct kwcdev *kc)
+++{
+++	struct kwcdev_request *r, *n;
+++	struct kwcdev_evbuf *eb, *en;
+++	unsigned int len;
+++	void *buf;
+++
+++	spin_lock_irq(&kc->reqq_lock);
+++	while ((r = virtqueue_get_buf(kc->reqq, &len)))
+++		kwcdev_finish(kc, r, len, 0);
+++	while ((r = virtqueue_detach_unused_buf(kc->reqq)))
+++		kwcdev_finish(kc, r, 0, -ENODEV);
+++	list_for_each_entry_safe(r, n, &kc->deferred, list) {
+++		list_del_init(&r->list);
+++		kwcdev_finish(kc, r, 0, -ENODEV);
+++	}
+++	spin_unlock_irq(&kc->reqq_lock);
+++	wake_up_all(&kc->reqq_wait);
+++
+++	spin_lock_irq(&kc->evq_lock);
+++	while ((eb = virtqueue_get_buf(kc->evq, &len)))
+++		kfree(eb);
+++	while ((eb = virtqueue_detach_unused_buf(kc->evq)))
+++		kfree(eb);
+++	list_for_each_entry_safe(eb, en, &kc->ev_pending, list) {
+++		list_del(&eb->list);
+++		kfree(eb);
+++	}
+++	spin_unlock_irq(&kc->evq_lock);
+++
+++	spin_lock_irq(&kc->cancelq_lock);
+++	while ((buf = virtqueue_get_buf(kc->cancelq, &len)))
+++		kfree(buf);
+++	while ((buf = virtqueue_detach_unused_buf(kc->cancelq)))
+++		kfree(buf);
+++	spin_unlock_irq(&kc->cancelq_lock);
+++}
+++
+++static int kwcdev_probe(struct virtio_device *vdev)
+++{
+++	struct virtqueue_info vqs_info[] = {
+++		[KWCDEV_VQ_REQUEST]	= { "request", kwcdev_reqq_done },
+++		[KWCDEV_VQ_EVENT]	= { "event", kwcdev_evq_done },
+++		[KWCDEV_VQ_CANCEL]	= { "cancel", NULL },
+++	};
+++	struct virtqueue *vqs[ARRAY_SIZE(vqs_info)];
+++	struct kwcdev_evbuf *eb;
+++	struct kwcdev *kc;
+++	unsigned int i, n;
+++	int err;
+++
+++	kc = kzalloc_obj(*kc);
+++	if (!kc)
+++		return -ENOMEM;
+++	kref_init(&kc->ref);
+++	kc->vdev = vdev;
+++	vdev->priv = kc;
+++	spin_lock_init(&kc->reqq_lock);
+++	init_waitqueue_head(&kc->reqq_wait);
+++	INIT_LIST_HEAD(&kc->deferred);
+++	INIT_LIST_HEAD(&kc->reap);
+++	INIT_WORK(&kc->reap_work, kwcdev_reap_work);
+++	spin_lock_init(&kc->evq_lock);
+++	INIT_LIST_HEAD(&kc->ev_pending);
+++	INIT_WORK(&kc->node_work, kwcdev_node_work);
+++	spin_lock_init(&kc->cancelq_lock);
+++	mutex_init(&kc->nodes_lock);
+++	xa_init(&kc->nodes);
+++	xa_init_flags(&kc->files, XA_FLAGS_ALLOC1 | XA_FLAGS_LOCK_IRQ);
+++
+++	virtio_cread_le(vdev, struct kwcdev_config, max_nodes, &kc->max_nodes);
+++	virtio_cread_le(vdev, struct kwcdev_config, max_io, &kc->max_io);
+++	virtio_cread_le(vdev, struct kwcdev_config, max_ioctl, &kc->max_ioctl);
+++	virtio_cread_le(vdev, struct kwcdev_config, event_size, &kc->event_size);
+++	if (!kc->max_nodes || kc->max_nodes > KWCDEV_MAX_NODES ||
+++	    kc->max_io < KWCDEV_MIN_IO || kc->max_io > KWCDEV_MAX_IO ||
+++	    kc->max_ioctl > _IOC_SIZEMASK ||
+++	    kc->event_size < sizeof(struct kwcdev_event) || kc->event_size > PAGE_SIZE) {
+++		dev_err(&vdev->dev, "bad configuration: %u nodes, %u bytes of I/O, %u of ioctl, %u of event\n",
+++			kc->max_nodes, kc->max_io, kc->max_ioctl, kc->event_size);
+++		err = -EINVAL;
+++		goto put;
+++	}
+++	kc->minors = bitmap_zalloc(kc->max_nodes, GFP_KERNEL);
+++	if (!kc->minors) {
+++		err = -ENOMEM;
+++		goto put;
+++	}
+++	err = alloc_chrdev_region(&kc->devt, 0, kc->max_nodes, "kwcdev");
+++	if (err) {
+++		kc->devt = 0;
+++		goto put;
+++	}
+++
+++	err = virtio_find_vqs(vdev, ARRAY_SIZE(vqs), vqs, vqs_info, NULL);
+++	if (err)
+++		goto put;
+++	kc->reqq = vqs[KWCDEV_VQ_REQUEST];
+++	kc->evq = vqs[KWCDEV_VQ_EVENT];
+++	kc->cancelq = vqs[KWCDEV_VQ_CANCEL];
+++
+++	n = virtqueue_get_vring_size(kc->evq);
+++	for (i = 0; i < n; i++) {
+++		eb = kmalloc(struct_size(eb, data, kc->event_size), GFP_KERNEL);
+++		if (!eb) {
+++			err = -ENOMEM;
+++			break;
+++		}
+++		spin_lock_irq(&kc->evq_lock);
+++		err = kwcdev_post_event(kc, eb);
+++		spin_unlock_irq(&kc->evq_lock);
+++		if (err) {
+++			kfree(eb);
+++			break;
+++		}
+++	}
+++	if (err) {
+++		kwcdev_drain(kc);
+++		vdev->config->del_vqs(vdev);
+++		goto put;
+++	}
+++
+++	virtio_device_ready(vdev);
+++	kwcdev_first_nodes(kc);
+++	dev_info(&vdev->dev, "up to %u nodes, major %d\n", kc->max_nodes, MAJOR(kc->devt));
+++	return 0;
+++
+++put:
+++	vdev->priv = NULL;
+++	kref_put(&kc->ref, kwcdev_free);
+++	return err;
+++}
+++
+++static void kwcdev_remove(struct virtio_device *vdev)
+++{
+++	struct kwcdev *kc = vdev->priv;
+++	struct kwcdev_node *node;
+++	unsigned long id;
+++
+++	kwcdev_set_broken(kc);
+++	virtio_break_device(vdev);
+++	virtio_reset_device(vdev);	/* and no callback runs after it */
+++	cancel_work_sync(&kc->node_work);
+++	kwcdev_drain(kc);
+++	cancel_work_sync(&kc->reap_work);
+++	kwcdev_reap_all(kc);
+++	vdev->config->del_vqs(vdev);
+++
+++	mutex_lock(&kc->nodes_lock);
+++	xa_for_each(&kc->nodes, id, node) {
+++		xa_erase(&kc->nodes, id);
+++		kwcdev_node_destroy(kc, node);
+++	}
+++	mutex_unlock(&kc->nodes_lock);
+++	vdev->priv = NULL;
+++	kref_put(&kc->ref, kwcdev_free);
+++}
+++
+++static const struct virtio_device_id kwcdev_id_table[] = {
+++	{ VIRTIO_ID_KWCDEV, VIRTIO_DEV_ANY_ID },
+++	{ 0 },
+++};
+++
+++static struct virtio_driver kwcdev_driver = {
+++	.driver.name	= KBUILD_MODNAME,
+++	.id_table	= kwcdev_id_table,
+++	.probe		= kwcdev_probe,
+++	.remove		= kwcdev_remove,
+++};
+++
+++static int __init kwcdev_init(void)
+++{
+++	int err = class_register(&kwcdev_class);
+++
+++	if (err)
+++		return err;
+++	err = register_virtio_driver(&kwcdev_driver);
+++	if (err)
+++		class_unregister(&kwcdev_class);
+++	return err;
+++}
+++module_init(kwcdev_init);
+++
+++static void __exit kwcdev_exit(void)
+++{
+++	unregister_virtio_driver(&kwcdev_driver);
+++	class_unregister(&kwcdev_class);
+++}
+++module_exit(kwcdev_exit);
+++
+++MODULE_DEVICE_TABLE(virtio, kwcdev_id_table);
+++MODULE_DESCRIPTION("Character devices served by the unkernel host");
+++MODULE_LICENSE("GPL");
++diff --git a/include/uapi/linux/virtio_kwcdev.h b/include/uapi/linux/virtio_kwcdev.h
++new file mode 100644
++index 000000000..31adc046b
++--- /dev/null
+++++ b/include/uapi/linux/virtio_kwcdev.h
++@@ -0,0 +1,120 @@
+++/* SPDX-License-Identifier: ((GPL-2.0 WITH Linux-syscall-note) OR BSD-3-Clause) */
+++/*
+++ * kwcdev: character devices served by the host of an unkernel instance
+++ * (drivers/char/kwcdev.c), a virtio device of a private ID.
+++ *
+++ * The host announces nodes on the event queue; the driver makes each one a
+++ * character device (/dev/NAME through devtmpfs) and forwards the file
+++ * operations on it to the host as requests on the request queue. Each open
+++ * file has a readiness mask (EPOLL* bits) with a sequence number that the
+++ * host sends in answers and READY events. All fields are little-endian.
+++ */
+++#ifndef _UAPI_LINUX_VIRTIO_KWCDEV_H
+++#define _UAPI_LINUX_VIRTIO_KWCDEV_H
+++
+++#include <linux/types.h>
+++
+++/* "KW" and a number: far above the IDs the virtio specification assigns. */
+++#define VIRTIO_ID_KWCDEV		0x4b570001
+++
+++/* Feature bits */
+++#define KWCDEV_F_MMAP			0	/* nodes may have a shared region */
+++#define KWCDEV_F_CALLER_MEMORY		1	/* CALLER_COPY events and CALLER_DATA requests */
+++
+++/* Queues */
+++#define KWCDEV_VQ_REQUEST		0
+++#define KWCDEV_VQ_EVENT			1
+++#define KWCDEV_VQ_CANCEL		2
+++
+++struct kwcdev_config {
+++	__le32 max_nodes;		/* minors the driver reserves, 1..256 */
+++	__le32 max_io;			/* bytes of one READ or WRITE payload */
+++	__le32 max_ioctl;		/* bytes of an ioctl argument, <= 16383 */
+++	__le32 event_size;		/* bytes of each eventq buffer, >= sizeof(struct kwcdev_event) */
+++};
+++
+++/* The readable part of a requestq chain: this header, then the op's payload. */
+++struct kwcdev_req {
+++	__le64 id;			/* unique among the driver's requests in flight */
+++	__le32 op;			/* KWCDEV_OP_* */
+++	__le32 node;			/* the host's id of the node */
+++	__le64 file;			/* the driver's handle of the open file (OPEN gives it); 0 for NODE_STATUS */
+++	__le32 pid;			/* the caller's thread group, in the initial PID namespace */
+++	__le32 f_flags;			/* the file's flags now */
+++	__le64 arg0;			/* per op */
+++	__le64 arg1;			/* per op */
+++};
+++
+++/* OPEN's payload */
+++struct kwcdev_open {
+++	__le32 tid;			/* the opening thread */
+++	__le32 uid, gid;		/* fsuid and fsgid, in the initial user namespace */
+++	__le32 reserved;
+++	char comm[16];			/* NUL-padded */
+++};
+++
+++/* The writable part of a requestq chain: this header, then room for the payload. */
+++struct kwcdev_resp {
+++	__le64 id;			/* the request's */
+++	__le32 error;			/* 0 or -errno */
+++	__le32 length;			/* payload bytes after this header */
+++	__le64 value;			/* per op */
+++	__le32 events;			/* the file's readiness (EPOLL* bits) as of this answer ... */
+++	__le32 events_seq;		/* ... and its sequence number; 0: the answer does not set it */
+++	__le32 open_flags;		/* OPEN: KWCDEV_FOPEN_* */
+++	__le32 reserved;
+++};
+++
+++#define KWCDEV_FOPEN_FLUSH		0x1	/* send FLUSH on every close of a descriptor */
+++
+++/*
+++ * Ops. READ: arg0 the offset (seekable nodes), arg1 the length; the answer's
+++ * value is the bytes read, which follow it. WRITE: the same, the bytes
+++ * follow the request; the value is the bytes written. IOCTL: arg0 the
+++ * command, arg1 the argument; _IOC_SIZE bytes follow the request for
+++ * _IOC_WRITE and the answer for _IOC_READ; the value is the syscall's.
+++ * FSYNC: arg0 1 for data only. NODE_STATUS: arg0 the event it answers
+++ * (NODE_ADD or NODE_REMOVE), arg1 the result (0 or -errno) in its low 32
+++ * bits and the device number (new_encode_dev()) in its high 32 bits.
+++ * The host answers every chain; an unknown op is answered -ENOSYS.
+++ */
+++#define KWCDEV_OP_OPEN			1
+++#define KWCDEV_OP_RELEASE		2
+++#define KWCDEV_OP_READ			3
+++#define KWCDEV_OP_WRITE			4
+++#define KWCDEV_OP_IOCTL			5
+++#define KWCDEV_OP_FLUSH			6
+++#define KWCDEV_OP_FSYNC			7
+++#define KWCDEV_OP_NODE_STATUS		8
+++#define KWCDEV_OP_CALLER_DATA		9
+++
+++/* A cancelq chain: the id of the request to finish soon; nothing writable. */
+++struct kwcdev_cancel {
+++	__le64 id;
+++};
+++
+++/* One per eventq buffer; the driver gives the buffer back after it. */
+++struct kwcdev_event {
+++	__le32 type;			/* KWCDEV_EV_* */
+++	__le32 node;
+++	__le64 file;			/* READY */
+++	__le32 events, events_seq;	/* READY: as in struct kwcdev_resp */
+++	__le32 mode;			/* NODE_ADD: permission bits (07777) */
+++	__le32 uid, gid;		/* NODE_ADD: owner and group, in the initial user namespace */
+++	__le32 flags;			/* NODE_ADD: KWCDEV_NODE_* */
+++	__le64 size;			/* NODE_ADD, NODE_SIZE: what SEEK_END is relative to */
+++	__le64 request;			/* CALLER_COPY: the request's id */
+++	__le64 address;			/* CALLER_COPY: the caller's address */
+++	__le32 length, direction;	/* CALLER_COPY: bytes; 0 from the caller, 1 to the caller */
+++	char name[64];			/* NODE_ADD: NUL-terminated, segments of [A-Za-z0-9._-] joined by '/' */
+++};
+++
+++#define KWCDEV_EV_NODE_ADD		1
+++#define KWCDEV_EV_NODE_REMOVE		2
+++#define KWCDEV_EV_NODE_SIZE		3
+++#define KWCDEV_EV_READY			4
+++#define KWCDEV_EV_CALLER_COPY		5
+++
+++#define KWCDEV_NODE_SEEKABLE		0x1
+++
+++#endif /* _UAPI_LINUX_VIRTIO_KWCDEV_H */
