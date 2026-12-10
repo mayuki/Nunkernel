@@ -229,7 +229,7 @@ public sealed class KernelHost : IDisposable
         }
         if (options.EnableGuestCpu)
         {
-            if (!GuestCpuHost.IsSupported) Log("[host] the guest CPU engine makes x64 code (with AVX2, LZCNT, BMI1) and arm64 code, for Linux and Windows: kwemu runs the guest's code");
+            if (!GuestCpuHost.IsSupported) Log($"[host] the guest CPU engine makes x64 code (with AVX2, LZCNT, BMI1) and arm64 code, for Linux and Windows, and this process is {System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture} on {System.Runtime.InteropServices.RuntimeInformation.OSDescription}: kwemu runs the guest's code");
             else if (!module.Exports.Any(e => e.Name == KernelCpuHooks.RunExport)) Log("[host] the kernel is not prepared for the guest CPU engine (KernelCpuHooks.Rewrite): kwemu runs the guest's code");
             else
             {

@@ -243,9 +243,11 @@ public sealed class LinuxMachine : IAsyncDisposable
             }
             else options.Trace?.Invoke($"[host] {kernelPath} carries no SMP kernel");
         }
-        if (options.EnableGuestCpu)
+        if (options.EnableGuestCpu && GuestCpuHost.IsSupported)
         {
-            // The host's engine for guest code is reached from functions of the kernel that are rewritten for it
+            // The host's engine for guest code is reached from functions of the kernel that are rewritten for it.
+            // (Only where there is an engine: a rewritten kernel without one has nothing behind its calls, and
+            // the guest's first instruction is then one that nothing runs. KernelHost says why there is none.)
             if (KernelCpuHooks.Rewrite(kernel, out string? reason) is { } rewritten) kernel = rewritten;
             else (options.Log ?? (_ => { }))($"[host] the guest CPU engine cannot be put into {kernelPath}: {reason}");
         }
