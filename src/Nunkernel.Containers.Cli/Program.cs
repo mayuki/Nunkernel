@@ -1,16 +1,21 @@
 using System.CommandLine;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using Nunkernel.Containers;
 using Nunkernel.Containers.Cli;
 
 // nunc: Nunkernel's containers from the command line, with Docker's command names and flags. The commands are laid
 // out here; what each does is built milestone by milestone (docs/containers.md, Milestones), and a command that is
 // not built yet says so and exits with 1.
+// A container's helper process (ContainerSandboxHelper), which the engine starts with these first arguments
+if (args is ["__sandbox", .. var helperArgs])
+    Environment.Exit(await ContainerSandboxHelper.RunAsync(helperArgs));
+
 var root = new RootCommand("Run OCI (Docker) images on Nunkernel: linux/arm64 containers, each in a Linux machine of its own")
 {
     Commands.Pull(), Commands.Images(), Commands.Rmi(), Commands.Tag(), Commands.Image(), Commands.Container(),
     Commands.Run(), Commands.Create(), Commands.Start(), Commands.Stop(), Commands.Kill(), Commands.Restart(),
-    Commands.Rm(), Commands.Ps(), Commands.Logs(), Commands.Exec(), Commands.Inspect(), Commands.Port(),
+    Commands.Rm(), Commands.Ps(), Commands.Logs(), Commands.Exec(), Commands.Attach(), Commands.Inspect(), Commands.Port(),
     Commands.Cp(), Commands.Top(), Commands.Wait(),
     Commands.Network(), Commands.Volume(), Commands.System(),
     Commands.Daemon(), Commands.Context(), Commands.Version(),
@@ -42,7 +47,7 @@ namespace Nunkernel.Containers.Cli
     internal static class Commands
     {
         // Milestones of docs/containers.md
-        private const string Helper = "2b", Storage = "3", Daemon_ = "4", Networks = "5", Processes = "6";
+        private const string Storage = "3", Daemon_ = "4", Networks = "5", Processes = "6";
 
         public static Command Pull() => ImageCommands.Pull();
         public static Command Images() => ImageCommands.List();
@@ -58,9 +63,10 @@ namespace Nunkernel.Containers.Cli
         public static Command Container() => new Command("container", "Manage containers")
         {
             ContainerCommands.Run(), ContainerCommands.Create(), ContainerCommands.Start(), ContainerCommands.Stop(),
-            ContainerCommands.Kill(), ContainerCommands.Rm(), ContainerCommands.Ps("ls"), ContainerCommands.Logs(),
-            ContainerCommands.Exec(), ImageCommands.InspectCommand("inspect", "container"), ContainerCommands.Port(),
-            ContainerCommands.Wait(), ContainerCommands.Prune(),
+            ContainerCommands.Kill(), ContainerCommands.Restart(), ContainerCommands.Rm(), ContainerCommands.Ps("ls"),
+            ContainerCommands.Logs(), ContainerCommands.Exec(), ContainerCommands.Attach(),
+            ImageCommands.InspectCommand("inspect", "container"), ContainerCommands.Port(), ContainerCommands.Wait(),
+            ContainerCommands.Prune(),
         };
 
         public static Command Run() => ContainerCommands.Run();
@@ -69,11 +75,8 @@ namespace Nunkernel.Containers.Cli
         public static Command Stop() => ContainerCommands.Stop();
         public static Command Kill() => ContainerCommands.Kill();
 
-        public static Command Restart() => new Command("restart", "Restart containers")
-        {
-            new Argument<string[]>("CONTAINER") { Arity = ArgumentArity.OneOrMore },
-            new Option<int?>("--timeout", "-t"),
-        }.NotYet(Helper);
+        public static Command Restart() => ContainerCommands.Restart();
+        public static Command Attach() => ContainerCommands.Attach();
 
         public static Command Rm() => ContainerCommands.Rm();
         public static Command Ps() => ContainerCommands.Ps();

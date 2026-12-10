@@ -58,6 +58,9 @@ internal sealed class ContainerStateRecord
 
     /// <summary>Where the ports are published while it runs.</summary>
     [JsonPropertyName("ports")] public List<PublishedPort> Ports { get; set; } = [];
+
+    /// <summary>The control socket of the helper process that runs it, if one does.</summary>
+    [JsonPropertyName("socket")] public string? Socket { get; set; }
 }
 
 /// <summary>The names of the containers, for finding them and keeping names unique (<c>containers/names.json</c>).</summary>

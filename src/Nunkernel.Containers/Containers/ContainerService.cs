@@ -19,23 +19,26 @@ public sealed class ContainerNotFoundException(string nameOrId) : Exception($"no
 }
 
 /// <summary>
-/// The containers of an engine (<see cref="ContainerEngine.Containers"/>). A container runs in the process that
-/// started it (its machine is that process's): this process's containers are controlled here; the others are seen
-/// in the store.
+/// The containers of an engine (<see cref="ContainerEngine.Containers"/>). A container's machine runs in the process
+/// that starts it, or, with <see cref="ContainerEngineOptions.SandboxHelper"/>, in a helper process of its own, which
+/// any engine on the store reaches through its socket.
 /// </summary>
 public sealed partial class ContainerService
 {
     private const string DefaultPath = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
     private static readonly long ProcessStart = Process.GetCurrentProcess().StartTime.ToUniversalTime().Ticks;
 
+    private readonly string _store;
     private readonly string _directory;
     private readonly ImageService _images;
     private readonly ContainerEngineOptions _options;
     private readonly StoreFile<ContainerNamesFile> _names;
     private readonly ConcurrentDictionary<string, RunningContainer> _running = new();
+    private readonly ConcurrentDictionary<string, ContainerAttachment> _attached = new();
 
     internal ContainerService(string storeDirectory, ImageService images, ContainerEngineOptions options)
     {
+        _store = storeDirectory;
         _directory = Path.Combine(storeDirectory, "containers");
         _images = images;
         _options = options;
@@ -189,8 +192,7 @@ public sealed partial class ContainerService
         {
             if (!force)
                 throw new ContainerConflictException($"cannot remove container \"/{info.Name}\": container is running: stop the container before attempting removal or force remove");
-            if (_running.ContainsKey(id)) await KillAsync(id, "SIGKILL", cancellationToken);
-            else throw new ContainerConflictException($"cannot remove container \"/{info.Name}\": it runs in another process (pid {info.OwnerPid})");
+            await KillAsync(id, "SIGKILL", cancellationToken);
             await WaitAsync(id, cancellationToken);
         }
         await DeleteAsync(id, info.Name);
@@ -256,18 +258,58 @@ public sealed partial class ContainerService
 
     internal RunningContainer? GetRunning(string id) => _running.GetValueOrDefault(id);
 
-    private RunningContainer RequireRunningHere(string id)
+    /// <summary>The socket of the helper that runs a container, or null when this process runs it.</summary>
+    /// <exception cref="ContainerConflictException">It is not running, or another process runs it without a helper.</exception>
+    private string? HelperSocketOf(string id)
     {
-        if (_running.TryGetValue(id, out var running)) return running;
+        if (_running.ContainsKey(id)) return null;
         var info = Inspect(id);
-        throw info.Status == ContainerStatus.Running
-            ? new ContainerConflictException($"container {info.Name} runs in another process (pid {info.OwnerPid})")
-            : new ContainerConflictException($"container {info.Name} is not running");
+        if (info.Status != ContainerStatus.Running) throw new ContainerConflictException($"container {info.Name} is not running");
+        return RecordFile(id).Read().State.Socket
+            ?? throw new ContainerConflictException($"container {info.Name} runs in another process (pid {info.OwnerPid}) that does not serve it");
     }
+
+    private RunningContainer RequireRunningHere(string id)
+        => _running.TryGetValue(id, out var running) ? running : throw new ContainerConflictException($"container {Inspect(id).Name} is not running in this process");
+
+    /// <summary>The main process's standard input, when the container keeps it open and this process runs or started it.</summary>
+    internal Stream? GetStandardInput(string id)
+        => _running.TryGetValue(id, out var running) ? running.Main.StandardInput : _attached.GetValueOrDefault(id)?.StandardInput;
+
+    /// <summary>The socket of a helper process, recorded in the state of the container it runs (set in the helper).</summary>
+    internal string? HelperSocketPath { get; set; }
 
     // ---- Lifecycle ----
 
     internal async Task StartAsync(string id, ContainerOutputHandler? output, CancellationToken cancellationToken)
+    {
+        if (_options.SandboxHelper is not { } helper)
+        {
+            await StartHereAsync(id, output, cancellationToken);
+            return;
+        }
+        var info = Inspect(id);
+        if (info.Status == ContainerStatus.Running) throw new ContainerConflictException($"container {info.Name} is already running");
+        string socket = await HelperClient.LaunchAsync(helper, _store, id, _options, cancellationToken);
+        // Attached before the start, so that no output is missed
+        ContainerAttachment? attachment = output is not null || info.OpenStdin
+            ? await HelperClient.AttachAsync(socket, info.OpenStdin, output, cancellationToken)
+            : null;
+        try
+        {
+            await HelperClient.RequestAsync(socket, new HelperRequest { Op = "start" }, _options.PrecompileProgress, cancellationToken);
+        }
+        catch
+        {
+            if (attachment is not null) await attachment.DisposeAsync();
+            throw;
+        }
+        if (attachment is not null && _attached.TryRemove(id, out var previous)) await previous.DisposeAsync();
+        if (attachment is not null) _attached[id] = attachment;
+    }
+
+    /// <summary>Starts a container in this process (its machine is this process's).</summary>
+    internal async Task StartHereAsync(string id, ContainerOutputHandler? output, CancellationToken cancellationToken)
     {
         var info = Inspect(id);
         if (info.Status == ContainerStatus.Running) throw new ContainerConflictException($"container {info.Name} is already running");
@@ -326,6 +368,7 @@ public sealed partial class ContainerService
                     OwnerStart = ProcessStart,
                     Ports = published,
                     RestartCount = r.State.RestartCount,
+                    Socket = HelperSocketPath,
                 };
                 return 0;
             }, cancellationToken);
@@ -373,6 +416,7 @@ public sealed partial class ContainerService
             r.State.OwnerPid = null;
             r.State.OwnerStart = null;
             r.State.Ports = [];
+            r.State.Socket = null;
             return 0;
         });
         await running.Sandbox.SyncAsync();
@@ -389,8 +433,11 @@ public sealed partial class ContainerService
         while ((read = await source.ReadAsync(buffer)) > 0)
         {
             running.Log.Write(stream, buffer.AsSpan(0, read));
-            try { running.Output?.Invoke(stream, buffer.AsSpan(0, read)); }
-            catch (Exception) { }
+            foreach (var output in running.Outputs)
+            {
+                try { output(stream, buffer.AsSpan(0, read)); }
+                catch (Exception) { }
+            }
         }
     }
 
@@ -398,6 +445,13 @@ public sealed partial class ContainerService
     {
         if (_running.TryGetValue(id, out var running) && running.Completion is { } completion)
             return await completion.WaitAsync(cancellationToken);
+        if (_attached.TryGetValue(id, out var attachment) && await attachment.ExitedOrDetached.WaitAsync(cancellationToken) is { } exit)
+        {
+            if (_attached.TryRemove(KeyValuePair.Create(id, attachment))) await attachment.DisposeAsync();
+            // The helper has recorded the exit when it reports it; wait for its end to show
+            for (int i = 0; i < 40 && TryInspect(id)?.Status == ContainerStatus.Running; i++) await Task.Delay(50, cancellationToken);
+            return exit;
+        }
         while (true)
         {
             var info = TryInspect(id);
@@ -410,6 +464,12 @@ public sealed partial class ContainerService
     internal async Task StopAsync(string id, TimeSpan? timeout, CancellationToken cancellationToken)
     {
         if (Inspect(id) is { Status: not ContainerStatus.Running }) return;
+        if (HelperSocketOf(id) is { } socket)
+        {
+            await HelperClient.RequestAsync(socket, new HelperRequest { Op = "stop", TimeoutSeconds = timeout?.TotalSeconds }, null, cancellationToken);
+            await WaitAsync(id, cancellationToken);
+            return;
+        }
         var running = RequireRunningHere(id);
         var record = RecordFile(id).Read();
         var wait = timeout ?? TimeSpan.FromSeconds(record.Config.StopTimeoutSeconds);
@@ -422,6 +482,11 @@ public sealed partial class ContainerService
 
     internal async Task KillAsync(string id, string signal, CancellationToken cancellationToken)
     {
+        if (HelperSocketOf(id) is { } socket)
+        {
+            await HelperClient.RequestAsync(socket, new HelperRequest { Op = "kill", Signal = signal }, null, cancellationToken);
+            return;
+        }
         var running = RequireRunningHere(id);
         await running.Sandbox.SignalAsync(signal, cancellationToken);
         bool kill = signal.TrimStart('-').ToUpperInvariant() is "KILL" or "SIGKILL" or "9";
@@ -448,7 +513,24 @@ public sealed partial class ContainerService
         }
     }
 
-    internal async Task<GuestProcess> StartExecAsync(string id, IReadOnlyList<string> command, ContainerExecOptions? options, CancellationToken cancellationToken)
+    internal async Task<ContainerProcess> StartExecAsync(string id, IReadOnlyList<string> command, ContainerExecOptions? options, CancellationToken cancellationToken)
+    {
+        if (command.Count == 0) throw new ArgumentException("no command", nameof(command));
+        if (HelperSocketOf(id) is { } socket)
+            return await HelperClient.ExecAsync(socket, new HelperRequest
+            {
+                Op = "exec",
+                Command = [.. command],
+                Environment = options?.Environment?.ToDictionary(),
+                WorkingDirectory = options?.WorkingDirectory,
+                User = options?.User,
+                Stdin = true,
+            }, cancellationToken);
+        return ContainerProcess.FromGuest(await StartGuestExecAsync(id, command, options, cancellationToken));
+    }
+
+    /// <summary>Starts a process in a container this process runs.</summary>
+    internal async Task<GuestProcess> StartGuestExecAsync(string id, IReadOnlyList<string> command, ContainerExecOptions? options, CancellationToken cancellationToken)
     {
         if (command.Count == 0) throw new ArgumentException("no command", nameof(command));
         var running = RequireRunningHere(id);
@@ -463,6 +545,27 @@ public sealed partial class ContainerService
         }
         return await running.Sandbox.ExecAsync(new ExecSpec(command, env,
             options?.WorkingDirectory ?? record.Config.WorkingDir, options?.User ?? record.Config.User), cancellationToken);
+    }
+
+    internal async Task<ContainerAttachment> AttachAsync(string id, ContainerOutputHandler? output, bool stdin, CancellationToken cancellationToken)
+    {
+        if (HelperSocketOf(id) is { } socket)
+            return await HelperClient.AttachAsync(socket, stdin && Inspect(id).OpenStdin, output, cancellationToken);
+        var running = RequireRunningHere(id);
+        if (output is not null) running.AddOutput(output);
+        async Task<ContainerExitStatus?> ExitedAsync() => running.Completion is { } completion ? await completion : null;
+        return new ContainerAttachment(stdin && Inspect(id).OpenStdin ? running.Main.StandardInput : null, ExitedAsync(), () =>
+        {
+            if (output is not null) running.RemoveOutput(output);
+            return ValueTask.CompletedTask;
+        });
+    }
+
+    /// <summary>Detaches from the containers this engine started in helpers (they go on).</summary>
+    internal async ValueTask DetachAllAsync()
+    {
+        foreach (var id in _attached.Keys)
+            if (_attached.TryRemove(id, out var attachment)) await attachment.DisposeAsync();
     }
 
     private static string NewName(ContainerNamesFile file)
@@ -495,9 +598,24 @@ public sealed partial class ContainerService
 /// <summary>A container this process runs: its machine, main process and log.</summary>
 internal sealed class RunningContainer(Sandbox sandbox, GuestProcess main, ContainerLog log, ContainerOutputHandler? output)
 {
+    private readonly Lock _lock = new();
+    private ContainerOutputHandler[] _outputs = output is null ? [] : [output];
+
+    /// <summary>Where the main process's output goes besides the log.</summary>
+    public ContainerOutputHandler[] Outputs => Volatile.Read(ref _outputs);
+
+    public void AddOutput(ContainerOutputHandler handler)
+    {
+        lock (_lock) _outputs = [.. _outputs, handler];
+    }
+
+    public void RemoveOutput(ContainerOutputHandler handler)
+    {
+        lock (_lock) _outputs = [.. _outputs.Where(h => h != handler)];
+    }
+
     public Sandbox Sandbox { get; } = sandbox;
     public GuestProcess Main { get; } = main;
     public ContainerLog Log { get; } = log;
-    public ContainerOutputHandler? Output { get; } = output;
     public Task<ContainerExitStatus>? Completion { get; set; }
 }

@@ -1,8 +1,9 @@
 namespace Nunkernel.Containers;
 
 /// <summary>
-/// A container of the store. Starting it boots its machine in this process; it runs until its main process ends,
-/// it is stopped, or this process ends.
+/// A container of the store. Starting it boots its machine, in this process (where it runs until its main process
+/// ends, it is stopped, or this process ends) or in a helper process of its own
+/// (<see cref="ContainerEngineOptions.SandboxHelper"/>, where it outlives this process).
 /// </summary>
 public sealed class Container : IAsyncDisposable
 {
@@ -26,12 +27,17 @@ public sealed class Container : IAsyncDisposable
     /// Boots the container's machine, unpacks its image there on the first start, publishes its ports and starts its
     /// main process. Completes once the main process runs.
     /// </summary>
-    /// <param name="output">Called with the main process's output as it comes (it also goes to the log).</param>
+    /// <param name="output">Called with the main process's output as it comes (it also goes to the log); with a helper
+    /// process, until <see cref="WaitAsync"/> returns or the engine is disposed.</param>
     public Task StartAsync(ContainerOutputHandler? output = null, CancellationToken cancellationToken = default)
         => _service.StartAsync(Id, output, cancellationToken);
 
-    /// <summary>The main process's standard input, while it runs in this process (<see cref="ContainerSpec.OpenStdin"/>).</summary>
-    public Stream? StandardInput => Info.OpenStdin ? _service.GetRunning(Id)?.Main.StandardInput : null;
+    /// <summary>The main process's standard input (<see cref="ContainerSpec.OpenStdin"/>), when this engine started it.</summary>
+    public Stream? StandardInput => Info.OpenStdin ? _service.GetStandardInput(Id) : null;
+
+    /// <summary>Attaches to the running main process: its output from now on, and its standard input if asked for and kept open.</summary>
+    public Task<ContainerAttachment> AttachAsync(ContainerOutputHandler? output, bool standardInput = false, CancellationToken cancellationToken = default)
+        => _service.AttachAsync(Id, output, standardInput, cancellationToken);
 
     /// <summary>Waits for the main process to end.</summary>
     public Task<ContainerExitStatus> WaitAsync(CancellationToken cancellationToken = default) => _service.WaitAsync(Id, cancellationToken);
@@ -45,7 +51,7 @@ public sealed class Container : IAsyncDisposable
         => _service.KillAsync(Id, signal, cancellationToken);
 
     /// <summary>Starts a process in the running container (<c>docker exec</c>) on pipes.</summary>
-    public Task<GuestProcess> StartExecAsync(IReadOnlyList<string> command, ContainerExecOptions? options = null, CancellationToken cancellationToken = default)
+    public Task<ContainerProcess> StartExecAsync(IReadOnlyList<string> command, ContainerExecOptions? options = null, CancellationToken cancellationToken = default)
         => _service.StartExecAsync(Id, command, options, cancellationToken);
 
     /// <summary>Runs a process in the running container to its end and collects its output.</summary>
@@ -57,7 +63,7 @@ public sealed class Container : IAsyncDisposable
         var stderr = new MemoryStream();
         await Task.WhenAll(process.StandardOutput.CopyToAsync(stdout, cancellationToken), process.StandardError.CopyToAsync(stderr, cancellationToken));
         var status = await process.Exited.WaitAsync(cancellationToken);
-        return new ContainerExecResult(status.ShellExitCode, stdout.ToArray(), stderr.ToArray());
+        return new ContainerExecResult(status.ExitCode, stdout.ToArray(), stderr.ToArray());
     }
 
     /// <summary>The host port a container port is published on, while the container runs.</summary>
@@ -74,7 +80,7 @@ public sealed class Container : IAsyncDisposable
     public Task RemoveAsync(bool force = false, CancellationToken cancellationToken = default)
         => _service.RemoveAsync(Id, force, internalCall: true, cancellationToken);
 
-    /// <summary>Kills the container if this process runs it (a container cannot outlive the process its machine is in).</summary>
+    /// <summary>Kills the container if this process runs its machine (it cannot outlive this process); one in a helper process goes on.</summary>
     public async ValueTask DisposeAsync()
     {
         if (_service.GetRunning(Id) is not null)

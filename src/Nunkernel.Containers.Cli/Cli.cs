@@ -13,7 +13,15 @@ internal static class Cli
     {
         try
         {
-            await using var engine = await ContainerEngine.OpenAsync(new ContainerEngineOptions { PrecompileProgress = PrecompileProgress() }, cancellationToken);
+            await using var engine = await ContainerEngine.OpenAsync(new ContainerEngineOptions
+            {
+                PrecompileProgress = PrecompileProgress(),
+                // Each container's machine in a helper process (nunc __sandbox), so that it outlives the command;
+                // NUNKERNEL_CONTAINERS_IN_PROCESS=1 keeps them in this process (no -d then)
+                SandboxHelper = Environment.GetEnvironmentVariable("NUNKERNEL_CONTAINERS_IN_PROCESS") is "1" or "true"
+                    ? null
+                    : SandboxHelperCommand.ForCurrentProcess("__sandbox"),
+            }, cancellationToken);
             return await action(engine);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)

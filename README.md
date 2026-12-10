@@ -278,7 +278,8 @@ Docker Engine API daemon (for the docker CLI, Testcontainers and Aspire) and a D
 what was checked on the guest kernel and the milestones are in [docs/containers.md](docs/containers.md). So far
 images are pulled (their linux/arm64 variants, from Docker Hub, ghcr.io, mcr.microsoft.com and other registries,
 with the credentials of `docker login`) and kept in a store (`NUNKERNEL_CONTAINERS_DIR`, default
-`~/.local/share/nunkernel/containers`), and containers run in the foreground of the process that starts them:
+`~/.local/share/nunkernel/containers`), and containers run, each in a helper process of its own (so they outlive
+the command that starts them):
 
 ```bash
 alias nunc='dotnet run --project src/Nunkernel.Containers.Cli -c Release --'
@@ -286,7 +287,9 @@ nunc pull redis:7-alpine
 nunc images
 nunc run --rm alpine sh -c 'cat /etc/os-release; id'
 nunc run --rm -e POSTGRES_PASSWORD=pw -p 5432:5432 postgres:17-alpine    # Ctrl+C stops it
-nunc ps -a; nunc logs NAME; nunc rm NAME
+nunc run -d --name cache -p 6379:6379 redis:7-alpine
+nunc exec cache redis-cli ping
+nunc ps; nunc logs cache; nunc stop cache; nunc rm cache
 ```
 
 From .NET:
@@ -313,7 +316,7 @@ var ping = await redis.ExecAsync(["redis-cli", "ping"]);
 | `src/Nunkernel` | The public API: `LinuxMachine`, guest programs, port forwarding, mounts, distro images, the kernel precompiler |
 | `src/Nunkernel.Cli` | The console CLI |
 | `src/Nunkernel.Containers` | Containers (docs/containers.md): image references, the registry client, the image store, sandboxes (a machine per container) and its guest agent |
-| `src/Nunkernel.Containers.Cli` | `nunc`, the Docker-like CLI for containers (images; containers in the foreground) |
+| `src/Nunkernel.Containers.Cli` | `nunc`, the Docker-like CLI for containers (images, containers) |
 | `src/Nunkernel.Wayland` | A Wayland compositor for the apps behind the guest's relay: the relay's link protocol, the Wayland protocols, buffers, input; platform-independent, no UI |
 | `src/Nunkernel.Desktop.Windows` | The desktop app for Windows (WPF): boots the guest, serves its Wayland relay, a window per app window |
 | `src/Nunkernel.Tools.Inspect` | Prints the imports, exports and instruction statistics of a Wasm module as JSON |

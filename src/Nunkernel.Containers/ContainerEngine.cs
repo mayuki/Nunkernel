@@ -38,6 +38,13 @@ public sealed record ContainerEngineOptions
 
     /// <summary>The machines' messages (boot, devices).</summary>
     public Action<string>? Log { get; init; }
+
+    /// <summary>
+    /// The program that runs a container's machine in a helper process of its own (one that calls
+    /// <see cref="ContainerSandboxHelper.RunAsync"/>), so that containers outlive this process and other processes
+    /// on the store can stop, kill, exec in and attach to them. Default: none, containers run in this process.
+    /// </summary>
+    public SandboxHelperCommand? SandboxHelper { get; init; }
 }
 
 /// <summary>
@@ -92,9 +99,10 @@ public sealed class ContainerEngine : IAsyncDisposable
         return Task.FromResult(new ContainerEngine(store, new ImageService(store, registry), options));
     }
 
-    /// <summary>Kills the containers this process runs (their machines cannot outlive it).</summary>
+    /// <summary>Kills the containers this process runs (their machines cannot outlive it); those in helper processes go on.</summary>
     public async ValueTask DisposeAsync()
     {
+        await Containers.DetachAllAsync();
         foreach (var container in Containers.List().Where(c => Containers.GetRunning(c.Id) is not null))
             await Containers.Get(container.Id).DisposeAsync();
     }

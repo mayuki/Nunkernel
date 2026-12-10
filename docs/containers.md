@@ -367,6 +367,18 @@ measurements above show that a process keeps about 85 MiB for every machine it h
   one `LinuxMachine`, the agent's host side, the port forwards, and a small RPC over a Unix socket or named pipe.
   A crash or a leak then stays with one container, the memory of a removed container goes back to the system,
   and sandboxes can outlive a restart of the daemon. It costs a .NET process start (about 0.1 s) per container.
+
+  **As built (milestone 2b).** `ContainerEngineOptions.SandboxHelper` names the program (`nunc __sandbox`; any
+  program that calls `ContainerSandboxHelper.RunAsync`). Starting a container launches it with
+  `--store DIR --id ID`; it takes `containers/ID/helper.lock`, listens on a Unix socket (`run/ID12.sock` in the
+  store, or under the temporary directory when that path is too long; Windows has `AF_UNIX` too), prints `ready`,
+  and runs the container in its own engine, recording its own PID as the owner and the socket in the container's
+  state. Requests are a JSON line each (`start`, `attach`, `kill`, `stop`, `exec`), answered with JSON lines
+  (precompile progress, then the result); `attach` and `exec` then carry Docker's 8-byte-header frames both ways,
+  with an exit frame at the end. The starting engine attaches before it asks for the start, so no output is
+  missed. Any engine on the store finds the socket in the state, so `stop`, `kill`, `exec`, `attach` and `rm -f`
+  work from any process. The helper ignores SIGINT, SIGHUP and SIGQUIT (the terminal's, not its own), stops the
+  container on SIGTERM, ends 60 s after starting if nobody asks for the start, and ends with its container.
 - `Nunkernel.Host` should still learn to tear a machine down (unwind its parked task threads, free its memory) and
   to reuse a stopped machine's loaded kernel for the next one; until it does, the in-process mode documents its
   growth.
@@ -430,8 +442,9 @@ nunc system info | df | prune         nunc daemon [--socket PATH] [--tcp PORT]  
 ```
 
 It talks to the daemon over the Engine API when one is running (so the CLI is also a client test of the daemon), and
-otherwise runs the engine in its own process: images and inspection work on the store directly, and `run` runs the
-container in the foreground (`-d` needs the daemon, and says so). Options for the machines (`--precompile`,
+otherwise runs the engine in its own process: images and inspection work on the store directly, and containers run
+in sandbox helper processes, so `run -d` and `start` leave them running and any `nunc` reaches them
+(`NUNKERNEL_CONTAINERS_IN_PROCESS=1` keeps a container in the command's own process instead). Options for the machines (`--precompile`,
 `--cpu-native`, `--kernel`) are the main CLI's.
 
 ## Aspire
@@ -525,7 +538,8 @@ using Nunkernel.Containers;
 
 await using var engine = await ContainerEngine.OpenAsync(new ContainerEngineOptions
 {
-    // StoreDirectory, KernelPath, Precompile = true, GuestCpu = true, SandboxHosting = InProcess | Process
+    // StoreDirectory, KernelPath, Precompile = true, GuestCpu = true,
+    // SandboxHelper = SandboxHelperCommand.ForCurrentProcess("__sandbox")   (default: machines in this process)
 });
 
 await engine.Images.PullAsync("redis:7-alpine", progress: null);
@@ -557,10 +571,10 @@ Docker shapes (inspect JSON, filters) in `Nunkernel.Containers.DockerApi` rather
 
 | Project | Contents | State |
 |---|---|---|
-| `src/Nunkernel.Containers` | The engine: image references, registry client, store, layer conversion, sandboxes, networks, volumes | images (milestone 1): `ContainerEngine`, `ImageService`, `RegistryClient`, `DockerConfigCredentials`; containers in process (milestone 2): `ContainerService`, `Container`, `ContainerSpec`, `Sandbox` and the shell agent |
-| `src/Nunkernel.Containers.Cli` | `nunc`, the Docker-like CLI (System.CommandLine) | images: `pull`, `images`, `rmi`, `tag`, `image ...`; containers: `run` and `start -a` in the foreground, `create`, `ps`, `logs`, `rm`, `port`, `wait`, `inspect`, `container ...`, and `stop`, `kill`, `exec` for containers this process runs; the other commands say which milestone builds them |
+| `src/Nunkernel.Containers` | The engine: image references, registry client, store, layer conversion, sandboxes, networks, volumes | images (milestone 1): `ContainerEngine`, `ImageService`, `RegistryClient`, `DockerConfigCredentials`; containers (milestone 2): `ContainerService`, `Container`, `ContainerSpec`, `ContainerProcess`, `Sandbox` and the shell agent; helper processes (2b): `ContainerSandboxHelper`, `SandboxHelperCommand` |
+| `src/Nunkernel.Containers.Cli` | `nunc`, the Docker-like CLI (System.CommandLine) | images: `pull`, `images`, `rmi`, `tag`, `image ...`; containers: `run [-d]`, `create`, `start [-a]`, `stop`, `kill`, `restart`, `rm`, `ps`, `logs`, `exec`, `attach`, `port`, `wait`, `inspect`, `container ...`, with each container in a helper process (`nunc __sandbox`); the other commands say which milestone builds them |
 | `src/Nunkernel.Containers.DockerApi` | The Engine API daemon (ASP.NET Core) | not created yet |
-| `tests/Nunkernel.Containers.Test` | Unit tests, and tests that boot sandboxes (skipped without the kernel) | references, credentials, pulls against a registry in memory; containers of an image made from the guest's own BusyBox (layers, whiteouts, users, environment, ports, exec, stop, restart) |
+| `tests/Nunkernel.Containers.Test` | Unit tests, and tests that boot sandboxes (skipped without the kernel) | references, credentials, pulls against a registry in memory; containers of an image made from the guest's own BusyBox (layers, whiteouts, users, environment, ports, exec, stop, restart), in process and in helper processes reached by other engines |
 
 ## Milestones
 
@@ -573,11 +587,10 @@ Docker shapes (inspect JSON, filters) in `Nunkernel.Containers.DockerApi` rather
    Docker's signal proxying (Ctrl+C sends SIGINT, a second one SIGKILL; SIGTERM stops), logs in json-file format;
    exec, stop, kill. Tested with alpine, redis (published port, `redis-cli` over it), postgres (initdb, a
    connection, a second start that keeps the database).
-   - **2b. The sandbox helper process** (brought forward from milestone 6): `nunc run -d`, `start` without `-a`,
-     and `stop`, `kill`, `exec`, `restart` of a container run by another process. A container's machine runs in a
-     helper process of its own, which the library and the CLI start and talk to over a Unix socket (named pipe on
-     Windows); the daemon uses the same helper. Until then, a container lives in the process that starts it, and
-     the commands that need it from another process say so.
+   - **2b. The sandbox helper process** (done; brought forward from milestone 6): a container's machine in a
+     helper process of its own, reached over a Unix socket by any engine on the store (see Processes, As built):
+     `nunc run -d`, `start`, `restart`, `attach`, and `stop`, `kill`, `exec`, `rm -f` from any process. The
+     daemon will use the same helper.
 3. **Layers as erofs.** The erofs writer, `CompositeBlockDevice`, overlay in the guest; volumes, bind mounts, tmpfs,
    archives in and out.
 4. **The daemon and Testcontainers.** Kestrel on a socket, pipe and TCP; the endpoints above; events; Ryuk;

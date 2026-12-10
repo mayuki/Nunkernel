@@ -234,10 +234,11 @@ internal static class ContainerCommands
         {
             await flags.EnsureImageAsync(engine, parse, cancellationToken);
             var spec = flags.ToSpec(engine, parse);
-            if (parse.GetValue(flags.Detach))
-                throw new NotSupportedException("-d: containers in the background come with the sandbox helper process (nunc start without -a, likewise)");
             var container = await engine.Containers.CreateAsync(spec, cancellationToken);
-            return await RunAttachedAsync(container, spec.OpenStdin, cancellationToken);
+            if (!parse.GetValue(flags.Detach)) return await RunAttachedAsync(container, spec.OpenStdin, cancellationToken);
+            await StartAsync(container, cancellationToken);
+            Console.WriteLine(container.Id);
+            return 0;
         }, cancellationToken));
         return command;
     }
@@ -259,49 +260,97 @@ internal static class ContainerCommands
     public static Command Start()
     {
         var containers = new Argument<string[]>("CONTAINER") { Arity = ArgumentArity.OneOrMore };
-        var attach = new Option<bool>("--attach", "-a") { Description = "Run in the foreground with its output (without: the sandbox helper process, not yet)" };
+        var attach = new Option<bool>("--attach", "-a") { Description = "Run in the foreground with its output and signals" };
         var interactive = new Option<bool>("--interactive", "-i") { Description = "Attach stdin" };
         var command = new Command("start", "Start containers") { containers, attach, interactive };
         command.SetAction((parse, cancellationToken) => Cli.RunAsync(async engine =>
         {
             string[] names = parse.GetValue(containers)!;
-            if (!parse.GetValue(attach)) throw new NotSupportedException("start without -a: containers in the background come with the sandbox helper process");
+            if (!parse.GetValue(attach))
+                return await ForEachAsync(engine, names, async container =>
+                {
+                    if (container.Info.Status != ContainerStatus.Running) await StartAsync(container, cancellationToken);
+                });
             if (names.Length != 1) throw new NotSupportedException("start -a: one container at a time");
-            var container = engine.Containers.Get(names[0]);
-            return await RunAttachedAsync(container, parse.GetValue(interactive) && container.Info.OpenStdin, cancellationToken);
+            var target = engine.Containers.Get(names[0]);
+            return await RunAttachedAsync(target, parse.GetValue(interactive) && target.Info.OpenStdin, cancellationToken);
         }, cancellationToken));
         return command;
     }
 
-    /// <summary>Starts a container in this process with its output on the console, and waits for it (Ctrl+C: SIGINT, twice: SIGKILL).</summary>
-    private static async Task<int> RunAttachedAsync(Container container, bool stdin, CancellationToken cancellationToken)
+    public static Command Restart()
+    {
+        var containers = new Argument<string[]>("CONTAINER") { Arity = ArgumentArity.OneOrMore };
+        var timeout = new Option<int?>("--timeout", "-t") { Description = "Seconds to wait before SIGKILL (default: the container's, 10)" };
+        var command = new Command("restart", "Restart containers (in the background)") { containers, timeout };
+        command.SetAction((parse, cancellationToken) => Cli.RunAsync(engine => ForEachAsync(engine, parse.GetValue(containers)!, async container =>
+        {
+            await container.StopAsync(parse.GetValue(timeout) is { } t ? TimeSpan.FromSeconds(t) : null, cancellationToken);
+            await StartAsync(container, cancellationToken);
+        }), cancellationToken));
+        return command;
+    }
+
+    /// <summary>Starts a container in the background: in its helper process (in this one it would end with the command).</summary>
+    private static async Task StartAsync(Container container, CancellationToken cancellationToken)
+    {
+        if (Environment.GetEnvironmentVariable("NUNKERNEL_CONTAINERS_IN_PROCESS") is "1" or "true")
+            throw new NotSupportedException("containers in the background need the sandbox helper process (NUNKERNEL_CONTAINERS_IN_PROCESS is set)");
+        await container.StartAsync(cancellationToken: cancellationToken);
+    }
+
+    public static Command Attach()
+    {
+        var container = new Argument<string>("CONTAINER");
+        var noStdin = new Option<bool>("--no-stdin") { Description = "Do not attach stdin" };
+        var sigProxy = new Option<bool>("--sig-proxy") { Description = "Send Ctrl+C to the container (default true)", DefaultValueFactory = _ => true };
+        var command = new Command("attach", "Attach to a running container's output (and stdin, if it keeps it open)") { container, noStdin, sigProxy };
+        command.SetAction((parse, cancellationToken) => Cli.RunAsync(async engine =>
+        {
+            var target = engine.Containers.Get(parse.GetValue(container)!);
+            await using var attachment = await target.AttachAsync(ConsoleOutput(), standardInput: !parse.GetValue(noStdin), cancellationToken);
+            using var detached = new CancellationTokenSource();
+            Interrupts.Handler = parse.GetValue(sigProxy) ? SignalProxy(target) : _ => detached.Cancel();
+            try
+            {
+                if (attachment.StandardInput is { } input) PumpStdin(input);
+                var exit = await attachment.ExitedOrDetached.WaitAsync(detached.Token);
+                return exit?.ExitCode ?? 0;
+            }
+            catch (OperationCanceledException) when (detached.IsCancellationRequested)
+            {
+                return 0;
+            }
+            finally
+            {
+                Interrupts.Handler = null;
+            }
+        }, cancellationToken));
+        return command;
+    }
+
+    /// <summary>Writes a container's output to this process's stdout and stderr as it comes.</summary>
+    private static ContainerOutputHandler ConsoleOutput()
     {
         var stdout = Console.OpenStandardOutput();
         var stderr = Console.OpenStandardError();
         var gate = new Lock();
-        try
+        return (stream, data) =>
         {
-            await container.StartAsync((stream, data) =>
+            lock (gate)
             {
-                lock (gate)
-                {
-                    var target = stream == ContainerStream.StandardError ? stderr : stdout;
-                    target.Write(data);
-                    target.Flush();
-                }
-            }, cancellationToken);
-        }
-        catch (Exception) when (container.Info.AutoRemove)
-        {
-            // --rm: a container that did not start goes too
-            try { await container.RemoveAsync(force: true, CancellationToken.None); }
-            catch (Exception) { }
-            throw;
-        }
+                var target = stream == ContainerStream.StandardError ? stderr : stdout;
+                target.Write(data);
+                target.Flush();
+            }
+        };
+    }
 
-        // Ctrl+C: SIGINT to the container; a second one: SIGKILL. SIGTERM: its stop signal, then SIGKILL.
+    /// <summary>Ctrl+C: SIGINT to the container; a second one: SIGKILL. SIGTERM: its stop signal, then SIGKILL.</summary>
+    private static Action<PosixSignal> SignalProxy(Container container)
+    {
         int interrupts = 0;
-        Interrupts.Handler = signal => _ = Task.Run(async () =>
+        return signal => _ = Task.Run(async () =>
         {
             try
             {
@@ -310,22 +359,41 @@ internal static class ContainerCommands
             }
             catch (Exception) { }
         });
+    }
+
+    /// <summary>Copies this process's stdin to a container's, closing it at the end.</summary>
+    private static void PumpStdin(Stream input) => _ = Task.Run(async () =>
+    {
         try
         {
-            if (stdin && container.StandardInput is { } input)
-                _ = Task.Run(async () =>
-                {
-                    try
-                    {
-                        await using var console = Console.OpenStandardInput();
-                        await console.CopyToAsync(input);
-                    }
-                    catch (Exception) { }
-                    finally
-                    {
-                        try { await input.DisposeAsync(); } catch (Exception) { }
-                    }
-                });
+            await using var console = Console.OpenStandardInput();
+            await console.CopyToAsync(input);
+        }
+        catch (Exception) { }
+        finally
+        {
+            try { await input.DisposeAsync(); } catch (Exception) { }
+        }
+    });
+
+    /// <summary>Starts a container with its output on the console, and waits for it (Ctrl+C: SIGINT, twice: SIGKILL).</summary>
+    private static async Task<int> RunAttachedAsync(Container container, bool stdin, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await container.StartAsync(ConsoleOutput(), cancellationToken);
+        }
+        catch (Exception) when (container.Info.AutoRemove)
+        {
+            // --rm: a container that did not start goes too
+            try { await container.RemoveAsync(force: true, CancellationToken.None); }
+            catch (Exception) { }
+            throw;
+        }
+        Interrupts.Handler = SignalProxy(container);
+        try
+        {
+            if (stdin && container.StandardInput is { } input) PumpStdin(input);
             return (await container.WaitAsync(CancellationToken.None)).ExitCode;
         }
         finally
@@ -568,7 +636,7 @@ internal static class ContainerCommands
                 await process.StandardInput.DisposeAsync();
             var status = await process.Exited.WaitAsync(cancellationToken);
             await output;
-            return status.ShellExitCode;
+            return status.ExitCode;
         }, cancellationToken));
         return command;
     }

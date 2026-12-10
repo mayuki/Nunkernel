@@ -1,18 +1,16 @@
 using System.Net.Sockets;
 using System.Text;
-using System.Text.Json.Nodes;
 using Nunkernel.Containers.Registry;
-using Nunkernel.Containers.Sandboxes;
 
 namespace Nunkernel.Containers.Test;
 
 /// <summary>
-/// Containers in real machines (skipped without the kernel). The image is made here, from the guest's own BusyBox (a
-/// static aarch64 binary), and served by <see cref="FakeRegistry"/>: the tests need no network.
+/// Containers in real machines, in this process (skipped without the kernel), of <see cref="TestImage"/>: the tests
+/// need no network.
 /// </summary>
 public sealed class ContainerTests : IAsyncLifetime
 {
-    private const string Image = FakeRegistry.Host + "/test/busybox:1";
+    private const string Image = TestImage.Reference;
     private readonly string _store = Path.Combine(Path.GetTempPath(), "nunkernel-containers-test-" + Guid.NewGuid().ToString("N"));
     private readonly FakeRegistry _registry = new();
     private ContainerEngine _engine = null!;
@@ -20,7 +18,7 @@ public sealed class ContainerTests : IAsyncLifetime
     public async ValueTask InitializeAsync()
     {
         Assert.SkipWhen(LinuxMachine.FindKernel() is null, "unkernel.wasm was not found (kernel/unkernel.wasm, or run eng/fetch-unkernel)");
-        BuildImage(await GuestBusybox.Value).Push(_registry, "test/busybox", "1");
+        (await TestImage.BuildAsync()).Push(_registry, "test/busybox", "1");
         _engine = await ContainerEngine.OpenAsync(new ContainerEngineOptions
         {
             StoreDirectory = _store,
@@ -220,62 +218,5 @@ public sealed class ContainerTests : IAsyncLifetime
         await Assert.ThrowsAsync<ContainerConflictException>(() => container.RemoveAsync(cancellationToken: Token));
         await container.RemoveAsync(force: true, Token);
         Assert.Null(_engine.Containers.Find("only-one"));
-    }
-
-    // ---- The image ----
-
-    /// <summary>The guest's /bin/busybox, read from a machine booted once for all the tests.</summary>
-    private static readonly Lazy<Task<byte[]>> GuestBusybox = new(async () =>
-    {
-        string disk = Path.Combine(Path.GetTempPath(), "nunkernel-busybox-" + Guid.NewGuid().ToString("N") + ".img");
-        try
-        {
-            await using var sandbox = await Sandbox.BootAsync(new SandboxOptions { DiskPath = disk, MemoryMiB = 256, DiskSize = 64 << 20 }, CancellationToken.None);
-            await using var process = await sandbox.Machine.SpawnAsync("/bin/busybox", ["cat", "/bin/busybox"],
-                new GuestProcessOptions { User = "root", WorkingDirectory = "/" });
-            await process.StandardInput.DisposeAsync();
-            var bytes = new MemoryStream();
-            await process.StandardOutput.CopyToAsync(bytes);
-            await process.Exited;
-            return bytes.ToArray();
-        }
-        finally
-        {
-            File.Delete(disk);
-        }
-    });
-
-    private static readonly string[] Applets = ["sh", "cat", "echo", "env", "grep", "head", "hostname", "id", "ls", "nc", "printf", "pwd", "sleep", "test", "true", "wc"];
-
-    /// <summary>
-    /// BusyBox and its applets in /bin, a user (app, 1000:1001), and a second layer that deletes a file and
-    /// replaces a directory's contents (whiteouts).
-    /// </summary>
-    private static FakeImage BuildImage(byte[] busybox)
-    {
-        var first = new TarBuilder()
-            .Directory("bin")
-            .File("bin/busybox", busybox, (UnixFileMode)0b111_101_101);
-        foreach (string applet in Applets) first.Symlink("bin/" + applet, "busybox");
-        first.Directory("etc")
-            .File("etc/passwd", "root:x:0:0:root:/root:/bin/sh\napp:x:1000:1001:app:/home/app:/bin/sh\n")
-            .File("etc/group", "root:x:0:\napp:x:1001:\n")
-            .File("etc/removed", "this goes\n")
-            .File("etc/kept", "kept\n")
-            .Directory("etc/dir")
-            .File("etc/dir/a", "a\n")
-            .Directory("home/app")
-            .Directory("tmp", (UnixFileMode)0b111_111_111 | UnixFileMode.StickyBit);
-        var second = new TarBuilder()
-            .Directory("etc")
-            .File("etc/.wh.removed", "")
-            .Directory("etc/dir")
-            .File("etc/dir/.wh..wh..opq", "")
-            .File("etc/dir/b", "b\n");
-        return FakeImage.FromTars([first.ToArray(), second.ToArray()], new JsonObject
-        {
-            ["Env"] = new JsonArray("PATH=/bin", "FROM_IMAGE=image", "OVERRIDDEN=image"),
-            ["Cmd"] = new JsonArray("sh"),
-        });
     }
 }

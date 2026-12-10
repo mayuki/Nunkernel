@@ -1,0 +1,190 @@
+using System.Diagnostics;
+using System.Text;
+
+namespace Nunkernel.Containers.Test;
+
+/// <summary>
+/// Containers whose machines run in helper processes (nunc, built next to the tests), reached by other engines on
+/// the store as other processes reach them (skipped without the kernel).
+/// </summary>
+public sealed class HelperContainerTests : IAsyncLifetime
+{
+    private const string Image = TestImage.Reference;
+    private readonly string _store = Path.Combine(Path.GetTempPath(), "nunkernel-containers-test-" + Guid.NewGuid().ToString("N"));
+    private readonly FakeRegistry _registry = new();
+    private ContainerEngine _engine = null!;
+
+    public async ValueTask InitializeAsync()
+    {
+        Assert.SkipWhen(LinuxMachine.FindKernel() is null, "unkernel.wasm was not found (kernel/unkernel.wasm, or run eng/fetch-unkernel)");
+        Assert.SkipWhen(!File.Exists(TestImage.Helper.FileName), $"{TestImage.Helper.FileName} was not built");
+        (await TestImage.BuildAsync()).Push(_registry, "test/busybox", "1");
+        _engine = await OpenAsync(helper: true);
+        await _engine.Images.PullAsync(Image, cancellationToken: Token);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_engine is not null)
+        {
+            // No helper outlives the test
+            foreach (var container in _engine.Containers.List())
+            {
+                try { await _engine.Containers.Get(container.Id).KillAsync(cancellationToken: CancellationToken.None); }
+                catch (Exception) { }
+            }
+            await _engine.DisposeAsync();
+        }
+        try { Directory.Delete(_store, recursive: true); } catch (IOException) { }
+    }
+
+    private static CancellationToken Token => TestContext.Current.CancellationToken;
+
+    /// <summary>An engine on the test's store: with the helper, or as another process that only reaches helpers.</summary>
+    private Task<ContainerEngine> OpenAsync(bool helper) => ContainerEngine.OpenAsync(new ContainerEngineOptions
+    {
+        StoreDirectory = _store,
+        HttpClient = _registry.CreateClient(),
+        Credentials = new NoCredentials(),
+        SandboxHelper = helper ? TestImage.Helper : null,
+    }, Token);
+
+    private Task<Container> CreateAsync(ContainerSpec spec) => _engine.Containers.CreateAsync(spec with { MemoryMiB = spec.MemoryMiB ?? 256 }, Token);
+
+    private Task<Container> CreateAsync(params string[] command) => CreateAsync(new ContainerSpec { Image = Image, Command = command });
+
+    [Fact]
+    public async Task RunsInAHelperWithItsOutputFromTheStart()
+    {
+        var container = await CreateAsync("sh", "-c", "echo first; echo second >&2; exit 4");
+        var output = new StringBuilder();
+        await container.StartAsync((stream, data) => { lock (output) output.Append(stream == ContainerStream.StandardError ? "E:" : "O:").Append(Encoding.UTF8.GetString(data)); }, Token);
+        var exit = await container.WaitAsync(Token);
+
+        Assert.Equal(4, exit.ExitCode);
+        Assert.Contains("O:first\n", output.ToString());
+        Assert.Contains("E:second\n", output.ToString());
+        var info = container.Info;
+        Assert.Equal(ContainerStatus.Exited, info.Status);
+        Assert.Equal(4, info.ExitCode);
+        Assert.NotEqual(Environment.ProcessId, info.OwnerPid ?? 0);
+    }
+
+    [Fact]
+    public async Task OutlivesTheEngineThatStartedIt()
+    {
+        string id;
+        int helperPid;
+        await using (var starter = await OpenAsync(helper: true))
+        {
+            var container = await starter.Containers.CreateAsync(new ContainerSpec
+            {
+                Image = Image,
+                MemoryMiB = 256,
+                Command = ["nc", "-lk", "-p", "8080", "-e", "echo", "still here"],
+                Ports = [new PortBinding(8080)],
+            }, Token);
+            await container.StartAsync(cancellationToken: Token);
+            id = container.Id;
+            helperPid = container.Info.OwnerPid!.Value;
+        }
+
+        // Another engine (another process, as far as the container knows) sees it, reaches it and stops it
+        await using var other = await OpenAsync(helper: false);
+        var found = other.Containers.Get(id);
+        Assert.Equal(ContainerStatus.Running, found.Info.Status);
+        var exec = await found.ExecAsync(["sh", "-c", "echo $FROM_IMAGE; id -u"], new ContainerExecOptions { User = "app" }, Token);
+        Assert.Equal(0, exec.ExitCode);
+        Assert.Equal("image\n1000\n", exec.StandardOutput);
+
+        using (var client = new System.Net.Sockets.TcpClient())
+        {
+            await client.ConnectAsync("127.0.0.1", found.GetHostPort(8080), Token);
+            using var reader = new StreamReader(client.GetStream());
+            Assert.Equal("still here", await reader.ReadLineAsync(Token));
+        }
+
+        await found.StopAsync(TimeSpan.FromSeconds(1), Token);
+        Assert.Equal(ContainerStatus.Exited, found.Info.Status);
+        Assert.Equal(143, found.Info.ExitCode);     // BusyBox nc handles SIGTERM
+        Assert.True(await ExitsAsync(helperPid), "the helper process ended with its container");
+    }
+
+    [Fact]
+    public async Task PassesStandardInputThroughTheHelper()
+    {
+        var container = await CreateAsync(new ContainerSpec { Image = Image, OpenStdin = true, Command = ["sh", "-c", "wc -c; echo done"] });
+        var output = new StringBuilder();
+        await container.StartAsync((_, data) => { lock (output) output.Append(Encoding.UTF8.GetString(data)); }, Token);
+        var input = Assert.IsAssignableFrom<Stream>(container.StandardInput);
+        await input.WriteAsync("twelve bytes"u8.ToArray(), Token);
+        await input.DisposeAsync();
+        Assert.Equal(0, (await container.WaitAsync(Token)).ExitCode);
+        Assert.Equal("12\ndone\n", output.ToString().Replace(" ", ""));
+    }
+
+    [Fact]
+    public async Task ExecsWithStandardInputAndAttachesFromAnotherEngine()
+    {
+        var container = await CreateAsync("sh", "-c", "while true; do echo tick; sleep 0.2; done");
+        await container.StartAsync(cancellationToken: Token);
+
+        await using var other = await OpenAsync(helper: false);
+        var found = other.Containers.Get(container.Id);
+        await using (var process = await found.StartExecAsync(["sh", "-c", "cat; echo err >&2; exit 3"], cancellationToken: Token))
+        {
+            await process.StandardInput.WriteAsync("shout\n"u8.ToArray(), Token);
+            await process.StandardInput.DisposeAsync();
+            var stdout = new StreamReader(process.StandardOutput).ReadToEndAsync(Token);
+            var stderr = new StreamReader(process.StandardError).ReadToEndAsync(Token);
+            Assert.Equal(3, (await process.Exited.WaitAsync(TimeSpan.FromSeconds(30), Token)).ExitCode);
+            Assert.Equal("shout\n", await stdout);
+            Assert.Equal("err\n", await stderr);
+        }
+
+        var ticks = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var attachment = await found.AttachAsync((_, data) =>
+        {
+            if (Encoding.UTF8.GetString(data).Contains("tick")) ticks.TrySetResult();
+        }, cancellationToken: Token);
+        await ticks.Task.WaitAsync(TimeSpan.FromSeconds(10), Token);
+        await found.KillAsync("SIGKILL", Token);
+        var exit = await attachment.ExitedOrDetached.WaitAsync(TimeSpan.FromSeconds(30), Token);
+        Assert.Equal(137, exit?.ExitCode);
+    }
+
+    [Fact]
+    public async Task ReportsAFailedStartAndRemovesARunningContainerByForce()
+    {
+        var first = await CreateAsync(new ContainerSpec { Image = Image, Command = ["sleep", "1000"], Ports = [new PortBinding(8080)] });
+        await first.StartAsync(cancellationToken: Token);
+        int port = first.GetHostPort(8080);
+
+        var second = await CreateAsync(new ContainerSpec { Image = Image, Command = ["true"], Ports = [new PortBinding(8080, port)] });
+        var e = await Assert.ThrowsAsync<ContainerException>(() => second.StartAsync(cancellationToken: Token));
+        Assert.Contains("port is already allocated", e.Message);
+        Assert.NotEqual(ContainerStatus.Running, second.Info.Status);
+
+        await using var other = await OpenAsync(helper: false);
+        await other.Containers.RemoveAsync(first.Id, force: true, Token);
+        Assert.Null(_engine.Containers.Find(first.Id));
+    }
+
+    private static async Task<bool> ExitsAsync(int pid)
+    {
+        for (int i = 0; i < 100; i++)
+        {
+            try
+            {
+                using var process = Process.GetProcessById(pid);
+                if (process.HasExited) return true;
+            }
+            catch (ArgumentException)
+            {
+                return true;
+            }
+            await Task.Delay(100);
+        }
+        return false;
+    }
+}
