@@ -35,6 +35,9 @@ public sealed record ContainerSpec
     /// <summary>Ports published on the host.</summary>
     public IReadOnlyList<PortBinding> Ports { get; init; } = [];
 
+    /// <summary>Volumes, host directories (or files) and tmpfs mounts.</summary>
+    public IReadOnlyList<ContainerMount> Mounts { get; init; } = [];
+
     /// <summary>Labels.</summary>
     public Dictionary<string, string> Labels { get; init; } = [];
 
@@ -65,6 +68,52 @@ public sealed record ContainerSpec
 /// <param name="HostPort">The host's port; 0 picks a free one.</param>
 /// <param name="HostIp">The host address to listen on; default: all (<c>0.0.0.0</c>, as Docker).</param>
 /// <param name="Protocol">Only <c>tcp</c>.</param>
+public enum ContainerMountType
+{
+    /// <summary>A host directory or file (over 9P).</summary>
+    Bind,
+
+    /// <summary>A volume of the store (an ext4 disk of its own; one running container at a time).</summary>
+    Volume,
+
+    /// <summary>A tmpfs.</summary>
+    Tmpfs,
+}
+
+/// <summary>A mount in a container.</summary>
+/// <param name="Type">What is mounted.</param>
+/// <param name="Source">The host path (bind), the volume's name (volume; null for a new anonymous volume), or null (tmpfs).</param>
+/// <param name="Target">Where, in the container (an absolute path).</param>
+/// <param name="ReadOnly">Read-only.</param>
+/// <param name="TmpfsOptions">A tmpfs's mount options (<c>size=64m,mode=1777</c>).</param>
+public sealed record ContainerMount(ContainerMountType Type, string? Source, string Target, bool ReadOnly = false, string? TmpfsOptions = null)
+{
+    /// <summary>A host directory or file (it must exist).</summary>
+    public static ContainerMount Bind(string hostPath, string target, bool readOnly = false) => new(ContainerMountType.Bind, hostPath, target, readOnly);
+
+    /// <summary>A volume (created when missing; null: a new anonymous one, removed with the container when asked to).</summary>
+    public static ContainerMount Volume(string? name, string target, bool readOnly = false) => new(ContainerMountType.Volume, name, target, readOnly);
+
+    public static ContainerMount Tmpfs(string target, string? options = null) => new(ContainerMountType.Tmpfs, null, target, TmpfsOptions: options);
+}
+
+/// <summary>A path in a container, as <c>docker cp</c> sees it.</summary>
+/// <param name="Name">Its last element.</param>
+/// <param name="Size">Its size in bytes.</param>
+/// <param name="Mode">Its Unix mode, type bits included (<c>S_IFDIR</c> 0x4000, <c>S_IFLNK</c> 0xA000, ...).</param>
+/// <param name="Modified">When it was last modified.</param>
+/// <param name="LinkTarget">Where it points, if it is a symbolic link.</param>
+public sealed record ContainerPathStat(string Name, long Size, int Mode, DateTimeOffset Modified, string? LinkTarget)
+{
+    public bool IsDirectory => (Mode & 0xF000) == 0x4000;
+}
+
+/// <summary>A path is not in a container.</summary>
+public sealed class ContainerPathNotFoundException(string path) : Exception($"no such file or directory in the container: {path}")
+{
+    public string Path { get; } = path;
+}
+
 public sealed record PortBinding(int ContainerPort, int HostPort = 0, string? HostIp = null, string Protocol = "tcp");
 
 /// <summary>A process to run in a running container (<c>docker exec</c>).</summary>

@@ -76,9 +76,26 @@ public sealed class Container : IAsyncDisposable
     public IAsyncEnumerable<ContainerLogEntry> GetLogsAsync(bool follow = false, CancellationToken cancellationToken = default)
         => ContainerLog.ReadAsync(_service.LogPath(Id), follow, () => File.Exists(_service.LogPath(Id)) && _service.Find(Id)?.Info.Status == ContainerStatus.Running, cancellationToken);
 
-    /// <summary>Removes the container and its disk (a running one only with <paramref name="force"/>).</summary>
-    public Task RemoveAsync(bool force = false, CancellationToken cancellationToken = default)
-        => _service.RemoveAsync(Id, force, internalCall: true, cancellationToken);
+    /// <summary>Removes the container and its disk (a running one only with <paramref name="force"/>), and with <paramref name="removeVolumes"/> its anonymous volumes.</summary>
+    public Task RemoveAsync(bool force = false, CancellationToken cancellationToken = default, bool removeVolumes = false)
+        => _service.RemoveAsync(Id, force, removeVolumes, cancellationToken);
+
+    /// <summary>
+    /// Extracts a tar into a directory of the container (<c>docker cp</c>, Docker's <c>PUT /archive</c>): at once
+    /// when it runs, else at its next start (or before a copy from it).
+    /// </summary>
+    public Task CopyToAsync(string directory, Stream tar, CancellationToken cancellationToken = default)
+        => _service.CopyToAsync(Id, directory, tar, cancellationToken);
+
+    /// <summary>A tar of a path in the container, its last element at the top (when it is not running, a machine is booted for the copy).</summary>
+    /// <exception cref="ContainerPathNotFoundException">The path is not there.</exception>
+    public Task<Stream> CopyFromAsync(string path, CancellationToken cancellationToken = default)
+        => _service.CopyFromAsync(Id, path, cancellationToken);
+
+    /// <summary>What a path in the container is (when it is not running, a machine is booted for it).</summary>
+    /// <exception cref="ContainerPathNotFoundException">The path is not there.</exception>
+    public Task<ContainerPathStat> StatPathAsync(string path, CancellationToken cancellationToken = default)
+        => _service.StatPathAsync(Id, path, cancellationToken);
 
     /// <summary>Kills the container if this process runs its machine (it cannot outlive this process); one in a helper process goes on.</summary>
     public async ValueTask DisposeAsync()

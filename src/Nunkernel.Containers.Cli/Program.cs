@@ -47,7 +47,7 @@ namespace Nunkernel.Containers.Cli
     internal static class Commands
     {
         // Milestones of docs/containers.md
-        private const string Storage = "3", Daemon_ = "4", Networks = "5", Processes = "6";
+        private const string Daemon_ = "4", Networks = "5", Processes = "6";
 
         public static Command Pull() => ImageCommands.Pull();
         public static Command Images() => ImageCommands.List();
@@ -66,6 +66,7 @@ namespace Nunkernel.Containers.Cli
             ContainerCommands.Kill(), ContainerCommands.Restart(), ContainerCommands.Rm(), ContainerCommands.Ps("ls"),
             ContainerCommands.Logs(), ContainerCommands.Exec(), ContainerCommands.Attach(),
             ImageCommands.InspectCommand("inspect", "container"), ContainerCommands.Port(), ContainerCommands.Wait(),
+            StorageCommands.Cp(),
             ContainerCommands.Prune(),
         };
 
@@ -87,11 +88,7 @@ namespace Nunkernel.Containers.Cli
 
         public static Command Port() => ContainerCommands.Port();
 
-        public static Command Cp() => new Command("cp", "Copy files between a container and the host (CONTAINER:PATH)")
-        {
-            new Argument<string>("SOURCE"),
-            new Argument<string>("DESTINATION"),
-        }.NotYet(Storage);
+        public static Command Cp() => StorageCommands.Cp();
 
         public static Command Top() => new Command("top", "Show a container's processes") { new Argument<string>("CONTAINER") }.NotYet(Processes);
 
@@ -108,14 +105,7 @@ namespace Nunkernel.Containers.Cli
             new Command("prune").NotYet(Networks),
         };
 
-        public static Command Volume() => new Command("volume", "Manage volumes (ext4 disks attached to containers)")
-        {
-            new Command("create") { new Argument<string?>("VOLUME") { Arity = ArgumentArity.ZeroOrOne }, new Option<string[]>("--label") }.NotYet(Storage),
-            new Command("ls") { new Option<bool>("--quiet", "-q"), new Option<string[]>("--filter", "-f") }.NotYet(Storage),
-            new Command("inspect") { new Argument<string[]>("VOLUME") { Arity = ArgumentArity.OneOrMore } }.NotYet(Storage),
-            new Command("rm") { new Argument<string[]>("VOLUME") { Arity = ArgumentArity.OneOrMore }, new Option<bool>("--force", "-f") }.NotYet(Storage),
-            new Command("prune") { new Option<bool>("--all", "-a") }.NotYet(Storage),
-        };
+        public static Command Volume() => StorageCommands.Volume();
 
         public static Command System() => new Command("system", "The engine: information, disk use, clean-up")
         {

@@ -41,6 +41,21 @@ internal sealed class ContainerHostRecord
     [JsonPropertyName("cpus")] public int Cpus { get; set; } = 1;
     [JsonPropertyName("guestCpu")] public bool GuestCpu { get; set; }
     [JsonPropertyName("autoRemove")] public bool AutoRemove { get; set; }
+    [JsonPropertyName("mounts")] public List<MountRecord> Mounts { get; set; } = [];
+}
+
+internal sealed class MountRecord
+{
+    [JsonPropertyName("type")] public ContainerMountType Type { get; set; }
+
+    /// <summary>The host path (bind) or the volume's name (volume).</summary>
+    [JsonPropertyName("source")] public string? Source { get; set; }
+    [JsonPropertyName("target")] public string Target { get; set; } = "";
+    [JsonPropertyName("readOnly")] public bool ReadOnly { get; set; }
+    [JsonPropertyName("tmpfsOptions")] public string? TmpfsOptions { get; set; }
+
+    /// <summary>An anonymous volume, made for this container.</summary>
+    [JsonPropertyName("anonymous")] public bool Anonymous { get; set; }
 }
 
 internal sealed class ContainerStateRecord
@@ -100,6 +115,7 @@ public sealed class ContainerInfo
         MemoryMiB = record.Host.MemoryMiB;
         Cpus = record.Host.Cpus;
         AutoRemove = record.Host.AutoRemove;
+        Mounts = [.. record.Host.Mounts.Select(m => new ContainerMount(m.Type, m.Source, m.Target, m.ReadOnly, m.TmpfsOptions))];
         Status = status;
         ExitCode = record.State.ExitCode;
         Error = error ?? record.State.Error;
@@ -135,6 +151,7 @@ public sealed class ContainerInfo
     public int MemoryMiB { get; }
     public int Cpus { get; }
     public bool AutoRemove { get; }
+    public IReadOnlyList<ContainerMount> Mounts { get; }
     public ContainerStatus Status { get; }
 
     /// <summary>The main process's exit code (128 + N for signal N), once it has exited.</summary>

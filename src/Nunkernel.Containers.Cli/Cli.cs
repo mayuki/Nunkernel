@@ -34,7 +34,8 @@ internal static class Cli
             Error(e.Message);
             return 1;
         }
-        catch (Exception e) when (e is ContainerNotFoundException or ContainerConflictException or ContainerException)
+        catch (Exception e) when (e is ContainerNotFoundException or ContainerConflictException or ContainerException
+            or ContainerPathNotFoundException or VolumeNotFoundException or VolumeInUseException)
         {
             Error(e.Message);
             return 1;
@@ -160,7 +161,7 @@ internal static class DockerShapes
     }
 
     /// <summary>What <c>docker container inspect</c> prints for a container.</summary>
-    public static JsonObject ContainerInspect(ContainerInfo c)
+    public static JsonObject ContainerInspect(ContainerInfo c, ContainerEngine? engine = null)
     {
         static string Time(DateTimeOffset? time) => (time ?? DateTimeOffset.MinValue).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffffffZ");
         static JsonArray Strings(IEnumerable<string> values) => new([.. values.Select(v => (JsonNode)v)]);
@@ -223,8 +224,10 @@ internal static class DockerShapes
                 ["Memory"] = (long)c.MemoryMiB * 1024 * 1024,
                 ["NanoCpus"] = (long)c.Cpus * 1_000_000_000,
                 ["Runtime"] = "nunkernel",
+                ["Binds"] = new JsonArray([.. c.Mounts.Where(m => m.Type == ContainerMountType.Bind).Select(m => (JsonNode)$"{m.Source}:{m.Target}{(m.ReadOnly ? ":ro" : "")}")]),
+                ["Tmpfs"] = new JsonObject([.. c.Mounts.Where(m => m.Type == ContainerMountType.Tmpfs).Select(m => KeyValuePair.Create(m.Target, (JsonNode?)(m.TmpfsOptions ?? "")))]),
             },
-            ["Mounts"] = new JsonArray(),
+            ["Mounts"] = MountsOf(c, engine),
             ["Config"] = new JsonObject
             {
                 ["Hostname"] = c.Hostname,
@@ -269,6 +272,51 @@ internal static class DockerShapes
         };
     }
 
+    /// <summary>What <c>docker volume inspect</c> prints.</summary>
+    public static JsonObject VolumeInspect(VolumeInfo v) => new()
+    {
+        ["CreatedAt"] = v.Created.ToString("yyyy-MM-ddTHH:mm:sszzz", CultureInfo.InvariantCulture),
+        ["Driver"] = "local",
+        ["Labels"] = v.Labels.Count > 0 ? new JsonObject([.. v.Labels.Select(l => KeyValuePair.Create(l.Key, (JsonNode?)l.Value))]) : null,
+        ["Mountpoint"] = v.DiskPath,
+        ["Name"] = v.Name,
+        ["Options"] = null,
+        ["Scope"] = "local",
+    };
+
+    private static JsonArray MountsOf(ContainerInfo c, ContainerEngine? engine) => new([.. c.Mounts.Select(m => (JsonNode)(m.Type switch
+    {
+        ContainerMountType.Volume => new JsonObject
+        {
+            ["Type"] = "volume",
+            ["Name"] = m.Source,
+            ["Source"] = engine?.Volumes.Find(m.Source ?? "")?.DiskPath ?? "",
+            ["Destination"] = m.Target,
+            ["Driver"] = "local",
+            ["Mode"] = m.ReadOnly ? "ro" : "z",
+            ["RW"] = !m.ReadOnly,
+            ["Propagation"] = "",
+        },
+        ContainerMountType.Bind => new JsonObject
+        {
+            ["Type"] = "bind",
+            ["Source"] = m.Source,
+            ["Destination"] = m.Target,
+            ["Mode"] = m.ReadOnly ? "ro" : "",
+            ["RW"] = !m.ReadOnly,
+            ["Propagation"] = "rprivate",
+        },
+        _ => new JsonObject
+        {
+            ["Type"] = "tmpfs",
+            ["Source"] = "",
+            ["Destination"] = m.Target,
+            ["Mode"] = m.TmpfsOptions ?? "",
+            ["RW"] = !m.ReadOnly,
+            ["Propagation"] = "",
+        },
+    }))]);
+
     /// <summary>A line of <c>docker ps</c>, under the names <c>--format</c> knows (<c>{{.ID}}</c>, <c>{{.Status}}</c>, ...).</summary>
     public static JsonObject ContainerRow(ContainerInfo c, ContainerEngine engine, bool full)
     {
@@ -292,8 +340,8 @@ internal static class DockerShapes
             ["ID"] = full ? c.Id : c.ShortId,
             ["Image"] = image,
             ["Labels"] = string.Join(',', c.Labels.Select(l => $"{l.Key}={l.Value}")),
-            ["LocalVolumes"] = "0",
-            ["Mounts"] = "",
+            ["LocalVolumes"] = c.Mounts.Count(m => m.Type == ContainerMountType.Volume).ToString(CultureInfo.InvariantCulture),
+            ["Mounts"] = string.Join(',', c.Mounts.Where(m => m.Type != ContainerMountType.Tmpfs).Select(m => m.Type == ContainerMountType.Volume && m.Source?.Length == 64 ? m.Source[..12] + "…" : m.Source)),
             ["Names"] = c.Name,
             ["Networks"] = "bridge",
             ["Ports"] = ports,

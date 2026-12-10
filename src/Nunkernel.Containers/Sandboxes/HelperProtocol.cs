@@ -48,6 +48,7 @@ internal sealed class HelperResponse
             ContainerConflictException => "conflict",
             ContainerNotFoundException => "notfound",
             ImageNotFoundException => "image",
+            VolumeInUseException => "volume-in-use",
             _ => "container",
         },
         Error = e.Message,
@@ -58,6 +59,7 @@ internal sealed class HelperResponse
         "conflict" => new ContainerConflictException(Error ?? "conflict"),
         "notfound" => new ContainerNotFoundException(Error ?? ""),
         "image" => new ImageNotFoundException(Error ?? ""),
+        "volume-in-use" => new VolumeInUseException(Error ?? "the volume is in use"),
         _ => new ContainerException(Error ?? "the sandbox helper failed"),
     };
 }

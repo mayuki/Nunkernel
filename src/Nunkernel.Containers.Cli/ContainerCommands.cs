@@ -18,9 +18,9 @@ internal sealed class ContainerFlags
     public readonly Option<string[]> EnvFile = new("--env-file") { Description = "Read environment variables from a file" };
     public readonly Option<string[]> Publish = new("--publish", "-p") { Description = "Publish a port: [IP:][HOSTPORT:]PORT[/tcp]; no host port picks a free one" };
     public readonly Option<bool> PublishAll = new("--publish-all", "-P") { Description = "Publish every exposed port on a free host port" };
-    public readonly Option<string[]> Volume = new("--volume", "-v") { Description = "Mount a volume or a host directory: SOURCE:TARGET[:ro] (milestone 3)" };
-    public readonly Option<string[]> Mount = new("--mount") { Description = "type=bind|volume|tmpfs,source=...,target=...[,readonly] (milestone 3)" };
-    public readonly Option<string[]> Tmpfs = new("--tmpfs") { Description = "Mount a tmpfs: PATH[:OPTIONS] (milestone 3)" };
+    public readonly Option<string[]> Volume = new("--volume", "-v") { Description = "Mount a volume (NAME:TARGET), a host directory or file (/PATH:TARGET), or a new anonymous volume (TARGET); :ro for read-only" };
+    public readonly Option<string[]> Mount = new("--mount") { Description = "type=bind|volume|tmpfs,source=...,target=...[,readonly][,tmpfs-size=...]" };
+    public readonly Option<string[]> Tmpfs = new("--tmpfs") { Description = "Mount a tmpfs: PATH[:OPTIONS]" };
     public readonly Option<string?> Network = new("--network") { Description = "Connect to a network (only the default so far; milestone 5)" };
     public readonly Option<string[]> NetworkAlias = new("--network-alias") { Description = "A name other containers on the network reach this one by (milestone 5)" };
     public readonly Option<string?> Hostname = new("--hostname", "-h") { Description = "The container's hostname" };
@@ -84,8 +84,6 @@ internal sealed class ContainerFlags
 
     public ContainerSpec ToSpec(ContainerEngine engine, ParseResult parse)
     {
-        if (parse.GetValue(Volume) is { Length: > 0 } || parse.GetValue(Mount) is { Length: > 0 } || parse.GetValue(Tmpfs) is { Length: > 0 })
-            throw new NotSupportedException("volumes, bind mounts and tmpfs mounts come with milestone 3 (docs/containers.md)");
         if (parse.GetValue(Network) is { } network && network is not ("bridge" or "default"))
             throw new NotSupportedException($"--network {network}: networks other than the default come with milestone 5 (docs/containers.md)");
         if (parse.GetValue(NetworkAlias) is { Length: > 0 })
@@ -132,6 +130,12 @@ internal sealed class ContainerFlags
             Hostname = parse.GetValue(Hostname),
             ExtraHosts = [.. (parse.GetValue(AddHost) ?? []).Select(ParseHost)],
             Ports = ports,
+            Mounts =
+            [
+                .. (parse.GetValue(Volume) ?? []).Select(StorageCommands.ParseVolume),
+                .. (parse.GetValue(Mount) ?? []).Select(StorageCommands.ParseMount),
+                .. (parse.GetValue(Tmpfs) ?? []).Select(StorageCommands.ParseTmpfs),
+            ],
             Labels = labels,
             OpenStdin = parse.GetValue(Interactive),
             StopSignal = parse.GetValue(StopSignal),
@@ -431,11 +435,11 @@ internal static class ContainerCommands
     {
         var containers = new Argument<string[]>("CONTAINER") { Arity = ArgumentArity.OneOrMore };
         var force = new Option<bool>("--force", "-f") { Description = "Kill a running container first" };
-        var volumes = new Option<bool>("--volumes", "-v") { Description = "Remove its anonymous volumes (none yet)" };
+        var volumes = new Option<bool>("--volumes", "-v") { Description = "Remove its anonymous volumes" };
         var command = new Command("rm", "Remove containers") { containers, force, volumes };
         command.SetAction((parse, cancellationToken) => Cli.RunAsync(engine => ForEachAsync(engine, parse.GetValue(containers)!, async container =>
         {
-            await container.RemoveAsync(parse.GetValue(force), cancellationToken);
+            await container.RemoveAsync(parse.GetValue(force), cancellationToken, removeVolumes: parse.GetValue(volumes));
         }), cancellationToken));
         return command;
     }

@@ -279,7 +279,7 @@ what was checked on the guest kernel and the milestones are in [docs/containers.
 images are pulled (their linux/arm64 variants, from Docker Hub, ghcr.io, mcr.microsoft.com and other registries,
 with the credentials of `docker login`) and kept in a store (`NUNKERNEL_CONTAINERS_DIR`, default
 `~/.local/share/nunkernel/containers`), and containers run, each in a helper process of its own (so they outlive
-the command that starts them):
+the command that starts them), with volumes, bind mounts and tmpfs, and files copied in and out:
 
 ```bash
 alias nunc='dotnet run --project src/Nunkernel.Containers.Cli -c Release --'
@@ -290,6 +290,10 @@ nunc run --rm -e POSTGRES_PASSWORD=pw -p 5432:5432 postgres:17-alpine    # Ctrl+
 nunc run -d --name cache -p 6379:6379 redis:7-alpine
 nunc exec cache redis-cli ping
 nunc ps; nunc logs cache; nunc stop cache; nunc rm cache
+nunc run -d --name db -e POSTGRES_PASSWORD=pw -v pgdata:/var/lib/postgresql/data postgres:17-alpine
+nunc run --rm -v "$PWD":/src:ro alpine ls /src
+nunc cp ./init.sql db:/tmp/; nunc cp db:/var/lib/postgresql/data/postgresql.conf .
+nunc volume ls
 ```
 
 From .NET:
@@ -315,8 +319,8 @@ var ping = await redis.ExecAsync(["redis-cli", "ping"]);
 | `src/Nunkernel.Host` | The kernel host: WASI, unkernel imports, task switching, IRQs, console, devices (block, vsock, 9p, network, shared memory, virtio-gpu) |
 | `src/Nunkernel` | The public API: `LinuxMachine`, guest programs, port forwarding, mounts, distro images, the kernel precompiler |
 | `src/Nunkernel.Cli` | The console CLI |
-| `src/Nunkernel.Containers` | Containers (docs/containers.md): image references, the registry client, the image store, sandboxes (a machine per container) and its guest agent |
-| `src/Nunkernel.Containers.Cli` | `nunc`, the Docker-like CLI for containers (images, containers) |
+| `src/Nunkernel.Containers` | Containers (docs/containers.md): image references, the registry client, the image store, sandboxes (a machine per container) and its guest agent, volumes |
+| `src/Nunkernel.Containers.Cli` | `nunc`, the Docker-like CLI for containers (images, containers, volumes, `cp`) |
 | `src/Nunkernel.Wayland` | A Wayland compositor for the apps behind the guest's relay: the relay's link protocol, the Wayland protocols, buffers, input; platform-independent, no UI |
 | `src/Nunkernel.Desktop.Windows` | The desktop app for Windows (WPF): boots the guest, serves its Wayland relay, a window per app window |
 | `src/Nunkernel.Tools.Inspect` | Prints the imports, exports and instruction statistics of a Wasm module as JSON |

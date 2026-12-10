@@ -179,23 +179,25 @@ internal static class ImageCommands
     {
         var names = new Argument<string[]>(only?.ToUpperInvariant() ?? "NAME") { Arity = ArgumentArity.OneOrMore };
         var format = new Option<string?>("--format", "-f") { Description = "A Go template ({{.Id}}, {{json .Config}}, {{index .Config.Labels \"key\"}})" };
-        var type = new Option<string?>("--type") { Description = "container or image (networks and volumes come with later milestones)" };
+        var type = new Option<string?>("--type") { Description = "container, image or volume (networks come with milestone 5)" };
         var command = only is null
             ? new Command(name, "Show details of containers and images (and, in later milestones, networks, volumes) as JSON") { names, format, type }
             : new Command(name, $"Show {only}s' details as JSON") { names, format };
         command.SetAction((parse, cancellationToken) => Cli.RunAsync(engine =>
         {
             string? kind = only ?? parse.GetValue(type);
-            if (kind is not (null or "image" or "container"))
-                throw new NotSupportedException($"--type {kind}: only containers and images can be inspected so far (docs/containers.md)");
+            if (kind is not (null or "image" or "container" or "volume"))
+                throw new NotSupportedException($"--type {kind}: containers, images and volumes (networks come with milestone 5)");
             var found = new JsonArray();
             int status = 0;
             foreach (string item in parse.GetValue(names)!)
             {
                 if (kind is null or "container" && engine.Containers.Find(item) is { } container)
-                    found.Add(DockerShapes.ContainerInspect(container.Info));
+                    found.Add(DockerShapes.ContainerInspect(container.Info, engine));
                 else if (kind is null or "image" && engine.Images.Find(item) is { } image)
                     found.Add(DockerShapes.ImageInspect(image, engine.Images.GetConfig(image)));
+                else if (kind is null or "volume" && engine.Volumes.Find(item) is { } volume)
+                    found.Add(DockerShapes.VolumeInspect(volume));
                 else
                 {
                     Cli.Error($"No such {kind ?? "object"}: {item}");

@@ -57,7 +57,8 @@ public sealed class ContainerEngine : IAsyncDisposable
     {
         StoreDirectory = storeDirectory;
         Images = images;
-        Containers = new ContainerService(storeDirectory, images, options);
+        Volumes = new VolumeService(storeDirectory);
+        Containers = new ContainerService(storeDirectory, images, Volumes, options);
     }
 
     /// <summary>The store's directory.</summary>
@@ -68,6 +69,9 @@ public sealed class ContainerEngine : IAsyncDisposable
 
     /// <summary>The containers.</summary>
     public ContainerService Containers { get; }
+
+    /// <summary>The volumes.</summary>
+    public VolumeService Volumes { get; }
 
     /// <summary>
     /// <c>NUNKERNEL_CONTAINERS_DIR</c>, else the user's data directory: <c>%LOCALAPPDATA%\Nunkernel\containers</c> on

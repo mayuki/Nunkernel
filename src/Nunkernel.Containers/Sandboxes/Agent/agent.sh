@@ -8,10 +8,15 @@
 #   agent whiteouts               "d PATH" removes PATH, "o DIR" empties DIR, "r PATH" removes a whiteout file (stdin)
 #   agent unpack                  unpacks a layer's tar from stdin over the root
 #   agent mark IMAGE-ID           records that the root is unpacked from that image
+#   agent volume DEV N FRESH      mounts a volume's disk on $K/vol/N (FRESH=1: a new one, emptied and marked for copy-up)
+#   agent mounts                  the container's mounts, from stdin: TYPE<tab>SOURCE<tab>TARGET<tab>OPTIONS lines
+#   agent extract PATH            extracts a tar from stdin into the root's PATH, made if missing (the container not running)
+#   agent archive PATH            a tar of the root's PATH on stdout, exit 3 if there is none (the container not running)
+#   agent stat PATH               "SIZE MODE-HEX MTIME" of the root's PATH, then its link target (the container not running)
 #   agent start HOSTNAME EXEC...  the container's main process: new namespaces, then init
 #   agent init HOSTNAME EXEC...   (in the new namespaces) mounts, moves the root onto /, runs exec.sh in it
 #   agent exec PID EXEC...        a process in the namespaces and root of the container whose init is PID
-#   agent children PID            the children of PID (the container's init is the start process's child)
+#   agent init-pid PID            waits for the container's init (the start process PID's child) to be in its root: its PID
 #   agent signal SIGNAL PID       sends a signal
 #
 # EXEC is what exec.sh takes: WORKDIR USER N ENV1..ENVN -- COMMAND ARGS...
@@ -52,6 +57,36 @@ unpack)
 mark)
 	$bb rm -f /data/kw-image && $bb sync && echo "$2" > /data/kw-image && $bb sync
 	;;
+volume)
+	v=$K/vol/$3
+	$bb mkdir -p "$v"
+	$bb mount -t ext4 -o noatime "$2" "$v" || exit 1
+	/usr/bin/kwbox growfs "$2" "$v" > /dev/null 2>&1
+	if [ "$4" = 1 ]; then
+		for f in "$v"/* "$v"/.[!.]* "$v"/..?*; do
+			if [ -e "$f" ] || [ -L "$f" ]; then $bb rm -rf -- "$f"; fi
+		done
+		: > "$v/.kw-fresh"
+	fi
+	;;
+mounts)
+	$bb mkdir -p $K && $bb cat > $K/mounts
+	;;
+extract)
+	$bb mkdir -p "$R$2" || exit 1
+	exec $bb tar -x -f - -C "$R$2"
+	;;
+archive)
+	p=${2%/}
+	[ -n "$p" ] || p=/
+	[ -e "$R$p" ] || [ -L "$R$p" ] || exit 3
+	if [ "$p" = / ]; then cd "$R" && exec $bb tar -c -f - .; fi
+	cd "$R${p%/*}/" && exec $bb tar -c -f - "${p##*/}"
+	;;
+stat)
+	[ -e "$R$2" ] || [ -L "$R$2" ] || exit 1
+	$bb stat -c '%s %f %Y' -- "$R$2" && { $bb readlink -- "$R$2" || true; }
+	;;
 start)
 	shift
 	exec $bb unshare -m -u -i -p -f $bb sh $K/agent init "$@"
@@ -90,6 +125,35 @@ init)
 		[ -e etc/$f ] || : > etc/$f
 		$bb mount --bind $K/$f etc/$f
 	done
+	# The container's mounts: tmpfs; host directories (over 9p in $K/bind) and volumes (their disks in $K/vol), bound in.
+	# A new volume first gets what the image has at its path (Docker's copy-up).
+	if [ -f $K/mounts ]; then
+		while IFS='	' read -r type src dst opts; do
+			t=.$dst
+			case $type in
+			tmpfs)
+				$bb mkdir -p "$t" && $bb mount -t tmpfs -o "$opts" tmpfs "$t" || { echo "cannot mount a tmpfs on $dst" >&2; exit 125; }
+				;;
+			bind | volume)
+				if [ -d "$src" ]; then
+					$bb mkdir -p "$t"
+				else
+					$bb mkdir -p "${t%/*}"
+					[ -e "$t" ] || : > "$t"
+				fi
+				if [ "$type" = volume ] && [ -e "$src/.kw-fresh" ]; then
+					$bb rm -f "$src/.kw-fresh"
+					if [ -d "$t" ]; then
+						$bb cp -a "$t/." "$src/" 2> /dev/null
+						$bb chown "$($bb stat -c %u:%g "$t")" "$src" && $bb chmod "$($bb stat -c %a "$t")" "$src"
+					fi
+				fi
+				$bb mount --bind "$src" "$t" || { echo "cannot mount $dst" >&2; exit 125; }
+				case ",$opts," in *,ro,*) $bb mount -o remount,bind,ro "$t" ;; esac
+				;;
+			esac
+		done < $K/mounts
+	fi
 	ulimit -n 1048576 2>/dev/null || ulimit -n 524288 2>/dev/null
 	$bb mount --rbind "$R" "$R"
 	cd "$R" && $bb mount --move . / || exit 125
@@ -100,8 +164,16 @@ exec)
 	shift 2
 	cd / && exec $bb nsenter -t "$pid" -m -u -i -p -r -- /dev/.kw/busybox sh /dev/.kw/exec.sh "$@"
 	;;
-children)
-	$bb cat /proc/$2/task/$2/children 2>/dev/null
+init-pid)
+	# The start process's child (unshare forks it into the new PID namespace), once its root is the container's: the
+	# root's /dev/.kw is there only after init's chroot. Fails if the start process ends first.
+	while [ -d /proc/$2 ]; do
+		for c in $($bb cat /proc/$2/task/$2/children 2>/dev/null); do
+			[ -e /proc/$c/root/dev/.kw/exec.sh ] && { echo "$c"; exit 0; }
+		done
+		$bb usleep 5000
+	done
+	exit 1
 	;;
 signal)
 	exec $bb kill -s "$2" "$3"

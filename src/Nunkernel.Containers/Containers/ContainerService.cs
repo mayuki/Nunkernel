@@ -31,13 +31,16 @@ public sealed partial class ContainerService
     private readonly string _store;
     private readonly string _directory;
     private readonly ImageService _images;
+    private readonly VolumeService _volumes;
     private readonly ContainerEngineOptions _options;
     private readonly StoreFile<ContainerNamesFile> _names;
     private readonly ConcurrentDictionary<string, RunningContainer> _running = new();
     private readonly ConcurrentDictionary<string, ContainerAttachment> _attached = new();
 
-    internal ContainerService(string storeDirectory, ImageService images, ContainerEngineOptions options)
+    internal ContainerService(string storeDirectory, ImageService images, VolumeService volumes, ContainerEngineOptions options)
     {
+        _volumes = volumes;
+        volumes.UsedBy = name => [.. List(all: true).Where(c => c.Mounts.Any(m => m.Type == ContainerMountType.Volume && m.Source == name)).Select(c => c.Name)];
         _store = storeDirectory;
         _directory = Path.Combine(storeDirectory, "containers");
         _images = images;
@@ -62,6 +65,34 @@ public sealed partial class ContainerService
             if (port.ContainerPort is < 1 or > 65535 || port.HostPort is < 0 or > 65535) throw new FormatException($"invalid port {port.ContainerPort}");
         }
         if (spec.Cpus is < 1 or > 16) throw new ArgumentOutOfRangeException(nameof(spec), "a container has 1 to 16 CPUs");
+        var mounts = new List<MountRecord>();
+        foreach (var mount in spec.Mounts)
+        {
+            string target = mount.Target.Length > 1 ? mount.Target.TrimEnd('/') : mount.Target;
+            if (!target.StartsWith('/') || target == "/" || target.AsSpan().IndexOfAny("\t\n\0") >= 0 || target.Split('/').Contains(".."))
+                throw new FormatException($"invalid mount target \"{mount.Target}\": an absolute path other than /");
+            if (mounts.Any(m => m.Target == target)) throw new FormatException($"duplicate mount point: {target}");
+            var mountRecord = new MountRecord { Type = mount.Type, Target = target, ReadOnly = mount.ReadOnly };
+            switch (mount.Type)
+            {
+                case ContainerMountType.Bind:
+                    if (mount.Source is not { Length: > 0 } host) throw new FormatException($"a bind mount on {target} needs a host path");
+                    host = Path.GetFullPath(host);
+                    if (!Directory.Exists(host) && !File.Exists(host)) throw new ContainerException($"invalid mount config: bind source path does not exist: {host}");
+                    mountRecord.Source = host;
+                    break;
+                case ContainerMountType.Volume:
+                    var volume = await _volumes.CreateAsync(mount.Source, null, anonymous: mount.Source is null, cancellationToken);
+                    mountRecord.Source = volume.Name;
+                    mountRecord.Anonymous = volume.Anonymous && mount.Source is null;
+                    break;
+                case ContainerMountType.Tmpfs:
+                    if (mount.TmpfsOptions?.AsSpan().IndexOfAny("\t\n\0") >= 0) throw new FormatException($"invalid tmpfs options for {target}");
+                    mountRecord.TmpfsOptions = mount.TmpfsOptions;
+                    break;
+            }
+            mounts.Add(mountRecord);
+        }
         if (spec.MemoryMiB is < 128) throw new ArgumentOutOfRangeException(nameof(spec), "a container has at least 128 MiB of memory");
 
         List<string> entrypoint, cmd;
@@ -122,6 +153,7 @@ public sealed partial class ContainerService
                 Cpus = spec.Cpus ?? 1,
                 GuestCpu = spec.GuestCpu ?? _options.GuestCpu,
                 AutoRemove = spec.AutoRemove,
+                Mounts = mounts,
             },
             State = new ContainerStateRecord { Status = ContainerStatus.Created },
         };
@@ -181,11 +213,14 @@ public sealed partial class ContainerService
     /// <exception cref="ContainerNotFoundException">No container has that name or ID.</exception>
     public Container Get(string nameOrId) => Find(nameOrId) ?? throw new ContainerNotFoundException(nameOrId);
 
-    /// <summary>Removes a container and its disk (a running one only with <paramref name="force"/>, which kills it).</summary>
-    public Task RemoveAsync(string nameOrId, bool force = false, CancellationToken cancellationToken = default)
-        => RemoveAsync(Get(nameOrId).Id, force, internalCall: true, cancellationToken);
+    /// <summary>
+    /// Removes a container and its disk (a running one only with <paramref name="force"/>, which kills it), and with
+    /// <paramref name="removeVolumes"/> its anonymous volumes.
+    /// </summary>
+    public Task RemoveAsync(string nameOrId, bool force = false, CancellationToken cancellationToken = default, bool removeVolumes = false)
+        => RemoveAsync(Get(nameOrId).Id, force, removeVolumes, cancellationToken);
 
-    internal async Task RemoveAsync(string id, bool force, bool internalCall, CancellationToken cancellationToken)
+    internal async Task RemoveAsync(string id, bool force, bool removeVolumes, CancellationToken cancellationToken)
     {
         var info = Inspect(id);
         if (info.Status == ContainerStatus.Running)
@@ -195,11 +230,14 @@ public sealed partial class ContainerService
             await KillAsync(id, "SIGKILL", cancellationToken);
             await WaitAsync(id, cancellationToken);
         }
-        await DeleteAsync(id, info.Name);
+        await DeleteAsync(id, info.Name, removeVolumes);
     }
 
-    private async Task DeleteAsync(string id, string name)
+    private async Task DeleteAsync(string id, string name, bool removeVolumes)
     {
+        var anonymous = removeVolumes && File.Exists(RecordPath(id))
+            ? RecordFile(id).Read().Host.Mounts.Where(m => m.Anonymous && m.Source is not null).Select(m => m.Source!).ToList()
+            : [];
         await _names.UpdateAsync(file =>
         {
             if (file.Names.TryGetValue(name, out string? owner) && owner == id) file.Names.Remove(name);
@@ -210,12 +248,17 @@ public sealed partial class ContainerService
             try
             {
                 if (Directory.Exists(ContainerDirectory(id))) Directory.Delete(ContainerDirectory(id), recursive: true);
-                return;
+                break;
             }
             catch (IOException) when (attempt < 20)
             {
                 await Task.Delay(100);
             }
+        }
+        foreach (string volume in anonymous)
+        {
+            try { _volumes.Delete(volume); }
+            catch (Exception e) when (e is VolumeInUseException or IOException) { }
         }
     }
 
@@ -318,10 +361,14 @@ public sealed partial class ContainerService
 
         Sandbox? sandbox = null;
         ContainerLog? log = null;
+        var locks = new List<FileStream>();
         try
         {
+            locks.AddRange(LockDisks(id, record));
+            var volumes = record.Host.Mounts.Where(m => m.Type == ContainerMountType.Volume).Select(m => m.Source!).Distinct().ToList();
             sandbox = await Sandbox.BootAsync(new SandboxOptions
             {
+                Volumes = [.. volumes.Select(_volumes.DiskPath)],
                 DiskPath = Path.Combine(ContainerDirectory(id), "rw.img"),
                 KernelPath = _options.KernelPath,
                 MemoryMiB = record.Host.MemoryMiB,
@@ -332,7 +379,10 @@ public sealed partial class ContainerService
                 Log = _options.Log,
             }, cancellationToken);
             await sandbox.SetupAsync(record.Config.Hostname, record.Host.ExtraHosts, cancellationToken);
+            await sandbox.MountAsync([.. record.Host.Mounts.Select(m => new SandboxMount(m.Type, m.Target, m.ReadOnly, m.Source,
+                m.Type == ContainerMountType.Volume ? volumes.IndexOf(m.Source!) : -1, m.TmpfsOptions))], cancellationToken);
             await sandbox.PrepareRootAsync(_images, image, cancellationToken);
+            await ApplyArchivesAsync(id, sandbox, cancellationToken);
 
             var published = new List<PublishedPort>();
             foreach (var binding in record.Host.Ports)
@@ -356,7 +406,7 @@ public sealed partial class ContainerService
             var main = await sandbox.StartAsync(record.Config.Hostname, new ExecSpec(record.Config.Args, env, record.Config.WorkingDir, record.Config.User), cancellationToken);
             if (!record.Config.OpenStdin) await main.StandardInput.DisposeAsync();
 
-            var running = new RunningContainer(sandbox, main, log, output);
+            var running = new RunningContainer(sandbox, main, log, output) { Locks = locks };
             _running[id] = running;
             await RecordFile(id).UpdateAsync(r =>
             {
@@ -379,9 +429,189 @@ public sealed partial class ContainerService
             _running.TryRemove(id, out _);
             log?.Dispose();
             if (sandbox is not null) await sandbox.DisposeAsync();
+            foreach (var held in locks) held.Dispose();
             throw;
         }
     }
+
+    /// <summary>
+    /// Takes the locks of the disks a container's machine attaches: its own (one machine at a time) and its volumes'
+    /// (one running container at a time each). They are held until the machine is gone.
+    /// </summary>
+    private List<FileStream> LockDisks(string id, ContainerRecord record)
+    {
+        var locks = new List<FileStream>();
+        try
+        {
+            try { locks.Add(new FileStream(Path.Combine(ContainerDirectory(id), "machine.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)); }
+            catch (IOException) { throw new ContainerConflictException($"container {record.Name} has a machine already (it is starting, running or being copied from)"); }
+            foreach (string volume in record.Host.Mounts.Where(m => m.Type == ContainerMountType.Volume).Select(m => m.Source!).Distinct())
+            {
+                if (_volumes.Find(volume) is null) throw new VolumeNotFoundException(volume);
+                try { locks.Add(new FileStream(_volumes.LockPath(volume), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)); }
+                catch (IOException)
+                {
+                    throw new VolumeInUseException($"volume {volume} is in use by another running container (a volume is a disk: one running container at a time)");
+                }
+            }
+            return locks;
+        }
+        catch
+        {
+            foreach (var held in locks) held.Dispose();
+            throw;
+        }
+    }
+
+    // ---- Archives ----
+
+    private string ArchiveDirectory(string id) => Path.Combine(ContainerDirectory(id), "archives");
+
+    /// <summary>The archives copied into a container while it was not running, extracted at its next start, in order.</summary>
+    private async Task ApplyArchivesAsync(string id, Sandbox sandbox, CancellationToken cancellationToken)
+    {
+        string directory = ArchiveDirectory(id);
+        if (!Directory.Exists(directory)) return;
+        foreach (string tar in Directory.GetFiles(directory, "*.tar").Order(StringComparer.Ordinal))
+        {
+            string path = await File.ReadAllTextAsync(Path.ChangeExtension(tar, ".path"), cancellationToken);
+            await using (var stream = File.OpenRead(tar)) await sandbox.ExtractAsync(path, stream, cancellationToken);
+            File.Delete(tar);
+            File.Delete(Path.ChangeExtension(tar, ".path"));
+        }
+    }
+
+    private const string ContainerBusybox = "/dev/.kw/busybox";
+    private static readonly ContainerExecOptions AsRoot = new() { User = "0:0", WorkingDirectory = "/" };
+
+    internal async Task CopyToAsync(string id, string path, Stream tar, CancellationToken cancellationToken)
+    {
+        path = NormalizePath(path);
+        if (Inspect(id).Status == ContainerStatus.Running)
+        {
+            await using var process = await StartExecAsync(id, [ContainerBusybox, "sh", "-c",
+                $"[ -d \"$1\" ] || {{ [ -e \"$1\" ] && echo \"not a directory: $1\" >&2; exit 3; }}; exec {ContainerBusybox} tar -x -f - -C \"$1\"", "sh", path],
+                AsRoot, cancellationToken);
+            var stderr = new MemoryStream();
+            var output = Task.WhenAll(process.StandardOutput.CopyToAsync(Stream.Null, cancellationToken), process.StandardError.CopyToAsync(stderr, cancellationToken));
+            try
+            {
+                await using (process.StandardInput) await tar.CopyToAsync(process.StandardInput, 1 << 20, cancellationToken);
+            }
+            catch (Exception e) when (e is IOException or GuestProcessException) { }
+            var status = await process.Exited.WaitAsync(cancellationToken);
+            await output;
+            string error = System.Text.Encoding.UTF8.GetString(stderr.ToArray()).Trim();
+            if (status.ExitCode == 3 && error.Length == 0) throw new ContainerPathNotFoundException(path);
+            if (status.ExitCode != 0) throw new ContainerException($"copying into {path}: {error}");
+            return;
+        }
+        // Not running: kept for its next start (or a copy from it, which applies them first), the directory made then if missing
+        string directory = ArchiveDirectory(id);
+        Directory.CreateDirectory(directory);
+        string name = Path.Combine(directory, $"{DateTime.UtcNow.Ticks:D20}-{Random.Shared.Next(100000):D5}");
+        await using (var file = File.Create(name + ".tar.tmp")) await tar.CopyToAsync(file, cancellationToken);
+        await File.WriteAllTextAsync(name + ".path", path, cancellationToken);
+        File.Move(name + ".tar.tmp", name + ".tar");
+    }
+
+    internal async Task<Stream> CopyFromAsync(string id, string path, CancellationToken cancellationToken)
+    {
+        path = NormalizePath(path);
+        if (Inspect(id).Status == ContainerStatus.Running)
+        {
+            await StatPathAsync(id, path, cancellationToken);
+            var process = await StartExecAsync(id, [ContainerBusybox, "sh", "-c",
+                $"p=${{1%/}}; [ -n \"$p\" ] || p=/; if [ \"$p\" = / ]; then cd / && exec {ContainerBusybox} tar -c -f - .; fi; cd \"${{p%/*}}/\" && exec {ContainerBusybox} tar -c -f - \"${{p##*/}}\"",
+                "sh", path], AsRoot, cancellationToken);
+            await process.StandardInput.DisposeAsync();
+            _ = process.StandardError.CopyToAsync(Stream.Null, CancellationToken.None);
+            return new OwningStream(process.StandardOutput, process);
+        }
+        // Not running: a machine for the copy; the tar goes to a temporary file first
+        string temp = Path.Combine(Path.GetTempPath(), $"nunkernel-cp-{Guid.NewGuid():N}.tar");
+        var file = new FileStream(temp, FileMode.Create, FileAccess.ReadWrite, FileShare.None, 1 << 16, FileOptions.DeleteOnClose);
+        try
+        {
+            await RunOfflineAsync(id, sandbox => sandbox.ArchiveAsync(path, file, cancellationToken), cancellationToken);
+            file.Position = 0;
+            return file;
+        }
+        catch
+        {
+            await file.DisposeAsync();
+            throw;
+        }
+    }
+
+    internal async Task<ContainerPathStat> StatPathAsync(string id, string path, CancellationToken cancellationToken)
+    {
+        path = NormalizePath(path);
+        string output;
+        if (Inspect(id).Status == ContainerStatus.Running)
+        {
+            var result = await (await ContainerFor(id)).ExecAsync([ContainerBusybox, "sh", "-c",
+                $"[ -e \"$1\" ] || [ -L \"$1\" ] || exit 1; {ContainerBusybox} stat -c '%s %f %Y' -- \"$1\" && {{ {ContainerBusybox} readlink -- \"$1\" || true; }}", "sh", path],
+                AsRoot, cancellationToken);
+            if (result.ExitCode != 0) throw new ContainerPathNotFoundException(path);
+            output = result.StandardOutput;
+        }
+        else
+        {
+            output = await RunOfflineAsync(id, sandbox => sandbox.StatAsync(path, cancellationToken), cancellationToken);
+        }
+        string[] lines = output.Split('\n');
+        string[] fields = lines[0].Trim().Split(' ');
+        if (fields.Length < 3) throw new ContainerException($"stat {path}: {output.Trim()}");
+        string name = path == "/" ? "/" : path.TrimEnd('/').Split('/')[^1];
+        return new ContainerPathStat(name, long.Parse(fields[0]), Convert.ToInt32(fields[1], 16),
+            DateTimeOffset.FromUnixTimeSeconds(long.Parse(fields[2])), lines.Length > 1 && lines[1].Length > 0 ? lines[1] : null);
+    }
+
+    private Task<Container> ContainerFor(string id) => Task.FromResult(new Container(this, id));
+
+    private static string NormalizePath(string path)
+    {
+        if (!path.StartsWith('/')) path = "/" + path;
+        if (path.AsSpan().IndexOfAny("\n\0") >= 0) throw new FormatException($"invalid path {path}");
+        return path;
+    }
+
+    /// <summary>Boots a machine on a container that is not running (without its entrypoint) for an operation on its root.</summary>
+    private async Task<T> RunOfflineAsync<T>(string id, Func<Sandbox, Task<T>> operation, CancellationToken cancellationToken)
+    {
+        var record = RecordFile(id).Read();
+        var image = _images.Find(record.ImageId) ?? throw new ImageNotFoundException(record.ImageId);
+        var locks = new List<FileStream>();
+        try
+        {
+            try { locks.Add(new FileStream(Path.Combine(ContainerDirectory(id), "machine.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)); }
+            catch (IOException) { throw new ContainerConflictException($"container {record.Name} has a machine already (it is starting or running)"); }
+            if (Inspect(id).Status == ContainerStatus.Running) throw new ContainerConflictException($"container {record.Name} is running");
+            await using var sandbox = await Sandbox.BootAsync(new SandboxOptions
+            {
+                DiskPath = Path.Combine(ContainerDirectory(id), "rw.img"),
+                KernelPath = _options.KernelPath,
+                MemoryMiB = 256,
+                Precompile = _options.Precompile,
+                GuestCpu = record.Host.GuestCpu,
+                PrecompileProgress = _options.PrecompileProgress,
+                Log = _options.Log,
+            }, cancellationToken);
+            await sandbox.PrepareRootAsync(_images, image, cancellationToken);
+            await ApplyArchivesAsync(id, sandbox, cancellationToken);
+            var result = await operation(sandbox);
+            await sandbox.SyncAsync();
+            return result;
+        }
+        finally
+        {
+            foreach (var held in locks) held.Dispose();
+        }
+    }
+
+    private Task RunOfflineAsync(string id, Func<Sandbox, Task> operation, CancellationToken cancellationToken)
+        => RunOfflineAsync(id, async sandbox => { await operation(sandbox); return 0; }, cancellationToken);
 
     // Pumps the main process's output until it exits, then records the exit and stops the machine
     private async Task<ContainerExitStatus> RunAsync(string id, RunningContainer running)
@@ -407,6 +637,20 @@ public sealed partial class ContainerService
         catch (Exception) { }
         running.Log.Dispose();
 
+        // Its disks are synced and let go before it is exited: whoever waits for that can start it again, or use its volumes
+        try
+        {
+            await running.Sandbox.SyncAsync();
+            await running.Sandbox.DisposeAsync();
+        }
+        catch (Exception e)
+        {
+            error ??= $"stopping its machine: {e.Message}";
+        }
+        finally
+        {
+            foreach (var held in running.Locks) held.Dispose();
+        }
         await RecordFile(id).UpdateAsync(r =>
         {
             r.State.Status = ContainerStatus.Exited;
@@ -419,10 +663,8 @@ public sealed partial class ContainerService
             r.State.Socket = null;
             return 0;
         });
-        await running.Sandbox.SyncAsync();
-        await running.Sandbox.DisposeAsync();
         _running.TryRemove(id, out _);
-        if (RecordFile(id).Read().Host.AutoRemove) await DeleteAsync(id, Inspect(id).Name);
+        if (RecordFile(id).Read().Host.AutoRemove) await DeleteAsync(id, Inspect(id).Name, removeVolumes: true);
         return exit;
     }
 
@@ -618,4 +860,35 @@ internal sealed class RunningContainer(Sandbox sandbox, GuestProcess main, Conta
     public GuestProcess Main { get; } = main;
     public ContainerLog Log { get; } = log;
     public Task<ContainerExitStatus>? Completion { get; set; }
+
+    /// <summary>The disks' locks, held while the machine has them.</summary>
+    public List<FileStream> Locks { get; init; } = [];
+}
+
+/// <summary>A stream that disposes what produces it (an exec's process) with it.</summary>
+internal sealed class OwningStream(Stream inner, IAsyncDisposable owner) : Stream
+{
+    public override bool CanRead => true;
+    public override bool CanSeek => false;
+    public override bool CanWrite => false;
+    public override long Length => throw new NotSupportedException();
+    public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+    public override void Flush() { }
+    public override int Read(byte[] buffer, int offset, int count) => inner.Read(buffer, offset, count);
+    public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) => inner.ReadAsync(buffer, cancellationToken);
+    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) => inner.ReadAsync(buffer, offset, count, cancellationToken);
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+    public override async ValueTask DisposeAsync()
+    {
+        await inner.DisposeAsync();
+        await owner.DisposeAsync();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) DisposeAsync().AsTask().GetAwaiter().GetResult();
+    }
 }

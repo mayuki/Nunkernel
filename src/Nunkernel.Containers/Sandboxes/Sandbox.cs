@@ -4,9 +4,7 @@ using System.Reflection;
 using System.Text;
 using Nunkernel.Containers.Images;
 using Nunkernel.Devices;
-using Nunkernel.Host;
 using Nunkernel.Networking;
-using Nunkernel.Runtime.Wasm;
 
 namespace Nunkernel.Containers.Sandboxes;
 
@@ -23,7 +21,13 @@ internal sealed record SandboxOptions
     public bool GuestCpu { get; init; }
     public Action<KernelPrecompileProgress>? PrecompileProgress { get; init; }
     public Action<string>? Log { get; init; }
+
+    /// <summary>The volumes' disks, attached after the container's (wdb, wdc, ...; made from the template when missing).</summary>
+    public IReadOnlyList<string> Volumes { get; init; } = [];
 }
+
+/// <summary>A mount in the container: tmpfs, a host directory or file (bind), or a volume (by its index in <see cref="SandboxOptions.Volumes"/>).</summary>
+internal sealed record SandboxMount(ContainerMountType Type, string Target, bool ReadOnly, string? HostPath = null, int Volume = -1, string? TmpfsOptions = null);
 
 internal static class SandboxDefaults
 {
@@ -44,20 +48,20 @@ internal sealed class Sandbox : IAsyncDisposable
 {
     private const string Busybox = "/bin/busybox";
     private const string AgentPath = "/run/kw-ctr/agent";
+    private const string VolumeLabel = "kwvol";
     private static readonly Lazy<(string Agent, string Exec)> Scripts = new(() => (ReadScript("agent.sh"), ReadScript("exec.sh")));
-    private static readonly Lock TemplateLock = new();
-    private static readonly Dictionary<string, byte[]> Templates = [];
 
     private readonly LinuxMachine _machine;
     private readonly NetStack _network;
-    private readonly FileBlockDevice _disk;
+    private readonly FileBlockDevice[] _disks;
     private readonly List<PortForward> _forwards = [];
+    private readonly List<GuestMount> _mounts = [];
 
-    private Sandbox(LinuxMachine machine, NetStack network, FileBlockDevice disk)
+    private Sandbox(LinuxMachine machine, NetStack network, FileBlockDevice[] disks)
     {
         _machine = machine;
         _network = network;
-        _disk = disk;
+        _disks = disks;
     }
 
     public LinuxMachine Machine => _machine;
@@ -76,21 +80,25 @@ internal sealed class Sandbox : IAsyncDisposable
     {
         string kernel = options.KernelPath ?? LinuxMachine.FindKernel()
             ?? throw new FileNotFoundException("unkernel.wasm was not found: set NUNKERNEL_KERNEL, or run from the repository (kernel/unkernel.wasm)");
-        if (!File.Exists(options.DiskPath)) CreateDisk(kernel, options.DiskPath, options.DiskSize);
+        if (!File.Exists(options.DiskPath)) DataDisk.Create(kernel, options.DiskPath, options.DiskSize);
+        if (options.Volumes.Count > 15) throw new ContainerException("a container has at most 15 volumes (a machine has 16 disks)");
+        bool[] fresh = [.. options.Volumes.Select(v => !File.Exists(v))];
+        for (int i = 0; i < fresh.Length; i++)
+            if (fresh[i]) DataDisk.Create(kernel, options.Volumes[i], SandboxDefaults.DiskSize, VolumeLabel);
 
         var network = new NetStack(new NetStackOptions { HostLoopback = true });
-        FileBlockDevice? disk = null;
+        var disks = new List<FileBlockDevice>();
         LinuxMachine? machine = null;
         try
         {
-            disk = new FileBlockDevice(options.DiskPath);
+            foreach (string path in (string[])[options.DiskPath, .. options.Volumes]) disks.Add(new FileBlockDevice(path));
             machine = LinuxMachine.Create(new LinuxMachineOptions
             {
                 KernelPath = kernel,
                 MemoryMiB = options.MemoryMiB,
                 Cpus = options.Cpus,
                 ExtraCommandLine = "kw.root=base",
-                Disks = [disk],
+                Disks = [.. disks],
                 Network = network,
                 Precompile = options.Precompile,
                 PrecompilerOptions = new KernelPrecompilerOptions { Progress = options.PrecompileProgress },
@@ -98,40 +106,22 @@ internal sealed class Sandbox : IAsyncDisposable
                 ConsoleCaptureLimit = 64 * 1024,
                 Log = options.Log,
             });
-            var sandbox = new Sandbox(machine, network, disk);
+            var sandbox = new Sandbox(machine, network, [.. disks]);
             await machine.StartAsync(cancellationToken);
             await sandbox.InstallAgentAsync(cancellationToken);
+            // The volumes' disks, mounted in the machine (the container's init binds them into its root)
+            for (int i = 0; i < fresh.Length; i++)
+                ThrowIfFailed(await sandbox.AgentAsync(["volume", $"/dev/wd{(char)('b' + i)}", i.ToString(), fresh[i] ? "1" : "0"], cancellationToken: cancellationToken),
+                    $"mounting volume {Path.GetFileName(Path.GetDirectoryName(options.Volumes[i]))}");
             return sandbox;
         }
         catch
         {
             if (machine is not null) await machine.DisposeAsync();
-            disk?.Dispose();
+            foreach (var disk in disks) disk.Dispose();
             network.Dispose();
             throw;
         }
-    }
-
-    /// <summary>Makes a container's disk: the kernel's data disk template (ext4, labelled kwdata), made larger (sparse); the guest grows the file system to fill it.</summary>
-    private static void CreateDisk(string kernelPath, string path, long size)
-    {
-        byte[] template;
-        lock (TemplateLock)
-        {
-            if (!Templates.TryGetValue(kernelPath, out template!))
-            {
-                var module = WasmModule.Parse(File.ReadAllBytes(kernelPath));
-                template = KernelHost.GetBundledDataDiskTemplate(module)
-                    ?? throw new InvalidOperationException($"{kernelPath} has no data disk template to make a container's disk from");
-                Templates[kernelPath] = template;
-            }
-        }
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        string temp = path + ".tmp";
-        KwsparseImage.Parse(template).WriteImageFile(temp);
-        using (var file = new FileStream(temp, FileMode.Open, FileAccess.ReadWrite))
-            if (file.Length < size) file.SetLength(size);
-        File.Move(temp, path, overwrite: true);
     }
 
     private async Task InstallAgentAsync(CancellationToken cancellationToken)
@@ -170,6 +160,80 @@ internal sealed class Sandbox : IAsyncDisposable
     {
         string hosts = string.Concat(extraHosts.Select(h => h + "\n"));
         ThrowIfFailed(await AgentAsync(["setup", hostname], Encoding.UTF8.GetBytes(hosts), cancellationToken), "setting the container up");
+    }
+
+    /// <summary>
+    /// Makes the container's mounts: host directories over 9p (a file's directory, for a file), then the list the
+    /// container's init mounts from (tmpfs, binds, volumes).
+    /// </summary>
+    public async Task MountAsync(IReadOnlyList<SandboxMount> mounts, CancellationToken cancellationToken)
+    {
+        var lines = new StringBuilder();
+        for (int i = 0; i < mounts.Count; i++)
+        {
+            var mount = mounts[i];
+            string options = mount.ReadOnly ? "ro" : "rw";
+            switch (mount.Type)
+            {
+                case ContainerMountType.Tmpfs:
+                    lines.Append($"tmpfs\t-\t{mount.Target}\t{(mount.TmpfsOptions is { Length: > 0 } o ? o : "rw,nosuid,nodev")}{(mount.ReadOnly ? ",ro" : "")}\n");
+                    break;
+                case ContainerMountType.Bind:
+                    string host = Path.GetFullPath(mount.HostPath!);
+                    bool file = File.Exists(host);
+                    string guest = $"/run/kw-ctr/bind/{i}";
+                    try { _mounts.Add(await _machine.MountAsync(file ? Path.GetDirectoryName(host)! : host, guest, mount.ReadOnly, cancellationToken)); }
+                    catch (GuestMountException e) { throw new ContainerException($"mounting {host}: {e.Message}", e); }
+                    lines.Append($"bind\t{(file ? guest + "/" + Path.GetFileName(host) : guest)}\t{mount.Target}\t{options}\n");
+                    break;
+                case ContainerMountType.Volume:
+                    lines.Append($"volume\t/run/kw-ctr/vol/{mount.Volume}\t{mount.Target}\t{options}\n");
+                    break;
+            }
+        }
+        ThrowIfFailed(await AgentAsync(["mounts"], Encoding.UTF8.GetBytes(lines.ToString()), cancellationToken), "writing the container's mounts");
+    }
+
+    /// <summary>Extracts a tar into a directory of the container's root (the container not running: its root at <c>/data/rootfs</c>).</summary>
+    public async Task ExtractAsync(string path, Stream tar, CancellationToken cancellationToken)
+    {
+        await using var process = await _machine.SpawnAsync(Busybox, ["sh", AgentPath, "extract", path], Root() with { Timeout = null }, cancellationToken);
+        var stderr = new MemoryStream();
+        var copyErr = process.StandardError.CopyToAsync(stderr, cancellationToken);
+        var copyOut = process.StandardOutput.CopyToAsync(Stream.Null, cancellationToken);
+        Exception? writeError = null;
+        try
+        {
+            await using (process.StandardInput) await tar.CopyToAsync(process.StandardInput, 1 << 20, cancellationToken);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            writeError = e;
+        }
+        var status = await process.Exited.WaitAsync(cancellationToken);
+        await Task.WhenAll(copyErr, copyOut);
+        if (status.ExitCode != 0) throw new ContainerException($"copying into {path}: {Encoding.UTF8.GetString(stderr.ToArray()).Trim()}");
+        if (writeError is not null) throw new ContainerException($"copying into {path}: {writeError.Message}", writeError);
+    }
+
+    /// <summary>A path's tar from the container's root (not running), written to <paramref name="destination"/>.</summary>
+    public async Task ArchiveAsync(string path, Stream destination, CancellationToken cancellationToken)
+    {
+        await using var process = await _machine.SpawnAsync(Busybox, ["sh", AgentPath, "archive", path], Root() with { Timeout = null }, cancellationToken);
+        await process.StandardInput.DisposeAsync();
+        var stderr = new MemoryStream();
+        await Task.WhenAll(process.StandardOutput.CopyToAsync(destination, cancellationToken), process.StandardError.CopyToAsync(stderr, cancellationToken));
+        var status = await process.Exited.WaitAsync(cancellationToken);
+        if (status.ExitCode == 3 && stderr.Length == 0) throw new ContainerPathNotFoundException(path);
+        if (status.ExitCode != 0) throw new ContainerException($"copying {path}: {Encoding.UTF8.GetString(stderr.ToArray()).Trim()}");
+    }
+
+    /// <summary>A path's stat line (<c>SIZE MODE-HEX MTIME</c>, then the link target) in the container's root (not running).</summary>
+    public async Task<string> StatAsync(string path, CancellationToken cancellationToken)
+    {
+        var result = await AgentAsync(["stat", path], cancellationToken: cancellationToken);
+        if (result.ExitCode != 0) throw new ContainerPathNotFoundException(path);
+        return result.StandardOutput;
     }
 
     /// <summary>Unpacks the image's layers into the container's root, unless it was unpacked from this image before (on this disk).</summary>
@@ -254,17 +318,10 @@ internal sealed class Sandbox : IAsyncDisposable
     {
         if (Main is not null) throw new InvalidOperationException("the container's main process has started already");
         Main = await _machine.SpawnAsync(Busybox, ["sh", AgentPath, "start", hostname, .. exec.ToArguments()], Root() with { Timeout = null }, cancellationToken);
-        // The container's init is the start process's child (unshare forks it into the new PID namespace)
-        for (int attempt = 0; attempt < 200 && !Main.Exited.IsCompleted; attempt++)
-        {
-            var children = await AgentAsync(["children", Main.Pid.ToString()], cancellationToken: cancellationToken);
-            if (children.StandardOutput.Split(' ', StringSplitOptions.RemoveEmptyEntries) is [var first, ..] && int.TryParse(first, out int pid))
-            {
-                InitPid = pid;
-                break;
-            }
-            await Task.Delay(10, cancellationToken);
-        }
+        // Started once its init is in the container's root (after its mounts, and a new volume's copy-up), as
+        // docker start returns once exec can run in it; not if it ended before
+        var init = await AgentAsync(["init-pid", Main.Pid.ToString()], cancellationToken: cancellationToken, timeout: TimeSpan.FromMinutes(10));
+        if (init.ExitCode == 0 && int.TryParse(init.StandardOutput.Trim(), out int pid)) InitPid = pid;
         return Main;
     }
 
@@ -280,7 +337,16 @@ internal sealed class Sandbox : IAsyncDisposable
     {
         if (InitPid is not { } pid || Main is null || Main.Exited.IsCompleted) return;
         string name = signal.StartsWith("SIG", StringComparison.OrdinalIgnoreCase) ? signal[3..] : signal;
-        var result = await AgentAsync(["signal", name.ToUpperInvariant(), pid.ToString()], cancellationToken: cancellationToken);
+        GuestExecResult result;
+        try
+        {
+            result = await AgentAsync(["signal", name.ToUpperInvariant(), pid.ToString()], cancellationToken: cancellationToken);
+        }
+        catch (Exception e) when (e is GuestProcessException or InvalidOperationException or ObjectDisposedException
+            && (Main.Exited.IsCompleted || _machine.State != LinuxMachineState.Running))
+        {
+            return; // the signal ended it, and its machine was stopped before the agent's answer came
+        }
         if (result.ExitCode != 0 && !Main.Exited.IsCompleted)
             throw new ContainerException($"sending SIG{name} failed: {result.StandardError.Trim()}");
     }
@@ -302,8 +368,9 @@ internal sealed class Sandbox : IAsyncDisposable
     {
         foreach (var forward in _forwards) forward.Dispose();
         _forwards.Clear();
+        _mounts.Clear();
         await _machine.DisposeAsync();
-        _disk.Dispose();
+        foreach (var disk in _disks) disk.Dispose();
         _network.Dispose();
     }
 }

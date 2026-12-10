@@ -37,7 +37,7 @@ internal static class TestImage
         }
     });
 
-    private static readonly string[] Applets = ["sh", "cat", "echo", "env", "grep", "head", "hostname", "id", "ls", "nc", "printf", "pwd", "sleep", "test", "true", "wc"];
+    private static readonly string[] Applets = ["sh", "cat", "echo", "env", "grep", "head", "hostname", "id", "ls", "nc", "printf", "pwd", "rm", "sleep", "test", "true", "wc"];
 
     /// <summary>
     /// BusyBox and its applets in /bin, a user (app, 1000:1001), and a second layer that deletes a file and

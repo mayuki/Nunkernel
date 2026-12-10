@@ -208,6 +208,12 @@ A sandbox is a `LinuxMachine` built for one container:
   precompiled kernel cached; alpine unpacks in 0.2 s. PostgreSQL is ready 17 s after `run`, initdb included.
 - One `NetStack` per sandbox (`HostLoopback`); published ports are `PortForward`s on 0.0.0.0 unless an address is
   given, as in Docker.
+- (Milestone 3) Volumes are further disks, `wdb` and on, in the order of the container's volume mounts, made from the
+  same template but labelled `kwvol` so that `init` takes only the container's disk for `/data`. The agent mounts
+  each on `/run/kw-ctr/vol/N` (growing it to its file), host directories come over 9p (`LinuxMachine.MountAsync`) to
+  `/run/kw-ctr/bind/N`, and the container's init binds them, and mounts the tmpfs, into the root before it moves the
+  root onto `/`. `start` returns once the init's root is the container's (the agent waits for it in the guest), so
+  an exec or a copy right after it finds the mounts in place.
 
 ### Images
 
@@ -346,6 +352,27 @@ step, and an Ethernet switch between the stacks the one after.
   stream goes to `tar -x` in the guest over kwtty (the created container's machine is up); reading one is
   `tar -c` there, with the `X-Docker-Container-Path-Stat` header from a `stat` of the path. For an exited
   container a machine is booted without the entrypoint.
+
+**As built in milestone 3** (`Volumes/VolumeService.cs`, `Sandboxes/DataDisk.cs`, `ContainerService`):
+
+- A volume is `volumes/<name>/volume.json` and `volume.img`, the image made at its first use (16 GiB sparse, like
+  the container's disk; `volume ls` and `prune` count the bytes it takes on the host, not its length). A new
+  volume is emptied and marked by the agent, and the container's init copies what the image has at the mount path
+  into it before binding it (Docker's copy-up), once.
+- `volume.lock` is held by the machine that has the volume attached: a second container that starts with a volume
+  in use fails with `VolumeInUseException`, as `volume rm` of a volume a container (running or not) refers to does.
+  A container's exit is recorded only after its machine has synced and let go of its disks, so whoever waits for
+  it can start it again or use its volumes at once.
+- Anonymous volumes (`-v /path`, `ContainerMount.Volume(null, ...)`) have 64-digit names and go with their
+  container on `rm -v` and with `--rm`; named ones stay.
+- Copying into a container that is not running is kept in `containers/<id>/archives/` and extracted at its next
+  start (or before a copy out of it), the directory made if missing, so a copy between create and start costs no
+  machine. Copying out of a stopped container boots a machine (0.3 s, 256 MiB) on its disk.
+- Not yet: an image's `VOLUME` paths get no anonymous volumes (they are plain directories of the container's disk);
+  copying out of a stopped container sees its own files, not what its volumes and bind mounts hold, and copying
+  into a stopped container under a volume's mount point lands below the mount (except into a new volume, which
+  copy-up then fills); the erofs layers (unpacking in the guest is fast enough for the targeted images, so they
+  come later).
 
 ### Logs, events, health
 
@@ -550,7 +577,7 @@ await using var redis = await engine.Containers.CreateAsync(new ContainerSpec
     Name = "cache",
     Environment = { ["REDIS_ARGS"] = "--save ''" },
     Ports = [new PortBinding(ContainerPort: 6379)],             // a free host port on 127.0.0.1
-    Mounts = [Mount.Volume("redis-data", "/data")],
+    Mounts = [ContainerMount.Volume("redis-data", "/data")],
     Networks = [new NetworkAttachment("app", Aliases: ["cache"])],
     MemoryMiB = 512,
 });
@@ -571,10 +598,10 @@ Docker shapes (inspect JSON, filters) in `Nunkernel.Containers.DockerApi` rather
 
 | Project | Contents | State |
 |---|---|---|
-| `src/Nunkernel.Containers` | The engine: image references, registry client, store, layer conversion, sandboxes, networks, volumes | images (milestone 1): `ContainerEngine`, `ImageService`, `RegistryClient`, `DockerConfigCredentials`; containers (milestone 2): `ContainerService`, `Container`, `ContainerSpec`, `ContainerProcess`, `Sandbox` and the shell agent; helper processes (2b): `ContainerSandboxHelper`, `SandboxHelperCommand` |
-| `src/Nunkernel.Containers.Cli` | `nunc`, the Docker-like CLI (System.CommandLine) | images: `pull`, `images`, `rmi`, `tag`, `image ...`; containers: `run [-d]`, `create`, `start [-a]`, `stop`, `kill`, `restart`, `rm`, `ps`, `logs`, `exec`, `attach`, `port`, `wait`, `inspect`, `container ...`, with each container in a helper process (`nunc __sandbox`); the other commands say which milestone builds them |
+| `src/Nunkernel.Containers` | The engine: image references, registry client, store, layer conversion, sandboxes, networks, volumes | images (milestone 1): `ContainerEngine`, `ImageService`, `RegistryClient`, `DockerConfigCredentials`; containers (milestone 2): `ContainerService`, `Container`, `ContainerSpec`, `ContainerProcess`, `Sandbox` and the shell agent; helper processes (2b): `ContainerSandboxHelper`, `SandboxHelperCommand`; storage (3): `VolumeService`, `ContainerMount`, `Container.CopyToAsync`/`CopyFromAsync`/`StatPathAsync`, `DataDisk` |
+| `src/Nunkernel.Containers.Cli` | `nunc`, the Docker-like CLI (System.CommandLine) | images: `pull`, `images`, `rmi`, `tag`, `image ...`; containers: `run [-d]`, `create`, `start [-a]`, `stop`, `kill`, `restart`, `rm`, `ps`, `logs`, `exec`, `attach`, `port`, `wait`, `inspect`, `container ...`, with each container in a helper process (`nunc __sandbox`); storage: `-v`, `--mount`, `--tmpfs`, `volume create`/`ls`/`inspect`/`rm`/`prune`, `cp`; the other commands say which milestone builds them |
 | `src/Nunkernel.Containers.DockerApi` | The Engine API daemon (ASP.NET Core) | not created yet |
-| `tests/Nunkernel.Containers.Test` | Unit tests, and tests that boot sandboxes (skipped without the kernel) | references, credentials, pulls against a registry in memory; containers of an image made from the guest's own BusyBox (layers, whiteouts, users, environment, ports, exec, stop, restart), in process and in helper processes reached by other engines |
+| `tests/Nunkernel.Containers.Test` | Unit tests, and tests that boot sandboxes (skipped without the kernel) | references, credentials, pulls against a registry in memory; containers of an image made from the guest's own BusyBox (layers, whiteouts, users, environment, ports, exec, stop, restart, tmpfs, bind mounts, volumes, copying files), in process and in helper processes reached by other engines |
 
 ## Milestones
 
@@ -591,8 +618,10 @@ Docker shapes (inspect JSON, filters) in `Nunkernel.Containers.DockerApi` rather
      helper process of its own, reached over a Unix socket by any engine on the store (see Processes, As built):
      `nunc run -d`, `start`, `restart`, `attach`, and `stop`, `kill`, `exec`, `rm -f` from any process. The
      daemon will use the same helper.
-3. **Layers as erofs.** The erofs writer, `CompositeBlockDevice`, overlay in the guest; volumes, bind mounts, tmpfs,
-   archives in and out.
+3. **Volumes, bind mounts, tmpfs, archives** (done; see Volumes, bind mounts, files, As built): named and
+   anonymous volumes as disks with copy-up, host directories and files over 9p (read-only too), tmpfs, `docker cp`
+   both ways for created, running and stopped containers, `nunc volume`. The erofs layers planned here moved to
+   Later.
 4. **The daemon and Testcontainers.** Kestrel on a socket, pipe and TCP; the endpoints above; events; Ryuk;
    persistent state. Test: Testcontainers' PostgreSQL, Redis, RabbitMQ and generic-container tests against it.
 5. **Networks and Aspire.** Networks with names, aliases and routes between sandboxes; `host.docker.internal`;
@@ -600,7 +629,8 @@ Docker shapes (inspect JSON, filters) in `Nunkernel.Containers.DockerApi` rather
    PostgreSQL, Redis and a project, under `aspire run`.
 6. **Processes.** Machine teardown and kernel reuse in `Nunkernel.Host` (the helper process comes with 2b).
 7. **Later.** TTYs (kwtty's TERM option and `Resize`: `docker run -it`, `docker attach`), health checks, stats,
-   restart policies, published UDP, `NetStack` subnets, crun or a Native AOT agent, several containers in one
+   restart policies, published UDP, `NetStack` subnets, layers as erofs (the erofs writer, `CompositeBlockDevice`,
+   overlay in the guest), anonymous volumes for an image's `VOLUME`s, crun or a Native AOT agent, several containers in one
    machine, `docker build` (BuildKit in a sandbox, or a builder of our own for simple Dockerfiles), image save and
    load, push.
 
