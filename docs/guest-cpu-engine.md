@@ -1066,9 +1066,9 @@ checks of code, the run loop and its ways out are the engine's own; what a block
 - The TLB is looked into inline, with the machine code's entries. A miss leaves the block before the instruction,
   and the engine fills the entry and goes on with a block made from that instruction: a block calls nothing it
   need not, since a call anywhere in a method has the JIT save the callee-saved registers on every entry. A pair
-  that the TLB has no entry for at once (one in two pages) looks its halves up on a way of its own that ends in the
-  next instruction's block. A store into a page of code whose block to go on with would protect the page again
-  runs alone on the engine's window, as an access in two pages does.
+  that the TLB has no entry for at once (one in two pages) looks its halves up apart, off the block's straight
+  way, and goes on with the pair where both are there. A store into a page of code whose block to go on with
+  would protect the page again runs alone on the engine's window, as an access in two pages does.
 - BL and BLR call the target's block (a call, not a tail call) with the return address pushed on a stack in the
   engine's state; a RET to the address on top pops it and returns from the method, so that the host predicts the
   guest's returns, as the machine code's `call` and `ret` have it. The calling block ends at the call and goes on
@@ -1285,12 +1285,61 @@ both halves 14 % (277 bytes each), conditional branches' ways out 12.5 % (85 byt
   small methods 3 % longer with the shared code): what the JIT costs is mostly a method's, not a byte's of its
   cold code. Not kept, but for a link's way out without the pc, which the engine takes from the site.
 - Without the JIT's optimizations a method compiles in half the time (the cold-code program's JIT 29.7 s to 14.6
-  with `DOTNET_JITMinOpts=1` for the whole process; `kb`'s code two to three times as slow). A DynamicMethod is
-  always optimized; made by a MethodBuilder with NoOptimization (in collectible assemblies that reach the
-  translator's helpers by IgnoresAccessChecksTo) the JIT took 19.8 s for 29.7, but a type of its own for each
-  method cost 125 µs more (13 s for the program's 106,000), and the program took longer. Methods batched into
-  types would be the way, at the price of waiting for a batch. Not kept.
+  with `DOTNET_JITMinOpts=1` for the whole process; `kb`'s code two to three times as slow). A DynamicMethod of
+  the translator's module is always optimized; made by a MethodBuilder with NoOptimization (in collectible
+  assemblies that reach the translator's helpers by IgnoresAccessChecksTo) the JIT took 19.8 s for 29.7, but a
+  type of its own for each method cost 125 µs more (13 s for the program's 106,000), and the program took longer.
+  Not kept. (No type is needed: a DynamicMethod made in the module of a dynamic assembly marked for debugging with
+  optimizations disabled is compiled without them. The JIT's throughput, below.)
 - What made the JIT's work smaller was fewer and smaller methods: regions as a second tier (above).
+
+**The JIT's throughput.** What a method costs the JIT (`IL_JIT_LOG=file`: every compile's bytes of CIL and time; a
+slower host than the one above, so the figures compare within a line only): in Node.js 73,000 methods of 2.2 KB of
+CIL on average, 1 ms each, of which 0.2 to 0.3 ms are the method's and 0.35 to 0.40 ms each KB's (the cold-code
+program: 105 µs and 292 µs a KB, methods of 592 bytes, 278 µs each). A thread of the JIT takes 2.2 MB of CIL a
+second, and three threads take three times that to within a tenth. Of the threads' samples (perf, with libclrjit's
+symbols from Microsoft's symbol server) 87 % are in the JIT: register allocation 14 %, value numbering 13 %,
+morph 12 %, code generation and emission 11.5 %, assertion propagation and range checks 10 %, SSA and liveness
+9 %, lowering 7 %, its memory 7 %, the importer 6 %, the flow graph 4 %, copy propagation 3 %, CSE 3 %. No phase
+stands out, and a DynamicMethod can turn off none of them but all at once.
+
+- **The pairs' shorter way.** Of Node.js's CIL (`IL_SIZES=1`) the instructions were 50 % (63 bytes each), the ways
+  out of TLB misses 21 % (559,000 of 58 bytes), the pairs' way of their own 17 % (102,500 of 268 bytes), the
+  conditional branches' ways out 9 %, the budget checks' 2 %. A pair's way of its own made the pair again and
+  went on into the next instruction's block (a branch back into the block would be a loop to the JIT, it was
+  thought, which would take it for hot); it is now the two lookups only, with one way out for a miss of either,
+  and a branch back to the pair: 156.2 MB of CIL became 138.9 (a ninth less) and the JIT's part 69.5, 72.9 and
+  72.8 s for 74.0, 73.0 and 77.1 (alternating turns), the session's time the same within what turns differ by;
+  `kb` 1588 to 1818 MIPS for 1213 to 1602 with 59 to 65 ms of the JIT for 68 to 74, the shell's workloads the same.
+  A block now goes on after such a pair, so the unit tests' digests of how far each block got were recorded again
+  (20,000 random instructions against Unicorn: none differs, either way). `IL_SPLIT=2`: as before. Without any
+  such way (`IL_SPLIT=0`) the CIL is 123 MB and the JIT's part 66 s, but 70,000 to 200,000 pairs more run alone on
+  the engine's window: not that.
+- **Without optimizations first** (`NUNKERNEL_CPU_IL_UNOPT=1`; off). A block that counts its entries is made in
+  the module of a dynamic assembly marked `DebuggableAttribute(Default | DisableOptimizations)` (set when the
+  assembly is defined, before its module is), whose methods the JIT compiles as MinOpts (`DOTNET_JitDisasmSummary`
+  says so), and made again optimized when promoted, region or not. Such a compile takes two thirds of an
+  optimized one's time here, not half (the method's own part stays), and its code keeps every guest register in
+  memory. Node.js with three threads: 53.1 s for 47.6 (the JIT's part 56.8 s for 72.7); promoted after 1,024
+  entries instead of 8,192: 48.9 s (the JIT's part 91.6 s, as everything warm is compiled twice). With one thread
+  54.2 and 53.7 s for 55.1 and 56.6: where the JIT has one thread only it gives a little, and takes away as soon
+  as there is a second.
+- **W^X** (`DOTNET_EnableWriteXorExecute=0` in the environment; the runtime reads it at its start, so the app
+  cannot set it for itself). The runtime maps the JIT's code a second time to write it; without that Node.js took
+  45.6, 45.3 and 46.0 s for 47.4, 48.5 and 48.6, the JIT's part 71.0, 76.1 and 72.5 s for 74.8, 78.3 and 77.5.
+  A twentieth, for whoever starts the process.
+- **The same code again.** Of 72,999 methods 1,567 were made of the same words at the same address as one before
+  (2.1 %, 2.5 % of the CIL; a few hundred blocks are invalidated in the session, and the code never goes all at
+  once): nothing for a cache of compiled methods. The same words at another address were 18 % of the methods and
+  10 % of the CIL, but a method has its addresses in it.
+- **Sooner.** With the queue by what waits most, a threshold of 64 or 32 instead of 128 gave nothing again (47.1,
+  and 47.0 and 49.0 s, for 44.2 and 50.1) and 16 took 57.8 s. The guest's address spaces are not randomized
+  (`randomize_va_space` is 0), so a program started again finds its blocks: `node -e` once compiles 5,776 blocks,
+  four times 10,523.
+- Making the CIL is not what waits: 68,700 blocks took the guest's thread 2.9 s (42 µs each), a twenty-fifth of
+  the JIT's part.
+
+What is left is the JIT's own speed: each KB of CIL a third of a millisecond of a core, whatever is in it.
 
 **Under the kernel.** The five workloads of the base shell (`--distro none`), three rounds in one boot each, every
 configuration in the same hour; the third round, and the whole run (boot, the files the workloads use, three
@@ -1352,11 +1401,13 @@ what a large program waits on.
 
 Diagnostics: `IL_REGION=n` (regions of n instructions at most, made the first time too; 0: none), `IL_NOLOOP=1`,
 `IL_NOCALLS=1`, `IL_SPLIT=0` and `IL_WRITEBACK=1` turn off, for comparison, regions, the loops, the calls, the pairs'
-halves looked up apart, and registers stored as written (stored on every way out instead); `IL_GROUPS=1` makes
+halves looked up apart (`IL_SPLIT=2`: on a way of their own, as before), and registers stored as written (stored
+on every way out instead); `IL_GROUPS=1` makes
 groups of accesses (`IL_GROUP_LEAST=n`, of n accesses at least, three by default);
 `NUNKERNEL_CPU_IL_THREADS` the JIT's threads for blocks compiled in the background (by default all the cores but
 one, one to four), `IL_JIT_ORDER=fifo` their queue in the order asked for, `NUNKERNEL_CPU_IL_PROMOTE=n` the entries after which a block gets its region (0: regions with
-every block, as before), `IL_REGION_LOOPS=1` regions of loops only, `NUNKERNEL_CPU_IL_STRETCH=n` the least the interpreter runs of code not made yet (longer stretches
+every block, as before), `NUNKERNEL_CPU_IL_UNOPT=1` blocks compiled without the JIT's optimizations until then,
+`IL_JIT_LOG=file` the bytes of CIL and the JIT's microseconds of every compile (written at the process's end), `IL_REGION_LOOPS=1` regions of loops only, `NUNKERNEL_CPU_IL_STRETCH=n` the least the interpreter runs of code not made yet (longer stretches
 were not faster); `NUNKERNEL_CPU_TIMES=1` times `kw_run`, the engine, its blocks and kwemu's interpreter (`-v`
 prints them), and `IL_COUNT=1` has every method count its entries where the machine code counts its host
 instructions (`-v` prints the count as theirs).

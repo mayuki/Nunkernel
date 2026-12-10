@@ -169,6 +169,7 @@ internal sealed unsafe partial class IlTranslator
     // (diagnostics: IL_SPLIT=0 has a pair that the TLB has no entry for at once leave the block, and one in two pages
     // run on the engine's window, as any access in two pages)
     private static readonly bool s_noSplit = Environment.GetEnvironmentVariable("IL_SPLIT") == "0";
+    private static readonly bool s_longSplit = Environment.GetEnvironmentVariable("IL_SPLIT") == "2";
     private LocalBuilder? _h2, _ea2;
     private LocalBuilder H2 => _h2 ??= il.DeclareLocal(typeof(nint));
     private LocalBuilder Ea2 => _ea2 ??= U8();
@@ -320,23 +321,41 @@ internal sealed unsafe partial class IlTranslator
             return true;
         }
         // The TLB is asked for both at once. Where it has no entry for that, as where the pair lies in two pages,
-        // for each on its own (the second after the first, before anything is loaded or stored), on a way of its
-        // own that makes the instruction and goes on into the block of the next: back into this code, the branch
-        // would be a loop to the JIT, which would then take it for hot.
-        Label missLow = Miss(Ea, bytes, !load), missHigh = Miss(Ea2, bytes, !load);
-        ulong next = _pc + 4;
-        Snap after = Now(_index + 1);
+        // for each on its own (the second after the first, before anything is loaded or stored), and on with the
+        // pair where both are there. (IL_SPLIT=2: as before, on a way of its own that makes the instruction and
+        // goes on into the block of the next, three times the CIL.)
+        if (s_longSplit)
+        {
+            Label missLow = Miss(Ea, bytes, !load), missHigh = Miss(Ea2, bytes, !load);
+            ulong next = _pc + 4;
+            Snap after = Now(_index + 1);
+            Label own = Cold(() =>
+            {
+                Probe(Ea, bytes, !load, missLow, H);
+                Ld(Ea); I8(bytes); E(OpCodes.Add); St(Ea2);
+                Probe(Ea2, bytes, !load, missHigh, H2);
+                Body();
+                Jump(next, after with { Dirty = Dirty() }); // (with write-back, what the pair wrote is changed)
+            }, "pairsplit");
+            if (_groupOf[_index] >= 0) Grouped(Ea, !load, missLow, () => Probe(Ea, 2 * bytes, !load, own, H));
+            else Probe(Ea, 2 * bytes, !load, own, H);
+            Ld(H); I4(bytes); E(OpCodes.Add); St(H2);
+            Body();
+            return true;
+        }
+        Label miss = Miss(Ea2, bytes, !load), both = il.DefineLabel();
         Label split = Cold(() =>
         {
-            Probe(Ea, bytes, !load, missLow, H);
+            Ld(Ea); St(Ea2);
+            Probe(Ea2, bytes, !load, miss, H);
             Ld(Ea); I8(bytes); E(OpCodes.Add); St(Ea2);
-            Probe(Ea2, bytes, !load, missHigh, H2);
-            Body();
-            Jump(next, after with { Dirty = Dirty() }); // (with write-back, what the pair wrote is changed)
+            Probe(Ea2, bytes, !load, miss, H2);
+            E(OpCodes.Br, both);
         }, "pairsplit");
-        if (_groupOf[_index] >= 0) Grouped(Ea, !load, missLow, () => Probe(Ea, 2 * bytes, !load, split, H));
+        if (_groupOf[_index] >= 0) Grouped(Ea, !load, Miss(Ea, bytes, !load), () => Probe(Ea, 2 * bytes, !load, split, H));
         else Probe(Ea, 2 * bytes, !load, split, H);
         Ld(H); I4(bytes); E(OpCodes.Add); St(H2);
+        il.MarkLabel(both);
         Body();
         return true;
 

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Reflection;
 using System.Reflection.Emit;
@@ -577,6 +578,19 @@ internal sealed unsafe partial class IlTranslator
 
     public bool Supported(uint w) => (Classify(w) & Fc.Unknown) == 0;
 
+    // (diagnostics: IL_JIT_LOG=file writes at the process's end, for every method the JIT compiled, its bytes of
+    // CIL, the microseconds the JIT took and whether it was compiled without optimizations)
+    private static readonly ConcurrentQueue<(int Size, long Ticks, bool Unoptimized)>? s_jitLog = JitLog();
+
+    private static ConcurrentQueue<(int Size, long Ticks, bool Unoptimized)>? JitLog()
+    {
+        if (Environment.GetEnvironmentVariable("IL_JIT_LOG") is not { Length: > 0 } file) return null;
+        ConcurrentQueue<(int Size, long Ticks, bool Unoptimized)> log = new();
+        AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+            File.WriteAllLines(file, log.Select(e => FormattableString.Invariant($"{e.Size},{e.Ticks * 1e6 / Stopwatch.Frequency:F1},{(e.Unoptimized ? 1 : 0)}")));
+        return log;
+    }
+
     /// <summary>The JIT's compile of a block's method: its code. Any thread.</summary>
     public nint Compile(DynamicMethod dm)
     {
@@ -584,7 +598,9 @@ internal sealed unsafe partial class IlTranslator
         RuntimeMethodHandle handle = s_handle!(dm);
         RuntimeHelpers.PrepareMethod(handle);
         nint entry = handle.GetFunctionPointer();
-        Interlocked.Add(ref JitTicks, Stopwatch.GetTimestamp() - t);
+        long took = Stopwatch.GetTimestamp() - t;
+        Interlocked.Add(ref JitTicks, took);
+        s_jitLog?.Enqueue((dm.GetILGenerator().ILOffset, took, dm.Module != typeof(IlTranslator).Module));
         return entry;
     }
 
@@ -631,7 +647,7 @@ internal sealed unsafe partial class IlTranslator
         _regionMost = promote ? s_regionForced ?? 256 : counter != 0 ? 0 : RegionMost;
         _promoting = promote;
         if (preloads && _regionMost > 0) { Grow(); if (s_regionLoops) KeepLoops(); }
-        if (promote && _bodies.Count < 2) return null;
+        if (promote && _bodies.Count < 2 && !UnoptimizedFirst) return null;
         _region = preloads && (_bodies.Count > 1 || (!s_noLoop && Leads(head, pc)));
         FindInlineCalls();
         if (!_region && _bodies.Count > 1) _bodies.RemoveRange(1, _bodies.Count - 1);
@@ -648,7 +664,8 @@ internal sealed unsafe partial class IlTranslator
         int instructions = 0;
         foreach (Body b in _bodies) instructions += b.Count;
         _regionWrites = _region && s_writeBack ? RegionWrites() : 0;
-        var dm = new DynamicMethod($"b_{pc:x}", typeof(int), s_sig, typeof(IlTranslator).Module, skipVisibility: true);
+        Module module = counter != 0 && UnoptimizedFirst ? s_unoptimized.Value : typeof(IlTranslator).Module;
+        var dm = new DynamicMethod($"b_{pc:x}", typeof(int), s_sig, module, skipVisibility: true);
         il = dm.GetILGenerator(256 + instructions * 64);
         Array.Clear(_x); Array.Clear(_st);
         _fa = _fb = _fr = _fv = null; _t0 = _t1 = _t2 = _ea = _h = _te = _ti = _h2 = _ea2 = null;
@@ -761,6 +778,26 @@ internal sealed unsafe partial class IlTranslator
     /// </summary>
     public static bool Promotes => s_regionForced is null && PromoteAfter > 0;
     public static readonly int PromoteAfter = int.TryParse(Environment.GetEnvironmentVariable("NUNKERNEL_CPU_IL_PROMOTE"), out int after) ? after : 8192;
+
+    /// <summary>
+    /// Whether a block that counts its entries (<see cref="Promotes"/>) is compiled without the JIT's optimizations
+    /// and compiled again with them when it is promoted, region or not (NUNKERNEL_CPU_IL_UNOPT=1). Off: such a
+    /// compile takes two thirds of the time and its code runs at less than half the speed, which costs a session
+    /// more than the JIT's threads save unless there is one of them only (docs/guest-cpu-engine.md).
+    /// </summary>
+    public static readonly bool UnoptimizedFirst = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_IL_UNOPT") == "1";
+
+    // A dynamic method is compiled with the flags of the module it is made in, and a dynamic assembly marked for
+    // debugging with optimizations disabled (DebuggableAttribute, set before its module is defined) has its
+    // methods compiled without them: no type is made for it, as a MethodBuilder's NoOptimization would ask.
+    private static readonly Lazy<Module> s_unoptimized = new(() =>
+    {
+        var debuggable = new CustomAttributeBuilder(
+            typeof(DebuggableAttribute).GetConstructor([typeof(DebuggableAttribute.DebuggingModes)])!,
+            [DebuggableAttribute.DebuggingModes.Default | DebuggableAttribute.DebuggingModes.DisableOptimizations]);
+        return AssemblyBuilder.DefineDynamicAssembly(new AssemblyName("Nunkernel.GuestCpu.Unoptimized"), AssemblyBuilderAccess.Run, [debuggable])
+            .DefineDynamicModule("Nunkernel.GuestCpu.Unoptimized");
+    });
 
     // Registers stored on the ways out, not as written (IL_WRITEBACK=1): in a region, those that any of its blocks
     // writes are loaded at its entry and taken as changed at the start of each block, so that a branch between its
