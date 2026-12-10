@@ -1,13 +1,16 @@
 # Host commands: C# methods as guest programs
 
-This document is the design for exposing methods of the C# host to the Linux guest as programs: the guest runs
+This document is the design, and the record of its implementation, for exposing methods of the C# host to the Linux guest as programs: the guest runs
 `/bin/myapp a b` (or `myapp a b` from `PATH`) as it runs any program, and a method of the host is called with its
 arguments, environment, working directory, stdin, stdout and stderr; what the method returns is the program's exit
 status. Upstream calls these *host commands* (`createKernel({ commands })`, `commands.ts`), and so does this
 document; a host command is a *managed executable* from the guest's point of view.
 
-Nothing of it is built yet. What is marked *verified* was run in this repository's guest with a throwaway host side
-of the protocol, `eng/host-commands-spike.cs` (see [Reproducing](#reproducing)).
+It is built (milestones 1 to 4): `HostCommand`, `LinuxMachineOptions.Commands`, `LinuxMachine.Commands`
+(`HostCommandTable`) and the CLI's `--command`. [As built](#as-built) lists where the implementation departs from
+the design or adds to it. What is marked *verified* was first run in this repository's guest with a throwaway host
+side of the protocol, `eng/host-commands-spike.cs` (see [Reproducing](#reproducing)); the integration tests
+(`tests/Nunkernel.Test/HostCommandTests.cs`) check the same on the implementation.
 
 ## In short
 
@@ -17,16 +20,16 @@ of the protocol, `eng/host-commands-spike.cs` (see [Reproducing](#reproducing)).
   its stdin, stdout and stderr and ends with the exit status the host sends. `kwbox cmd sync NAME...` makes
   `/run/kw/bin/NAME -> /usr/bin/kwbox` for exactly the names given, and kwtty puts `/run/kw/bin` first on `PATH`.
   kwbox is in every root (the kw layer is the top lower layer of each distro's overlay, and the base shell's root
-  is the initramfs), so Alpine, Debian and the base shell all have it. What Nunkernel lacks is the host's half, which
-  `docs/architecture.md` lists under Next steps, and the README lists "host commands run by the guest" as not supported.
+  is the initramfs), so Alpine, Debian and the base shell all have it. What Nunkernel lacked was the host's half.
 - **The host's half** is a port of upstream's `commands.ts`: a vsock listener on port 1020, one session per guest
   process, the wire format of kwcmd version 1 (kwtty's framing with six frame types of its own), and
   `kwbox cmd sync` run as root through kwtty whenever the set of names changes.
 - **What Nunkernel adds to upstream's design:** a C# API (`HostCommand`, `HostCommandContext`, `Stream`s,
   `TextReader`/`TextWriter`, a `CancellationToken` for a guest process that is gone), and **commands at absolute
   paths** such as `/bin/myapp`, not only names in `/run/kw/bin`: links known when the machine is created go into a
-  second cpio archive appended to the initramfs (present from the first process, nothing written to the distro's
-  root), and links added later are symlinks into `/run/kw/bin`, which dangle harmlessly once the command is gone.
+  second cpio archive appended to the initramfs where the root can take them (present from the first process,
+  nothing written to the distro's root), and the other links are symlinks into `/run/kw/bin`, made by the first
+  sync or when a command is added, which dangle harmlessly once the command is gone.
 - **The cost of a call** is that of running a small guest program: 1.2 ms against 0.8 ms for `/bin/true` on the base
   shell, 1.5 ms against 1.8 ms on Alpine (Release, the default guest JIT, a 4-core container). Throughput is enough
   for tools, not for bulk data: 4 MB of stdout in 0.12–0.18 s, 1 MB of stdin in 0.18–0.22 s (stdin is pulled a guest
@@ -217,13 +220,21 @@ read when a sync starts, so adds that come while one runs are folded into the ne
 are put into the initramfs: `LinuxMachine` appends a second newc archive to the initramfs it boots (the bundled one,
 or `LinuxMachineOptions.Initrd`) with, for each path, a symlink to `/usr/bin/kwbox` at
 
-- `kw/layer/PATH`, which the distros' overlay root shows at `PATH` (the kw layer is its top lower layer), and
-- `PATH` itself, for the base shell, whose root is the initramfs.
+- `kw/layer/PATH`, which the distros' overlay root shows at `PATH` (the kw layer is its top lower layer), when the
+  machine boots a distro: only where the archive has the directory already in the kw layer (`/usr/bin`,
+  `/usr/sbin`, `/usr/local/bin`, `/usr/lib/...`, `/`). A directory of the layer's own would hide what the distro has
+  at its path: on a merged-/usr distro `/bin` is a symlink to `usr/bin`, and a `kw/layer/bin` directory would leave
+  `/bin` holding nothing but the link. The other paths (`/bin/myapp` among them) are made by the first sync, as
+  run-time links.
+- `PATH` itself, when it boots the base shell, whose root is the initramfs, with the directories on the way that the
+  archive does not have (an existing directory is left out: the kernel's unpacker would chown and chmod it; a path
+  that crosses a symlink of the archive is left to the first sync).
 
-plus the directories on the way that the bundled archive does not have (an existing directory is left out: the
-kernel's unpacker would chown and chmod it). *Verified* on the base shell and Alpine. The link is there before the
-first process of the guest runs, so a service started at boot finds it, and nothing is written to the distro's root:
-on a machine with a data disk, the overlay's upper layer is `/data/distros/NAME/upper` and outlives the machine.
+Which root a machine boots is read from its options (a distro image, and no `kw.root=base` on the command line); a
+wrong guess costs a run-time link, since the first sync checks every path. *Verified* on the base shell and Alpine.
+The link is there before the first process of the guest runs, so a service started at boot finds it, and nothing is
+written to the distro's root: on a machine with a data disk, the overlay's upper layer is
+`/data/distros/NAME/upper` and outlives the machine.
 
 A boot link shadows whatever the image has at that path (the kw layer is above the image), which is how a host
 command replaces a guest program. In the base shell it replaces a file of the initramfs at that path (the unpacker
@@ -257,7 +268,8 @@ changes.
   `/usr/local/bin/foo` cannot run a command named `bar`. Two paths with the same file name are one command.
 - Names follow kwcmd's rule (above) and are unique per machine. A name can be that of a guest program (`ls`):
   `/run/kw/bin` is first on `PATH`, so the host command wins there. That is allowed, as upstream allows it.
-- Paths are absolute, normalized, without `..` or NUL, not under `/proc`, `/sys`, `/dev` or `/run/kw`.
+- Paths are absolute, normalized (no empty, `.` or `..` components, no trailing `/`), without control characters,
+  at most 4095 bytes, not under `/proc`, `/sys`, `/dev` or `/run/kw`.
 - Paths matter for processes without `/run/kw/bin` on `PATH` (services, cron, a container's entrypoint, a program
   that runs another by absolute path) and for a fixed location (`/usr/bin/xdg-open`, `/usr/lib/git-core/...`).
 
@@ -503,10 +515,11 @@ programs with arguments of its choosing, so it is opt-in, and the docs say so.
 
 - **Boot.** With `Commands` given, `StartAsync` adds the boot links to the initramfs and the listener on port 1020
   before the kernel runs, so a guest process that runs a command at any point is served (a name still waits for the
-  sync). When the guest's kwtty first answers, the table syncs `/run/kw/bin` and makes run-time links for the paths
-  that have no boot link (a restore's commands: a restore does not unpack an initramfs). `SpawnAsync` and
-  `ExecuteAsync` wait for that first sync, as upstream's `spawn()` and `exec()` do; if it failed, the calls that
-  waited throw its `HostCommandException` once, and `Ready` holds it.
+  sync). When the guest's kwtty first answers, the table syncs `/run/kw/bin`, checks every path and makes run-time
+  links for the paths that have no boot link (those the initramfs could not carry, and a restore's commands: a
+  restore does not unpack an initramfs). `SpawnAsync`, `ExecuteAsync` and `ConnectGuestAsync` wait for that first
+  sync, as upstream's `spawn()` and `exec()` do; if it failed (a path refused included), the calls that waited throw
+  its `HostCommandException`, `Ready` holds it, and later calls go on.
 - **Running.** `AddAsync` and `RemoveAsync` change the table at once (a call that comes after `AddAsync` returned is
   served) and complete after the guest's sync and links. Replacing a handler does not touch the guest.
 - **Stop.** The listener closes with the machine; running handlers see `Aborted` (the kernel exited, every vsock
@@ -602,6 +615,35 @@ and the frames a CRITICAL bit for that:
   command in any root without copying kwbox, and so that the name can differ from the file name (the header could
   carry it).
 
+## As built
+
+What the implementation does beyond the design above, or otherwise:
+
+- **One script for the guest's side.** A sync with path work is one shell script run as root through kwtty
+  (`HostCommandTable.Script`: `kwbox cmd sync` with the names, then for each path an operation, a name and the
+  path as arguments, never in the script's text); without path work, `kwbox cmd sync` runs alone. For each path the
+  script prints what the path is now (`linked` into `/run/kw/bin`, `boot` for a link to kwbox from the initramfs,
+  `bound` for kwbox bind-mounted over a file, `exists` for something else, `failed`); the table keeps that as what
+  the guest has, and removes only what it made (`unlink`, `unbind` with `umount -l`, since the file may be running).
+- **The first sync checks every path** of the table, boot links included, so a path the initramfs could not carry is
+  made then, and after a restore the paths the snapshot had are taken as they are. After a sync that failed or was
+  cancelled, the next one checks everything again.
+- **Failures.** A path refused at the start (EEXIST) faults `Ready` and the calls that waited for it; the command
+  stays, by name and with its other paths. `AddAsync` that fails puts the table back as it was and undoes the paths
+  it made. `RemoveAsync` removes the command from the table even when the guest's sync then fails (and throws).
+- **Before the start**, `AddAsync` and `RemoveAsync` change the table only; the start puts the table into the guest,
+  so the paths of a command added then are run-time links. `Ready` completes at the start.
+- **`FromProcess`** takes `HostProcessOptions`: `Arguments` (put before the guest's), `WorkingDirectory` (when the
+  guest's is in no mount; null refuses such calls), `Environment` (changes to this process's environment; the
+  guest's is not passed) and `RelayStandardInput`. A program that cannot start is exit 127, an exit code above 255
+  (Windows) is 1. The CLI's `--command` uses the current directory as `WorkingDirectory`.
+- **kwcmd leaves at EXIT** even while it waits on a terminal for the stdin read that a handler asked for and then
+  gave up (*verified*), so a handler may leave its stdin unread whatever it is.
+- **Snapshots** record `VsockSnapshot.Commands`: `CommandSnapshot(Name)` with `CommandPathSnapshot(Path, Kind)`
+  (`CommandPathKind.Boot`, `Link`, `Bind`), which `KernelHost.CommandSnapshots` gives at the snapshot point.
+- `HostCommand` compares by value (`Paths` element by element), `HostCommandResult.Killed` takes kwcmd's signals
+  (kwtty's less STKFLT), and `InitramfsArchive` is internal for now.
+
 ## Implementation
 
 | File | Contents |
@@ -617,23 +659,31 @@ and the frames a CRITICAL bit for that:
 | `src/Nunkernel.Host/KernelSnapshot.cs` | `VsockSnapshot.Commands` (names, paths, which were boot links or bind mounts) |
 | `src/Nunkernel.Cli/Program.cs` | `--command` |
 
-About 900 lines of C#, most of it the context's streams and the table's guest work.
+About 1,600 lines of C# (`HostCommandTable.cs` 630, `HostCommandContext.cs` 370), and 840 of tests.
 
 ## Tests
 
-- **Unit** (`tests/Nunkernel.Host.Test` style, no guest): the session against a scripted connection, with the frames
-  the spike captured: the name and arguments, environment, START's fields and its short or missing forms, the stdin
-  pull (one STDIN outstanding, a frame split across reads, a cancelled read), EXIT for codes and signals, ERROR for
-  an unknown name, a throw, `Aborted` on reset. The name and path rules. The newc writer against the kernel's
-  unpacker rules (padding, the trailer, directories already in the bundled archive left out).
-- **Integration** (`tests/Nunkernel.Test`, skipped without the kernel; the spike's checks as tests): arguments,
-  environment and working directory; stdin and stdout of a megabyte; a closed pipe; a killed process; a signal
-  result; an unknown name; a non-root user; a command added and removed while the machine runs (by name and by a
-  run-time path, and the dangling link after); a boot link on the base shell and on Alpine; a path refused because
-  it holds a file, taken over and given back with `ReplaceExisting`, and a symlink refused even then; a terminal's
-  START; a restore with a different set of commands; a chroot with kwbox copied in.
+- **Unit** (`tests/Nunkernel.Test/HostCommandSessionTests.cs`, no guest): the table's sessions against a scripted
+  kwcmd on the host's end of vsock: arguments, environment (the last of a name wins), START's fields; ERROR for an
+  unknown name and an old version, a reset for a START that is short or missing; the stdin pull (one STDIN for a
+  DATA read in parts, nothing asked again at its end, a cancelled read keeping the answer); output in 16 KiB frames;
+  EXIT for a signal, stderr and exit 1 for a throw; `Aborted` and `IOException` once the guest process is gone; the
+  table before the start, an equal command, a stopped table, ENODEV and EADDRINUSE. The name and path rules, value
+  equality, results. The newc writer and reader (later archives win, gzip, junk after), and where boot links go in
+  the base shell's root and in a distro's. `tests/Nunkernel.Host.Test/SnapshotTests.cs` round-trips
+  `VsockSnapshot.Commands` through the file format.
+- **Integration** (`tests/Nunkernel.Test/HostCommandTests.cs`, skipped without the kernel): arguments, environment,
+  working directory and a boot link; a megabyte through stdin and stdout; a throw, a signal and an unknown name; a
+  killed process and a closed pipe (`Aborted`, `IOException`); another user; a terminal's START; commands added and
+  removed while the machine runs, by name and at a run-time path, and the dangling link after; a file refused, taken
+  over and given back with `ReplaceExisting`, a symlink and a directory refused even then; `TryGetHostPath` through a
+  mount (`..`, paths outside, a symlink); `FromProcess` in the mounted directory (Unix hosts); Alpine's boot link in
+  the kw layer and `/bin/atrun` made at run time; a restore with another set of commands (names replaced, the old
+  run-time link and bind mount removed). The twelve take about 7 s.
 
 ## Milestones
+
+Milestones 1 to 4 are done; 5 and 6 are to come.
 
 1. **Names** (upstream's feature): the protocol, the session and context, `LinuxMachineOptions.Commands` and
    `Commands.AddAsync`/`RemoveAsync`, `/run/kw/bin` through `kwbox cmd sync`, `SpawnAsync` waiting for the first

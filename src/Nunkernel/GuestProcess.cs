@@ -368,6 +368,17 @@ internal static class Kwtty
     public const int OptTerm = 1, OptEnv = 2, OptArg = 3, OptCwd = 4, OptPipes = 5, OptConnect = 6, OptUser = 7;
     public const uint FeaturePipes = 1, FeatureConnect = 2, FeatureUser = 4;
 
+    // kwcmd, the guest's side of host commands (kwbox; upstream js/core/commands.ts), on the same framing: the guest
+    // connects to the host's CommandPort and sends ARG (argv, argv[0] the file name it was run by), ENV ("K=V") and
+    // START; the host answers DATA (stdout), STDERR, STDIN (asks for one read: the guest answers DATA or EOF), then
+    // EXIT, or ERROR.
+    public const uint CommandPort = 1020;
+    public const int Start = 1, Stdin = 9, Arg = 10, Env = 11;
+    /// <summary>START: u16 version, u16 ttys (bit 0 stdin, 1 stdout, 2 stderr), u16 rows, u16 cols, u32 pid, u32 uid, u32 gid, then the working directory.</summary>
+    public const int StartSize = 20;
+    /// <summary>The most a host command's DATA or STDERR frame carries (upstream's MAX_WRITE), and the most the guest answers a STDIN with.</summary>
+    public const int MaxCommandWrite = 16384;
+
     /// <summary>Linux signal names by number (index 0 unused).</summary>
     public static readonly string[] SignalNames =
     [
