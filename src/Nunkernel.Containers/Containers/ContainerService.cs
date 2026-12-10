@@ -122,6 +122,12 @@ public sealed partial class ContainerService
         var labels = new Dictionary<string, string>(config.Labels ?? new Dictionary<string, string>());
         foreach (var (key, value) in spec.Labels) labels[key] = value;
         var exposed = new List<string>(config.ExposedPorts?.Keys ?? []);
+        foreach (string port in spec.ExposedPorts)
+        {
+            string normalized = port.Contains('/') ? port.ToLowerInvariant() : $"{port}/tcp";
+            if (!PortSpecPattern().IsMatch(normalized)) throw new FormatException($"invalid exposed port \"{port}\"");
+            if (!exposed.Contains(normalized)) exposed.Add(normalized);
+        }
         foreach (var port in spec.Ports)
             if (!exposed.Contains($"{port.ContainerPort}/tcp")) exposed.Add($"{port.ContainerPort}/tcp");
 
@@ -144,6 +150,7 @@ public sealed partial class ContainerService
                 StopSignal = spec.StopSignal ?? config.StopSignal ?? "SIGTERM",
                 StopTimeoutSeconds = (int)(spec.StopTimeout ?? TimeSpan.FromSeconds(10)).TotalSeconds,
                 OpenStdin = spec.OpenStdin,
+                Tty = spec.Tty,
             },
             Host = new ContainerHostRecord
             {
@@ -227,8 +234,15 @@ public sealed partial class ContainerService
         {
             if (!force)
                 throw new ContainerConflictException($"cannot remove container \"/{info.Name}\": container is running: stop the container before attempting removal or force remove");
-            await KillAsync(id, "SIGKILL", cancellationToken);
-            await WaitAsync(id, cancellationToken);
+            try
+            {
+                await KillAsync(id, "SIGKILL", cancellationToken);
+                await WaitAsync(id, cancellationToken);
+            }
+            catch (ContainerNotFoundException)
+            {
+                // It went at its end (AutoRemove), its volumes with it
+            }
         }
         await DeleteAsync(id, info.Name, removeVolumes);
     }
@@ -664,7 +678,8 @@ public sealed partial class ContainerService
             return 0;
         });
         _running.TryRemove(id, out _);
-        if (RecordFile(id).Read().Host.AutoRemove) await DeleteAsync(id, Inspect(id).Name, removeVolumes: true);
+        // A forced removal may have deleted it meanwhile
+        if (TryInspect(id) is { AutoRemove: true } finished) await DeleteAsync(id, finished.Name, removeVolumes: true);
         return exit;
     }
 
@@ -835,6 +850,10 @@ public sealed partial class ContainerService
     // Docker's container names
     [GeneratedRegex("^[a-zA-Z0-9][a-zA-Z0-9_.-]+$")]
     private static partial Regex NamePattern();
+
+    // An exposed port: PORT/PROTOCOL
+    [GeneratedRegex("^[0-9]{1,5}/(tcp|udp|sctp)$")]
+    private static partial Regex PortSpecPattern();
 }
 
 /// <summary>A container this process runs: its machine, main process and log.</summary>

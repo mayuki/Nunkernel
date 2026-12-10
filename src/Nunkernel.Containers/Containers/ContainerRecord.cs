@@ -28,6 +28,7 @@ internal sealed class ContainerConfigRecord
     [JsonPropertyName("stopSignal")] public string StopSignal { get; set; } = "SIGTERM";
     [JsonPropertyName("stopTimeout")] public int StopTimeoutSeconds { get; set; } = 10;
     [JsonPropertyName("openStdin")] public bool OpenStdin { get; set; }
+    [JsonPropertyName("tty")] public bool Tty { get; set; }
 
     /// <summary>The main process's program and arguments: the entrypoint, then the command.</summary>
     [JsonIgnore] public IReadOnlyList<string> Args => [.. Entrypoint, .. Cmd];
@@ -111,6 +112,7 @@ public sealed class ContainerInfo
         StopSignal = record.Config.StopSignal;
         StopTimeout = TimeSpan.FromSeconds(record.Config.StopTimeoutSeconds);
         OpenStdin = record.Config.OpenStdin;
+        Tty = record.Config.Tty;
         PortBindings = [.. record.Host.Ports];
         MemoryMiB = record.Host.MemoryMiB;
         Cpus = record.Host.Cpus;
@@ -147,6 +149,9 @@ public sealed class ContainerInfo
     public string StopSignal { get; }
     public TimeSpan StopTimeout { get; }
     public bool OpenStdin { get; }
+
+    /// <summary>A terminal was asked for (see <see cref="ContainerSpec.Tty"/>).</summary>
+    public bool Tty { get; }
     public IReadOnlyList<PortBinding> PortBindings { get; }
     public int MemoryMiB { get; }
     public int Cpus { get; }

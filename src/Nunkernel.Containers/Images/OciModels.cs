@@ -155,6 +155,10 @@ public sealed record HistoryEntry
     [JsonPropertyName("author")] public string? Author { get; init; }
     [JsonPropertyName("comment")] public string? Comment { get; init; }
     [JsonPropertyName("empty_layer")] public bool? EmptyLayer { get; init; }
+
+    /// <summary>When the step ran, if the entry says.</summary>
+    [JsonIgnore]
+    public DateTimeOffset? CreatedTime => ImageConfigFile.ParseTime(Created);
 }
 
 /// <summary>The <c>{}</c> of a set in JSON (exposed ports, volumes).</summary>

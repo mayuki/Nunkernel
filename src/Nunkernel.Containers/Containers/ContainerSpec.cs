@@ -35,6 +35,9 @@ public sealed record ContainerSpec
     /// <summary>Ports published on the host.</summary>
     public IReadOnlyList<PortBinding> Ports { get; init; } = [];
 
+    /// <summary>Ports the container says it listens on (<c>8080/tcp</c>), besides the image's and the published ones.</summary>
+    public IReadOnlyList<string> ExposedPorts { get; init; } = [];
+
     /// <summary>Volumes, host directories (or files) and tmpfs mounts.</summary>
     public IReadOnlyList<ContainerMount> Mounts { get; init; } = [];
 
@@ -43,6 +46,12 @@ public sealed record ContainerSpec
 
     /// <summary>Keep the main process's standard input open (<c>-i</c>).</summary>
     public bool OpenStdin { get; init; }
+
+    /// <summary>
+    /// Asked for a terminal (<c>-t</c>): recorded, and what the Docker API frames output by (raw, not multiplexed); the
+    /// process gets no terminal yet.
+    /// </summary>
+    public bool Tty { get; init; }
 
     /// <summary>The signal <see cref="Container.StopAsync"/> sends first; default: the image's, else SIGTERM.</summary>
     public string? StopSignal { get; init; }
@@ -63,11 +72,7 @@ public sealed record ContainerSpec
     public bool AutoRemove { get; init; }
 }
 
-/// <summary>A port of a container published on the host.</summary>
-/// <param name="ContainerPort">The container's port.</param>
-/// <param name="HostPort">The host's port; 0 picks a free one.</param>
-/// <param name="HostIp">The host address to listen on; default: all (<c>0.0.0.0</c>, as Docker).</param>
-/// <param name="Protocol">Only <c>tcp</c>.</param>
+/// <summary>What a <see cref="ContainerMount"/> mounts.</summary>
 public enum ContainerMountType
 {
     /// <summary>A host directory or file (over 9P).</summary>
@@ -94,6 +99,7 @@ public sealed record ContainerMount(ContainerMountType Type, string? Source, str
     /// <summary>A volume (created when missing; null: a new anonymous one, removed with the container when asked to).</summary>
     public static ContainerMount Volume(string? name, string target, bool readOnly = false) => new(ContainerMountType.Volume, name, target, readOnly);
 
+    /// <summary>A tmpfs.</summary>
     public static ContainerMount Tmpfs(string target, string? options = null) => new(ContainerMountType.Tmpfs, null, target, TmpfsOptions: options);
 }
 
@@ -114,6 +120,11 @@ public sealed class ContainerPathNotFoundException(string path) : Exception($"no
     public string Path { get; } = path;
 }
 
+/// <summary>A port of a container published on the host.</summary>
+/// <param name="ContainerPort">The container's port.</param>
+/// <param name="HostPort">The host's port; 0 picks a free one.</param>
+/// <param name="HostIp">The host address to listen on; default: all (<c>0.0.0.0</c>, as Docker).</param>
+/// <param name="Protocol">Only <c>tcp</c>.</param>
 public sealed record PortBinding(int ContainerPort, int HostPort = 0, string? HostIp = null, string Protocol = "tcp");
 
 /// <summary>A process to run in a running container (<c>docker exec</c>).</summary>

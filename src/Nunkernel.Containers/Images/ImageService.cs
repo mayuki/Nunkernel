@@ -31,6 +31,16 @@ public sealed class ImageService
     public Task<PullResult> PullAsync(string reference, IProgress<PullProgress>? progress = null, CancellationToken cancellationToken = default)
         => PullAsync(ImageReference.Parse(reference), progress, cancellationToken);
 
+    /// <summary>Pulls an image with the given credentials instead of the engine's (null: the engine's).</summary>
+    /// <inheritdoc cref="PullAsync(string, IProgress{PullProgress}?, CancellationToken)"/>
+    public async Task<PullResult> PullAsync(ImageReference reference, RegistryCredential? credential, IProgress<PullProgress>? progress = null, CancellationToken cancellationToken = default)
+    {
+        // Set in this async method's own flow: it reaches the pull's requests (and its parallel downloads), and the
+        // caller's context is restored when it returns
+        RegistryClient.UseCredential(credential);
+        return await PullAsync(reference, progress, cancellationToken);
+    }
+
     /// <inheritdoc cref="PullAsync(string, IProgress{PullProgress}?, CancellationToken)"/>
     public async Task<PullResult> PullAsync(ImageReference reference, IProgress<PullProgress>? progress = null, CancellationToken cancellationToken = default)
     {

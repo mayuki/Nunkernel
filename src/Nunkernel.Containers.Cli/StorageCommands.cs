@@ -11,46 +11,6 @@ internal static class StorageCommands
 {
     // ---- Mount flags ----
 
-    /// <summary><c>-v SRC:DST[:OPTS]</c> (a host path when SRC starts with /, . or ~, or a drive letter; else a volume's name), or <c>-v DST</c> (an anonymous volume).</summary>
-    public static ContainerMount ParseVolume(string text)
-    {
-        string source = "", rest = text;
-        // C:\dir:/target on Windows
-        if (text.Length > 2 && char.IsAsciiLetter(text[0]) && text[1] == ':' && text[2] is '\\' or '/')
-        {
-            int colon = text.IndexOf(':', 2);
-            if (colon < 0) throw new FormatException($"invalid volume specification: {text}");
-            source = text[..colon];
-            rest = text[(colon + 1)..];
-        }
-        else if (text.IndexOf(':') is var first and > 0)
-        {
-            source = text[..first];
-            rest = text[(first + 1)..];
-        }
-        string[] parts = rest.Split(':');
-        if (parts.Length > 2 || parts[0].Length == 0) throw new FormatException($"invalid volume specification: {text}");
-        string target = parts[0];
-        string[] options = parts.Length > 1 ? parts[1].Split(',') : [];
-        bool readOnly = options.Contains("ro");
-        foreach (string option in options)
-            if (option is not ("ro" or "rw" or "z" or "Z" or "consistent" or "cached" or "delegated" or "nocopy" or "rprivate" or "private"))
-                throw new FormatException($"invalid volume option {option} in {text}");
-        if (source.Length == 0) return ContainerMount.Volume(null, target, readOnly);
-        if (IsHostPath(source))
-        {
-            string host = Path.GetFullPath(source.StartsWith('~') ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), source.TrimStart('~', '/', '\\')) : source);
-            // docker run -v makes a missing host directory (--mount does not)
-            if (!File.Exists(host)) Directory.CreateDirectory(host);
-            return ContainerMount.Bind(host, target, readOnly);
-        }
-        return ContainerMount.Volume(source, target, readOnly);
-    }
-
-    private static bool IsHostPath(string source)
-        => source.StartsWith('/') || source.StartsWith('.') || source.StartsWith('~') || source.StartsWith('\\')
-            || source.Length > 2 && char.IsAsciiLetter(source[0]) && source[1] == ':';
-
     /// <summary><c>--mount type=bind|volume|tmpfs,source=...,target=...[,readonly][,tmpfs-size=...][,tmpfs-mode=...]</c>.</summary>
     public static ContainerMount ParseMount(string text)
     {

@@ -8,6 +8,7 @@
     <Project Path="src/Nunkernel.Cli/Nunkernel.Cli.csproj" />
     <Project Path="src/Nunkernel.Containers/Nunkernel.Containers.csproj" />
     <Project Path="src/Nunkernel.Containers.Cli/Nunkernel.Containers.Cli.csproj" />
+    <Project Path="src/Nunkernel.Containers.DockerApi/Nunkernel.Containers.DockerApi.csproj" />
     <Project Path="src/Nunkernel.Wayland/Nunkernel.Wayland.csproj" />
     <Project Path="src/Nunkernel.Desktop.Windows/Nunkernel.Desktop.Windows.csproj" />
     <Project Path="src/Nunkernel.Tools.Inspect/Nunkernel.Tools.Inspect.csproj" />

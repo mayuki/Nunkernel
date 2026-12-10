@@ -8,6 +8,8 @@
 
   <ItemGroup>
     <PackageReference Include="xunit.v3" />
+    <!-- The Docker client the Docker Engine API is tested with -->
+    <PackageReference Include="Testcontainers" />
   </ItemGroup>
 
   <ItemGroup>
@@ -16,6 +18,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Nunkernel.Containers\Nunkernel.Containers.csproj" />
+    <ProjectReference Include="..\..\src\Nunkernel.Containers.DockerApi\Nunkernel.Containers.DockerApi.csproj" />
     <!-- nunc, the sandbox helper program of the helper-process tests (copied next to the tests) -->
     <ProjectReference Include="..\..\src\Nunkernel.Containers.Cli\Nunkernel.Containers.Cli.csproj" />
   </ItemGroup>

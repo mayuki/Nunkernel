@@ -53,12 +53,40 @@ public sealed record ContainerEngineOptions
 /// </summary>
 public sealed class ContainerEngine : IAsyncDisposable
 {
+    private readonly Lazy<string?> _kernelRelease;
+
     private ContainerEngine(string storeDirectory, ImageService images, ContainerEngineOptions options)
     {
         StoreDirectory = storeDirectory;
         Images = images;
         Volumes = new VolumeService(storeDirectory);
         Containers = new ContainerService(storeDirectory, images, Volumes, options);
+        _kernelRelease = new(() => ReadKernelRelease(options.KernelPath ?? LinuxMachine.FindKernel()));
+    }
+
+    /// <summary>The release of the kernel the containers run (what <c>uname -r</c> says in them), from its banner; null when the kernel is not found.</summary>
+    public string? KernelRelease => _kernelRelease.Value;
+
+    // "Linux version 7.3.8+ (builder) ..." is in the kernel's data (with the "Linux version %s" format beside it)
+    private static string? ReadKernelRelease(string? kernel)
+    {
+        if (kernel is null || !File.Exists(kernel)) return null;
+        try
+        {
+            byte[] data = File.ReadAllBytes(kernel);
+            ReadOnlySpan<byte> banner = "Linux version "u8;
+            var rest = data.AsSpan();
+            while (rest.IndexOf(banner) is var at and >= 0)
+            {
+                rest = rest[(at + banner.Length)..];
+                int end = rest.IndexOfAny((byte)' ', (byte)0);
+                if (end > 0 && rest[0] != (byte)'%' && end < 64) return System.Text.Encoding.ASCII.GetString(rest[..end]);
+            }
+        }
+        catch (IOException)
+        {
+        }
+        return null;
     }
 
     /// <summary>The store's directory.</summary>

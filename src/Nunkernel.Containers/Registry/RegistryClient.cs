@@ -44,6 +44,12 @@ public sealed class RegistryClient
     private readonly ConcurrentDictionary<string, AuthenticationHeaderValue> _authorizations = new();
     private readonly ConcurrentDictionary<string, string> _schemes = new();
 
+    // Credentials a caller gave for the requests it makes (a Docker API client's X-Registry-Auth), over the provider's
+    private static readonly AsyncLocal<RegistryCredential?> GivenCredential = new();
+
+    /// <summary>Uses <paramref name="credential"/> instead of the provider's for the requests made in the current async flow.</summary>
+    internal static void UseCredential(RegistryCredential? credential) => GivenCredential.Value = credential;
+
     /// <param name="http">The client to send requests with; default: one shared, with no time-out (layers are big).</param>
     /// <param name="credentials">Where credentials come from; null pulls anonymously.</param>
     /// <param name="insecureRegistries">Registries that may be reached over plain HTTP when HTTPS fails (as loopback ones may).</param>
@@ -104,7 +110,8 @@ public sealed class RegistryClient
     private async Task<HttpResponseMessage> SendAsync(ImageReference image, string path, string[]? accept, CancellationToken cancellationToken)
     {
         string scope = $"repository:{image.Repository}:pull";
-        string key = image.Registry + " " + scope;
+        // Authorizations got with given credentials are kept apart from the provider's
+        string key = image.Registry + " " + scope + (GivenCredential.Value is { } given ? " " + given.GetHashCode() : "");
         for (int attempt = 0; ; attempt++)
         {
             var response = await SendOnceAsync(image, path, accept, _authorizations.GetValueOrDefault(key), cancellationToken);
@@ -150,7 +157,8 @@ public sealed class RegistryClient
 
     private async Task<AuthenticationHeaderValue?> AuthorizeAsync(ImageReference image, AuthenticationHeaderValue[] challenges, string scope, CancellationToken cancellationToken)
     {
-        var credential = _credentials is null ? null : await _credentials.GetCredentialAsync(image.Registry, cancellationToken);
+        var credential = GivenCredential.Value
+            ?? (_credentials is null ? null : await _credentials.GetCredentialAsync(image.Registry, cancellationToken));
         if (credential?.RegistryToken is { } registryToken) return new AuthenticationHeaderValue("Bearer", registryToken);
 
         if (challenges.FirstOrDefault(c => c.Scheme.Equals("Bearer", StringComparison.OrdinalIgnoreCase)) is { } bearer)

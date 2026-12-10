@@ -10,11 +10,16 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Using Include="Nunkernel.Containers.DockerApi" />
+  </ItemGroup>
+
+  <ItemGroup>
     <PackageReference Include="System.CommandLine" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\Nunkernel.Containers\Nunkernel.Containers.csproj" />
+    <ProjectReference Include="..\Nunkernel.Containers.DockerApi\Nunkernel.Containers.DockerApi.csproj" />
   </ItemGroup>
 
 </Project>

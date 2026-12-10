@@ -47,7 +47,7 @@ namespace Nunkernel.Containers.Cli
     internal static class Commands
     {
         // Milestones of docs/containers.md
-        private const string Daemon_ = "4", Networks = "5", Processes = "6";
+        private const string Networks = "5", Processes = "6";
 
         public static Command Pull() => ImageCommands.Pull();
         public static Command Images() => ImageCommands.List();
@@ -107,20 +107,11 @@ namespace Nunkernel.Containers.Cli
 
         public static Command Volume() => StorageCommands.Volume();
 
-        public static Command System() => new Command("system", "The engine: information, disk use, clean-up")
-        {
-            new Command("info").NotYet(Daemon_),
-            new Command("df").NotYet(Daemon_),
-            new Command("prune") { new Option<bool>("--all", "-a"), new Option<bool>("--volumes") }.NotYet(Daemon_),
-        };
+        public static Command System() => DaemonCommands.System();
 
-        public static Command Daemon() => new Command("daemon", "Serve the Docker Engine API (for the docker CLI, Testcontainers and Aspire) in the foreground")
-        {
-            new Option<string?>("--socket") { Description = "The Unix socket (default: run/docker.sock in the store) or, on Windows, the pipe name" },
-            new Option<int?>("--tcp") { Description = "Also listen on 127.0.0.1:PORT (plain HTTP)" },
-        }.NotYet(Daemon_);
+        public static Command Daemon() => DaemonCommands.Daemon();
 
-        public static Command Context() => new Command("context", "Create the docker context 'nunkernel' for the daemon and print the DOCKER_HOST setting").NotYet(Daemon_);
+        public static Command Context() => DaemonCommands.Context();
 
         public static Command Version()
         {
@@ -131,7 +122,7 @@ namespace Nunkernel.Containers.Cli
                 Console.WriteLine($"nunc {version}");
                 Console.WriteLine($" .NET {Environment.Version} on {RuntimeInformation.RuntimeIdentifier}");
                 Console.WriteLine(" containers: linux/arm64 (each in a Linux machine of its own)");
-                Console.WriteLine(" engine: in process (the daemon: docs/containers.md, milestone 4)");
+                Console.WriteLine($" Docker Engine API: {Nunkernel.Containers.DockerApi.DockerApiServer.ApiVersion} (nunc daemon), reported as Docker {Nunkernel.Containers.DockerApi.DockerApiServer.DefaultVersion}");
                 return 0;
             });
             return command;

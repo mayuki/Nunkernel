@@ -128,11 +128,11 @@ internal sealed class ContainerFlags
             WorkingDirectory = parse.GetValue(Workdir),
             User = parse.GetValue(User),
             Hostname = parse.GetValue(Hostname),
-            ExtraHosts = [.. (parse.GetValue(AddHost) ?? []).Select(ParseHost)],
+            ExtraHosts = [.. (parse.GetValue(AddHost) ?? []).Select(DockerSpecs.ParseExtraHost)],
             Ports = ports,
             Mounts =
             [
-                .. (parse.GetValue(Volume) ?? []).Select(StorageCommands.ParseVolume),
+                .. (parse.GetValue(Volume) ?? []).Select(DockerSpecs.ParseBind),
                 .. (parse.GetValue(Mount) ?? []).Select(StorageCommands.ParseMount),
                 .. (parse.GetValue(Tmpfs) ?? []).Select(StorageCommands.ParseTmpfs),
             ],
@@ -202,16 +202,6 @@ internal sealed class ContainerFlags
     {
         var (rest, protocol) = SplitProtocolText(exposed);
         return (int.Parse(rest, CultureInfo.InvariantCulture), protocol);
-    }
-
-    // HOST:IP (IPv6 addresses have colons: the host is before the first one) → "IP HOST"
-    private static string ParseHost(string text)
-    {
-        int colon = text.IndexOf(':');
-        if (colon <= 0) throw new FormatException($"invalid --add-host {text}: HOST:IP");
-        string ip = text[(colon + 1)..].Trim('[', ']');
-        if (ip == "host-gateway") ip = "10.0.2.2";
-        return $"{ip} {text[..colon]}";
     }
 
     // 512m, 2g, 1073741824 (bytes): MiB
@@ -494,7 +484,7 @@ internal static class ContainerCommands
                 foreach (var c in list) Console.WriteLine(full ? c.Id : c.ShortId);
                 return Task.FromResult(0);
             }
-            var rows = list.Select(c => DockerShapes.ContainerRow(c, engine, full)).ToList();
+            var rows = list.Select(c => CliRows.ContainerRow(c, engine, full)).ToList();
             if (parse.GetValue(format) is { } template)
             {
                 foreach (var row in rows) Console.WriteLine(template == "json" ? row.ToJsonString() : Output.Format(template, row));

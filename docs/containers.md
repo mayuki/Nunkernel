@@ -28,8 +28,8 @@ place of Docker. Nothing of it is built yet beyond the skeleton projects (see [P
   `pivot_root` is not allowed out of an initramfs) and runs the entrypoint as PID 1. `docker exec` is `nsenter`
   into those namespaces. Both run over kwtty, so stdio, exit status and signals use what `LinuxMachine` already has.
 - **Three layers of API.** A library (`Nunkernel.Containers`: images, containers, networks, volumes), a Docker
-  Engine API daemon on top of it (Kestrel on a Unix socket, a named pipe or TCP), and a CLI (`nunc`) that a human
-  uses like `docker`.
+  Engine API daemon on top of it (an HTTP/1.1 server of its own on a Unix socket, a named pipe or TCP), and a CLI
+  (`nunc`) that a human uses like `docker`.
 - **Testcontainers: feasible**, as a client of the Engine API: it pins API version 1.44 and uses some 30 endpoints.
   Its resource reaper (Ryuk) can be emulated by the daemon. What it cannot run is an image without a linux/arm64
   variant: SQL Server (`mcr.microsoft.com/mssql/server`, 2022 and 2025) and the classic Cosmos DB emulator among
@@ -135,7 +135,7 @@ isolation against a hostile guest beyond what the machine already gives.
 
 ```text
  Aspire (DCP) ── docker CLI ──┐
- Testcontainers (Docker.DotNet)┼─► Docker Engine API daemon     Nunkernel.Containers.DockerApi (Kestrel:
+ Testcontainers (Docker.DotNet)┼─► Docker Engine API daemon     Nunkernel.Containers.DockerApi (HTTP/1.1:
  nunc (CLI) ───────────────────┘   (unix socket / npipe / tcp)   versioned routes, hijacked streams, events, Ryuk)
  a .NET program ─────────────────────────┐        │
                                          ▼        ▼
@@ -412,10 +412,9 @@ measurements above show that a process keeps about 85 MiB for every machine it h
 
 ### The Docker Engine API daemon
 
-Kestrel minimal APIs (`Nunkernel.Containers.DockerApi`), listening on a Unix socket (`run/docker.sock` in the
-store), a named pipe on Windows (`\\.\pipe\nunkernel_engine`) and optionally `tcp://127.0.0.1:PORT`, without TLS.
-`nunc daemon` runs it in the foreground; `nunc context` creates a docker context named `nunkernel` and prints the
-`DOCKER_HOST` line.
+`Nunkernel.Containers.DockerApi`, listening on a Unix socket (`run/docker.sock` in the store), a named pipe on
+Windows (`\\.\pipe\nunkernel_engine`) and optionally `tcp://127.0.0.1:PORT`, without TLS. `nunc daemon` runs it in
+the foreground; `nunc context` prints the `DOCKER_HOST` line and the `docker context create` command.
 
 - **Versions.** Routes are accepted with and without `/v1.NN`, from 1.44 (what Testcontainers pins) up to the
   version reported; `_ping` (GET and HEAD) answers `API-Version` with the highest
@@ -425,8 +424,7 @@ store), a named pipe on Windows (`\\.\pipe\nunkernel_engine`) and optionally `tc
 - **Wire details.** JSON in either case (clients send `TTY`, `HostIp`); errors as `{"message"}` with Docker's
   statuses (404 for unknown objects, which clients branch on; 409 for a name in use or a running container) and
   Docker's message texts where clients match them (`No such container`, `... is already in progress`).
-  Attach and exec start hijack the connection: 101 with `Upgrade: tcp` (Kestrel's `IHttpUpgradeFeature`), then the
-  raw stream, multiplexed with 8-byte headers unless the container has a TTY. An exec's exit code is set before
+  Attach and exec start hijack the connection: 101 with `Upgrade: tcp`, then the raw stream, multiplexed with 8-byte headers unless the container has a TTY. An exec's exit code is set before
   its stream is closed.
 - **Endpoints.** What Testcontainers, the `docker` CLI's common commands and Aspire's DCP use:
 
@@ -453,6 +451,54 @@ store), a named pipe on Windows (`\\.\pipe\nunkernel_engine`) and optionally `tc
   10 s after its last connection closes, removes the containers, networks, volumes and images with those labels.
   (Running the real Ryuk would need the daemon's socket inside the guest, which a vsock relay could give later.)
 
+**As built in milestone 4** (`DockerApiServer.cs`, `Http/`, the `*Endpoints.cs` files, `Reaper.cs`):
+
+- **An HTTP/1.1 server of its own, not Kestrel.** Docker's clients ask for the upgrade (`Upgrade: tcp`,
+  `Connection: Upgrade`) on requests with a body: `POST /exec/{id}/start` carries `{"Detach":false,"Tty":false}`,
+  and they need 101 before they read the stream. Kestrel ignores the upgrade of a request with a body
+  (`Http1MessageBody`: such a request is not upgradable, `IHttpUpgradeFeature.IsUpgradableRequest` is false), so
+  Docker.DotNet's and the CLI's exec would fail on it. The server (about 700 lines, no ASP.NET Core) has keep-alive,
+  `Content-Length` and chunked request bodies, `Expect: 100-continue`, chunked streamed responses, hijacking (101
+  `UPGRADED`, or 200 and the raw stream for a client that does not ask), the half-close of a hijacked stream (the
+  client sees the end of the output and can still send), and a watch for clients that go away during a long
+  response (wait, followed logs, events, stats).
+- **Versions.** API 1.47 (Docker 27) reported, 1.24 the minimum; any `/vN.NN` prefix is accepted, and the `docker`
+  CLI negotiates down to 1.47. `/version` reports `27.5.1-nunkernel`: a Docker version, so that tools comparing
+  versions accept it, the one that goes with API 1.47, with Nunkernel's own in `Components`
+  (`DockerApiOptions.Version` changes it). `KernelVersion` is the bundled kernel's release, read from its banner
+  (`ContainerEngine.KernelRelease`, `7.3.8+` now). `aspire doctor` warns below 28, which needs API 1.48: milestone
+  5 decides.
+- **Containers.** Create maps the body to a `ContainerSpec` (`DockerSpecs.FromCreateBody`): `Image`, `Cmd`,
+  `Entrypoint` (`[""]` clears the image's), `Env`, `WorkingDir`, `User`, `Hostname`, `Labels`, `ExposedPorts`,
+  `Tty` (recorded; output framed raw, no terminal yet), `OpenStdin`, `StopSignal`, `StopTimeout`, `Volumes`
+  (anonymous volumes); `HostConfig.PortBindings` (`HostPort: ""` a free port, a range its first port),
+  `PublishAllPorts`, `Binds`, `Mounts`, `Tmpfs`, `Memory` (raised to 128 MiB with a warning), `NanoCpus` and
+  `CpuCount`, `ExtraHosts`, `AutoRemove`. `Privileged`, `RestartPolicy`, `NetworkMode`, `NetworkingConfig` and
+  `Healthcheck` are ignored for now. A start gives the clients that attached before it (`docker run` attaches,
+  waits, then starts) the output from the first byte. `wait` has Docker's three conditions: `removed` (what
+  `docker run --rm` uses) waits for the removal and reports the last run's exit code. `archive` HEAD, GET and PUT
+  with `X-Docker-Container-Path-Stat` (Go's `FileMode` bits); a PUT to `/` with absolute entry names, as
+  Testcontainers sends it, creates the missing parents. `top` is `ps` in the container; `stats` reports the limits
+  and zeros (no cgroup figures yet); `pause`, `unpause`, `rename` and `update` answer 501.
+- **Images, volumes, networks.** Image list (filters `dangling`, `label`, `reference`, which narrows `RepoTags` as
+  Docker does; `Manifests` with `manifests=1`, from which `docker images` takes its sizes), pull with Docker's
+  progress messages (the `X-Registry-Auth` credentials for that pull only; an error before any output is a status,
+  after it a message in the stream), inspect, history, tag, remove, prune; push, save, load and build answer 501.
+  Volumes: all of them, driver `local` only. Networks: `bridge` alone (each machine's own NAT) until milestone 5.
+- **Events.** create, start, kill, die (with `exitCode`), stop, restart, destroy, `exec_create`, `exec_start`,
+  `exec_die`, volume create and destroy, image pull; the last 512 are kept for `since`.
+- **Ryuk** as designed above; its image needs no pull either: image inspect answers for a Ryuk image the store does
+  not have, and a pull of it is a no-op.
+- **State.** Containers, images and volumes are the store's, and containers run in helper processes, so they
+  outlive the daemon (and any `nunc` sees them); execs, events and reapers live in the daemon.
+- **Tested** with the `docker` CLI 29 (`version`, `info`, `run` with and without `--rm`, `-d`, `-i`, exit codes,
+  `ps`, `logs -f`, `exec` with `-i`, `-e`, `-w`, `-u`, `top`, `cp` both ways, `inspect`, `port`, `stop`, `restart`,
+  `kill`, `wait`, `stats`, `volume`, `network ls`, `images`, `tag`, `history`, `rmi`, `events`), the tests of
+  `DockerApiTests` (raw requests: the hijacked exec after a body, `docker run --rm`, archives, the reaper) and
+  `TestcontainersTests` (Testcontainers 4.17 with its Ryuk: ports, exec, copies, logs, exit codes), and
+  Testcontainers' PostgreSQL and Redis modules with Npgsql and StackExchange.Redis (both up in 20 s, most of it
+  `initdb`).
+
 ### The CLI
 
 `nunc` (`Nunkernel.Containers.Cli`) has Docker's command names and the flags that matter, so that a human types
@@ -465,7 +511,7 @@ nunc run [-d] [-it] [--rm] [--name N] [-e K=V] [-p [IP:]HOST:PORT] [-v SRC:DST[:
 nunc create | start | stop | kill | restart | rm | ps | logs [-f] | exec [-it] | inspect | port | cp | top | wait
 nunc network create | ls | inspect | connect | disconnect | rm
 nunc volume create | ls | inspect | rm | prune
-nunc system info | df | prune         nunc daemon [--socket PATH] [--tcp PORT]       nunc context
+nunc system info | df | prune         nunc daemon [--socket PATH] [--tcp [ADDR:]PORT] [-D]    nunc context
 ```
 
 It talks to the daemon over the Engine API when one is running (so the CLI is also a client test of the daemon), and
@@ -543,6 +589,9 @@ What Testcontainers for .NET 4.17 (and `main`, 4.18) requires, from its sources 
   listeners when it starts the container.
 - **Ryuk** is emulated by the daemon (above); `TESTCONTAINERS_RYUK_DISABLED=true` also works, and then containers
   of a crashed test run are left behind.
+- **Inside a container.** When the tests themselves run in a Docker container (`/.dockerenv`), Testcontainers
+  reaches mapped ports at the container network's gateway, which for the daemon is the guest's `10.0.2.2`: set
+  `TESTCONTAINERS_HOST_OVERRIDE=127.0.0.1` there (the daemon's published ports are on the host it runs on).
 - **Host ports for containers** (`ExposeHostPortsAsync`) run `testcontainers/sshd` and route containers to it by IP
   on a network named `bridge`: they need the inter-container routing above, and a `bridge` network that exists.
 - **Not available:** images without linux/arm64 (Testcontainers.MsSql among the modules),
@@ -599,9 +648,9 @@ Docker shapes (inspect JSON, filters) in `Nunkernel.Containers.DockerApi` rather
 | Project | Contents | State |
 |---|---|---|
 | `src/Nunkernel.Containers` | The engine: image references, registry client, store, layer conversion, sandboxes, networks, volumes | images (milestone 1): `ContainerEngine`, `ImageService`, `RegistryClient`, `DockerConfigCredentials`; containers (milestone 2): `ContainerService`, `Container`, `ContainerSpec`, `ContainerProcess`, `Sandbox` and the shell agent; helper processes (2b): `ContainerSandboxHelper`, `SandboxHelperCommand`; storage (3): `VolumeService`, `ContainerMount`, `Container.CopyToAsync`/`CopyFromAsync`/`StatPathAsync`, `DataDisk` |
-| `src/Nunkernel.Containers.Cli` | `nunc`, the Docker-like CLI (System.CommandLine) | images: `pull`, `images`, `rmi`, `tag`, `image ...`; containers: `run [-d]`, `create`, `start [-a]`, `stop`, `kill`, `restart`, `rm`, `ps`, `logs`, `exec`, `attach`, `port`, `wait`, `inspect`, `container ...`, with each container in a helper process (`nunc __sandbox`); storage: `-v`, `--mount`, `--tmpfs`, `volume create`/`ls`/`inspect`/`rm`/`prune`, `cp`; the other commands say which milestone builds them |
-| `src/Nunkernel.Containers.DockerApi` | The Engine API daemon (ASP.NET Core) | not created yet |
-| `tests/Nunkernel.Containers.Test` | Unit tests, and tests that boot sandboxes (skipped without the kernel) | references, credentials, pulls against a registry in memory; containers of an image made from the guest's own BusyBox (layers, whiteouts, users, environment, ports, exec, stop, restart, tmpfs, bind mounts, volumes, copying files), in process and in helper processes reached by other engines |
+| `src/Nunkernel.Containers.Cli` | `nunc`, the Docker-like CLI (System.CommandLine) | images: `pull`, `images`, `rmi`, `tag`, `image ...`; containers: `run [-d]`, `create`, `start [-a]`, `stop`, `kill`, `restart`, `rm`, `ps`, `logs`, `exec`, `attach`, `port`, `wait`, `inspect`, `container ...`, with each container in a helper process (`nunc __sandbox`); storage: `-v`, `--mount`, `--tmpfs`, `volume create`/`ls`/`inspect`/`rm`/`prune`, `cp`; `daemon`, `context`, `system info`/`df`/`prune`; `network` and `top` say which milestone builds them |
+| `src/Nunkernel.Containers.DockerApi` | The Engine API daemon (its own HTTP/1.1 server, no ASP.NET Core) | milestone 4: `DockerApiServer`, `DockerApiOptions`, `DockerShapes` (Docker's JSON for images, containers, volumes; the CLI's `inspect` uses it), `DockerSpecs` (create bodies and `-v` binds to specs), the endpoints, the Ryuk emulation |
+| `tests/Nunkernel.Containers.Test` | Unit tests, and tests that boot sandboxes (skipped without the kernel) | references, credentials, pulls against a registry in memory; containers of an image made from the guest's own BusyBox (layers, whiteouts, users, environment, ports, exec, stop, restart, tmpfs, bind mounts, volumes, copying files), in process and in helper processes reached by other engines; the Engine API with raw requests and with Testcontainers |
 
 ## Milestones
 
@@ -622,8 +671,10 @@ Docker shapes (inspect JSON, filters) in `Nunkernel.Containers.DockerApi` rather
    anonymous volumes as disks with copy-up, host directories and files over 9p (read-only too), tmpfs, `docker cp`
    both ways for created, running and stopped containers, `nunc volume`. The erofs layers planned here moved to
    Later.
-4. **The daemon and Testcontainers.** Kestrel on a socket, pipe and TCP; the endpoints above; events; Ryuk;
-   persistent state. Test: Testcontainers' PostgreSQL, Redis, RabbitMQ and generic-container tests against it.
+4. **The daemon and Testcontainers** (done; see The Docker Engine API daemon, As built): an HTTP/1.1 server of its
+   own on a socket, pipe and TCP; the endpoints above but networks; events; Ryuk; `nunc daemon`. Tested with the
+   `docker` CLI, Testcontainers' generic container and its PostgreSQL and Redis modules. RabbitMQ and other modules
+   are still to be run.
 5. **Networks and Aspire.** Networks with names, aliases and routes between sandboxes; `host.docker.internal`;
    the `docker` CLI's commands as DCP runs them; persistent containers across restarts. Test: an AppHost with
    PostgreSQL, Redis and a project, under `aspire run`.
@@ -643,9 +694,9 @@ Docker shapes (inspect JSON, filters) in `Nunkernel.Containers.DockerApi` rather
   default). Ten containers are a few GiB.
 - **Windows hosts.** Everything is managed code and runs there in principle (the named pipe for the daemon, Docker's
   static `docker.exe` for Aspire), but none of it has been run on Windows.
-- **Docker's version number.** `aspire doctor` warns when the server's `Version` is below 28. Whether `/version`
-  reports a Docker-like version for that (with Nunkernel's own in `Components`, as Podman does with its API) or only
-  Nunkernel's, and accepts the warning, is to be decided.
+- **Docker's version number.** Decided in milestone 4: `/version` reports a Docker version (`27.5.1-nunkernel`,
+  the one of API 1.47) with Nunkernel's own in `Components`, as Podman does with its API. `aspire doctor` warns
+  below 28; reporting 28 means serving API 1.48 (milestone 5).
 - **crun.** Not run yet (see What was checked). If it runs under kwemu it gives Docker's process semantics
   (groups, capabilities, rlimits, seccomp) for free, and the agent shrinks to setting up the root and the mounts.
 - **Image coverage.** Anything amd64-only is out of reach; that includes SQL Server, which many .NET developers use
