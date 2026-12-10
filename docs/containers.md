@@ -3,9 +3,9 @@
 This document is the research and the design for running OCI (Docker) images on Nunkernel: pulling an image,
 running it as a container, and connecting that to the ecosystem through a Docker-compatible API, so that
 [Aspire](https://aspire.dev) and [Testcontainers for .NET](https://dotnet.testcontainers.org) can use Nunkernel in
-place of Docker. Milestones 1 to 5 are built (see [Milestones](#milestones)): images, containers in helper
-processes, volumes and files, the Engine API daemon and networks, and the `docker` CLI, Testcontainers and Aspire
-run against it; each part has an *As built* note below. What is marked *verified* was run in this repository's
+place of Docker. Milestones 1 to 6 are built (see [Milestones](#milestones)): images, containers in helper
+processes, volumes and files, the Engine API daemon, networks, and machines that are taken apart when they end (their
+kernel kept for the next one), and the `docker` CLI, Testcontainers and Aspire run against it; each part has an *As built* note below. What is marked *verified* was run in this repository's
 guest, with the commands in [Reproducing](#reproducing).
 
 ## In short
@@ -105,7 +105,9 @@ never unloaded (`KernelLoadContext`), and the threads of a stopped machine's tas
 the process exits (architecture.md, Exit). From the 17th machine on, a start takes 1.2 s: past
 `KernelHost.MaxCpus` loads, the precompiled image is loaded again without its native code and the JIT compiles the
 kernel. A host that runs machines for a long time (the daemon) needs either the kernel's instances reused or a
-process per machine: see [Processes](#processes).
+process per machine: see [Processes](#processes). (Milestone 6 made the first: a disposed machine is taken apart and
+its kernel taken by the next machine; 24 machines one after another leave the process at 134 MiB, and each starts in
+0.18 s.)
 
 ### Images for linux/arm64
 
@@ -439,9 +441,24 @@ measurements above show that a process keeps about 85 MiB for every machine it h
   missed. Any engine on the store finds the socket in the state, so `stop`, `kill`, `exec`, `attach` and `rm -f`
   work from any process. The helper ignores SIGINT, SIGHUP and SIGQUIT (the terminal's, not its own), stops the
   container on SIGTERM, ends 60 s after starting if nobody asks for the start, and ends with its container.
-- `Nunkernel.Host` should still learn to tear a machine down (unwind its parked task threads, free its memory) and
-  to reuse a stopped machine's loaded kernel for the next one; until it does, the in-process mode documents its
-  growth.
+- **Tear-down and reuse (milestone 6).** `LinuxMachine.DisposeAsync` takes the machine apart once no thread runs
+  its kernel: it clears the static fields of the kernel's generated code (which reached the machine and everything
+  it holds), frees the guest's memory and hands the loaded kernel to the next machine of the process
+  (architecture.md, Exit, Tear-down). The in-process mode no longer grows by a machine's worth for every container
+  it has run, and a container started in a process that has run one before skips loading the kernel: `alpine true`
+  five times in one process (`ContainerEngine` in process, the precompiled kernel) took 1.1 s for the first and
+  0.7–0.85 s for each of the others from create to exit, and the process grew by 3 MiB a container, where it took
+  1.6–2.2 s for each after the first and grew by 115 MiB a container (710 MiB after the fifth). A helper process
+  runs one container and ends with it (a restart is a new helper), so the daemon's containers gain nothing from it
+  yet; helpers that stay for the next container, a warm one kept ready, would take the kernel as the in-process
+  mode does (later).
+  Measured with machines of `kw.root=base`, 256 MiB, the saved kernel assembly, one after another:
+
+  | | Before | After |
+  |---|---|---|
+  | Process after the 6th machine | 570 MiB, 107 GiB of address space | 121 MiB, 57 GiB (the runtime's reservations) |
+  | Process after the 24th machine | 2,047 MiB (measured with the precompiled image) | 134 MiB |
+  | Start and `true`, 2nd machine on | 1.3–1.45 s (0.27–0.39 s with the precompiled image, 1.2 s from the 17th) | 0.18–0.29 s (either) |
 
 ### The Docker Engine API daemon
 
@@ -753,7 +770,10 @@ Docker shapes (inspect JSON, filters) in `Nunkernel.Containers.DockerApi` rather
    persistent containers across restarts. Tested with `aspire run` on `samples/Nunkernel.Containers.AspireCheck`
    (Redis, PostgreSQL, nginx, a process on the host, containers reaching each other by name), `aspire doctor`,
    Testcontainers' networks, the `docker` CLI's `network` commands.
-6. **Processes.** Machine teardown and kernel reuse in `Nunkernel.Host` (the helper process comes with 2b).
+6. **Processes** (done; see Processes and architecture.md, Exit, Tear-down). Machine tear-down and kernel reuse in
+   `Nunkernel.Host` (the helper process came with 2b): a disposed machine's threads are waited for (an idle CPU of
+   an SMP kernel woken), its kernel's static state is cleared, its memory freed, and its loaded kernel goes to the
+   next machine. Tested with machines in a row and at once, on one CPU and two, and the containers' suites.
 7. **Later.** TTYs (kwtty's TERM option and `Resize`: `docker run -it`, `docker attach`), health checks, stats,
    restart policies, published UDP, `NetStack` subnets, layers as erofs (the erofs writer, `CompositeBlockDevice`,
    overlay in the guest), anonymous volumes for an image's `VOLUME`s, crun or a Native AOT agent, several containers in one

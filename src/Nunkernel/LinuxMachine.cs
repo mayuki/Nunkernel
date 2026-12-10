@@ -210,24 +210,11 @@ public sealed class LinuxMachine : IAsyncDisposable
     {
         _options = options;
         KernelPath = kernelPath;
-        byte[] kernel = File.ReadAllBytes(kernelPath);
-        if (options.Cpus > 1)
-        {
-            // The SMP kernel of the bundle: its kernel patched, with the bundle's initramfs, command line and data disk
-            if (KernelPatch.SmpKernelFromBundle(kernel) is { } smp)
-            {
-                kernel = smp;
-                _patched = true;
-            }
-            else options.Trace?.Invoke($"[host] {kernelPath} carries no SMP kernel");
-        }
-        if (options.EnableGuestCpu)
-        {
-            // The host's engine for guest code is reached from functions of the kernel that are rewritten for it
-            if (KernelCpuHooks.Rewrite(kernel, out string? reason) is { } rewritten) kernel = rewritten;
-            else (options.Log ?? (_ => { }))($"[host] the guest CPU engine cannot be put into {kernelPath}: {reason}");
-        }
-        var module = _module = WasmModule.Parse(kernel);
+        var kernel = ParsedKernel.For(kernelPath, options);
+        _patched = kernel.Patched;
+        foreach (string message in kernel.Traces) options.Trace?.Invoke(message);
+        foreach (string message in kernel.Logs) options.Log?.Invoke(message);
+        var module = _module = kernel.Module;
         var disks = new List<IBlockDevice>();
         try
         {
@@ -467,12 +454,79 @@ public sealed class LinuxMachine : IAsyncDisposable
         return await _completion.Task.ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Stops the machine if it runs and takes it apart: once its threads have unwound, its memory is freed and its
+    /// compiled kernel is kept for the next machine of the process (<see cref="KernelHost.TearDownAsync"/>), so a
+    /// process that runs machine after machine does not grow, and the next machine starts without loading the kernel.
+    /// </summary>
     public async ValueTask DisposeAsync()
     {
         if (!_completion.Task.IsCompleted) await StopAsync().ConfigureAwait(false);
+        await _host.TearDownAsync().ConfigureAwait(false);
         _host.Dispose();
         // A request still running fails with EIO; the kernel is gone anyway
         foreach (var d in _ownedDisks) d.Dispose();
+    }
+
+    /// <summary>The machine has been taken apart by <see cref="DisposeAsync"/>: its memory is freed and its kernel kept for the next machine.</summary>
+    public bool IsTornDown => _host.IsTornDown;
+
+    /// <summary>
+    /// The compiled kernels of this process: loaded, taken again by a machine from one that was disposed, and kept for
+    /// the next machine (<see cref="KernelHost.ReuseStatistics"/>).
+    /// </summary>
+    public static KernelReuseStatistics KernelReuse => KernelHost.ReuseStatistics;
+
+    /// <summary>
+    /// A kernel file as machines run it, parsed once per process: the file's own kernel or the SMP kernel it carries
+    /// (<see cref="LinuxMachineOptions.Cpus"/>), rewritten for the guest CPU engine or not. A machine's compiled kernel is
+    /// bound to the module it was parsed into, and kept for the next machine of the same module, so machines share
+    /// the module as well as the time and the memory its parse takes. A file that changes is parsed again.
+    /// </summary>
+    private sealed record ParsedKernel(WasmModule Module, bool Patched, string[] Traces, string[] Logs)
+    {
+        private const int Kept = 4;
+        private static readonly Lock s_lock = new();
+        private static readonly List<(string Key, ParsedKernel Kernel)> s_parsed = [];
+
+        public static ParsedKernel For(string path, LinuxMachineOptions options)
+        {
+            var file = new FileInfo(path);
+            bool smp = options.Cpus > 1, cpu = options.EnableGuestCpu;
+            string key = $"{file.FullName}|{file.Length}|{file.LastWriteTimeUtc.Ticks}|smp={smp}|cpu={cpu}";
+            lock (s_lock)
+            {
+                if (s_parsed.FindIndex(p => p.Key == key) is var found and >= 0) return s_parsed[found].Kernel;
+                var kernel = Parse(path, smp, cpu);
+                if (s_parsed.Count == Kept) s_parsed.RemoveAt(0);
+                s_parsed.Add((key, kernel));
+                return kernel;
+            }
+        }
+
+        private static ParsedKernel Parse(string path, bool smp, bool cpu)
+        {
+            byte[] kernel = File.ReadAllBytes(path);
+            bool patched = false;
+            List<string> traces = [], logs = [];
+            if (smp)
+            {
+                // The SMP kernel of the bundle: its kernel patched, with the bundle's initramfs, command line and data disk
+                if (KernelPatch.SmpKernelFromBundle(kernel) is { } patchedKernel)
+                {
+                    kernel = patchedKernel;
+                    patched = true;
+                }
+                else traces.Add($"[host] {path} carries no SMP kernel");
+            }
+            if (cpu)
+            {
+                // The host's engine for guest code is reached from functions of the kernel that are rewritten for it
+                if (KernelCpuHooks.Rewrite(kernel, out string? reason) is { } rewritten) kernel = rewritten;
+                else logs.Add($"[host] the guest CPU engine cannot be put into {path}: {reason}");
+            }
+            return new ParsedKernel(WasmModule.Parse(kernel), patched, [.. traces], [.. logs]);
+        }
     }
 
     // ---- Guest programs ----

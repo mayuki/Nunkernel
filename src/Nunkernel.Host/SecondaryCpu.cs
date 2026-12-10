@@ -25,10 +25,12 @@ internal sealed class SecondaryCpu
     private readonly long _idle;
     private TaskSwitcher? _tasks;
     private readonly GuestCpuHost.Seat? _cpuSeat;
+    private readonly KernelThreads _threads;
 
-    public SecondaryCpu(KernelHost host, WasiHost wasi, KernelOptions options, int number, long idle, JitHost jit)
+    public SecondaryCpu(KernelHost host, WasiHost wasi, KernelOptions options, int number, long idle, JitHost jit, KernelThreads threads)
     {
         _host = host;
+        _threads = threads;
         _wasi = wasi;
         _options = options;
         Number = number;
@@ -43,16 +45,35 @@ internal sealed class SecondaryCpu
 
     /// <summary>
     /// Starts the CPU's first thread, which instantiates <paramref name="kernel"/> (once it is compiled) and enters the
-    /// kernel with the CPU's idle task. The kernel waits for the CPU to come online itself.
+    /// kernel with the CPU's idle task. The kernel waits for the CPU to come online itself. The caller has counted the
+    /// thread in (<see cref="KernelThreads.TryEnter"/>); it leaves when it ends.
     /// </summary>
     public void Start(Task<CompiledModule> kernel, long initFlag)
     {
-        var thread = new Thread(() => Run(kernel, initFlag), Math.Max(_options.TaskStackSize, 64 * 1024 * 1024))
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                Run(kernel, initFlag);
+            }
+            finally
+            {
+                _threads.Leave();
+            }
+        }, Math.Max(_options.TaskStackSize, 64 * 1024 * 1024))
         {
             IsBackground = true,
             Name = $"kernel CPU {Number}",
         };
-        thread.Start();
+        try
+        {
+            thread.Start();
+        }
+        catch
+        {
+            _threads.Leave();
+            throw;
+        }
     }
 
     private void Run(Task<CompiledModule> kernel, long initFlag)
@@ -81,7 +102,7 @@ internal sealed class SecondaryCpu
             Jit.Attach(instance);
             _cpuSeat?.Attach(instance);
             Volatile.Write(ref _tasks, new TaskSwitcher(instance.GetFunction<Action<long, long>>("ret_from_fork"), _host.OnTrap, _host.Fatal,
-                _options.TaskStackSize, _options.PlaceTasks));
+                _options.TaskStackSize, _options.PlaceTasks, threads: _threads));
             if (_host.Result is not null) return;
             instance.GetFunction<Action<long>>("kw_secondary_entry")(_idle);
             _host.Fatal($"CPU {Number}: kw_secondary_entry returned");
