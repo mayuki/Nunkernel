@@ -1736,8 +1736,10 @@ kwemu's JIT do nothing, and without the kernel side's assembly the machine does 
 when such a kernel is loaded, so its saved assembly (`kernel/unkernel.cil.dll`) is what runs: with `--cpu-native`
 the rewritten kernel was compiled at every start, a second or two.
 
-**Checks.** The script builds the same file twice, byte for byte. The kernel boots and says of itself what it
-said (`/proc/cpuinfo`, the features of its banner line).
+**Checks.** The script builds the same file twice, byte for byte, and with `--kwemu` (Zig 0.16.0) the kernel the
+repository had before but for 172 bytes: the revision of the patched linker in the banner, which is another in
+every build of that linker, and what follows from it. That one runs on kwemu's JIT as before. The kernel without
+kwemu boots and says of itself what the other said (`/proc/cpuinfo`, the features of its banner line).
 The shell's workloads take what they took, on x64 code and on CIL, with one CPU and with two (awk 0.56 to 0.63 s
 and 1.27 to 1.38; the same instructions, 16.45 G); `--no-jit` runs them in the interpreter with no block made.
 Node.js's script prints the eleven hashes it printed on the kernel with kwemu, in 9.2 s on x64 code and 30.0 s on
