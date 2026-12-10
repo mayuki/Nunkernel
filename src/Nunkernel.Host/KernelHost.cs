@@ -130,6 +130,14 @@ public sealed record KernelOptions
     /// snapshot's: <see cref="MemoryMiB"/>, <see cref="CommandLine"/> and <see cref="Initrd"/> do not apply.
     /// </summary>
     public KernelSnapshot? Restore { get; init; }
+
+    /// <summary>
+    /// With <see cref="Restore"/>: the host directory for each mount the snapshot has (<see cref="VsockSnapshot.Mounts"/>),
+    /// by guest path and read-only as it was. Each mount continues on it with its open files opened again by path
+    /// (<see cref="KernelHost.RestoredMounts"/>); a restore without one for each mount of the snapshot, or with one for
+    /// a path the snapshot has nothing mounted at, is refused.
+    /// </summary>
+    public IReadOnlyList<HostMount> RestoreMounts { get; init; } = [];
 }
 
 /// <summary>The time spent in each start-up phase.</summary>
@@ -195,6 +203,10 @@ public sealed class KernelHost : IDisposable
     private SnapshotWaiter? _snapshotWaiter;
     private int _snapshotting;
     private bool _restored;
+    // The 9p server of host directories mounted in the guest (MountAsync), made on first use
+    private readonly Lock _fileServerLock = new();
+    private P9Server? _fileServer;
+    private readonly List<P9Export> _restoredMounts = [];
 
     public KernelHost(WasmModule module, KernelOptions options)
     {
@@ -292,6 +304,19 @@ public sealed class KernelHost : IDisposable
     public long Idles => Interlocked.Read(ref _idles);
 
     public void Log(string message) => (_options.Log ?? (m => Console.Error.WriteLine(m)))(message);
+
+    /// <summary>The 9p server of the host directories mounted in the guest (vsock port 564), started on first use.</summary>
+    internal P9Server FileServer
+    {
+        get
+        {
+            var vsock = Vsock ?? throw new InvalidOperationException("host directories need the vsock device (EnableVsock)");
+            lock (_fileServerLock) return _fileServer ??= new P9Server(vsock, m => _options.Log?.Invoke(m));
+        }
+    }
+
+    /// <summary>The mounts a restore continued (<see cref="KernelOptions.RestoreMounts"/>), in the snapshot's order.</summary>
+    internal IReadOnlyList<P9Export> RestoredMounts => _restoredMounts;
 
     internal void Trace(string message) => _options.Trace?.Invoke(message);
 
@@ -722,10 +747,19 @@ public sealed class KernelHost : IDisposable
             FailSnapshot(waiter, new SnapshotException($"snapshot: errno {-result}{(who is { Length: > 0 } and not "-" ? $", {who} did not park" : "")}"));
             return 0;
         }
-        string[] busy = [.. new[] { _block.Busy ? "block requests" : null, _shm.SnapshotBlocker() }.OfType<string>()];
+        // A mount's connection survives the restore, so neither it nor the packets queued for the guest may hold data
+        var fileServer = Volatile.Read(ref _fileServer);
+        bool mounts = fileServer?.HasExports == true;
+        string[] busy = [.. new[]
+        {
+            _block.Busy ? "block requests in flight" : null,
+            _shm.SnapshotBlocker() is { } shm ? $"{shm} in flight" : null,
+            mounts ? fileServer!.SnapshotBlocker() : null,
+            mounts && _vsockDevice.HasQueued ? "vsock packets on the way to the guest" : null,
+        }.OfType<string>()];
         if (busy.Length > 0)
         {
-            FailSnapshot(waiter, new SnapshotException($"snapshot: {string.Join(", ", busy)} in flight"));
+            FailSnapshot(waiter, new SnapshotException($"snapshot: {string.Join(", ", busy)}"));
             return -EBUSY;
         }
         long start = Stopwatch.GetTimestamp();
@@ -751,7 +785,12 @@ public sealed class KernelHost : IDisposable
             ConsoleSize = Volatile.Read(ref _consoleSize),
             Input = PendingConsoleInput(),
             Disks = disks,
-            Devices = new DeviceSnapshots { Vsock = _vsockDevice.SaveState(), Network = _net.SaveState(), Shm = _shm.SaveState() },
+            Devices = new DeviceSnapshots
+            {
+                Vsock = _vsockDevice.SaveState() is { } vsock && mounts ? vsock with { Mounts = fileServer!.Save() } : _vsockDevice.SaveState(),
+                Network = _net.SaveState(),
+                Shm = _shm.SaveState(),
+            },
         };
         Trace($"[host] snapshot: {snapshot.Memory.StoredBytes / 1048576.0:F1} MiB of {snapshot.Memory.Size / 1048576} MiB kept ({freeBytes / 1048576.0:F1} MiB free left out), copied in {Stopwatch.GetElapsedTime(start).TotalMilliseconds:F0} ms");
         if (waiter.Options.Commit is { } commit) return HoldForCommit(waiter, snapshot, commit);
@@ -831,6 +870,18 @@ public sealed class KernelHost : IDisposable
             throw new SnapshotException($"snapshot: {devices}");
         if (_options.Gpu is not null) throw new SnapshotException("snapshot: the snapshot has no graphics card, but this machine is given one");
         if (!SupportsSnapshots) throw new SnapshotException("snapshot: this kernel cannot resume one (no kw_resume)");
+        var saved = snapshot.Devices.Vsock?.Mounts ?? [];
+        foreach (var m in saved)
+        {
+            var given = _options.RestoreMounts.FirstOrDefault(g => g.GuestPath == m.GuestPath)
+                ?? throw new SnapshotException($"snapshot: the snapshot has {m.HostDirectory} mounted at {m.GuestPath}, which this machine is not given (RestoreMounts)");
+            if (given.ReadOnly != m.ReadOnly) throw new SnapshotException($"snapshot: the mount at {m.GuestPath} is {(m.ReadOnly ? "" : "not ")}read-only in the snapshot");
+            if (!Directory.Exists(given.HostDirectory)) throw new SnapshotException($"snapshot: the mount at {m.GuestPath}: {given.HostDirectory} is not a directory");
+        }
+        foreach (var g in _options.RestoreMounts)
+        {
+            if (!saved.Any(m => m.GuestPath == g.GuestPath)) throw new SnapshotException($"snapshot: nothing is mounted at {g.GuestPath} in the snapshot");
+        }
     }
 
     /// <summary>
@@ -849,7 +900,18 @@ public sealed class KernelHost : IDisposable
         if (size == 0) _consoleSize = snapshot.ConsoleSize;
         _memory!.WriteU32(_irqAddr, resized ? 1u << IrqConsole : 0);
         _wasi!.ContinueMonotonicFrom(snapshot.MonotonicNanoseconds);
-        if (snapshot.Devices.Vsock is { } vsock) _vsockDevice.RestoreState(vsock);
+        if (snapshot.Devices.Vsock is { } vsock)
+        {
+            _vsockDevice.RestoreState(vsock);
+            // The mounts: the host ends of their connections, which the kernel keeps (it resets every other)
+            foreach (var m in vsock.Mounts)
+            {
+                var given = _options.RestoreMounts.First(g => g.GuestPath == m.GuestPath);
+                var fileSystem = new HostDirectoryFileSystem(given.HostDirectory);
+                _restoredMounts.Add(FileServer.Restore(m, fileSystem, Vsock!.Adopt(m.Connection)));
+            }
+            _vsockDevice.KeepConnections(vsock.Mounts.Select(m => (m.Connection.RemotePort, m.Connection.LocalPort)));
+        }
         if (snapshot.Devices.Network is { } network) _net.RestoreState(network);
         if (snapshot.Devices.Shm is { } shm) _shm.RestoreState(shm);
         if (snapshot.Input.Length > 0) SendInput(snapshot.Input);

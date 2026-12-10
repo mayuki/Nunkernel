@@ -16,6 +16,8 @@ namespace Nunkernel.Host;
 /// (<see cref="ISnapshotBlockDevice"/>), and a restore refuses a disk that changed since. The devices keep what the
 /// kernel told their host side once (<see cref="DeviceSnapshots"/>). Connections do not survive a restore: the kernel
 /// resets its vsock connections, and the network stack answers TCP segments of flows it does not know with a reset.
+/// Host directories mounted in the guest do (<see cref="VsockSnapshot.Mounts"/>): the kernel keeps their connections,
+/// and the restored host serves them on, given the same directories (<see cref="KernelOptions.RestoreMounts"/>).
 /// </remarks>
 public sealed class KernelSnapshot
 {
@@ -349,6 +351,14 @@ public sealed record DeviceSnapshots
                 json.WriteStartObject();
                 json.WriteNumber("cid", v.GuestCid);
                 json.WriteNumber("rxMax", v.RxMax);
+                if (v.Mounts.Count > 0)
+                {
+                    json.WriteStartObject("mounts");
+                    json.WriteStartArray("mounts");
+                    foreach (var m in v.Mounts) m.Write(json);
+                    json.WriteEndArray();
+                    json.WriteEndObject();
+                }
                 json.WriteEndObject();
             }
         }
@@ -401,6 +411,11 @@ public sealed record DeviceSnapshots
         {
             vsock = v.ValueKind == JsonValueKind.Object
                 ? new VsockSnapshot(true, v.GetProperty("cid").GetUInt32(), v.GetProperty("rxMax").GetUInt32())
+                {
+                    Mounts = v.TryGetProperty("mounts", out var ms) && ms.ValueKind == JsonValueKind.Object && ms.TryGetProperty("mounts", out var list)
+                        ? [.. list.EnumerateArray().Select(MountSnapshot.Read)]
+                        : [],
+                }
                 : new VsockSnapshot(false, 0, 0);
         }
         if (d.TryGetProperty("network", out var n))
@@ -443,7 +458,121 @@ public sealed record DeviceSnapshots
 }
 
 /// <summary>kwvsock's host side in a snapshot: the guest's CID and the largest packet it takes, once its driver started.</summary>
-public sealed record VsockSnapshot(bool Started, uint GuestCid, uint RxMax);
+public sealed record VsockSnapshot(bool Started, uint GuestCid, uint RxMax)
+{
+    /// <summary>The host directories mounted in the guest, whose connections the restored kernel keeps.</summary>
+    public IReadOnlyList<MountSnapshot> Mounts { get; init; } = [];
+}
+
+/// <summary>
+/// A host directory mounted in the guest (<c>LinuxMachine.MountAsync</c>), as a snapshot keeps it: where, from which
+/// directory (for messages: a restore is given the directory again), and its 9p session with its open files and vsock
+/// connection, which a restore takes over.
+/// </summary>
+public sealed record MountSnapshot(string GuestPath, string HostDirectory, bool ReadOnly)
+{
+    internal string Export { get; init; } = "";
+    internal VsockConnectionSnapshot Connection { get; init; } = new(0, 0, 0, 0, 0, 0, 0, 0);
+    internal int MessageSize { get; init; }
+    internal IReadOnlyList<P9FidSnapshot> Fids { get; init; } = [];
+
+    // The layout of upstream's mounts (path, readOnly, export: name, conn, msize, fids), with the host directory
+    internal void Write(Utf8JsonWriter json)
+    {
+        json.WriteStartObject();
+        json.WriteString("path", GuestPath);
+        json.WriteBoolean("readOnly", ReadOnly);
+        json.WriteString("host", HostDirectory);
+        json.WriteStartObject("export");
+        json.WriteString("name", Export);
+        json.WriteStartObject("conn");
+        var c = Connection;
+        json.WriteNumber("localPort", c.LocalPort);
+        json.WriteNumber("remotePort", c.RemotePort);
+        json.WriteNumber("rxCnt", c.RxCnt);
+        json.WriteNumber("fwdCnt", c.FwdCnt);
+        json.WriteNumber("sentFwd", c.SentFwd);
+        json.WriteNumber("peerBufAlloc", c.PeerBufAlloc);
+        json.WriteNumber("peerFwdCnt", c.PeerFwdCnt);
+        json.WriteNumber("txCnt", c.TxCnt);
+        json.WriteEndObject();
+        json.WriteNumber("msize", MessageSize);
+        json.WriteStartArray("fids");
+        foreach (var f in Fids)
+        {
+            json.WriteStartObject();
+            json.WriteNumber("fid", f.Fid);
+            json.WriteString("path", f.Path);
+            json.WriteString("type", TypeName(f.Type));
+            if (f.Open && !f.Orphan)
+            {
+                json.WriteStartObject("open");
+                json.WriteBoolean("read", f.Read);
+                json.WriteBoolean("write", f.Write);
+                json.WriteBoolean("append", false);
+                json.WriteEndObject();
+            }
+            if (f.Orphan) json.WriteBoolean("orphan", true);
+            if (f.Gone) json.WriteBoolean("gone", true);
+            if (f.Listing is { } listing)
+            {
+                json.WriteStartArray("dir");
+                foreach (var (name, type) in listing)
+                {
+                    json.WriteStartObject();
+                    json.WriteString("name", name);
+                    json.WriteString("type", TypeName(type));
+                    json.WriteEndObject();
+                }
+                json.WriteEndArray();
+            }
+            json.WriteEndObject();
+        }
+        json.WriteEndArray();
+        json.WriteEndObject();
+        json.WriteEndObject();
+    }
+
+    internal static MountSnapshot Read(JsonElement m)
+    {
+        var e = m.GetProperty("export");
+        var c = e.GetProperty("conn");
+        var fids = new List<P9FidSnapshot>();
+        foreach (var f in e.GetProperty("fids").EnumerateArray())
+        {
+            bool open = f.TryGetProperty("open", out var o) && o.ValueKind == JsonValueKind.Object;
+            bool orphan = f.TryGetProperty("orphan", out var or) && or.ValueKind == JsonValueKind.True;
+            fids.Add(new P9FidSnapshot(f.GetProperty("fid").GetUInt32(), f.GetProperty("path").GetString() ?? "/", TypeOf(f.GetProperty("type").GetString()))
+            {
+                Open = open || orphan,
+                Read = open && o.TryGetProperty("read", out var r) && r.ValueKind == JsonValueKind.True,
+                Write = open && o.TryGetProperty("write", out var w) && w.ValueKind == JsonValueKind.True,
+                Orphan = orphan,
+                Gone = f.TryGetProperty("gone", out var g) && g.ValueKind == JsonValueKind.True,
+                Listing = f.TryGetProperty("dir", out var d) && d.ValueKind == JsonValueKind.Array
+                    ? [.. d.EnumerateArray().Select(x => (x.GetProperty("name").GetString() ?? "", TypeOf(x.GetProperty("type").GetString())))]
+                    : null,
+            });
+        }
+        return new MountSnapshot(m.GetProperty("path").GetString() ?? "", m.TryGetProperty("host", out var h) ? h.GetString() ?? "" : "",
+            m.TryGetProperty("readOnly", out var ro) && ro.ValueKind == JsonValueKind.True)
+        {
+            Export = e.GetProperty("name").GetString() ?? "",
+            Connection = new VsockConnectionSnapshot(c.GetProperty("localPort").GetUInt32(), c.GetProperty("remotePort").GetUInt32(),
+                c.GetProperty("rxCnt").GetUInt32(), c.GetProperty("fwdCnt").GetUInt32(), c.GetProperty("sentFwd").GetUInt32(),
+                c.GetProperty("peerBufAlloc").GetUInt32(), c.GetProperty("peerFwdCnt").GetUInt32(), c.GetProperty("txCnt").GetUInt32()),
+            MessageSize = e.GetProperty("msize").GetInt32(),
+            Fids = fids,
+        };
+    }
+
+    private static string TypeName(P9FileType t) => t switch { P9FileType.Directory => "dir", P9FileType.Symlink => "symlink", _ => "file" };
+
+    private static P9FileType TypeOf(string? name) => name switch { "dir" => P9FileType.Directory, "symlink" => P9FileType.Symlink, _ => P9FileType.File };
+}
+
+/// <summary>A host directory for a mount a snapshot has (<see cref="KernelOptions.RestoreMounts"/>): the mount at <see cref="GuestPath"/> continues on <see cref="HostDirectory"/>.</summary>
+public sealed record HostMount(string HostDirectory, string GuestPath, bool ReadOnly = false);
 
 /// <summary>kwnet's host side in a snapshot: the MAC the guest's driver got, or null if it had not started.</summary>
 public sealed record NetworkSnapshot(byte[]? Mac);

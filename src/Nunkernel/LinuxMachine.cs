@@ -177,10 +177,19 @@ public sealed record LinuxMachineOptions
     /// <see cref="Network"/> with the same MAC, <see cref="EnableShm"/>; no <see cref="Gpu"/>), and runs on the
     /// snapshot's CPUs: <see cref="Cpus"/>, <see cref="MemoryMiB"/>, <see cref="CommandLine"/>,
     /// <see cref="ExtraCommandLine"/> and <see cref="Initrd"/> do not apply. <see cref="LinuxMachine.StartAsync"/> fails
-    /// with a <see cref="SnapshotException"/> naming what does not match. Programs, port forwards and mounts of the old
-    /// machine do not survive (their vsock connections are reset in the guest), nor do the guest's TCP connections.
+    /// with a <see cref="SnapshotException"/> naming what does not match. Mounts survive, given their directories again
+    /// (<see cref="RestoreMounts"/>); programs and port forwards of the old machine do not (their vsock connections are
+    /// reset in the guest), nor do the guest's TCP connections.
     /// </summary>
     public KernelSnapshot? Restore { get; init; }
+    /// <summary>
+    /// With <see cref="Restore"/>: the host directory for each mount the snapshot has (<see cref="VsockSnapshot.Mounts"/>),
+    /// by guest path and read-only as it was. Each continues where it was, with the guest's open files opened again by
+    /// path, and is in <see cref="LinuxMachine.Mounts"/> once the machine started. A restore without one for each mount of
+    /// the snapshot, or with one for a path the snapshot has nothing mounted at, is refused (<see cref="LinuxMachine.MountAsync"/>
+    /// mounts more).
+    /// </summary>
+    public IReadOnlyList<HostMount> RestoreMounts { get; init; } = [];
 }
 
 /// <summary>Statistics of the running kernel.</summary>
@@ -300,6 +309,7 @@ public sealed class LinuxMachine : IAsyncDisposable
             PlaceTasks = options.PlaceTasks,
             GuardedMemory = options.GuardedMemory,
             Restore = options.Restore,
+            RestoreMounts = options.RestoreMounts,
         });
     }
 
@@ -428,6 +438,15 @@ public sealed class LinuxMachine : IAsyncDisposable
             throw;
         }
 
+        if (_host.RestoredMounts.Count > 0)
+        {
+            var server = _host.FileServer;
+            lock (_mountLock)
+            {
+                foreach (var export in _host.RestoredMounts)
+                    _mounts.Add(new GuestMount(this, server, export, ((HostDirectoryFileSystem)export.FileSystem).Root, export.GuestPath!));
+            }
+        }
         lock (_lock)
         {
             if (_state == LinuxMachineState.Starting) _state = LinuxMachineState.Running;
@@ -566,7 +585,18 @@ public sealed class LinuxMachine : IAsyncDisposable
     }
 
     private readonly Lock _mountLock = new();
-    private P9Server? _p9;
+    private readonly List<GuestMount> _mounts = [];
+
+    /// <summary>The host directories mounted in the guest: by <see cref="MountAsync"/>, and those a restore continued (<see cref="LinuxMachineOptions.RestoreMounts"/>).</summary>
+    public IReadOnlyList<GuestMount> Mounts
+    {
+        get { lock (_mountLock) return [.. _mounts]; }
+    }
+
+    internal void Unmounted(GuestMount mount)
+    {
+        lock (_mountLock) _mounts.Remove(mount);
+    }
 
     /// <summary>
     /// Mounts the host directory <paramref name="hostDirectory"/> at <paramref name="guestPath"/> in the guest (9P2000.L
@@ -577,11 +607,10 @@ public sealed class LinuxMachine : IAsyncDisposable
     public async Task<GuestMount> MountAsync(string hostDirectory, string guestPath, bool readOnly = false, CancellationToken cancellationToken = default)
     {
         if (!guestPath.StartsWith('/') || guestPath.Contains('\0')) throw new ArgumentException($"bad guest path {guestPath}", nameof(guestPath));
-        var vsock = RequireVsock();
+        RequireVsock();
         var fileSystem = new HostDirectoryFileSystem(hostDirectory);
-        P9Server server;
-        lock (_mountLock) server = _p9 ??= new P9Server(vsock, _options.Log ?? (_ => { }));
-        var export = server.Add(fileSystem, readOnly);
+        var server = _host.FileServer;
+        var export = server.Add(fileSystem, readOnly, guestPath);
         try
         {
             string[] args = readOnly ? ["9p", export.Name, guestPath, "ro"] : ["9p", export.Name, guestPath];
@@ -603,7 +632,9 @@ public sealed class LinuxMachine : IAsyncDisposable
             server.Remove(export);
             throw;
         }
-        return new GuestMount(this, server, export, fileSystem.Root, guestPath);
+        var mount = new GuestMount(this, server, export, fileSystem.Root, guestPath);
+        lock (_mountLock) _mounts.Add(mount);
+        return mount;
     }
 
     /// <summary>Runs a guest program to completion and collects its output and exit status.</summary>

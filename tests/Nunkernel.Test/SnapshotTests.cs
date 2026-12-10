@@ -270,4 +270,90 @@ public class SnapshotTests
             Assert.Equal("alive\n", await RunAsync(m, "for p in $(cat /tmp/p); do kill -0 $p || exit 1; done; echo alive; kill $(cat /tmp/p)"));
         }
     }
+
+    [Fact]
+    public async Task AMountSurvivesARestoreWithItsOpenFiles()
+    {
+        string dir = Directory.CreateTempSubdirectory("nunkernel-test-").FullName;
+        string other = Directory.CreateTempSubdirectory("nunkernel-test-").FullName;
+        try
+        {
+            File.WriteAllText(Path.Combine(dir, "held.txt"), "held-1\nheld-2\n");
+            KernelSnapshot snapshot;
+            await using (var m = await StartWithShellAsync())
+            {
+                var mount = await m.MountAsync(dir, "/mnt/share", cancellationToken: Token);
+                Assert.Same(mount, Assert.Single(m.Mounts));
+                // The console's shell holds a file open and works in the mount
+                m.SkipConsoleOutput();
+                m.SendConsoleInput("exec 3< /mnt/share/held.txt; read -r l <&3; echo got-$l; cd /mnt/share\r");
+                await m.WaitForConsoleOutputAsync("got-held-1", BootedMachine.CommandTimeout, Token);
+                await m.WaitForConsoleOutputAsync("/mnt/share # ", BootedMachine.CommandTimeout, Token);
+                snapshot = RoundTrip(await m.SnapshotAsync(new SnapshotOptions { Stop = true }, Token));
+            }
+            var saved = Assert.Single(snapshot.Devices.Vsock!.Mounts);
+            Assert.Equal(("/mnt/share", false), (saved.GuestPath, saved.ReadOnly));
+            Assert.Equal(Path.GetFullPath(dir), saved.HostDirectory);
+
+            // Without the directory, or read-only where it was not, the restore is refused
+            await using (var m = BootedMachine.CreateOrSkip(o => o with { Restore = snapshot }))
+            {
+                var e = await Assert.ThrowsAsync<SnapshotException>(() => m.StartAsync(Token));
+                Assert.Contains("mounted at /mnt/share", e.Message);
+            }
+            await using (var m = BootedMachine.CreateOrSkip(o => o with { Restore = snapshot, RestoreMounts = [new HostMount(dir, "/mnt/share", ReadOnly: true)] }))
+                await Assert.ThrowsAsync<SnapshotException>(() => m.StartAsync(Token));
+            await using (var m = BootedMachine.CreateOrSkip(o => o with { Restore = snapshot, RestoreMounts = [new HostMount(dir, "/mnt/share"), new HostMount(other, "/mnt/other")] }))
+                await Assert.ThrowsAsync<SnapshotException>(() => m.StartAsync(Token));
+
+            File.AppendAllText(Path.Combine(dir, "held.txt"), "held-3\n"); // the host changes it meanwhile
+            await using (var m = BootedMachine.CreateOrSkip(o => o with { Restore = snapshot, RestoreMounts = [new HostMount(dir, "/mnt/share")] }))
+            {
+                await m.StartAsync(Token);
+                var mount = Assert.Single(m.Mounts);
+                Assert.Equal(("/mnt/share", Path.GetFullPath(dir)), (mount.GuestPath, mount.HostPath));
+                // The open file reads on from where it was (with the size the guest knew: it looks again at an open)
+                m.SkipConsoleOutput();
+                m.SendConsoleInput("read -r l <&3; echo got-$l; pwd\r");
+                await m.WaitForConsoleOutputAsync("got-held-2", BootedMachine.CommandTimeout, Token);
+                await m.WaitForConsoleOutputAsync("/mnt/share # ", BootedMachine.CommandTimeout, Token);
+                // New requests through the kept connection, both ways
+                await RunAsync(m, "echo from-guest > /mnt/share/new.txt");
+                Assert.Equal("from-guest\n", File.ReadAllText(Path.Combine(dir, "new.txt")));
+                // The host's change shows once the guest's attributes of the file are a second old, as without a snapshot
+                Assert.Equal("held-1\nheld-2\nheld-3\nnew.txt\n", await RunAsync(m, "sleep 1.2; cat /mnt/share/held.txt; ls /mnt/share | grep new"));
+                // Another mount next to it, and the restored one unmounted once nothing uses it
+                await using var second = await m.MountAsync(other, "/mnt/other", cancellationToken: Token);
+                await RunAsync(m, "echo second > /mnt/other/x");
+                Assert.Equal("second\n", File.ReadAllText(Path.Combine(other, "x")));
+                m.SkipConsoleOutput();
+                m.SendConsoleInput("exec 3<&-; cd ~\r");
+                await m.WaitForConsoleOutputAsync("~ # ", BootedMachine.CommandTimeout, Token);
+                await mount.UnmountAsync(Token);
+                Assert.Same(second, Assert.Single(m.Mounts));
+                Assert.Equal("0\n", await RunAsync(m, "grep -c ' /mnt/share ' /proc/mounts || true"));
+
+                // A mount the guest unmounted by itself is not in a snapshot (once its connection ended)
+                await RunAsync(m, "umount /mnt/other");
+                KernelSnapshot? after = null;
+                for (int i = 0; after is null; i++)
+                {
+                    try
+                    {
+                        after = await m.SnapshotAsync(cancellationToken: Token);
+                    }
+                    catch (SnapshotException) when (i < 10)
+                    {
+                        await Task.Delay(200, Token); // its connection is still closing
+                    }
+                }
+                Assert.Empty(after.Devices.Vsock!.Mounts);
+            }
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+            Directory.Delete(other, recursive: true);
+        }
+    }
 }

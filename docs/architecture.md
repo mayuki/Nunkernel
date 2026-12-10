@@ -426,8 +426,7 @@ client talks to the server directly (`cache=readahead`, `metatimeout=1000`: host
 writes reach the host before they return). The first connection that attaches to an export owns it.
 
 Departures from upstream: each connection is served one request at a time, in order (the host calls are short), so
-there is no request window, no Tflush of a running request and no per-request timeout; a mount does not survive a
-snapshot's restore (see Snapshots); and
+there is no request window, no Tflush of a running request and no per-request timeout; and
 .NET gives no inode numbers or hard links, so qid paths are hashes of the path and Tlink answers EPERM.
 
 `HostDirectoryFileSystem` (upstream nodeFs) never follows a symlink on the host: symlinks are listed and read as
@@ -997,7 +996,9 @@ every task at a point where all of its state is in memory, so a snapshot is the 
   free_map, free_bits)` on its own thread: result 0 at the consistent point, with a bitmap of the free pages (a bit
   per 4 KiB page), or an error and the name of the task that did not park. At the consistent point the host refuses
   when requests are in flight (block requests not completed or completions not taken, a kwshm request) and answers
-  `-EBUSY`, which unparks the kernel, and the snapshot fails with a `SnapshotException`. Otherwise it seals the disks
+  `-EBUSY`, which unparks the kernel, and the snapshot fails with a `SnapshotException` (so do a mount that is being
+  mounted, a 9p request not answered yet, and, with a mount, vsock packets queued for the guest: below). Otherwise it
+  seals the disks
   (below) and copies the memory in 64 KiB chunks, leaving out the free pages (zero in the copy) and the chunks that
   are zero, then records the monotonic clock, the console size, the console input the guest had not read and the
   devices' host side. Then:
@@ -1023,7 +1024,7 @@ every task at a point where all of its state is in memory, so a snapshot is the 
   (`random: crng reseeded due to virtual machine fork`).
 - **Devices.** `DeviceSnapshots` keeps what the kernel told a device's host side once and does not tell a restored
   host again: kwvsock's guest CID and largest packet, kwnet's MAC (the network is attached to the restored device),
-  kwshm's exports with their pages (the kernel keeps the pages held). A device is in the snapshot when it was
+  kwshm's exports with their pages (the kernel keeps the pages held), and the mounts (below). A device is in the snapshot when it was
   configured, null inside when its driver had not started (it starts after the restore, as at boot); a restore needs
   the same devices configured. The graphics card is refused.
 - **Disks** are not copied. `ISnapshotBlockDevice` gives each disk's identity, write generation and stamp
@@ -1044,13 +1045,25 @@ every task at a point where all of its state is in memory, so a snapshot is the 
   from, and the repository's kernel carries Nunkernel's patches, so upstream's snapshots and Nunkernel's do not
   cross in practice.
 
-Departures from upstream: mounts, guest programs, port forwards and the guest's TCP connections do not survive a
-restore. Upstream keeps a mount: at the consistent point each 9p session is quiet, so it saves the session's fids
-and its vsock connection's credit state, and a restore takes the connection over and opens the files again by path
-(`VsockDevice.keep`); here the guest's end of a mount is reset with the other vsock connections, and the mount point
-answers `ECONNRESET` until it is unmounted. Network frames and vsock packets queued for the guest do not make a
-snapshot fail as upstream's do: the restored machine starts without them, which is a frame lost on the network
-and nothing on vsock, whose connections are reset. Upstream's detachable terminal sessions (`tty.ts`) and the devices
+- **Mounts** survive a restore, as upstream's (`mounts.ts`, `9p.ts`). At the consistent point every 9p session must
+  be quiet: its reader has answered every byte the guest sent (`P9Server` counts the bytes of the requests it
+  answered against the bytes the vsock connection received), nothing waits in the connection either way, and no vsock
+  packet waits for the guest, since the kernel keeps these connections and a packet lost would break the session.
+  The snapshot keeps each mount's guest path, directory and read-only flag (`VsockSnapshot.Mounts`), its export name,
+  message size and fids (each fid's path and type, how its file was opened, whether the guest removed its path, a
+  directory listing being read) and its connection's ports and credit counters. A restore is given the directory for
+  each guest path again (`RestoreMounts`, CLI `--mount`) and refuses without; before the kernel runs it takes the
+  connection over (`VsockHost.Adopt`) and serves the session on it, its files opened again by path (a file gone, no
+  longer a file, or unlinked by the guest while open answers ESTALE), and tells the kernel to keep exactly these
+  sockets when kwvsock's restore notifier asks (`wasm_driver_vsock_keep`); it resets every other. A mount the guest
+  unmounted by itself is left out. The guest's attribute cache (a second) runs on the restored clock, so a file the
+  host changed meanwhile shows as it does without a snapshot: at the next open, or once its attributes are a second
+  old.
+
+Departures from upstream: guest programs, port forwards and the guest's TCP connections do not survive a restore.
+Network frames, and without a mount vsock packets, queued for the guest do not make a snapshot fail as upstream's
+do: the restored machine starts without them, which is a frame lost on the network and nothing on vsock, whose
+other connections are reset. Upstream's detachable terminal sessions (`tty.ts`) and the devices
 Nunkernel has no host side for (display, input, sound, camera, serial, USB, Bluetooth) are not there either.
 
 Measured on the 4-core container that runs the tests (Release, the precompiled kernel): a snapshot of Alpine with
@@ -1237,8 +1250,8 @@ another day): the emulated CPU is what all of Chromium's threads wait for.
 - `ExtraCommandLine`: parameters appended to the kernel command line (`kw.wayland=1` starts the guest's Wayland relay).
 - Guest programs: `SpawnAsync`, `ExecuteAsync` (the design document's `ExecuteAsync`), `ConnectGuestAsync`, `ForwardPort`.
 - Host directories: `MountAsync` (a `GuestMount` to unmount).
-- Snapshots: `SnapshotAsync(SnapshotOptions)` and `LinuxMachineOptions.Restore` (`KernelSnapshot`: `SaveAsync`,
-  `LoadAsync`, `WriteTo`, `ReadFrom`); see Snapshots.
+- Snapshots: `SnapshotAsync(SnapshotOptions)`, `LinuxMachineOptions.Restore` (`KernelSnapshot`: `SaveAsync`,
+  `LoadAsync`, `WriteTo`, `ReadFrom`) and `RestoreMounts` (the restored mounts are in `Mounts`); see Snapshots.
 - `GuestProcessOptions.User` runs a guest program as another user (CLI `--user`).
 - A stopped machine cannot be restarted; create a new instance.
 
@@ -1297,7 +1310,9 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
   memory copy (free pages and zero chunks left out, a restore clearing what instantiation wrote), the file format
   through a round trip and damaged files refused, a writable image's generations in its sidecar (one per seal,
   stored before the data, another process seeing them), a read-only image known by its content and stamp, an
-  in-memory overlay only until written, and the checks of disks and devices against a snapshot.
+  in-memory overlay only until written, and the checks of disks and devices against a snapshot; a vsock connection
+  kept by a snapshot only while quiet and taken over by another host with its counters, and the connections a
+  restored kernel keeps.
 - `tests/Nunkernel.Wayland.Test` runs the compositor against a scripted relay (`FakeRelay`: link frames in, the
   events and frames that come back), without a guest: the wire and the link's frames, surfaces, xdg-shell and
   positioners, and for linux-dmabuf that the global is offered only where its buffers can be shown, the feedback
@@ -1323,8 +1338,10 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
   size and the console's shell there after a stop and a restore through the file format, with the monotonic clock
   going on from the snapshot; a machine that runs on after one and its snapshot resumed next to it; a commit that
   stops the machine, and a failed and a timed-out one that leave it running; the data disk restored twice while
-  unwritten and then refused (written since, missing, a copy); another kernel build or other devices refused; and
-  two CPUs busy at the snapshot resumed on two.
+  unwritten and then refused (written since, missing, a copy); another kernel build or other devices refused; two
+  CPUs busy at the snapshot resumed on two; and a mount with a file the console's shell holds open and works in,
+  restored on its directory (and refused without it, read-only, or with one more), the file reading on, requests both
+  ways, another mount next to it, the restored one unmounted, and one the guest unmounted itself left out.
 - `tests/Nunkernel.Test` boots the kernel and runs `uname -a`, `cat /proc/meminfo`, `echo`, a pipe into awk, Ctrl-C (`$?` = 130) and `poweroff`
   on the console; runs guest programs (output, exit codes, stdin, signals, timeouts, streaming, guest ports); mounts host directories
   read-write and read-only; keeps a file on the data disk
@@ -1632,6 +1649,6 @@ Features:
   API gives its picture), and the cursor queue is ignored.
 - Disks over HTTP (range requests) and persistent copy-on-write overlays.
 - The memory64 kernel.
-- Host directories, guest programs and port forwards across a snapshot's restore (upstream keeps a mount's 9p session
-  and its vsock connection: see Snapshots).
+- Guest programs and port forwards across a snapshot's restore (upstream keeps its detachable terminal sessions: see
+  Snapshots).
 - Windows x64 / Arm64 testing and CI.

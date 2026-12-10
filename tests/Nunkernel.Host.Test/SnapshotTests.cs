@@ -93,7 +93,24 @@ public class SnapshotTests
             Disks = [new DiskSnapshotState("/x/alpine.erofs", "distro size=1048576 head=0011", 0, "size=1 mtime=2"), new DiskSnapshotState("/x/data.img", "file uid=ab size=4096", 3)],
             Devices = new DeviceSnapshots
             {
-                Vsock = new VsockSnapshot(true, 3, 65536),
+                Vsock = new VsockSnapshot(true, 3, 65536)
+                {
+                    Mounts =
+                    [
+                        new MountSnapshot("/mnt/share", "/home/me/share", ReadOnly: true)
+                        {
+                            Export = "fs2",
+                            Connection = new VsockConnectionSnapshot(564, 1725261452, 365, 365, 300, 262144, 881, 0xFFFFFFF0),
+                            MessageSize = 131072,
+                            Fids =
+                            [
+                                new P9FidSnapshot(0, "/", P9FileType.Directory) { Listing = [(".", P9FileType.Directory), ("a", P9FileType.Symlink)] },
+                                new P9FidSnapshot(4, "/held.txt", P9FileType.File) { Open = true, Read = true },
+                                new P9FidSnapshot(5, "/gone.txt", P9FileType.File) { Open = true, Write = true, Orphan = true, Gone = true },
+                            ],
+                        },
+                    ],
+                },
                 Network = new NetworkSnapshot([0x52, 0x54, 0, 0x12, 0x34, 0x56]),
                 Shm = new ShmSnapshot(true, [new ShmExportSnapshot(7, 3, 2, 8192, [0x10000, 0x11000])]),
             },
@@ -117,7 +134,15 @@ public class SnapshotTests
         Assert.Equal(snapshot.Input, read.Input);
         Assert.Equal(snapshot.Disks, read.Disks);
         Assert.Equal("/x/alpine.erofs", read.DistroDisk?.Name);
-        Assert.Equal(snapshot.Devices.Vsock, read.Devices.Vsock);
+        Assert.Equal((true, 3u, 65536u), (read.Devices.Vsock!.Started, read.Devices.Vsock.GuestCid, read.Devices.Vsock.RxMax));
+        var mount = Assert.Single(read.Devices.Vsock.Mounts);
+        var savedMount = snapshot.Devices.Vsock!.Mounts[0];
+        Assert.Equal(("/mnt/share", "/home/me/share", true, "fs2", 131072), (mount.GuestPath, mount.HostDirectory, mount.ReadOnly, mount.Export, mount.MessageSize));
+        Assert.Equal(savedMount.Connection, mount.Connection);
+        Assert.Equal(3, mount.Fids.Count);
+        Assert.Equal([(".", P9FileType.Directory), ("a", P9FileType.Symlink)], mount.Fids[0].Listing!);
+        Assert.Equal(savedMount.Fids[1], mount.Fids[1]);
+        Assert.Equal(savedMount.Fids[2] with { Write = false }, mount.Fids[2] with { Listing = null }); // an orphan is not opened again
         Assert.Equal(snapshot.Devices.Network!.Mac, read.Devices.Network!.Mac);
         var export = Assert.Single(read.Devices.Shm!.Exports);
         Assert.Equal((7u, 3u, 2u, 8192UL), (export.Id, export.Flags, export.Generation, export.Size));

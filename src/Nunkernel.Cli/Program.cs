@@ -65,6 +65,35 @@ if ((opts.Exec is not null || opts.Forwards.Count > 0 || opts.Mounts.Count > 0) 
     return 2;
 }
 
+// --mount HOSTDIR:GUESTPATH[:ro]: 9p over vsock. A restore continues the snapshot's mounts on the directories given
+// for their paths; the others are mounted once the guest's kwtty server is up
+var mountSpecs = new List<(string Spec, HostMount Mount)>();
+foreach (var spec in opts.Mounts)
+{
+    bool ro = spec.EndsWith(":ro", StringComparison.Ordinal);
+    string body = ro ? spec[..^3] : spec;
+    int split = body.LastIndexOf(":/", StringComparison.Ordinal);
+    if (split <= 0)
+    {
+        Console.Error.WriteLine($"[host] --mount HOSTDIR:GUESTPATH[:ro], not {spec}");
+        return 2;
+    }
+    string hostDir = body[..split], guestPath = body[(split + 1)..];
+    if (!Directory.Exists(hostDir))
+    {
+        Console.Error.WriteLine($"[host] --mount: no directory {hostDir}");
+        return 2;
+    }
+    mountSpecs.Add((spec, new HostMount(hostDir, guestPath, ro)));
+}
+var savedMounts = restore?.Devices.Vsock?.Mounts ?? [];
+var restoreMounts = mountSpecs.Where(m => savedMounts.Any(s => s.GuestPath == m.Mount.GuestPath)).ToList();
+if (savedMounts.FirstOrDefault(s => !restoreMounts.Any(m => m.Mount.GuestPath == s.GuestPath)) is { } missing)
+{
+    Console.Error.WriteLine($"[host] --restore: the snapshot has {missing.HostDirectory} mounted at {missing.GuestPath}{(missing.ReadOnly ? " (read-only)" : "")}; give it again: --mount {missing.HostDirectory}:{missing.GuestPath}{(missing.ReadOnly ? ":ro" : "")}");
+    return 2;
+}
+
 // --distro NAME|FILE|none: by default alpine, unless the boot is a custom one (--initrd, --append or --disk); a
 // restore's default is the image the snapshot names (or none)
 bool customBoot = opts.Initrd is not null || opts.Append is not null || opts.Disks.Count > 0;
@@ -181,6 +210,7 @@ await using var machine = LinuxMachine.Create(new LinuxMachineOptions
     GuardedMemory = !opts.CheckedMemory,
     Network = network,
     Restore = restore,
+    RestoreMounts = [.. restoreMounts.Select(m => m.Mount)],
     ConsoleCaptureLimit = 0,
     Log = msg => Console.Error.WriteLine(msg),
     Trace = opts.Verbose ? msg => Console.Error.WriteLine(msg) : null,
@@ -225,24 +255,14 @@ foreach (var spec in opts.Forwards)
     }
 }
 
-// --mount HOSTDIR:GUESTPATH[:ro]: 9p over vsock, mounted once the guest's kwtty server is up
+// The mounts that are not the snapshot's, once the guest's kwtty server is up
 var mounts = new List<Task<GuestMount?>>();
-foreach (var spec in opts.Mounts)
+foreach (var m in machine.Mounts)
 {
-    bool ro = spec.EndsWith(":ro", StringComparison.Ordinal);
-    string body = ro ? spec[..^3] : spec;
-    int split = body.LastIndexOf(":/", StringComparison.Ordinal);
-    if (split <= 0)
-    {
-        Console.Error.WriteLine($"[host] --mount HOSTDIR:GUESTPATH[:ro], not {spec}");
-        return 2;
-    }
-    string hostDir = body[..split], guestPath = body[(split + 1)..];
-    if (!Directory.Exists(hostDir))
-    {
-        Console.Error.WriteLine($"[host] --mount: no directory {hostDir}");
-        return 2;
-    }
+    if (opts.Verbose || opts.Exec is null) Console.Error.WriteLine($"\r[host] mounted {m.HostPath} at {m.GuestPath}{(m.ReadOnly ? " (read-only)" : "")} (from the snapshot)");
+}
+foreach (var (spec, (hostDir, guestPath, ro)) in mountSpecs.Except(restoreMounts))
+{
     mounts.Add(Task.Run(async () =>
     {
         try
@@ -486,8 +506,9 @@ internal sealed record CliOptions
                              {save=FILE} = save a snapshot of the machine to FILE and run on, {suspend=FILE} = save
                              it and stop)
           --restore FILE     resume a snapshot instead of booting: the same kernel, --disk and --data images (unchanged
-                             since), devices (--no-net, --no-vsock, --shm) and CPUs; the distro image is the one the
-                             snapshot names unless --distro is given; --mem, --initrd and --append do not apply
+                             since), devices (--no-net, --no-vsock, --shm) and CPUs, and a --mount for each of its
+                             mounts (the same guest path, :ro as it was); the distro image is the one the snapshot
+                             names unless --distro is given; --mem, --initrd and --append do not apply
           --timeout SECONDS  stop after SECONDS (exit code 124)
           -v, --verbose      timings and statistics
           --save-assembly PATH
@@ -498,8 +519,8 @@ internal sealed record CliOptions
         Interactive when stdin is a terminal; Ctrl-] quits.
         Snapshots: a writable --disk or --data image gets an IMAGE.kwsnap with its write generation when a snapshot
         first includes it; a restore refuses an image written after the snapshot, and the first write after a restore
-        makes the snapshot unrestorable. --mount and --forward sessions and the guest's TCP connections do not survive
-        a restore (the guest's ends are reset).
+        makes the snapshot unrestorable. Mounts survive a restore, with the files the guest has open; --exec and
+        --forward sessions and the guest's TCP connections do not (the guest's ends are reset).
         Exit codes: 0 power off, 1 halt, 2 restart, 124 timeout, 253 panic, 254 trap, 255 fatal.
         """;
 

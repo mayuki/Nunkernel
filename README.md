@@ -63,12 +63,13 @@ Milestones M0–M7 of the design document work, and the precompiled kernel of M8
   clients run, and with the graphics card's 3D, GL apps render on the host's GPU (linux-dmabuf): Chromium composites
   and rasterizes there.
 - **Snapshots**: a running machine is saved (its memory without the pages the kernel reports free: 23 MiB of a
-  256 MiB base shell, in 25 ms) and resumed in another machine or process, its programs where they were. Disks are
-  not copied but checked: a restore refuses a disk written since the snapshot.
+  256 MiB base shell, in 25 ms) and resumed in another machine or process, its programs where they were, host
+  directories still mounted with the files the guest has open. Disks are not copied but checked: a restore refuses a
+  disk written since the snapshot.
 - A public API, `LinuxMachine`.
 
 Not supported yet: host commands run by the guest, pty sessions over vsock, sound and the other devices,
-the memory64 kernel, host directories and connections across a snapshot's restore; the Windows clipboard and input methods for GUI apps. The 3D of the graphics card is
+the memory64 kernel, guest programs, port forwards and connections across a snapshot's restore; the Windows clipboard and input methods for GUI apps. The 3D of the graphics card is
 built for Windows on arm64 as for x64, but has only run on x64.
 See [docs/architecture.md](docs/architecture.md).
 
@@ -151,7 +152,7 @@ As upstream's CLI, it boots Alpine with networking by default. Started from a te
 | `--precompile` | Run the kernel precompiled to native code (ReadyToRun): guest code runs about 5% faster without the guest JIT and, with it, a tenth faster right after the start and 3% once warm, and the kernel boots in a second. The first run builds the image (about 10 s) and downloads crossgen2 once; the image is cached per kernel |
 | `--checked-memory` | Check every guest memory access against the bounds. By default 8 GiB of address space is reserved behind the guest memory and accesses are unchecked, which is markedly faster; an access out of bounds (a kernel or JIT bug) then ends the process with an access violation instead of the "trap" exit |
 | `--input "TEXT"` | Text to type into the console. `\n` is Enter, `^C` is Ctrl-C, `{N}` waits N seconds, `{save=FILE}` saves a snapshot of the machine to FILE and lets it run on, `{suspend=FILE}` saves one and stops the machine once the file is written |
-| `--restore FILE` | Resume a snapshot instead of booting. It needs the same kernel, `--disk` and `--data` images unchanged since, the same devices (`--no-net`, `--no-vsock`, `--shm`) and the snapshot's CPUs; the distro image is the one the snapshot names unless `--distro` is given; `--mem`, `--initrd` and `--append` do not apply |
+| `--restore FILE` | Resume a snapshot instead of booting. It needs the same kernel, `--disk` and `--data` images unchanged since, the same devices (`--no-net`, `--no-vsock`, `--shm`), the snapshot's CPUs, and a `--mount` for each of its mounts (the same guest path, `:ro` as it was; other `--mount`s are mounted as at boot); the distro image is the one the snapshot names unless `--distro` is given; `--mem`, `--initrd` and `--append` do not apply |
 | `--timeout SECONDS` | Stop after SECONDS (exit code 124) |
 | `-v`, `--verbose` | Timings, statistics (the guest JIT's too) and host diagnostics |
 | `--save-assembly PATH` | Compile the kernel to CIL, save it as an assembly and exit (what `eng/update-kernel` does for `kernel/unkernel.cil.dll`); with `--no-kernel-split`, with every function whole; with `--cpus` above 1, the SMP kernel (`kernel/unkernel.smp.cil.dll`) |
@@ -169,14 +170,15 @@ dotnet run --project src/Nunkernel.Cli -c Release -- --mount .:/work --exec 'ls 
 ```
 
 ```bash
-dotnet run --project src/Nunkernel.Cli -c Release -- --data data.img --input 'echo hello > /tmp/note\n{2}{suspend=alpine.snap}'
-dotnet run --project src/Nunkernel.Cli -c Release -- --data data.img --restore alpine.snap --exec 'cat /tmp/note'
+dotnet run --project src/Nunkernel.Cli -c Release -- --data data.img --mount work:/work --input 'echo hello > /tmp/note\n{4}{suspend=alpine.snap}'
+dotnet run --project src/Nunkernel.Cli -c Release -- --data data.img --mount work:/work --restore alpine.snap --exec 'cat /tmp/note; ls /work'
 ```
 
 A writable `--disk` or `--data` image gets an `IMAGE.kwsnap` next to it with its write generation, the first time a
 snapshot includes it; the guest's first write after a snapshot or restore starts a new generation, and the snapshot
-can no longer be restored with that image. Mounts, port forwards and the guest's TCP connections do not survive a
-restore (the guest's ends are reset); mount and forward again.
+can no longer be restored with that image. Mounts survive a restore, given their directories again, with the files
+the guest has open; `--exec` sessions, port forwards and the guest's TCP connections do not (the guest's ends are
+reset).
 
 The exit codes match the upstream CLI: 0 power off, 1 halt, 2 restart, 124 timeout, 253 panic, 254 trap, 255 host error.
 With `--exec` the exit code is the command's.
@@ -295,7 +297,8 @@ The console API (`SendConsoleInput`, `WaitForConsoleOutputAsync`) automates the 
 unrestorable with that disk), with `Stop` it stops right after the copy, and with `Commit` it waits at the snapshot
 point while the snapshot is stored and stops only once that succeeded (a failed or timed-out commit throws
 `SnapshotCommitException` and the machine runs on). Disks in a snapshot are `ISnapshotBlockDevice`s: `FileBlockDevice`,
-and a `MemoryBlockDevice` as long as nothing wrote it.
+and a `MemoryBlockDevice` as long as nothing wrote it. A restore continues the snapshot's mounts on the directories
+given in `RestoreMounts` (`new HostMount(hostDirectory, guestPath)`), listed in `machine.Mounts`.
 `Gpu = new VirtioGpuOptions { Virgl = VirglMode.Preferred }` offers the guest a graphics card, with 3D where the host
 can (`machine.Gpu`: the display's picture and its frames, a resource's picture read back from the GPU, counters).
 

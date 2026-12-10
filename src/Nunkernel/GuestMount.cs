@@ -47,6 +47,7 @@ public sealed class GuestMount : IAsyncDisposable
         }
         Interlocked.Exchange(ref _unmounted, 1);
         _server.Remove(_export);
+        _machine.Unmounted(this);
     }
 
     public async ValueTask DisposeAsync()
@@ -58,6 +59,7 @@ public sealed class GuestMount : IAsyncDisposable
         catch (Exception ex) when (ex is GuestMountException or GuestProcessException or InvalidOperationException)
         {
             _server.Remove(_export);
+            _machine.Unmounted(this);
         }
     }
 }

@@ -19,6 +19,8 @@ internal sealed class VsockDevice
     private readonly Lock _lock = new();
     private readonly Queue<byte[]> _toGuest = new();
     private bool _closed;
+    // The connections (guest port, host port) a restored kernel keeps
+    private HashSet<(uint Guest, uint Host)> _keep = [];
     // The kernel's driver started (Init), with the guest's CID and the largest packet it takes: what a snapshot keeps
     private bool _started;
     private uint _guestCid, _rxMax;
@@ -91,9 +93,24 @@ internal sealed class VsockDevice
 
     /// <summary>
     /// After a restore the kernel resets every connected socket except those the host keeps (its park restore notifier
-    /// asks). The host keeps none: a restored host has none of the old connections.
+    /// asks): the mounts' (<see cref="KeepConnections"/>), whose host ends the restored host took over.
     /// </summary>
-    public int Keep(int guestPort, int hostPort) => 0;
+    public int Keep(int guestPort, int hostPort)
+    {
+        lock (_lock) return _keep.Contains(((uint)guestPort, (uint)hostPort)) ? 1 : 0;
+    }
+
+    /// <summary>A restore, before the kernel runs: the connections (guest port, host port) the kernel keeps.</summary>
+    public void KeepConnections(IEnumerable<(uint Guest, uint Host)> connections)
+    {
+        lock (_lock) _keep = [.. connections];
+    }
+
+    /// <summary>Packets wait for the guest (at a snapshot's consistent point: a kept connection would lose them).</summary>
+    public bool HasQueued
+    {
+        get { lock (_lock) return _toGuest.Count > 0; }
+    }
 
     public int RxLength()
     {
