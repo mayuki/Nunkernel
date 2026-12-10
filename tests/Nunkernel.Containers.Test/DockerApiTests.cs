@@ -232,6 +232,92 @@ public sealed class DockerApiTests(DockerApiFixture fixture) : IClassFixture<Doc
     }
 
     [Fact]
+    public async Task RunsTerminalsAsDockerRunAndExecWithTtyDo()
+    {
+        await PullAsync();
+        // docker run -it: create with a terminal and its size, attach with stdin, start, resize
+        string id = await CreateAsync(new JsonObject
+        {
+            ["Image"] = Image,
+            ["Cmd"] = new JsonArray("sh", "-c", "stty size; tty; read line; echo got=$line; stty size; while true; do sleep 0.1; done"),
+            ["Tty"] = true,
+            ["OpenStdin"] = true,
+            ["StdinOnce"] = true,
+            ["AttachStdin"] = true,
+            ["AttachStdout"] = true,
+            ["AttachStderr"] = true,
+            ["HostConfig"] = new JsonObject { ["ConsoleSize"] = new JsonArray(30, 100) },
+        });
+        try
+        {
+            var text = new StringBuilder();
+            await using (var attach = await HijackAsync($"containers/{id}/attach?stream=1&stdin=1&stdout=1&stderr=1", null))
+            {
+                Assert.Equal(204, (await SendAsync(HttpMethod.Post, $"containers/{id}/start")).Status);
+                await ReadUntilAsync(attach, text, "30 100\r\n");
+                Assert.Equal(200, (await SendAsync(HttpMethod.Post, $"containers/{id}/resize?h=40&w=120")).Status);
+                await attach.WriteAsync("hi\r"u8.ToArray(), Token);
+                await ReadUntilAsync(attach, text, "40 120\r\n");
+                // The detach keys end the attachment, not the container
+                await attach.WriteAsync(new byte[] { 0x10, 0x11 }, Token);
+                byte[] rest = new byte[256];
+                while (await attach.ReadAsync(rest, Token).AsTask().WaitAsync(TimeSpan.FromSeconds(30), Token) > 0) { }
+            }
+            string[] lines = text.ToString().Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+            Assert.Equal("30 100", lines[0]);
+            Assert.StartsWith("/dev/pts/", lines[1]);
+            Assert.Equal(["hi", "got=hi", "40 120"], lines[2..]);
+            var (_, inspect) = await SendAsync(HttpMethod.Get, $"containers/{id}/json");
+            Assert.True(inspect!["State"]!["Running"]!.GetValue<bool>());
+            Assert.True(inspect["Config"]!["Tty"]!.GetValue<bool>());
+            Assert.Equal("[30,100]", inspect["HostConfig"]!["ConsoleSize"]!.ToJsonString());
+
+            // docker exec -it: a terminal of its own, its size at the start, resized as it runs; raw output
+            var (status, exec) = await SendAsync(HttpMethod.Post, $"containers/{id}/exec", new JsonObject
+            {
+                ["Cmd"] = new JsonArray("sh", "-c", "stty size; echo err >&2; read l; stty size"),
+                ["Tty"] = true,
+                ["AttachStdin"] = true,
+                ["AttachStdout"] = true,
+                ["AttachStderr"] = true,
+                ["ConsoleSize"] = new JsonArray(10, 70),
+            });
+            Assert.Equal(201, status);
+            string execId = exec!["Id"]!.GetValue<string>();
+            var execText = new StringBuilder();
+            await using (var stream = await HijackAsync($"exec/{execId}/start", new JsonObject { ["Detach"] = false, ["Tty"] = true, ["ConsoleSize"] = new JsonArray(10, 70) }))
+            {
+                await ReadUntilAsync(stream, execText, "err\r\n");
+                Assert.Equal(200, (await SendAsync(HttpMethod.Post, $"exec/{execId}/resize?h=11&w=71")).Status);
+                await stream.WriteAsync("x\r"u8.ToArray(), Token);
+                byte[] buffer = new byte[256];
+                int n;
+                while ((n = await stream.ReadAsync(buffer, Token).AsTask().WaitAsync(TimeSpan.FromSeconds(30), Token)) > 0) execText.Append(Encoding.UTF8.GetString(buffer, 0, n));
+            }
+            Assert.Equal(["10 70", "err", "x", "11 71"], execText.ToString().Split("\r\n", StringSplitOptions.RemoveEmptyEntries));
+            var (_, execInspect) = await SendAsync(HttpMethod.Get, $"exec/{execId}/json");
+            Assert.Equal(0, execInspect!["ExitCode"]!.GetValue<int>());
+            Assert.True(execInspect["ProcessConfig"]!["tty"]!.GetValue<bool>());
+        }
+        finally
+        {
+            await SendAsync(HttpMethod.Delete, $"containers/{id}?force=1");
+        }
+    }
+
+    /// <summary>Reads a raw stream (a terminal's) into <paramref name="text"/> until it has <paramref name="expected"/>.</summary>
+    private static async Task ReadUntilAsync(Stream stream, StringBuilder text, string expected)
+    {
+        byte[] buffer = new byte[4096];
+        while (!text.ToString().Contains(expected, StringComparison.Ordinal))
+        {
+            int n = await stream.ReadAsync(buffer, Token).AsTask().WaitAsync(TimeSpan.FromSeconds(30), Token);
+            if (n == 0) throw new EndOfStreamException($"the stream ended before \"{expected}\": \"{text}\"");
+            text.Append(Encoding.UTF8.GetString(buffer, 0, n));
+        }
+    }
+
+    [Fact]
     public async Task CopiesArchivesWithAbsoluteNamesAndStatsPaths()
     {
         await PullAsync();

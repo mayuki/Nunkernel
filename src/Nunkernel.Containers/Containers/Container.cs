@@ -50,7 +50,14 @@ public sealed class Container : IAsyncDisposable
     public Task KillAsync(string signal = "SIGKILL", CancellationToken cancellationToken = default)
         => _service.KillAsync(Id, signal, cancellationToken);
 
-    /// <summary>Starts a process in the running container (<c>docker exec</c>) on pipes.</summary>
+    /// <summary>
+    /// Changes the size of the main process's terminal (<see cref="ContainerSpec.Tty"/>); nothing for a container without
+    /// one, or that is not running.
+    /// </summary>
+    public Task ResizeAsync(int columns, int rows, CancellationToken cancellationToken = default)
+        => _service.ResizeAsync(Id, new TerminalSize(columns, rows).Validate("terminal size"), cancellationToken);
+
+    /// <summary>Starts a process in the running container (<c>docker exec</c>), on pipes or on a terminal (<see cref="ContainerExecOptions.Tty"/>).</summary>
     public Task<ContainerProcess> StartExecAsync(IReadOnlyList<string> command, ContainerExecOptions? options = null, CancellationToken cancellationToken = default)
         => _service.StartExecAsync(Id, command, options, cancellationToken);
 

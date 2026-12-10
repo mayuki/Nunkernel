@@ -111,7 +111,9 @@ init)
 	$bb mknod -m 666 dev/urandom c 1 9
 	$bb mknod -m 666 dev/tty c 5 0
 	$bb mkdir -p dev/pts dev/shm dev/mqueue
-	$bb mount -t devpts -o newinstance,ptmxmode=0666,mode=620,gid=5,nosuid,noexec devpts dev/pts 2>/dev/null
+	# The machine's devpts (gid=5,mode=620,ptmxmode=666, as Docker mounts it): the machine is the container's, and the
+	# terminals kwtty makes for the container's processes are there, so that ttyname() finds them
+	$bb mount --bind /dev/pts dev/pts 2>/dev/null || $bb mount -t devpts -o newinstance,ptmxmode=0666,mode=620,gid=5,nosuid,noexec devpts dev/pts 2>/dev/null
 	$bb ln -s pts/ptmx dev/ptmx
 	$bb mount -t tmpfs -o nosuid,nodev,noexec,mode=1777,size=65536k shm dev/shm
 	$bb mount -t mqueue -o nosuid,nodev,noexec mqueue dev/mqueue 2>/dev/null

@@ -12,7 +12,7 @@ internal static class ExecEndpoints
         router.Map("POST", "/containers/{id}/exec", CreateAsync);
         router.Map("POST", "/exec/{id}/start", StartAsync);
         router.Map("GET", "/exec/{id}/json", InspectAsync);
-        router.Map("POST", "/exec/{id}/resize", c => { Get(c); return c.NoContentAsync(200); });
+        router.Map("POST", "/exec/{id}/resize", ResizeAsync);
     }
 
     private static ExecInstance Get(ApiContext context)
@@ -46,8 +46,11 @@ internal static class ExecEndpoints
             AttachStdout = Json.Bool(body, "AttachStdout"),
             AttachStderr = Json.Bool(body, "AttachStderr"),
             Tty = Json.Bool(body, "Tty"),
+            ConsoleSize = DockerSpecs.ParseConsoleSize(Json.Array(body, "ConsoleSize")),
+            DetachKeys = Json.Str(body, "DetachKeys") is { Length: > 0 } keys ? keys : null,
             Privileged = Json.Bool(body, "Privileged"),
         };
+        DetachKeys.Parse(exec.DetachKeys);
         context.State.Execs[exec.Id] = exec;
         context.State.Events.Publish("container", $"exec_create: {string.Join(' ', command)}", info.Id, EventHub.ContainerAttributes(info));
         await context.JsonAsync(new JsonObject { ["Id"] = exec.Id }, 201);
@@ -58,6 +61,9 @@ internal static class ExecEndpoints
         var exec = Get(context);
         var body = await context.ReadJsonAsync();
         bool detach = Json.Bool(body, "Detach");
+        // The start's Tty is the create's (Docker takes either); its ConsoleSize, the size to start with
+        bool tty = exec.Tty || Json.Bool(body, "Tty");
+        var size = DockerSpecs.ParseConsoleSize(Json.Array(body, "ConsoleSize")) ?? exec.ConsoleSize;
         if (!exec.TryBegin()) throw new DockerApiException(409, $"Exec {exec.Id} has already run");
         var container = context.Engine.Containers.Get(exec.ContainerId);
         var info = container.Info;
@@ -70,13 +76,17 @@ internal static class ExecEndpoints
                 Environment = exec.Environment.Count > 0 ? exec.Environment : null,
                 WorkingDirectory = exec.WorkingDirectory,
                 User = exec.User,
+                Tty = tty,
+                ConsoleSize = size,
             }, CancellationToken.None);
         }
-        catch
+        catch (Exception e)
         {
             exec.End(126);
+            exec.Started.TrySetException(e);
             throw;
         }
+        exec.Started.TrySetResult(process);
         context.State.Events.Publish("container", $"exec_start: {string.Join(' ', exec.Command)}", info.Id, EventHub.ContainerAttributes(info));
 
         if (detach)
@@ -97,21 +107,30 @@ internal static class ExecEndpoints
             return;
         }
 
-        var hijacked = await context.Response.HijackAsync(StreamFramer.ContentTypeFor(exec.Tty));
-        var framer = new StreamFramer(hijacked, multiplexed: !exec.Tty);
-        await using (process)
+        var hijacked = await context.Response.HijackAsync(StreamFramer.ContentTypeFor(tty));
+        var framer = new StreamFramer(hijacked, multiplexed: !tty);
+        // With a terminal, the end of the client's input or the detach keys in it end the attachment, not the process,
+        // whose output then goes nowhere until it ends
+        var detached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (exec.AttachStdin) _ = PumpInputAsync(hijacked, process.StandardInput, tty ? DetachKeys.Parse(exec.DetachKeys) : null, detached);
+        else await process.StandardInput.DisposeAsync();
+        var finished = Task.Run(async () =>
         {
-            if (exec.AttachStdin) _ = PumpInputAsync(hijacked, process.StandardInput);
-            else await process.StandardInput.DisposeAsync();
-            // With a terminal, both outputs are one raw stream
-            var stdout = CopyAsync(process.StandardOutput, exec.AttachStdout, StreamFramer.Stdout);
-            var stderr = CopyAsync(process.StandardError, exec.AttachStderr, exec.Tty ? StreamFramer.Stdout : StreamFramer.Stderr);
-            var status = await process.Exited;
-            await Task.WhenAll(stdout, stderr).WaitAsync(TimeSpan.FromSeconds(10)).ContinueWith(_ => { });
-            // The exit code is there before the client sees the end (it inspects next)
-            exec.End(status.ExitCode);
-            context.State.Events.Publish("container", "exec_die", info.Id, ExecAttributes(info, exec));
-        }
+            await using (process)
+            {
+                // With a terminal, both outputs are one raw stream
+                var stdout = CopyAsync(process.StandardOutput, exec.AttachStdout, StreamFramer.Stdout);
+                var stderr = CopyAsync(process.StandardError, exec.AttachStderr, tty ? StreamFramer.Stdout : StreamFramer.Stderr);
+                ContainerExitStatus status;
+                try { status = await process.Exited; }
+                catch (Exception e) when (e is ContainerException or GuestProcessException) { status = new ContainerExitStatus(255); }
+                await Task.WhenAll(stdout, stderr).WaitAsync(TimeSpan.FromSeconds(10)).ContinueWith(_ => { });
+                // The exit code is there before the client sees the end (it inspects next)
+                exec.End(status.ExitCode);
+                context.State.Events.Publish("container", "exec_die", info.Id, ExecAttributes(info, exec));
+            }
+        });
+        await Task.WhenAny(finished, detached.Task);
         hijacked.CloseWrite();
 
         async Task CopyAsync(Stream source, bool attached, byte streamType)
@@ -123,7 +142,7 @@ internal static class ExecEndpoints
                 int n;
                 while ((n = await source.ReadAsync(buffer)) > 0)
                 {
-                    if (!attached || clientGone) continue;
+                    if (!attached || clientGone || detached.Task.IsCompleted) continue;
                     try { await framer.WriteAsync(streamType, buffer.AsMemory(0, n)); }
                     catch (Exception e) when (e is IOException or ObjectDisposedException) { clientGone = true; }
                 }
@@ -134,23 +153,47 @@ internal static class ExecEndpoints
         }
     }
 
+    // An exec's terminal (h and w), once it has started (Docker waits for that up to 5 s: the client resizes as it starts)
+    private static async Task ResizeAsync(ApiContext context)
+    {
+        var exec = Get(context);
+        long rows = context.QueryLong("h") ?? 0, columns = context.QueryLong("w") ?? 0;
+        if (rows is < 0 or > 0xFFFF || columns is < 0 or > 0xFFFF) throw new FormatException($"invalid terminal size {columns}x{rows}");
+        ContainerProcess process;
+        try { process = await exec.Started.Task.WaitAsync(TimeSpan.FromSeconds(5), context.Aborted); }
+        catch (TimeoutException) { throw new DockerApiException(500, "timeout waiting for exec session ready"); }
+        catch (Exception e) when (e is not OperationCanceledException) { throw new DockerApiException(409, $"Exec {exec.Id} did not start: {e.Message}"); }
+        if (rows > 0 && columns > 0 && process.IsTerminal && exec.Running)
+        {
+            try { await process.ResizeAsync((int)columns, (int)rows, context.Aborted); }
+            catch (Exception e) when (e is IOException or ObjectDisposedException or Nunkernel.Devices.VsockException or System.Net.Sockets.SocketException) { } // it ended meanwhile
+        }
+        await context.NoContentAsync(200);
+    }
+
     private static Dictionary<string, string> ExecAttributes(ContainerInfo info, ExecInstance exec)
         => new(EventHub.ContainerAttributes(info)) { ["execID"] = exec.Id, ["exitCode"] = exec.ExitCode?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "" };
 
-    // What the client sends goes to the process until the client closes its side (or the connection ends)
-    private static async Task PumpInputAsync(HijackedStream connection, Stream input)
+    // What the client sends goes to the process until the client closes its side (or the connection ends), which
+    // closes the process's input; with a terminal (detach keys given), that or the keys end the attachment instead
+    private static async Task PumpInputAsync(HijackedStream connection, Stream input, byte[]? detachKeys, TaskCompletionSource detached)
     {
         try
         {
-            await connection.CopyToAsync(input);
+            if (detachKeys is not null) await DetachKeys.CopyAsync(connection, input, detachKeys);
+            else await connection.CopyToAsync(input);
         }
         catch (Exception e) when (e is IOException or ObjectDisposedException or OperationCanceledException or InvalidOperationException)
         {
         }
         finally
         {
-            try { await input.DisposeAsync(); }
-            catch (Exception) { }
+            if (detachKeys is not null) detached.TrySetResult();
+            else
+            {
+                try { await input.DisposeAsync(); }
+                catch (Exception) { }
+            }
         }
     }
 
@@ -161,7 +204,7 @@ internal static class ExecEndpoints
         {
             ["CanRemove"] = false,
             ["ContainerID"] = exec.ContainerId,
-            ["DetachKeys"] = "",
+            ["DetachKeys"] = exec.DetachKeys ?? "",
             ["ExitCode"] = exec.ExitCode,
             ["ID"] = exec.Id,
             ["OpenStderr"] = exec.AttachStderr,
@@ -196,7 +239,12 @@ internal sealed class ExecInstance
     public bool AttachStdout { get; init; }
     public bool AttachStderr { get; init; }
     public bool Tty { get; init; }
+    public TerminalSize? ConsoleSize { get; init; }
+    public string? DetachKeys { get; init; }
     public bool Privileged { get; init; }
+
+    /// <summary>The process, once it has started (for resizing its terminal).</summary>
+    public TaskCompletionSource<ContainerProcess> Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public bool Running => Volatile.Read(ref _state) == 1;
 

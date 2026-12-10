@@ -48,10 +48,16 @@ public sealed record ContainerSpec
     public bool OpenStdin { get; init; }
 
     /// <summary>
-    /// Asked for a terminal (<c>-t</c>): recorded, and what the Docker API frames output by (raw, not multiplexed); the
-    /// process gets no terminal yet.
+    /// Run the main process on a pseudo-terminal (<c>-t</c>): what it writes to stdout and stderr is one stream
+    /// (<see cref="ContainerStream.StandardOutput"/>), its input goes through the terminal (Ctrl-C is SIGINT for its
+    /// foreground process group), its environment has <c>TERM=xterm</c> unless it sets TERM, and
+    /// <see cref="Container.ResizeAsync"/> changes the terminal's size. Closing its standard input does not end its
+    /// input (a terminal has none).
     /// </summary>
     public bool Tty { get; init; }
+
+    /// <summary>The size of the main process's terminal when it starts (<see cref="Tty"/>); default 80 by 24.</summary>
+    public TerminalSize? ConsoleSize { get; init; }
 
     /// <summary>The signal <see cref="Container.StopAsync"/> sends first; default: the image's, else SIGTERM.</summary>
     public string? StopSignal { get; init; }
@@ -143,6 +149,16 @@ public sealed class ContainerPathNotFoundException(string path) : Exception($"no
 /// <param name="Protocol">Only <c>tcp</c>.</param>
 public sealed record PortBinding(int ContainerPort, int HostPort = 0, string? HostIp = null, string Protocol = "tcp");
 
+/// <summary>The size of a terminal, in characters.</summary>
+public sealed record TerminalSize(int Columns, int Rows)
+{
+    /// <summary>A terminal's size when none is given.</summary>
+    public static TerminalSize Default { get; } = new(80, 24);
+
+    internal TerminalSize Validate(string what)
+        => Columns is >= 1 and <= 0xFFFF && Rows is >= 1 and <= 0xFFFF ? this : throw new FormatException($"invalid {what}: {Columns}x{Rows}");
+}
+
 /// <summary>A process to run in a running container (<c>docker exec</c>).</summary>
 public sealed record ContainerExecOptions
 {
@@ -154,6 +170,16 @@ public sealed record ContainerExecOptions
 
     /// <summary>The user; default: the container's.</summary>
     public string? User { get; init; }
+
+    /// <summary>
+    /// Run it on a pseudo-terminal (<c>docker exec -t</c>): its stdout and stderr are one stream (on
+    /// <see cref="ContainerProcess.StandardOutput"/>), <c>TERM=xterm</c> unless the environment sets TERM, and
+    /// <see cref="ContainerProcess.ResizeAsync"/> changes the size.
+    /// </summary>
+    public bool Tty { get; init; }
+
+    /// <summary>The terminal's size when it starts (<see cref="Tty"/>); default 80 by 24.</summary>
+    public TerminalSize? ConsoleSize { get; init; }
 }
 
 /// <summary>What a process run in a container printed and ended with.</summary>

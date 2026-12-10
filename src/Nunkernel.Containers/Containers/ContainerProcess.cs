@@ -1,17 +1,20 @@
 namespace Nunkernel.Containers;
 
-/// <summary>A process in a container (<c>docker exec</c>), on pipes.</summary>
+/// <summary>A process in a container (<c>docker exec</c>), on pipes or on a terminal (<see cref="ContainerExecOptions.Tty"/>).</summary>
 public sealed class ContainerProcess : IAsyncDisposable
 {
     private readonly Func<ValueTask>? _dispose;
+    private readonly Func<TerminalSize, CancellationToken, Task>? _resize;
 
-    internal ContainerProcess(Stream standardInput, Stream standardOutput, Stream standardError, Task<ContainerExitStatus> exited, Func<ValueTask>? dispose)
+    internal ContainerProcess(Stream standardInput, Stream standardOutput, Stream standardError, Task<ContainerExitStatus> exited, Func<ValueTask>? dispose,
+        Func<TerminalSize, CancellationToken, Task>? resize = null)
     {
         StandardInput = standardInput;
         StandardOutput = standardOutput;
         StandardError = standardError;
         Exited = exited;
         _dispose = dispose;
+        _resize = resize;
     }
 
     internal static ContainerProcess FromGuest(GuestProcess process)
@@ -21,10 +24,14 @@ public sealed class ContainerProcess : IAsyncDisposable
             var status = await process.Exited;
             return new ContainerExitStatus(status.ShellExitCode, status.Signal);
         }
-        return new ContainerProcess(process.StandardInput, process.StandardOutput, process.StandardError, ExitedAsync(), process.DisposeAsync);
+        return new ContainerProcess(process.StandardInput, process.StandardOutput, process.StandardError, ExitedAsync(), process.DisposeAsync,
+            process.IsTerminal ? (size, cancellationToken) => process.ResizeAsync(size.Columns, size.Rows, cancellationToken) : null);
     }
 
-    /// <summary>Its standard input: dispose it to close the process's.</summary>
+    /// <summary>Whether it runs on a terminal (its stderr then comes on <see cref="StandardOutput"/>).</summary>
+    public bool IsTerminal => _resize is not null;
+
+    /// <summary>Its standard input: dispose it to close the process's (on a terminal, disposing it does nothing).</summary>
     public Stream StandardInput { get; }
 
     public Stream StandardOutput { get; }
@@ -33,6 +40,13 @@ public sealed class ContainerProcess : IAsyncDisposable
 
     /// <summary>Completes when it exits.</summary>
     public Task<ContainerExitStatus> Exited { get; }
+
+    /// <summary>Changes the size of its terminal (it gets SIGWINCH).</summary>
+    /// <exception cref="InvalidOperationException">It runs on pipes.</exception>
+    public Task ResizeAsync(int columns, int rows, CancellationToken cancellationToken = default)
+        => _resize is { } resize
+            ? resize(new TerminalSize(columns, rows).Validate("terminal size"), cancellationToken)
+            : throw new InvalidOperationException("the process runs on pipes, not a terminal");
 
     public ValueTask DisposeAsync() => _dispose?.Invoke() ?? ValueTask.CompletedTask;
 }

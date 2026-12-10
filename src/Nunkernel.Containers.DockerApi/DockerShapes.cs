@@ -111,6 +111,7 @@ public static class DockerShapes
                 ["PortBindings"] = bindings,
                 ["RestartPolicy"] = new JsonObject { ["Name"] = "no", ["MaximumRetryCount"] = 0 },
                 ["AutoRemove"] = c.AutoRemove,
+                ["ConsoleSize"] = new JsonArray(c.ConsoleSize?.Rows ?? 0, c.ConsoleSize?.Columns ?? 0),
                 ["Memory"] = (long)c.MemoryMiB * 1024 * 1024,
                 ["NanoCpus"] = (long)c.Cpus * 1_000_000_000,
                 ["Privileged"] = false,

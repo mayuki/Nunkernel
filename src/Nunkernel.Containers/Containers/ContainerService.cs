@@ -97,6 +97,7 @@ public sealed partial class ContainerService
             mounts.Add(mountRecord);
         }
         if (spec.MemoryMiB is < 128) throw new ArgumentOutOfRangeException(nameof(spec), "a container has at least 128 MiB of memory");
+        spec.ConsoleSize?.Validate("console size");
         var (networkMode, joins) = PlanNetworks(spec);
 
         List<string> entrypoint, cmd;
@@ -166,6 +167,7 @@ public sealed partial class ContainerService
                 AutoRemove = spec.AutoRemove,
                 Mounts = mounts,
                 NetworkMode = networkMode,
+                ConsoleSize = spec.Tty ? spec.ConsoleSize : null,
             },
             State = new ContainerStateRecord { Status = ContainerStatus.Created },
         };
@@ -423,7 +425,7 @@ public sealed partial class ContainerService
         string socket = await HelperClient.LaunchAsync(helper, _store, id, _options, cancellationToken);
         // Attached before the start, so that no output is missed
         ContainerAttachment? attachment = output is not null || info.OpenStdin
-            ? await HelperClient.AttachAsync(socket, info.OpenStdin, output, cancellationToken)
+            ? await HelperClient.AttachAsync(socket, info.OpenStdin, output, cancellationToken, terminal: info.Tty)
             : null;
         try
         {
@@ -492,10 +494,12 @@ public sealed partial class ContainerService
             }
 
             log = new ContainerLog(LogPath(id));
-            var env = record.Config.Env.Any(e => e.StartsWith("HOSTNAME=", StringComparison.Ordinal))
-                ? record.Config.Env
-                : [.. record.Config.Env, "HOSTNAME=" + record.Config.Hostname];
-            var main = await sandbox.StartAsync(record.Config.Hostname, new ExecSpec(record.Config.Args, env, record.Config.WorkingDir, record.Config.User), cancellationToken);
+            var env = new List<string>(record.Config.Env);
+            if (!env.Any(e => e.StartsWith("HOSTNAME=", StringComparison.Ordinal))) env.Add("HOSTNAME=" + record.Config.Hostname);
+            if (record.Config.Tty && !env.Any(e => e.StartsWith("TERM=", StringComparison.Ordinal))) env.Add("TERM=xterm");
+            var terminal = record.Config.Tty ? record.Host.ConsoleSize ?? TerminalSize.Default : null;
+            var main = await sandbox.StartAsync(record.Config.Hostname, new ExecSpec(record.Config.Args, env, record.Config.WorkingDir, record.Config.User),
+                terminal is null ? null : new GuestTerminal(terminal.Columns, terminal.Rows), cancellationToken);
             if (!record.Config.OpenStdin) await main.StandardInput.DisposeAsync();
 
             var running = new RunningContainer(sandbox, main, log, output) { Locks = locks };
@@ -860,8 +864,26 @@ public sealed partial class ContainerService
                 WorkingDirectory = options?.WorkingDirectory,
                 User = options?.User,
                 Stdin = true,
+                Tty = options?.Tty ?? false,
+                Columns = options?.ConsoleSize?.Columns ?? 0,
+                Rows = options?.ConsoleSize?.Rows ?? 0,
             }, cancellationToken);
         return ContainerProcess.FromGuest(await StartGuestExecAsync(id, command, options, cancellationToken));
+    }
+
+    internal async Task ResizeAsync(string id, TerminalSize size, CancellationToken cancellationToken)
+    {
+        if (Inspect(id) is { Status: not ContainerStatus.Running } or { Tty: false }) return;
+        if (HelperSocketOf(id) is { } socket)
+        {
+            await HelperClient.RequestAsync(socket, new HelperRequest { Op = "resize", Columns = size.Columns, Rows = size.Rows }, null, cancellationToken);
+            return;
+        }
+        if (GetRunning(id) is { Main: { IsTerminal: true, Exited.IsCompleted: false } main })
+        {
+            try { await main.ResizeAsync(size.Columns, size.Rows, cancellationToken); }
+            catch (Exception e) when (e is Nunkernel.Devices.VsockException or ObjectDisposedException) { } // it ended meanwhile
+        }
     }
 
     /// <summary>Starts a process in a container this process runs.</summary>
@@ -878,14 +900,21 @@ public sealed partial class ContainerService
             if (existing >= 0) env[existing] = $"{key}={value}";
             else env.Add($"{key}={value}");
         }
+        GuestTerminal? terminal = null;
+        if (options?.Tty == true)
+        {
+            if (!env.Any(e => e.StartsWith("TERM=", StringComparison.Ordinal))) env.Add("TERM=xterm");
+            var size = options.ConsoleSize?.Validate("console size") ?? TerminalSize.Default;
+            terminal = new GuestTerminal(size.Columns, size.Rows);
+        }
         return await running.Sandbox.ExecAsync(new ExecSpec(command, env,
-            options?.WorkingDirectory ?? record.Config.WorkingDir, options?.User ?? record.Config.User), cancellationToken);
+            options?.WorkingDirectory ?? record.Config.WorkingDir, options?.User ?? record.Config.User), terminal, cancellationToken);
     }
 
     internal async Task<ContainerAttachment> AttachAsync(string id, ContainerOutputHandler? output, bool stdin, CancellationToken cancellationToken)
     {
         if (HelperSocketOf(id) is { } socket)
-            return await HelperClient.AttachAsync(socket, stdin && Inspect(id).OpenStdin, output, cancellationToken);
+            return await HelperClient.AttachAsync(socket, stdin && Inspect(id).OpenStdin, output, cancellationToken, terminal: Inspect(id).Tty);
         var running = RequireRunningHere(id);
         if (output is not null) running.AddOutput(output);
         async Task<ContainerExitStatus?> ExitedAsync() => running.Completion is { } completion ? await completion : null;

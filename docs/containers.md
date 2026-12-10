@@ -3,9 +3,10 @@
 This document is the research and the design for running OCI (Docker) images on Nunkernel: pulling an image,
 running it as a container, and connecting that to the ecosystem through a Docker-compatible API, so that
 [Aspire](https://aspire.dev) and [Testcontainers for .NET](https://dotnet.testcontainers.org) can use Nunkernel in
-place of Docker. Milestones 1 to 6 are built (see [Milestones](#milestones)): images, containers in helper
-processes, volumes and files, the Engine API daemon, networks, and machines that are taken apart when they end (their
-kernel kept for the next one), and the `docker` CLI, Testcontainers and Aspire run against it; each part has an *As built* note below. What is marked *verified* was run in this repository's
+place of Docker. Milestones 1 to 6 and the terminals of milestone 7 are built (see [Milestones](#milestones)):
+images, containers in helper processes, volumes and files, the Engine API daemon, networks, machines that are taken
+apart when they end (their kernel kept for the next one), and terminals (`run -it`, `attach`, `exec -it`), and the
+`docker` CLI, Testcontainers and Aspire run against it; each part has an *As built* note below. What is marked *verified* was run in this repository's
 guest, with the commands in [Reproducing](#reproducing).
 
 ## In short
@@ -305,6 +306,14 @@ are the ones verified above.
   on the host reaches the guest's 127.0.0.1, where a server bound to 0.0.0.0 or 127.0.0.1 accepts it, and a
   container's `/proc/net/tcp` shows its own listeners (Testcontainers' internal port check reads it).
 - **Pause** freezes the container's cgroup (`cgroup.freeze`); **top** is `ps` in the namespace.
+- **Terminals** (milestone 7). A container or exec with `Tty` runs on a pseudo-terminal of kwtty (no PIPES; see
+  architecture.md, vsock and guest programs): the size from `ConsoleSize` (80x24 without one), `TERM=xterm` added
+  as Docker adds it unless the environment sets `TERM`. `init` bind-mounts the machine's `/dev/pts` into the root
+  (Docker's options there too: `gid=5,mode=620,ptmxmode=666`), so the terminal kwtty opened is the container's
+  `/dev/pts/0`; a new devpts instance (the fallback) would not show it. kwtty's session leader is the agent's
+  shell, so `exec.sh` runs the program under `setsid -c` when its stdin is a terminal: the program leads a session
+  of its own with the terminal as its controlling one, and Ctrl-C reaches it (and not the agent's shell, which
+  would otherwise end the session with exit code 4).
 
 What shell cannot do well: supplementary groups and capability sets for the user (`nsenter -S/-G` would set uid and
 gid only; Docker also sets the user's groups from the image's `/etc/group` and a default capability set), seccomp
@@ -474,8 +483,9 @@ the foreground; `nunc context` prints the `DOCKER_HOST` line and the `docker con
 - **Wire details.** JSON in either case (clients send `TTY`, `HostIp`); errors as `{"message"}` with Docker's
   statuses (404 for unknown objects, which clients branch on; 409 for a name in use or a running container) and
   Docker's message texts where clients match them (`No such container`, `... is already in progress`).
-  Attach and exec start hijack the connection: 101 with `Upgrade: tcp`, then the raw stream, multiplexed with 8-byte headers unless the container has a TTY. An exec's exit code is set before
-  its stream is closed.
+  Attach and exec start hijack the connection: 101 with `Upgrade: tcp`, then the raw stream, multiplexed with
+  8-byte headers unless the container (or the exec) has a TTY. An exec's exit code is set before its stream is
+  closed.
 - **Endpoints.** What Testcontainers, the `docker` CLI's common commands and Aspire's DCP use:
 
 | Area | Endpoints |
@@ -520,7 +530,7 @@ the foreground; `nunc context` prints the `DOCKER_HOST` line and the `docker con
   5 moved to API 1.48 and `28.0.4-nunkernel` (below).
 - **Containers.** Create maps the body to a `ContainerSpec` (`DockerSpecs.FromCreateBody`): `Image`, `Cmd`,
   `Entrypoint` (`[""]` clears the image's), `Env`, `WorkingDir`, `User`, `Hostname`, `Labels`, `ExposedPorts`,
-  `Tty` (recorded; output framed raw, no terminal yet), `OpenStdin`, `StopSignal`, `StopTimeout`, `Volumes`
+  `Tty` (a terminal since milestone 7, below), `OpenStdin`, `StopSignal`, `StopTimeout`, `Volumes`
   (anonymous volumes); `HostConfig.PortBindings` (`HostPort: ""` a free port, a range its first port),
   `PublishAllPorts`, `Binds`, `Mounts`, `Tmpfs`, `Memory` (raised to 128 MiB with a warning), `NanoCpus` and
   `CpuCount`, `ExtraHosts`, `AutoRemove`. `Privileged`, `RestartPolicy` and `Healthcheck` are ignored for now
@@ -566,6 +576,21 @@ the foreground; `nunc context` prints the `DOCKER_HOST` line and the `docker con
   CLI sends `EndpointsConfig: {"default": {}}` for a container created without `--network`; `default` is read as
   `bridge` (a 404 there would make the CLI pull the image and create again).
 
+**Added in milestone 7:**
+
+- **Terminals.** `Tty` in a create body or an exec gives the process a terminal (see The guest agent), sized from
+  `HostConfig.ConsoleSize` (`[height, width]`, which inspect reports back) or the exec's `ConsoleSize` in its create
+  or start body. The streams are raw, stdout and stderr one stream. `POST /containers/{id}/resize` and
+  `POST /exec/{id}/resize` (`h`, `w`) resize it; an exec's resize waits up to 5 s for the exec to start, as Docker's
+  does (the CLI resizes right after the start), and answers Docker's 500 `timeout waiting for exec session ready`
+  after that. With a TTY, the end of an attachment's input detaches it rather than closing the container's stdin, and
+  the detach keys (`detachKeys` on attach, `DetachKeys` on exec create; `ctrl-p,ctrl-q` by default, Docker's syntax
+  and its error for a bad one) end the attachment, which the container survives. Without a TTY the detach keys are
+  ignored, as in Docker.
+- **Tested** with the `docker` CLI 29 on a pseudo-terminal: `run -it` (the size, `TERM`, a resize of the window,
+  Ctrl-C), `attach` and its detach keys, `exec -it` with a resize, and `DockerApiTests` (raw attach, resize, detach
+  keys, an exec's `ConsoleSize` and resize).
+
 ### The CLI
 
 `nunc` (`Nunkernel.Containers.Cli`) has Docker's command names and the flags that matter, so that a human types
@@ -574,8 +599,9 @@ what they would type for `docker`:
 ```text
 nunc pull IMAGE                      nunc images | rmi | image inspect | image prune
 nunc run [-d] [-it] [--rm] [--name N] [-e K=V] [-p [IP:]HOST:PORT] [-v SRC:DST[:ro]] [--network N]
-         [--network-alias A] [--ip IP] [--entrypoint E] [-w DIR] [-u USER] [--memory M] [--cpus N] IMAGE [CMD...]
-nunc create | start | stop | kill | restart | rm | ps | logs [-f] | exec [-it] | inspect | port | cp | top | wait
+         [--network-alias A] [--ip IP] [--entrypoint E] [-w DIR] [-u USER] [--memory M] [--cpus N]
+         [--detach-keys K] IMAGE [CMD...]
+nunc create | start [-ai] | stop | kill | restart | rm | ps | logs [-f] | exec [-it] | attach | inspect | port | cp | top | wait
 nunc network create | ls | inspect | connect | disconnect | rm | prune
 nunc volume create | ls | inspect | rm | prune
 nunc system info | df | prune         nunc daemon [--socket PATH] [--tcp [ADDR:]PORT] [-D]    nunc context
@@ -586,6 +612,14 @@ otherwise runs the engine in its own process: images and inspection work on the 
 in sandbox helper processes, so `run -d` and `start` leave them running and any `nunc` reaches them
 (`NUNKERNEL_CONTAINERS_IN_PROCESS=1` keeps a container in the command's own process instead). Options for the machines (`--precompile`,
 `--cpu-native`, `--kernel`) are the main CLI's.
+
+With `-t` (`run`, `create`, `exec`) the container gets a terminal the size of the CLI's window. `run -it`, `start -ai`,
+`attach` and `exec -it` then put the CLI's terminal in raw mode (`cfmakeraw` on Unix, VT input on Windows), so keys,
+Ctrl-C included, go to the container as typed; a change of the window's size (SIGWINCH; polled on Windows) resizes
+the container's terminal, and `--detach-keys` (`ctrl-p,ctrl-q` by default) detaches, leaving the container running.
+The CLI's terminal is restored when it ends. Docker's `the input device is not a TTY` refuses `-it` when stdin is not
+a terminal. On Unix the input is read from file descriptor 0, not `Console.OpenStandardInput()`, which on a terminal
+reads lines with .NET's own echo and editing.
 
 ## Aspire
 
@@ -736,10 +770,10 @@ Docker shapes (inspect JSON, filters) in `Nunkernel.Containers.DockerApi` rather
 
 | Project | Contents | State |
 |---|---|---|
-| `src/Nunkernel.Containers` | The engine: image references, registry client, store, layer conversion, sandboxes, networks, volumes | images (milestone 1): `ContainerEngine`, `ImageService`, `RegistryClient`, `DockerConfigCredentials`; containers (milestone 2): `ContainerService`, `Container`, `ContainerSpec`, `ContainerProcess`, `Sandbox` and the shell agent; helper processes (2b): `ContainerSandboxHelper`, `SandboxHelperCommand`; storage (3): `VolumeService`, `ContainerMount`, `Container.CopyToAsync`/`CopyFromAsync`/`StatPathAsync`, `DataDisk`; networks (5): `NetworkService`, `ContainerNetworkBackend`, `ContainerSpec.NetworkMode`/`Networks`, the helper's `connect` |
-| `src/Nunkernel.Containers.Cli` | `nunc`, the Docker-like CLI (System.CommandLine) | images: `pull`, `images`, `rmi`, `tag`, `image ...`; containers: `run [-d]`, `create`, `start [-a]`, `stop`, `kill`, `restart`, `rm`, `ps`, `logs`, `exec`, `attach`, `port`, `wait`, `inspect`, `container ...`, with each container in a helper process (`nunc __sandbox`); storage: `-v`, `--mount`, `--tmpfs`, `volume create`/`ls`/`inspect`/`rm`/`prune`, `cp`; `daemon`, `context`, `system info`/`df`/`prune`; networks: `network create`/`ls`/`inspect`/`connect`/`disconnect`/`rm`/`prune`, `--network`, `--network-alias`, `--ip`; `top` says which milestone builds it |
-| `src/Nunkernel.Containers.DockerApi` | The Engine API daemon (its own HTTP/1.1 server, no ASP.NET Core) | milestone 4: `DockerApiServer`, `DockerApiOptions`, `DockerShapes` (Docker's JSON for images, containers, volumes; the CLI's `inspect` uses it), `DockerSpecs` (create bodies and `-v` binds to specs), the endpoints, the Ryuk emulation; milestone 5: the network endpoints and events, API 1.48 |
-| `tests/Nunkernel.Containers.Test` | Unit tests, and tests that boot sandboxes (skipped without the kernel) | references, credentials, pulls against a registry in memory; containers of an image made from the guest's own BusyBox (layers, whiteouts, users, environment, ports, exec, stop, restart, tmpfs, bind mounts, volumes, copying files), in process and in helper processes reached by other engines; networks (names, aliases, addresses, the bridge, the gateway, `none`) in process and in helper processes; the Engine API with raw requests and with Testcontainers |
+| `src/Nunkernel.Containers` | The engine: image references, registry client, store, layer conversion, sandboxes, networks, volumes | images (milestone 1): `ContainerEngine`, `ImageService`, `RegistryClient`, `DockerConfigCredentials`; containers (milestone 2): `ContainerService`, `Container`, `ContainerSpec`, `ContainerProcess`, `Sandbox` and the shell agent; helper processes (2b): `ContainerSandboxHelper`, `SandboxHelperCommand`; storage (3): `VolumeService`, `ContainerMount`, `Container.CopyToAsync`/`CopyFromAsync`/`StatPathAsync`, `DataDisk`; networks (5): `NetworkService`, `ContainerNetworkBackend`, `ContainerSpec.NetworkMode`/`Networks`, the helper's `connect`; terminals (7): `ContainerSpec.Tty`/`ConsoleSize`, `TerminalSize`, `ContainerExecOptions.Tty`/`ConsoleSize`, `Container.ResizeAsync`, `ContainerProcess.IsTerminal`/`ResizeAsync`, the helper's `resize` |
+| `src/Nunkernel.Containers.Cli` | `nunc`, the Docker-like CLI (System.CommandLine) | images: `pull`, `images`, `rmi`, `tag`, `image ...`; containers: `run [-d]`, `create`, `start [-a]`, `stop`, `kill`, `restart`, `rm`, `ps`, `logs`, `exec`, `attach`, `port`, `wait`, `inspect`, `container ...`, with each container in a helper process (`nunc __sandbox`); storage: `-v`, `--mount`, `--tmpfs`, `volume create`/`ls`/`inspect`/`rm`/`prune`, `cp`; `daemon`, `context`, `system info`/`df`/`prune`; networks: `network create`/`ls`/`inspect`/`connect`/`disconnect`/`rm`/`prune`, `--network`, `--network-alias`, `--ip`; terminals (7): `-t`, `--detach-keys`, raw mode and window sizes (`ConsoleTerminal`, `TerminalAttachment`) |
+| `src/Nunkernel.Containers.DockerApi` | The Engine API daemon (its own HTTP/1.1 server, no ASP.NET Core) | milestone 4: `DockerApiServer`, `DockerApiOptions`, `DockerShapes` (Docker's JSON for images, containers, volumes; the CLI's `inspect` uses it), `DockerSpecs` (create bodies and `-v` binds to specs), the endpoints, the Ryuk emulation; milestone 5: the network endpoints and events, API 1.48; milestone 7: terminals, the resize endpoints, `DetachKeys` |
+| `tests/Nunkernel.Containers.Test` | Unit tests, and tests that boot sandboxes (skipped without the kernel) | references, credentials, pulls against a registry in memory; containers of an image made from the guest's own BusyBox (layers, whiteouts, users, environment, ports, exec, stop, restart, tmpfs, bind mounts, volumes, copying files), in process and in helper processes reached by other engines; networks (names, aliases, addresses, the bridge, the gateway, `none`) in process and in helper processes; terminals (sizes, `TERM`, resizes, input, Ctrl-C) in process, in helper processes and over the Engine API; the Engine API with raw requests and with Testcontainers |
 | `samples/Nunkernel.Containers.AspireCheck` | An Aspire AppHost that checks itself against the daemon (not in the solution: it needs the Aspire CLI and the `docker` CLI) | milestone 5 |
 
 ## Milestones
@@ -774,8 +808,16 @@ Docker shapes (inspect JSON, filters) in `Nunkernel.Containers.DockerApi` rather
    `Nunkernel.Host` (the helper process came with 2b): a disposed machine's threads are waited for (an idle CPU of
    an SMP kernel woken), its kernel's static state is cleared, its memory freed, and its loaded kernel goes to the
    next machine. Tested with machines in a row and at once, on one CPU and two, and the containers' suites.
-7. **Later.** TTYs (kwtty's TERM option and `Resize`: `docker run -it`, `docker attach`), health checks, stats,
-   restart policies, published UDP, `NetStack` subnets, layers as erofs (the erofs writer, `CompositeBlockDevice`,
+7. **Terminals, health, restarts, warm helpers** (in progress).
+   - **7a. Terminals** (done; see The guest agent, Terminals, the daemon's Added in milestone 7, and The CLI):
+     kwtty's pseudo-terminals for containers and execs, sizes and resizes, `TERM`, detach keys, `nunc run -it`,
+     `start -ai`, `attach` and `exec -it` in raw mode. Tested in process, through helpers, over the Engine API, and by
+     hand with `nunc` and the `docker` CLI on a pseudo-terminal.
+   - **7b. Health checks and restart policies**: `HEALTHCHECK` (image or request) as execs from the host,
+     `State.Health`, `health_status` events; `RestartPolicy` `always`, `on-failure[:N]`, `unless-stopped`.
+   - **7c. Warm helpers**: helper processes that stay for the next container (taking the kernel as the in-process
+     mode does) and one kept ready by the daemon.
+8. **Later.** Stats, published UDP, `NetStack` subnets, layers as erofs (the erofs writer, `CompositeBlockDevice`,
    overlay in the guest), anonymous volumes for an image's `VOLUME`s, crun or a Native AOT agent, several containers in one
    machine, `docker build` (BuildKit in a sandbox, or a builder of our own for simple Dockerfiles), image save and
    load, push.

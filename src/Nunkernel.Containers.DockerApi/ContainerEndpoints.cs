@@ -29,7 +29,7 @@ internal static class ContainerEndpoints
         router.Map("PUT", "/containers/{id}/archive", PutArchiveAsync);
         router.Map("GET", "/containers/{id}/stats", StatsAsync);
         router.Map("GET", "/containers/{id}/top", TopAsync);
-        router.Map("POST", "/containers/{id}/resize", c => c.NoContentAsync(200));
+        router.Map("POST", "/containers/{id}/resize", ResizeAsync);
         router.Map("POST", "/containers/{id}/pause", c => throw new NotSupportedException("pausing containers is not supported yet"));
         router.Map("POST", "/containers/{id}/unpause", c => throw new NotSupportedException("pausing containers is not supported yet"));
         router.Map("POST", "/containers/{id}/rename", c => throw new NotSupportedException("renaming containers is not supported yet"));
@@ -432,6 +432,19 @@ internal static class ContainerEndpoints
         return time.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture) + (fraction.Length > 0 ? "." + fraction : "") + "Z";
     }
 
+    // The main process's terminal: h and w; nothing for a container without one, or that is not running
+    private static async Task ResizeAsync(ApiContext context)
+    {
+        long rows = context.QueryLong("h") ?? 0, columns = context.QueryLong("w") ?? 0;
+        if (rows is < 0 or > 0xFFFF || columns is < 0 or > 0xFFFF) throw new FormatException($"invalid terminal size {columns}x{rows}");
+        if (FindReaper(context) is null)
+        {
+            var container = Get(context);
+            if (rows > 0 && columns > 0) await container.ResizeAsync((int)columns, (int)rows, CancellationToken.None);
+        }
+        await context.NoContentAsync(200);
+    }
+
     private static async Task AttachAsync(ApiContext context)
     {
         bool stream = context.QueryBool("stream"), logs = context.QueryBool("logs");
@@ -449,6 +462,7 @@ internal static class ContainerEndpoints
         var container = Get(context);
         var info = container.Info;
         if (info.Status == ContainerStatus.Exited && stream && !logs) throw new DockerApiException(409, "You cannot attach to a stopped container, start it first");
+        byte[] detachKeys = DetachKeys.Parse(context.Query("detachKeys"));
         var hijacked = await context.Response.HijackAsync(StreamFramer.ContentTypeFor(info.Tty));
         var framer = new StreamFramer(hijacked, multiplexed: !info.Tty);
         if (logs)
@@ -463,7 +477,7 @@ internal static class ContainerEndpoints
             return;
         }
 
-        var attach = new PendingAttach(framer, hijacked, stdin && info.OpenStdin, stdout, stderr);
+        var attach = new PendingAttach(framer, hijacked, stdin && info.OpenStdin, stdout, stderr, info.Tty, detachKeys);
         if (info.Status == ContainerStatus.Created)
         {
             // Before its start (docker run): the start sends its output from the first byte
@@ -623,8 +637,12 @@ internal static class ContainerEndpoints
     }
 }
 
-/// <summary>A client attached to a container's streams: what it is sent, and its input to the container.</summary>
-internal sealed class PendingAttach(StreamFramer framer, HijackedStream connection, bool wantsInput, bool stdout, bool stderr)
+/// <summary>
+/// A client attached to a container's streams: what it is sent, and its input to the container. With a terminal, the
+/// end of the client's input, or the detach keys in it, end the attachment (as Docker does: a terminal has no end of
+/// input to pass on); without one, the end of its input closes the container's.
+/// </summary>
+internal sealed class PendingAttach(StreamFramer framer, HijackedStream connection, bool wantsInput, bool stdout, bool stderr, bool tty = false, byte[]? detachKeys = null)
 {
     private readonly Channel<(ContainerStream Stream, byte[] Data)> _output = Channel.CreateUnbounded<(ContainerStream, byte[])>(new UnboundedChannelOptions { SingleReader = true });
     private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -654,7 +672,7 @@ internal sealed class PendingAttach(StreamFramer framer, HijackedStream connecti
         EnsureWriter();
     }
 
-    /// <summary>Copies what the client sends into the container's standard input (closed at the client's end).</summary>
+    /// <summary>Copies what the client sends into the container's standard input (closed at the client's end, or the attachment ended for a terminal).</summary>
     public void ConnectInput(Stream? input)
     {
         if (!wantsInput || input is null) return;
@@ -662,15 +680,20 @@ internal sealed class PendingAttach(StreamFramer framer, HijackedStream connecti
         {
             try
             {
-                await connection.CopyToAsync(input);
+                if (tty) await DetachKeys.CopyAsync(connection, input, detachKeys ?? DetachKeys.Parse(null));
+                else await connection.CopyToAsync(input);
             }
             catch (Exception e) when (e is IOException or ObjectDisposedException or OperationCanceledException or InvalidOperationException)
             {
             }
             finally
             {
-                try { await input.DisposeAsync(); }
-                catch (Exception) { }
+                if (tty) Complete();
+                else
+                {
+                    try { await input.DisposeAsync(); }
+                    catch (Exception) { }
+                }
             }
         });
     }

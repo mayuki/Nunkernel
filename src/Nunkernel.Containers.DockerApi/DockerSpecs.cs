@@ -6,6 +6,12 @@ namespace Nunkernel.Containers.DockerApi;
 /// <summary>Docker's ways of saying what a container is (the API's create body, the CLI's flags), as specs.</summary>
 public static class DockerSpecs
 {
+    /// <summary>Docker's <c>ConsoleSize</c>, <c>[height, width]</c>; null when absent or zero.</summary>
+    public static TerminalSize? ParseConsoleSize(JsonArray? size)
+        => size is [JsonValue h, JsonValue w] && h.TryGetValue(out long rows) && w.TryGetValue(out long columns) && rows is > 0 and <= 0xFFFF && columns is > 0 and <= 0xFFFF
+            ? new TerminalSize((int)columns, (int)rows)
+            : null;
+
     /// <summary>The least memory a machine gets: smaller requests are raised to it.</summary>
     public const int LeastMemoryMiB = 128;
 
@@ -116,6 +122,7 @@ public static class DockerSpecs
             Labels = Json.StringMap(body, "Labels"),
             OpenStdin = Json.Bool(body, "OpenStdin"),
             Tty = Json.Bool(body, "Tty"),
+            ConsoleSize = ParseConsoleSize(Json.Array(host, "ConsoleSize")),
             StopSignal = Json.Str(body, "StopSignal") is { Length: > 0 } signal ? signal : null,
             StopTimeout = stopTimeout,
             MemoryMiB = memory,

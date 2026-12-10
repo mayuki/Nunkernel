@@ -46,6 +46,9 @@ internal sealed class ContainerHostRecord
 
     /// <summary>bridge, none, or the primary network's name.</summary>
     [JsonPropertyName("networkMode")] public string? NetworkMode { get; set; }
+
+    /// <summary>The terminal's size when the main process starts (a container with a terminal).</summary>
+    [JsonPropertyName("consoleSize")] public TerminalSize? ConsoleSize { get; set; }
 }
 
 internal sealed class MountRecord
@@ -116,6 +119,7 @@ public sealed class ContainerInfo
         StopTimeout = TimeSpan.FromSeconds(record.Config.StopTimeoutSeconds);
         OpenStdin = record.Config.OpenStdin;
         Tty = record.Config.Tty;
+        ConsoleSize = record.Host.ConsoleSize;
         PortBindings = [.. record.Host.Ports];
         MemoryMiB = record.Host.MemoryMiB;
         Cpus = record.Host.Cpus;
@@ -163,8 +167,11 @@ public sealed class ContainerInfo
     public TimeSpan StopTimeout { get; }
     public bool OpenStdin { get; }
 
-    /// <summary>A terminal was asked for (see <see cref="ContainerSpec.Tty"/>).</summary>
+    /// <summary>The main process runs on a terminal (see <see cref="ContainerSpec.Tty"/>).</summary>
     public bool Tty { get; }
+
+    /// <summary>The terminal's size when the main process starts, if one was given.</summary>
+    public TerminalSize? ConsoleSize { get; }
     public IReadOnlyList<PortBinding> PortBindings { get; }
     public int MemoryMiB { get; }
     public int Cpus { get; }

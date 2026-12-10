@@ -456,6 +456,12 @@ with stdin, stdout and stderr streams; `ExecuteAsync` collects the output (with 
 is retried while the server is not listening yet, so these calls also wait for the guest to finish booting. kwtty's
 CONNECT option makes the guest connect to a port on its own loopback and turns the session into a raw byte stream:
 `ConnectGuestAsync` and `PortForward` (`--forward`) build on it, without any network device.
+Without PIPES the guest runs the program on a pseudo-terminal (forkpty) of the size OPEN carries, with TERM from its
+TERM option (`xterm-256color` when absent): `GuestProcessOptions.Terminal` (`GuestTerminal`: columns, rows, `Term`)
+asks for that, the program's stdout and stderr then arrive as one stream (the terminal's), Ctrl-C and the other
+control characters on stdin become signals as on any terminal, and `GuestProcess.ResizeAsync` sends kwtty's RESIZE
+(the program gets SIGWINCH). A terminal has no end of input, so disposing its stdin stream leaves it open, and the
+session ends when the program (the session leader) ends.
 
 ### Host directories (9P2000.L over vsock)
 
@@ -1201,7 +1207,8 @@ another day): the emulated CPU is what all of Chromium's threads wait for.
 - `ExtraCommandLine`: parameters appended to the kernel command line (`kw.wayland=1` starts the guest's Wayland relay).
 - Guest programs: `SpawnAsync`, `ExecuteAsync` (the design document's `ExecuteAsync`), `ConnectGuestAsync`, `ForwardPort`.
 - Host directories: `MountAsync` (a `GuestMount` to unmount).
-- `GuestProcessOptions.User` runs a guest program as another user (CLI `--user`).
+- `GuestProcessOptions.User` runs a guest program as another user (CLI `--user`); `GuestProcessOptions.Terminal` on
+  a pseudo-terminal (`GuestProcess.IsTerminal`, `ResizeAsync`).
 - A stopped machine cannot be restarted; create a new instance. `DisposeAsync` takes the machine apart (see Exit,
   Tear-down; `IsTornDown`), and `LinuxMachine.KernelReuse` counts the compiled kernels loaded, taken again and kept.
   Machines of one kernel file share its parse (once per process and file version).

@@ -154,6 +154,48 @@ public sealed class HelperContainerTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task RunsTerminalsThroughTheHelper()
+    {
+        var container = await CreateAsync(new ContainerSpec
+        {
+            Image = Image,
+            Tty = true,
+            OpenStdin = true,
+            Command = ["sh", "-c", "stty size; read line; echo got=$line; stty size; echo err >&2; while true; do sleep 0.1; done"],
+        });
+        var output = new Transcript();
+        await container.StartAsync(output.Handler, Token);
+        await output.WaitForAsync("24 80\r\n");
+
+        // Another engine resizes the main process's terminal and runs an exec on a terminal of its own
+        await using var other = await OpenAsync(helper: false);
+        var found = other.Containers.Get(container.Id);
+        await found.ResizeAsync(100, 30, Token);
+        var input = Assert.IsAssignableFrom<Stream>(container.StandardInput);
+        await input.WriteAsync("line\r"u8.ToArray(), Token);
+        await output.WaitForAsync("err\r\n");
+        Assert.Equal(["24 80", "line", "got=line", "30 100", "err"], output.Lines);
+        Assert.All(output.Streams, stream => Assert.Equal(ContainerStream.StandardOutput, stream));
+
+        await using (var process = await found.StartExecAsync(["sh", "-c", "stty size; echo err >&2; read line; stty size; echo got=$line"],
+            new ContainerExecOptions { Tty = true, ConsoleSize = new TerminalSize(70, 10) }, Token))
+        {
+            Assert.True(process.IsTerminal);
+            var exec = new Transcript();
+            var pumps = Task.WhenAll(exec.PumpAsync(process.StandardOutput), exec.PumpAsync(process.StandardError, ContainerStream.StandardError));
+            await exec.WaitForAsync("err\r\n");
+            await process.ResizeAsync(71, 11, Token);
+            await process.StandardInput.DisposeAsync();    // nothing on a terminal
+            await process.StandardInput.WriteAsync("x\r"u8.ToArray(), Token);
+            Assert.Equal(0, (await process.Exited.WaitAsync(TimeSpan.FromSeconds(30), Token)).ExitCode);
+            await pumps;
+            Assert.Equal(["10 70", "err", "x", "11 71", "got=x"], exec.Lines);
+            Assert.All(exec.Streams, stream => Assert.Equal(ContainerStream.StandardOutput, stream));
+        }
+        await found.KillAsync("SIGKILL", Token);
+    }
+
+    [Fact]
     public async Task ReportsAFailedStartAndRemovesARunningContainerByForce()
     {
         var first = await CreateAsync(new ContainerSpec { Image = Image, Command = ["sleep", "1000"], Ports = [new PortBinding(8080)] });

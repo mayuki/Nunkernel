@@ -87,6 +87,53 @@ public class GuestProgramTests(BootedMachine booted) : IClassFixture<BootedMachi
     }
 
     [Fact]
+    public async Task SpawnOnATerminal()
+    {
+        await using var p = await Machine.SpawnAsync("sh", [], new GuestProcessOptions
+        {
+            Terminal = new GuestTerminal(Columns: 100, Rows: 30, Term: "vt100"),
+        }, Token);
+        Assert.True(p.IsTerminal);
+        var output = new StringBuilder();
+        var pump = Task.Run(async () =>
+        {
+            var buffer = new byte[4096];
+            int n;
+            while ((n = await p.StandardOutput.ReadAsync(buffer, Token)) > 0)
+                lock (output) output.Append(Encoding.UTF8.GetString(buffer, 0, n));
+        }, Token);
+        async Task WaitForAsync(string text)
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(30);
+            while (true)
+            {
+                lock (output) if (output.ToString().Contains(text)) return;
+                Assert.True(DateTime.UtcNow < deadline, $"waiting for {text}: {output}");
+                await Task.Delay(50, Token);
+            }
+        }
+
+        await p.StandardInput.WriteAsync("echo size=$(stty size) term=$TERM tty=$(tty); echo e\"\"rr >&2\n"u8.ToArray(), Token);
+        await WaitForAsync("size=30 100 term=vt100 tty=/dev/pts/");
+        await WaitForAsync("err"); // stderr is the terminal too (the echoed command has e""rr)
+        await p.ResizeAsync(132, 50, Token);
+        await p.StandardInput.WriteAsync("echo resized=$(stty size)\n"u8.ToArray(), Token);
+        await WaitForAsync("resized=50 132");
+
+        await p.StandardInput.DisposeAsync(); // a terminal has no end of input: the shell goes on
+        await p.StandardInput.WriteAsync("sleep 30; echo sl\"\"ept\n"u8.ToArray(), Token);
+        await Task.Delay(500, Token);
+        await p.StandardInput.WriteAsync(new byte[] { 0x03 }, Token); // Ctrl-C interrupts the sleep, not the shell
+        await p.StandardInput.WriteAsync("echo ali\"\"ve; exit 6\n"u8.ToArray(), Token);
+        var status = await p.Exited.WaitAsync(TimeSpan.FromSeconds(30), Token);
+        Assert.Equal(6, status.ExitCode);
+        await pump;
+        Assert.Contains("alive", output.ToString());
+        Assert.DoesNotContain("slept", output.ToString());
+        Assert.Equal(0, await p.StandardError.ReadAsync(new byte[1], Token)); // nothing on a separate stderr
+    }
+
+    [Fact]
     public async Task ConnectToAGuestPort()
     {
         // A one-shot server on the guest's loopback: it sends 100 KB and records what it receives

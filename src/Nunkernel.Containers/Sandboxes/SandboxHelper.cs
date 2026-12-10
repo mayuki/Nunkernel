@@ -207,6 +207,10 @@ internal sealed class HelperServer(string store, string id, string? kernel, bool
                     case "connect":
                         await ConnectAsync(stream, gate, request.Port);
                         break;
+                    case "resize":
+                        await _engine.Containers.ResizeAsync(id, new TerminalSize(request.Columns, request.Rows).Validate("terminal size"), CancellationToken.None);
+                        await RespondAsync(stream, gate, HelperResponse.Success);
+                        break;
                     default:
                         await RespondAsync(stream, gate, new HelperResponse { Kind = "container", Error = $"unknown request {request.Op}" });
                         break;
@@ -368,25 +372,40 @@ internal sealed class HelperServer(string store, string id, string? kernel, bool
             Environment = request.Environment,
             WorkingDirectory = request.WorkingDirectory,
             User = request.User,
+            Tty = request.Tty,
+            ConsoleSize = request.Columns > 0 && request.Rows > 0 ? new TerminalSize(request.Columns, request.Rows) : null,
         }, CancellationToken.None);
         await using (process)
         {
             await RespondAsync(stream, gate, HelperResponse.Success);
             if (!request.Stdin) await process.StandardInput.DisposeAsync();
             var output = Task.WhenAll(PumpAsync(process.StandardOutput, HelperFrames.Stdout), PumpAsync(process.StandardError, HelperFrames.Stderr));
-            if (request.Stdin)
+            // The client's frames: its input until it closes it, and a terminal's sizes
+            if (request.Stdin || process.IsTerminal)
                 _ = Task.Run(async () =>
                 {
+                    bool open = request.Stdin;
                     try
                     {
                         while (await HelperFrames.ReadAsync(stream) is var (type, data))
                         {
-                            if (type == HelperFrames.Stdin) await process.StandardInput.WriteAsync(data);
-                            else if (type == HelperFrames.StdinClose) break;
+                            switch (type)
+                            {
+                                case HelperFrames.Stdin when open:
+                                    await process.StandardInput.WriteAsync(data);
+                                    break;
+                                case HelperFrames.StdinClose when open && !process.IsTerminal:
+                                    open = false;
+                                    await process.StandardInput.DisposeAsync();
+                                    break;
+                                case HelperFrames.Resize when process.IsTerminal && HelperFrames.DecodeSize(data) is { } size:
+                                    await process.ResizeAsync(size.Columns, size.Rows);
+                                    break;
+                            }
                         }
                     }
                     catch (Exception) { }
-                    try { await process.StandardInput.DisposeAsync(); } catch (Exception) { }
+                    if (open) try { await process.StandardInput.DisposeAsync(); } catch (Exception) { }
                 });
 
             HelperExit exit;
@@ -500,7 +519,8 @@ internal static class HelperClient
         catch (IOException e) { throw new ContainerException($"the container's sandbox helper went away: {e.Message}", e); }
     }
 
-    public static async Task<ContainerAttachment> AttachAsync(string socket, bool stdin, ContainerOutputHandler? output, CancellationToken cancellationToken)
+    /// <param name="terminal">The main process runs on a terminal: closing the input given does not close it.</param>
+    public static async Task<ContainerAttachment> AttachAsync(string socket, bool stdin, ContainerOutputHandler? output, CancellationToken cancellationToken, bool terminal = false)
     {
         var stream = await ConnectAsync(socket, cancellationToken);
         var gate = new SemaphoreSlim(1, 1);
@@ -531,7 +551,7 @@ internal static class HelperClient
             catch (Exception e) when (e is IOException or ObjectDisposedException or SocketException or JsonException or InvalidDataException) { }
             return (ContainerExitStatus?)null;
         });
-        return new ContainerAttachment(stdin ? new FrameWriteStream(stream, gate) : null, exited, () => stream.DisposeAsync());
+        return new ContainerAttachment(stdin ? new FrameWriteStream(stream, gate, closable: !terminal) : null, exited, () => stream.DisposeAsync());
     }
 
     /// <summary>Connects to a port of the container's guest through its helper.</summary>
@@ -594,11 +614,15 @@ internal static class HelperClient
                 await stderr.Writer.CompleteAsync();
             }
         });
-        return new ContainerProcess(new FrameWriteStream(stream, gate), stdout.Reader.AsStream(), stderr.Reader.AsStream(), exited, () => stream.DisposeAsync());
+        return new ContainerProcess(new FrameWriteStream(stream, gate, closable: !request.Tty), stdout.Reader.AsStream(), stderr.Reader.AsStream(), exited, () => stream.DisposeAsync(),
+            request.Tty ? (size, cancellationToken) => HelperFrames.WriteAsync(stream, gate, HelperFrames.Resize, HelperFrames.EncodeSize(size), cancellationToken) : null);
     }
 
-    /// <summary>A stream whose writes go to the helper as standard input frames; disposing it closes that input.</summary>
-    private sealed class FrameWriteStream(Stream stream, SemaphoreSlim gate) : Stream
+    /// <summary>
+    /// A stream whose writes go to the helper as standard input frames; disposing it closes that input (unless it is a
+    /// terminal's, which has no end).
+    /// </summary>
+    private sealed class FrameWriteStream(Stream stream, SemaphoreSlim gate, bool closable = true) : Stream
     {
         private int _closed;
 
@@ -625,7 +649,7 @@ internal static class HelperClient
 
         public override async ValueTask DisposeAsync()
         {
-            if (Interlocked.Exchange(ref _closed, 1) != 0) return;
+            if (!closable || Interlocked.Exchange(ref _closed, 1) != 0) return;
             try { await HelperFrames.WriteAsync(stream, gate, HelperFrames.StdinClose, ReadOnlyMemory<byte>.Empty); }
             catch (Exception) { }
         }

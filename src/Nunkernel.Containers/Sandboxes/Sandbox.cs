@@ -323,11 +323,11 @@ internal sealed class Sandbox : IAsyncDisposable
         return forward;
     }
 
-    /// <summary>Starts the container's main process.</summary>
-    public async Task<GuestProcess> StartAsync(string hostname, ExecSpec exec, CancellationToken cancellationToken)
+    /// <summary>Starts the container's main process, on pipes or on a terminal of its own.</summary>
+    public async Task<GuestProcess> StartAsync(string hostname, ExecSpec exec, GuestTerminal? terminal, CancellationToken cancellationToken)
     {
         if (Main is not null) throw new InvalidOperationException("the container's main process has started already");
-        Main = await _machine.SpawnAsync(Busybox, ["sh", AgentPath, "start", hostname, .. exec.ToArguments()], Root() with { Timeout = null }, cancellationToken);
+        Main = await _machine.SpawnAsync(Busybox, ["sh", AgentPath, "start", hostname, .. exec.ToArguments()], Root() with { Timeout = null, Terminal = terminal }, cancellationToken);
         // Started once its init is in the container's root (after its mounts, and a new volume's copy-up), as
         // docker start returns once exec can run in it; not if it ended before
         var init = await AgentAsync(["init-pid", Main.Pid.ToString()], cancellationToken: cancellationToken, timeout: TimeSpan.FromMinutes(10));
@@ -335,11 +335,11 @@ internal sealed class Sandbox : IAsyncDisposable
         return Main;
     }
 
-    /// <summary>Starts another process in the running container (<c>docker exec</c>).</summary>
-    public Task<GuestProcess> ExecAsync(ExecSpec exec, CancellationToken cancellationToken)
+    /// <summary>Starts another process in the running container (<c>docker exec</c>), on pipes or on a terminal of its own.</summary>
+    public Task<GuestProcess> ExecAsync(ExecSpec exec, GuestTerminal? terminal, CancellationToken cancellationToken)
     {
         if (InitPid is not { } pid) throw new ContainerException("the container is not running");
-        return _machine.SpawnAsync(Busybox, ["sh", AgentPath, "exec", pid.ToString(), .. exec.ToArguments()], Root() with { Timeout = null }, cancellationToken);
+        return _machine.SpawnAsync(Busybox, ["sh", AgentPath, "exec", pid.ToString(), .. exec.ToArguments()], Root() with { Timeout = null, Terminal = terminal }, cancellationToken);
     }
 
     /// <summary>Sends a signal to the container's init.</summary>

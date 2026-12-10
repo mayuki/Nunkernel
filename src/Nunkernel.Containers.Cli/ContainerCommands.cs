@@ -13,7 +13,8 @@ internal sealed class ContainerFlags
     public readonly Option<bool> Remove = new("--rm") { Description = "Remove the container when it exits" };
     public readonly Option<string?> Name = new("--name") { Description = "The container's name" };
     public readonly Option<bool> Interactive = new("--interactive", "-i") { Description = "Keep stdin open" };
-    public readonly Option<bool> Tty = new("--tty", "-t") { Description = "Allocate a terminal (not yet: the process runs on pipes)" };
+    public readonly Option<bool> Tty = new("--tty", "-t") { Description = "Allocate a terminal (with -i, this terminal goes to it in raw mode)" };
+    public readonly Option<string?> DetachKeys = DetachKeysOption();
     public readonly Option<string[]> Env = new("--env", "-e") { Description = "Set an environment variable (K=V, or K to take the host's)" };
     public readonly Option<string[]> EnvFile = new("--env-file") { Description = "Read environment variables from a file" };
     public readonly Option<string[]> Publish = new("--publish", "-p") { Description = "Publish a port: [IP:][HOSTPORT:]PORT[/tcp]; no host port picks a free one" };
@@ -48,6 +49,7 @@ internal sealed class ContainerFlags
         {
             command.Options.Add(Detach);
             command.Options.Add(Remove);
+            command.Options.Add(DetachKeys);
         }
         foreach (Option option in (Option[])[Name, Interactive, Tty, Env, EnvFile, Publish, PublishAll, Volume, Mount, Tmpfs, Network,
             NetworkAlias, Ip, Hostname, AddHost, Entrypoint, Workdir, User, Label, Memory, Cpus, Restart, StopSignal, StopTimeout, Platform, Pull, CpuNative])
@@ -124,7 +126,6 @@ internal sealed class ContainerFlags
         }
         if (parse.GetValue(Restart) is { } restart && restart != "no")
             throw new NotSupportedException($"--restart {restart}: restart policies come with milestone 7 (docs/containers.md)");
-        if (parse.GetValue(Tty)) Console.Error.WriteLine("nunc: -t: no terminal yet (milestone 7); the process runs on pipes");
 
         string image = parse.GetValue(Image)!;
         var environment = new Dictionary<string, string>();
@@ -172,6 +173,8 @@ internal sealed class ContainerFlags
             ],
             Labels = labels,
             OpenStdin = parse.GetValue(Interactive),
+            Tty = parse.GetValue(Tty),
+            ConsoleSize = parse.GetValue(Tty) ? ConsoleTerminal.Size : null,
             StopSignal = parse.GetValue(StopSignal),
             StopTimeout = parse.GetValue(StopTimeout) is { } seconds ? TimeSpan.FromSeconds(seconds) : null,
             MemoryMiB = parse.GetValue(Memory) is { } memory ? ParseMemory(memory) : null,
@@ -182,6 +185,9 @@ internal sealed class ContainerFlags
             Networks = networks,
         };
     }
+
+    /// <summary>Docker's <c>--detach-keys</c>: the keys that end an attachment to a terminal.</summary>
+    public static Option<string?> DetachKeysOption() => new("--detach-keys") { Description = $"The keys that detach from a container's terminal (default {Nunkernel.Containers.DockerApi.DetachKeys.Default})" };
 
     private static void AddEnv(Dictionary<string, string> environment, string entry)
     {
@@ -262,10 +268,14 @@ internal static class ContainerCommands
         var command = flags.AddTo(new Command("run", "Create and start a container from an image (in the foreground unless -d)"), detachable: true);
         command.SetAction((parse, cancellationToken) => Cli.RunAsync(async engine =>
         {
+            bool detach = parse.GetValue(flags.Detach);
+            if (!detach && parse.GetValue(flags.Interactive) && parse.GetValue(flags.Tty) && !ConsoleTerminal.InputIsTerminal)
+                throw new ContainerException("the input device is not a TTY");
+            byte[] detachKeys = DetachKeys.Parse(parse.GetValue(flags.DetachKeys));
             await flags.EnsureImageAsync(engine, parse, cancellationToken);
             var spec = flags.ToSpec(engine, parse);
             var container = await engine.Containers.CreateAsync(spec, cancellationToken);
-            if (!parse.GetValue(flags.Detach)) return await RunAttachedAsync(container, spec.OpenStdin, cancellationToken);
+            if (!detach) return await RunAttachedAsync(container, spec.OpenStdin, detachKeys, cancellationToken);
             await StartAsync(container, cancellationToken);
             Console.WriteLine(container.Id);
             return 0;
@@ -292,7 +302,8 @@ internal static class ContainerCommands
         var containers = new Argument<string[]>("CONTAINER") { Arity = ArgumentArity.OneOrMore };
         var attach = new Option<bool>("--attach", "-a") { Description = "Run in the foreground with its output and signals" };
         var interactive = new Option<bool>("--interactive", "-i") { Description = "Attach stdin" };
-        var command = new Command("start", "Start containers") { containers, attach, interactive };
+        var detachKeys = ContainerFlags.DetachKeysOption();
+        var command = new Command("start", "Start containers") { containers, attach, interactive, detachKeys };
         command.SetAction((parse, cancellationToken) => Cli.RunAsync(async engine =>
         {
             string[] names = parse.GetValue(containers)!;
@@ -303,7 +314,9 @@ internal static class ContainerCommands
                 });
             if (names.Length != 1) throw new NotSupportedException("start -a: one container at a time");
             var target = engine.Containers.Get(names[0]);
-            return await RunAttachedAsync(target, parse.GetValue(interactive) && target.Info.OpenStdin, cancellationToken);
+            bool stdin = parse.GetValue(interactive) && target.Info.OpenStdin;
+            if (stdin && target.Info.Tty && !ConsoleTerminal.InputIsTerminal) throw new ContainerException("the input device is not a TTY");
+            return await RunAttachedAsync(target, stdin, DetachKeys.Parse(parse.GetValue(detachKeys)), cancellationToken);
         }, cancellationToken));
         return command;
     }
@@ -334,17 +347,23 @@ internal static class ContainerCommands
         var container = new Argument<string>("CONTAINER");
         var noStdin = new Option<bool>("--no-stdin") { Description = "Do not attach stdin" };
         var sigProxy = new Option<bool>("--sig-proxy") { Description = "Send Ctrl+C to the container (default true)", DefaultValueFactory = _ => true };
-        var command = new Command("attach", "Attach to a running container's output (and stdin, if it keeps it open)") { container, noStdin, sigProxy };
+        var detachKeys = ContainerFlags.DetachKeysOption();
+        var command = new Command("attach", "Attach to a running container's output (and stdin, if it keeps it open)") { container, noStdin, sigProxy, detachKeys };
         command.SetAction((parse, cancellationToken) => Cli.RunAsync(async engine =>
         {
             var target = engine.Containers.Get(parse.GetValue(container)!);
-            await using var attachment = await target.AttachAsync(ConsoleOutput(), standardInput: !parse.GetValue(noStdin), cancellationToken);
+            byte[] keys = DetachKeys.Parse(parse.GetValue(detachKeys));
+            bool tty = target.Info.Tty;
+            bool stdin = !parse.GetValue(noStdin) && target.Info.OpenStdin;
+            if (stdin && tty && !ConsoleTerminal.InputIsTerminal) throw new ContainerException("the input device is not a TTY");
+            await using var attachment = await target.AttachAsync(ConsoleOutput(), standardInput: stdin, cancellationToken);
             using var detached = new CancellationTokenSource();
             Interrupts.Handler = parse.GetValue(sigProxy) ? SignalProxy(target) : _ => detached.Cancel();
+            using var terminal = tty ? TerminalAttachment.Start(attachment.StandardInput, size => target.ResizeAsync(size.Columns, size.Rows), keys) : null;
             try
             {
-                if (attachment.StandardInput is { } input) PumpStdin(input);
-                var exit = await attachment.ExitedOrDetached.WaitAsync(detached.Token);
+                if (terminal is null && attachment.StandardInput is { } input) PumpStdin(input);
+                var exit = await (terminal is null ? attachment.ExitedOrDetached : Detach(attachment.ExitedOrDetached, terminal.Detached)).WaitAsync(detached.Token);
                 return exit?.ExitCode ?? 0;
             }
             catch (OperationCanceledException) when (detached.IsCancellationRequested)
@@ -406,8 +425,15 @@ internal static class ContainerCommands
         }
     });
 
-    /// <summary>Starts a container with its output on the console, and waits for it (Ctrl+C: SIGINT, twice: SIGKILL).</summary>
-    private static async Task<int> RunAttachedAsync(Container container, bool stdin, CancellationToken cancellationToken)
+    /// <summary>The process's end, or null when the terminal is detached first.</summary>
+    private static async Task<ContainerExitStatus?> Detach(Task<ContainerExitStatus?> exited, Task detached)
+        => await Task.WhenAny(exited, detached) == exited ? await exited : null;
+
+    /// <summary>
+    /// Starts a container with its output on the console, and waits for it (Ctrl+C: SIGINT, twice: SIGKILL). With a
+    /// terminal and stdin, this terminal is the container's, in raw mode (Ctrl+C goes in as a key) until the detach keys.
+    /// </summary>
+    private static async Task<int> RunAttachedAsync(Container container, bool stdin, byte[] detachKeys, CancellationToken cancellationToken)
     {
         try
         {
@@ -421,10 +447,15 @@ internal static class ContainerCommands
             throw;
         }
         Interrupts.Handler = SignalProxy(container);
+        using var terminal = container.Info.Tty
+            ? TerminalAttachment.Start(stdin ? container.StandardInput : null, size => container.ResizeAsync(size.Columns, size.Rows), detachKeys)
+            : null;
         try
         {
-            if (stdin && container.StandardInput is { } input) PumpStdin(input);
-            return (await container.WaitAsync(CancellationToken.None)).ExitCode;
+            if (terminal is null && stdin && container.StandardInput is { } input) PumpStdin(input);
+            var exited = container.WaitAsync(CancellationToken.None);
+            if (terminal is not null && await Task.WhenAny(exited, terminal.Detached) != exited) return 0;    // it goes on
+            return (await exited).ExitCode;
         }
         finally
         {
@@ -630,13 +661,14 @@ internal static class ContainerCommands
     public static Command Exec()
     {
         var interactive = new Option<bool>("--interactive", "-i") { Description = "Keep stdin open" };
-        var tty = new Option<bool>("--tty", "-t") { Description = "Allocate a terminal (not yet: pipes)" };
+        var tty = new Option<bool>("--tty", "-t") { Description = "Allocate a terminal (with -i, this terminal goes to it in raw mode)" };
+        var detachKeys = ContainerFlags.DetachKeysOption();
         var env = new Option<string[]>("--env", "-e") { Description = "Set an environment variable" };
         var workdir = new Option<string?>("--workdir", "-w") { Description = "The working directory" };
         var user = new Option<string?>("--user", "-u") { Description = "USER[:GROUP] or UID[:GID]" };
         var container = new Argument<string>("CONTAINER");
         var commandArgs = new Argument<string[]>("COMMAND") { Arity = ArgumentArity.OneOrMore };
-        var command = new Command("exec", "Run a command in a running container") { interactive, tty, env, workdir, user, container, commandArgs };
+        var command = new Command("exec", "Run a command in a running container") { interactive, tty, detachKeys, env, workdir, user, container, commandArgs };
         command.SetAction((parse, cancellationToken) => Cli.RunAsync(async engine =>
         {
             var target = engine.Containers.Get(parse.GetValue(container)!);
@@ -647,14 +679,27 @@ internal static class ContainerCommands
                 if (eq > 0) environment[entry[..eq]] = entry[(eq + 1)..];
                 else if (Environment.GetEnvironmentVariable(entry) is { } value) environment[entry] = value;
             }
+            bool terminal = parse.GetValue(tty);
+            if (terminal && parse.GetValue(interactive) && !ConsoleTerminal.InputIsTerminal) throw new ContainerException("the input device is not a TTY");
+            byte[] keys = DetachKeys.Parse(parse.GetValue(detachKeys));
             await using var process = await target.StartExecAsync(parse.GetValue(commandArgs)!, new ContainerExecOptions
             {
                 Environment = environment,
                 WorkingDirectory = parse.GetValue(workdir),
                 User = parse.GetValue(user),
+                Tty = terminal,
+                ConsoleSize = terminal ? ConsoleTerminal.Size : null,
             }, cancellationToken);
             var output = Task.WhenAll(process.StandardOutput.CopyToAsync(Console.OpenStandardOutput(), cancellationToken),
                 process.StandardError.CopyToAsync(Console.OpenStandardError(), cancellationToken));
+            if (terminal)
+            {
+                using var session = TerminalAttachment.Start(parse.GetValue(interactive) ? process.StandardInput : null, size => process.ResizeAsync(size.Columns, size.Rows), keys);
+                if (await Task.WhenAny(process.Exited, session.Detached) != process.Exited) return 0;
+                var ended = await process.Exited.WaitAsync(cancellationToken);
+                await output;
+                return ended.ExitCode;
+            }
             if (parse.GetValue(interactive))
                 _ = Task.Run(async () =>
                 {

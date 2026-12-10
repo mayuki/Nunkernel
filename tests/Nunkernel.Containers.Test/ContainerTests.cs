@@ -90,6 +90,65 @@ public sealed class ContainerTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task RunsTheMainProcessOnATerminal()
+    {
+        await using var container = await CreateAsync(new ContainerSpec
+        {
+            Image = Image,
+            Tty = true,
+            OpenStdin = true,
+            ConsoleSize = new TerminalSize(100, 30),
+            Command = ["sh", "-c", "stty size; echo TERM=$TERM; tty; echo err >&2; read line; echo got=$line; stty size; trap 'echo INT; exit 5' INT; echo waiting; while true; do sleep 0.1; done"],
+        });
+        var output = new Transcript();
+        await container.StartAsync(output.Handler, Token);
+        await output.WaitForAsync("err\r\n");
+        await container.ResizeAsync(132, 50, Token);
+        var input = Assert.IsAssignableFrom<Stream>(container.StandardInput);
+        await input.WriteAsync("hello\r"u8.ToArray(), Token);
+        await output.WaitForAsync("waiting\r\n");
+        // Closing the input of a terminal does not end it: Ctrl-C still goes in, and is SIGINT for the process
+        await input.DisposeAsync();
+        await input.WriteAsync(new byte[] { 3 }, Token);
+        var exit = await container.WaitAsync(Token).WaitAsync(TimeSpan.FromSeconds(30), Token);
+
+        Assert.Equal(5, exit.ExitCode);
+        string[] lines = output.Lines;
+        Assert.Equal(["30 100", "TERM=xterm"], lines[..2]);
+        Assert.StartsWith("/dev/pts/", lines[2]);
+        Assert.Equal(["err", "hello", "got=hello", "50 132", "waiting", "^CINT"], lines[3..]);
+        Assert.All(output.Streams, stream => Assert.Equal(ContainerStream.StandardOutput, stream));
+        Assert.True(container.Info.Tty);
+        Assert.Equal(new TerminalSize(100, 30), container.Info.ConsoleSize);
+    }
+
+    [Fact]
+    public async Task RunsAnExecOnATerminal()
+    {
+        await using var container = await CreateAsync("sleep", "1000");
+        await container.StartAsync(cancellationToken: Token);
+        await using (var process = await container.StartExecAsync(["sh", "-c", "stty size; echo TERM=$TERM; echo err >&2; read line; echo got=$line; stty size"],
+            new ContainerExecOptions { Tty = true, ConsoleSize = new TerminalSize(90, 20) }, Token))
+        {
+            Assert.True(process.IsTerminal);
+            var output = new Transcript();
+            var pumps = Task.WhenAll(output.PumpAsync(process.StandardOutput), output.PumpAsync(process.StandardError, ContainerStream.StandardError));
+            await output.WaitForAsync("err\r\n");
+            await process.ResizeAsync(120, 40, Token);
+            await process.StandardInput.WriteAsync("hi\r"u8.ToArray(), Token);
+            Assert.Equal(0, (await process.Exited.WaitAsync(TimeSpan.FromSeconds(30), Token)).ExitCode);
+            await pumps;
+            Assert.Equal(["20 90", "TERM=xterm", "err", "hi", "got=hi", "40 120"], output.Lines);
+            Assert.All(output.Streams, stream => Assert.Equal(ContainerStream.StandardOutput, stream));
+        }
+        await using (var piped = await container.StartExecAsync(["true"], cancellationToken: Token))
+        {
+            Assert.False(piped.IsTerminal);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => piped.ResizeAsync(80, 24, Token));
+        }
+    }
+
+    [Fact]
     public async Task AppliesTheLayersWithTheirWhiteouts()
     {
         var (code, output, _) = await RunAsync("sh", "-c", "ls /etc/dir; cat /etc/kept; test -e /etc/removed || echo removed-gone");

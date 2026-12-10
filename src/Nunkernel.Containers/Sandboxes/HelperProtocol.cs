@@ -11,12 +11,13 @@ namespace Nunkernel.Containers.Sandboxes;
 
 // The sandbox helper's protocol, on a Unix socket per container. A client sends one request, a JSON line; the
 // helper answers with JSON lines (progress lines, then the result). After the result of attach and exec, both sides
-// send frames: Docker's 8-byte header (type, three zero bytes, length big-endian) and the data. After the result of
-// connect, the bytes of a connection to the guest's port, as they are, each side half-closing its direction.
+// send frames: Docker's 8-byte header (type, three zero bytes, length big-endian) and the data; an exec on a terminal
+// takes resize frames (columns and rows, u16 big-endian each). After the result of connect, the bytes of a connection
+// to the guest's port, as they are, each side half-closing its direction.
 
 internal sealed class HelperRequest
 {
-    /// <summary>start, attach, kill, stop, exec, connect.</summary>
+    /// <summary>start, attach, kill, stop, exec, connect, resize (the main process's terminal).</summary>
     [JsonPropertyName("op")] public string Op { get; set; } = "";
 
     /// <summary>The guest's port (connect).</summary>
@@ -28,6 +29,13 @@ internal sealed class HelperRequest
     [JsonPropertyName("env")] public Dictionary<string, string>? Environment { get; set; }
     [JsonPropertyName("workdir")] public string? WorkingDirectory { get; set; }
     [JsonPropertyName("user")] public string? User { get; set; }
+
+    /// <summary>exec: on a terminal of <see cref="Columns"/> by <see cref="Rows"/> (0: the default size).</summary>
+    [JsonPropertyName("tty")] public bool Tty { get; set; }
+
+    /// <summary>The terminal's size (exec, resize).</summary>
+    [JsonPropertyName("columns")] public int Columns { get; set; }
+    [JsonPropertyName("rows")] public int Rows { get; set; }
 }
 
 internal sealed class HelperResponse
@@ -84,7 +92,20 @@ internal sealed partial class HelperJson : JsonSerializerContext;
 
 internal static class HelperFrames
 {
-    public const byte Stdin = 0, Stdout = 1, Stderr = 2, Exit = 0x80, StdinClose = 0x81;
+    public const byte Stdin = 0, Stdout = 1, Stderr = 2, Exit = 0x80, StdinClose = 0x81, Resize = 0x82;
+
+    public static byte[] EncodeSize(TerminalSize size)
+    {
+        byte[] data = new byte[4];
+        BinaryPrimitives.WriteUInt16BigEndian(data, (ushort)size.Columns);
+        BinaryPrimitives.WriteUInt16BigEndian(data.AsSpan(2), (ushort)size.Rows);
+        return data;
+    }
+
+    public static TerminalSize? DecodeSize(byte[] data)
+        => data.Length >= 4 && BinaryPrimitives.ReadUInt16BigEndian(data) is > 0 and var columns && BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(2)) is > 0 and var rows
+            ? new TerminalSize(columns, rows)
+            : null;
     private const int MaxLine = 1 << 20;
 
     /// <summary>Writes a frame; <paramref name="gate"/> keeps the frames of concurrent writers whole.</summary>

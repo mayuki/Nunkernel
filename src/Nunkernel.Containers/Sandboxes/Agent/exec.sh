@@ -5,7 +5,9 @@
 #
 # USER is Docker's: NAME, UID, NAME:GROUP or UID:GID, looked up in the container's /etc/passwd and /etc/group (empty:
 # root); the process has no supplementary groups (Docker gives it those /etc/group lists the user in). HOME is the
-# user's home unless the environment has one. The command is looked up in the environment's PATH.
+# user's home unless the environment has one. The command is looked up in the environment's PATH. On a terminal (the
+# host asked for one), the process leads a session of its own with the terminal as its controlling one, so that the
+# terminal's signals (Ctrl-C) and hangup are its, not the agent's.
 bb=/dev/.kw/busybox
 w=${1:-/} u=$2 n=$3
 shift 3
@@ -97,4 +99,7 @@ while [ $i -gt 0 ]; do
 	shift
 	i=$((i - 1))
 done
+# setsid -c: a new session (this process leads no process group, so it does not fork), the terminal taken from the
+# agent's session
+[ -t 0 ] && exec $bb setsid -c $bb env -i "$@"
 exec $bb env -i "$@"
