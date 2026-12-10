@@ -79,6 +79,13 @@ public sealed record LinuxMachineOptions
     /// </summary>
     public VirtioGpuOptions? Gpu { get; init; }
     /// <summary>
+    /// Offer rlcdev: character devices of the guest (<c>/dev/NAME</c>) whose open, read, write, ioctl, poll and close
+    /// <see cref="ManagedDevice"/>s answer (<see cref="LinuxMachine.ManagedDevices"/>; docs/managed-devices.md). The
+    /// nodes of <see cref="ManagedDevicesOptions.Devices"/> are there before the guest's init runs. Null, the default,
+    /// offers nothing. The kernel needs the rlcdev driver; a machine with managed devices cannot be in a snapshot yet.
+    /// </summary>
+    public ManagedDevicesOptions? ManagedDevices { get; init; }
+    /// <summary>
     /// The guest's Ethernet device, e.g. <c>new NetStack(new NetStackOptions { HostLoopback = true })</c> (a user-mode
     /// NAT: the guest is 10.0.2.15 and reaches what this process can reach). Null for no network. The caller keeps
     /// ownership and disposes it.
@@ -298,6 +305,7 @@ public sealed class LinuxMachine : IAsyncDisposable
             EnableVsock = options.EnableVsock,
             EnableShm = options.EnableShm,
             Gpu = options.Gpu,
+            ManagedDevices = options.ManagedDevices,
             Network = options.Network,
             EnableJit = options.EnableJit,
             EnableJitChaining = options.EnableJitChaining,
@@ -492,6 +500,7 @@ public sealed class LinuxMachine : IAsyncDisposable
         }
         Commands.OnStarted();
         StateChanged?.Invoke(this, LinuxMachineState.Running);
+        if (_host.ManagedDevices is { } devices && _host.Vsock is { } vsock) _ = WatchManagedDevicesAsync(devices, vsock);
         _ = exited.ContinueWith(t => Complete(t.Result), CancellationToken.None,
             TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
@@ -505,7 +514,7 @@ public sealed class LinuxMachine : IAsyncDisposable
     /// <see cref="LinuxMachineOptions.Restore"/> resumes it in a new machine.
     /// </summary>
     /// <exception cref="InvalidOperationException">The machine is not running, or a snapshot is in progress.</exception>
-    /// <exception cref="NotSupportedException">The machine cannot be in a snapshot (a graphics card, or a kernel without kw_resume).</exception>
+    /// <exception cref="NotSupportedException">The machine cannot be in a snapshot (a graphics card, managed devices, or a kernel without kw_resume).</exception>
     /// <exception cref="SnapshotException">The snapshot failed (a disk that cannot be in one, a task that did not park, I/O in flight); the machine runs on.</exception>
     public Task<KernelSnapshot> SnapshotAsync(SnapshotOptions? options = null, CancellationToken cancellationToken = default)
     {
@@ -642,6 +651,45 @@ public sealed class LinuxMachine : IAsyncDisposable
 
     /// <summary>The virtio-gpu device, or null when the guest is offered none (<see cref="LinuxMachineOptions.Gpu"/>).</summary>
     public VirtioGpu? Gpu => _host.Gpu;
+
+    /// <summary>
+    /// The guest's nodes served by this machine (<see cref="ManagedDeviceCollection.AddAsync(ManagedDeviceDefinition, CancellationToken)"/>
+    /// adds one while it runs), or null without <see cref="LinuxMachineOptions.ManagedDevices"/>.
+    /// </summary>
+    public ManagedDeviceCollection? ManagedDevices => _host.ManagedDevices;
+
+    /// <summary>
+    /// Tells <see cref="ManagedDevices"/> when the guest's user space is up without its driver: the guest's kwtty
+    /// server taking a connection means init has run, and built-in drivers bind during the initcalls before it, so a
+    /// kernel whose rlcdev has not started by then has none. Nothing is tried once the driver has started.
+    /// </summary>
+    private async Task WatchManagedDevicesAsync(ManagedDeviceCollection devices, VsockHost vsock)
+    {
+        var ended = _completion.Task;
+        try
+        {
+            if (await Task.WhenAny(vsock.Ready, devices.Ready, ended).ConfigureAwait(false) != vsock.Ready || !vsock.Ready.IsCompletedSuccessfully) return;
+            while (!devices.Ready.IsCompleted && !ended.IsCompleted)
+            {
+                try
+                {
+                    var connection = await vsock.ConnectAsync(Kwtty.Port, TimeSpan.FromSeconds(30)).ConfigureAwait(false);
+                    connection.Close();
+                    devices.UserSpaceStarted();
+                    return;
+                }
+                catch (VsockException ex) when (ex.Code == "ECONNREFUSED")
+                {
+                    // Not listening yet: the guest boots
+                    await Task.WhenAny(Task.Delay(100), devices.Ready, ended).ConfigureAwait(false);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _options.Trace?.Invoke($"[host] managed devices: the guest's user space was not seen ({ex.Message})");
+        }
+    }
 
     private VsockHost RequireVsock()
         => _host.Vsock ?? throw new InvalidOperationException("guest programs need the vsock device (LinuxMachineOptions.EnableVsock)");

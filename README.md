@@ -49,6 +49,9 @@ Milestones M0–M7 of the design document work, and the precompiled kernel of M8
   display, whose picture the host reads. On Windows (x64 and arm64) the card can do 3D: the guest's Mesa renders on
   the host's OpenGL through [virglrenderer](https://gitlab.freedesktop.org/virgl/virglrenderer), a native library that
   a script fetches (see [Requirements](#requirements)).
+- **Managed devices**: character devices that the host adds to the guest (`/dev/NAME`, at boot or while it runs)
+  and serves in C#: a `ManagedDevice` answers `open`, `read`, `write`, `ioctl` and `poll`, through a driver of the
+  guest's kernel (rlcdev) and a virtio device of its own (see [docs/managed-devices.md](docs/managed-devices.md)).
 - **Guest JIT**: kwemu translates hot guest code into Wasm modules, which the host compiles to CIL in the background and
   installs in the kernel's function table; functions too big for the JIT to optimize are split into several methods;
   released code is unloaded. The guest's vector and crypto instructions (AdvSIMD, AES, SHA) are compiled too, to
