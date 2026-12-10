@@ -10,12 +10,12 @@ the host's device model and the public API, with the helpers of the second; the 
 
 - **A virtio device of our own on kwvirtio, with a driver of its own in the guest kernel.** kwvirtio is the
   transport the graphics card already uses: any virtio device the host offers is bound by the kernel's driver for
-  that device ID. A new driver, `kwcdev` (`drivers/char/kwcdev.c`, about 1,100 lines), binds to a new device type,
+  that device ID. A new driver, `rlcdev` (`drivers/char/rlcdev.c`, about 1,100 lines), binds to a new device type,
   creates a character device for each node the host announces, and forwards the file operations to the host as
   requests on a virtqueue. No new host import, no guest program, no change to kwvirtio.
-- **The node is the kernel's own.** The driver adds it as a device of a class `kwcdev`, so devtmpfs
+- **The node is the kernel's own.** The driver adds it as a device of a class `rlcdev`, so devtmpfs
   (which the guest's `/dev` is) makes `/dev/NAME` at once, with the mode, owner and group the host gave. It is a
-  real character device (a major number of its own, `/sys/class/kwcdev/NAME`): `open(2)`, `read(2)`,
+  real character device (a major number of its own, `/sys/class/rlcdev/NAME`): `open(2)`, `read(2)`,
   `write(2)`, `ioctl(2)`, `poll(2)`, `select(2)`, `epoll(7)`, `O_NONBLOCK`, `SIGIO`, `lseek(2)` where the host
   says so, and in a later milestone `mmap(2)` of memory the host reads in place.
 - **Readiness belongs to the host.** Each open file has a readiness mask (`EPOLLIN`, `EPOLLOUT`, ...) that the host
@@ -120,7 +120,7 @@ ioctl(fd, SENSOR_GET_READING, &r);   /* answered by SensorFile.IoctlAsync on the
 $ ls -l /dev/sensor0 /dev/upper0
 crw-rw-rw-    1 root     root      248,   0 Dec 10 12:00 /dev/sensor0
 crw-rw-rw-    1 root     root      248,   1 Dec 10 12:00 /dev/upper0
-$ cat /sys/class/kwcdev/upper0/dev
+$ cat /sys/class/rlcdev/upper0/dev
 248:1
 ```
 
@@ -153,7 +153,7 @@ What the guest kernel already has (`arch/wasm/configs/kw_defconfig` of unkernel'
 | CUSE | `CUSE=y` | a relay `/dev/cuse` ⇄ vsock per device | `/dev/NAME` | yes (with retries) | yes | no | yes | guest kernel → relay process → vsock → host |
 | FUSE on a file | none | a relay `/dev/fuse` ⇄ vsock, a mount per device | a regular file | restricted | yes | no | yes | the same |
 | A kw driver with imports | a driver | none | `/dev/NAME` | yes | yes | yes | yes | new imports, an IRQ bit |
-| **kwcdev on kwvirtio** | **a driver** | **none** | **`/dev/NAME`** | **yes** | **yes** | **yes (M3)** | **yes** | **virtqueue** |
+| **rlcdev on kwvirtio** | **a driver** | **none** | **`/dev/NAME`** | **yes** | **yes** | **yes (M3)** | **yes** | **virtqueue** |
 
 - **kwserial** is upstream's driver for the host's serial ports, and Nunkernel's host answers it `-ENODEV` today.
   Its host side alone would give byte streams on `/dev/ttyACM0`–`3` with no kernel change. They are ttys: a line
@@ -172,7 +172,7 @@ What the guest kernel already has (`arch/wasm/configs/kw_defconfig` of unkernel'
 - **A kw driver with imports of its own** (as kwshm) would do, but needs new imports (`wasm_driver_cdev_*`) in every
   host of the kernel, an IRQ bit and SMP plumbing that kwvirtio already has (calls from other CPUs sent to CPU 0,
   answers kept until the kernel's interrupt), and its host side would repeat `VirtioHost`.
-- **kwcdev on kwvirtio** is chosen: the transport, its SMP handling and its host side exist; the kernel's import
+- **rlcdev on kwvirtio** is chosen: the transport, its SMP handling and its host side exist; the kernel's import
   list and `KW_ABI_VERSION` do not change; old hosts offer no such device and old kernels bind none. Upstream's
   JavaScript host could serve the same device. The cost is the driver.
 
@@ -184,7 +184,7 @@ that were ever wanted.
 ```text
 guest program            open("/dev/sensor0") read() write() ioctl() poll() close()
                                         │
-guest kernel   kwcdev (drivers/char/kwcdev.c): a cdev per node, the class kwcdev, devtmpfs nodes
+guest kernel   rlcdev (drivers/char/rlcdev.c): a cdev per node, the class rlcdev, devtmpfs nodes
                  file ops → requests (requestq), cancels (cancelq); events (eventq) → nodes, readiness
                                         │ virtio split rings in kernel memory
                kwvirtio (exists): wasm_driver_virtio_* imports, WASM_IRQ_VIRTIO
@@ -196,30 +196,31 @@ Nunkernel.Host VirtioHost (exists) → ManagedDeviceTransport : IVirtioDevice (n
 Nunkernel      ManagedDevice / ManagedDeviceFile (the application's), LinuxMachine.ManagedDevices
 ```
 
-## The guest's driver (kwcdev)
+## The guest's driver (rlcdev)
 
-A virtio driver, built in (`CONFIG_KWCDEV=y`, depends on `KWVIRTIO`), in a patch of its own to unkernel's Linux
-series with its UAPI header `include/uapi/linux/virtio_kwcdev.h` (the [wire protocol](#wire-protocol) below). It
-binds to the device ID `VIRTIO_ID_KWCDEV`; kwvirtio matches drivers by device ID alone (`id.vendor` is
-`VIRTIO_DEV_ANY_ID`).
+A virtio driver, built in (`CONFIG_RLCDEV=y`, depends on `KWVIRTIO`), in a patch of its own to unkernel's Linux
+series with its UAPI header `include/uapi/linux/virtio_rlcdev.h` (the [wire protocol](#wire-protocol) below). It
+binds to the device ID `VIRTIO_ID_RLCDEV`; kwvirtio matches drivers by device ID alone (`id.vendor` is
+`VIRTIO_DEV_ANY_ID`). Its name has no `kw`: that prefix is unkernel's, for its own drivers (kwvirtio, kwtty,
+kwshm, ...), and this driver is Nunkernel's.
 
 ### Device, features, queues and configuration
 
-- **Device ID** `0x4b570001` (`"KW"` and a number): a private ID far above the range the virtio specification
+- **Device ID** `0x524c0001` (`"RL"` and a number): a private ID far above the range the virtio specification
   assigns (below 64 so far), so that no stock driver claims it. The device is Nunkernel's own and is not proposed
   to OASIS or to unkernel, so the ID stays private.
 - **Queues**: 0 `requestq` (requests and room for their answers, 256 entries), 1 `eventq` (empty buffers the host
   fills with events, 64 entries), 2 `cancelq` (cancellations, 16 entries: a queue of their own, so that a full
   request queue cannot hold one up, as virtio-fs's hiprio queue).
 - **Features**: `VIRTIO_F_VERSION_1` (kwvirtio's), and two of the device's own, for later milestones:
-  `KWCDEV_F_MMAP` (bit 0, shared regions) and `KWCDEV_F_CALLER_MEMORY` (bit 1, the caller's memory during a
+  `RLCDEV_F_MMAP` (bit 0, shared regions) and `RLCDEV_F_CALLER_MEMORY` (bit 1, the caller's memory during a
   request). A driver that does not know one does not accept it, and the host then does not use it.
 - **Configuration space** (read once at probe): `max_nodes` (the minors the driver reserves, 1–256),
   `max_io` (the largest payload of one read or write request), `max_ioctl` (the largest argument copied in or out,
   at most `_IOC_SIZEMASK` = 16,383), `event_size` (the bytes of each event buffer).
 
-Probe: `alloc_chrdev_region()` for `max_nodes` minors under the name `kwcdev` (in `/proc/devices`; the class
-`kwcdev` is registered once, at init), the three queues, the event buffers made available, `virtio_device_ready()`.
+Probe: `alloc_chrdev_region()` for `max_nodes` minors under the name `rlcdev` (in `/proc/devices`; the class
+`rlcdev` is registered once, at init), the three queues, the event buffers made available, `virtio_device_ready()`.
 The host announces its nodes when the event queue is first notified, filling the buffers it has during the kick
 (kwvirtio: an answer given inside the notify import is in the used ring when the import returns; on an SMP kernel
 probe notifies through `kw_host_call()`, so on CPU 0). Probe then takes the events and applies them, and does it again
@@ -236,7 +237,7 @@ gives devtmpfs the mode, owner and group (the class's `devnode()` has no owner o
 before `device_add()` returns, so the driver then sends `NODE_STATUS` (the result and the device number) back on the
 request queue, and the host's `AddAsync` completes: when it returns, `/dev/NAME` is there. A name is one or more
 segments of `[A-Za-z0-9._-]` joined by `/` (devtmpfs makes the directories: `managed/sensor0` is
-`/dev/managed/sensor0`; in sysfs, where a name has no `/`, it is `/sys/class/kwcdev/managed!sensor0`), at most 63
+`/dev/managed/sensor0`; in sysfs, where a name has no `/`, it is `/sys/class/rlcdev/managed!sensor0`), at most 63
 bytes, with no `.` or `..` segment; the driver refuses one that another node of its own has (`EEXIST`) or that is
 malformed (`EINVAL`), and the host refuses those before it sends anything.
 
@@ -336,7 +337,7 @@ type, 14 bits size, 2 bits direction) says what to copy:
 A size above `max_ioctl` is `-ENOTTY` in the driver, a fault in a copy `-EFAULT`. The host's answer gives the value
 the syscall returns (≥ 0) or an errno. Commands that are not encoded this way (old ones that pass a pointer with
 direction and size 0) get their argument as a value; the host cannot follow such a pointer, nor one inside a
-structure, until **caller memory** (M3, `KWCDEV_F_CALLER_MEMORY`): during a request the host may send an event
+structure, until **caller memory** (M3, `RLCDEV_F_CALLER_MEMORY`): during a request the host may send an event
 `CALLER_COPY` (the request's id, an address of the caller's, a length and a direction); the driver's thread that
 waits for that request wakes, does the `copy_from_user()` or `copy_to_user()` in the caller's own context, and sends
 the bytes (or the fault) back as a request `CALLER_DATA`, then waits again. That is CUSE's ioctl retry, made a
@@ -372,22 +373,22 @@ All fields little-endian, structures packed as written (natural alignment, no ho
 ### Requests
 
 ```c
-#define VIRTIO_ID_KWCDEV		0x4b570001
+#define VIRTIO_ID_RLCDEV		0x524c0001
 
-#define KWCDEV_F_MMAP			0	/* nodes may have a shared region (M3) */
-#define KWCDEV_F_CALLER_MEMORY		1	/* CALLER_COPY events and CALLER_DATA requests (M3) */
+#define RLCDEV_F_MMAP			0	/* nodes may have a shared region (M3) */
+#define RLCDEV_F_CALLER_MEMORY		1	/* CALLER_COPY events and CALLER_DATA requests (M3) */
 
-struct kwcdev_config {
+struct rlcdev_config {
 	__le32 max_nodes;		/* 1..256 */
 	__le32 max_io;			/* bytes of one READ or WRITE payload */
 	__le32 max_ioctl;		/* bytes of an ioctl argument, <= 16383 */
-	__le32 event_size;		/* bytes of each eventq buffer, >= sizeof(struct kwcdev_event) */
+	__le32 event_size;		/* bytes of each eventq buffer, >= sizeof(struct rlcdev_event) */
 };
 
 /* The readable part of a requestq chain: this header, then the op's payload. */
-struct kwcdev_req {
+struct rlcdev_req {
 	__le64 id;			/* unique among the driver's requests in flight (CANCEL names it) */
-	__le32 op;			/* KWCDEV_OP_* */
+	__le32 op;			/* RLCDEV_OP_* */
 	__le32 node;			/* the host's id of the node */
 	__le64 file;			/* the driver's handle of the open file (OPEN gives it); 0 for NODE_STATUS */
 	__le32 pid;			/* the caller's thread group, in the initial PID namespace */
@@ -396,7 +397,7 @@ struct kwcdev_req {
 	__le64 arg1;			/* per op, below */
 };					/* 48 bytes */
 
-struct kwcdev_open {			/* OPEN's payload */
+struct rlcdev_open {			/* OPEN's payload */
 	__le32 tid;			/* the opening thread */
 	__le32 uid, gid;		/* fsuid and fsgid, in the initial user namespace */
 	__le32 reserved;
@@ -408,25 +409,25 @@ struct kwcdev_open {			/* OPEN's payload */
 
 ```c
 /* The writable part of a requestq chain: this header, then room for the payload. */
-struct kwcdev_resp {
+struct rlcdev_resp {
 	__le64 id;			/* the request's */
 	__le32 error;			/* 0 or -errno (two's complement) */
 	__le32 length;			/* payload bytes after this header */
 	__le64 value;			/* per op, below */
 	__le32 events;			/* the file's readiness (EPOLL* bits) as of this answer ... */
 	__le32 events_seq;		/* ... and its sequence number; 0: the answer does not set it */
-	__le32 open_flags;		/* OPEN: KWCDEV_FOPEN_* */
+	__le32 open_flags;		/* OPEN: RLCDEV_FOPEN_* */
 	__le32 reserved;
 };					/* 40 bytes */
 
-#define KWCDEV_FOPEN_FLUSH		0x1	/* send FLUSH on every close of a descriptor */
+#define RLCDEV_FOPEN_FLUSH		0x1	/* send FLUSH on every close of a descriptor */
 ```
 
 ### Operations
 
 | op | Name | arg0 | arg1 | Payload to the host | Answer: value | Payload back |
 |---|---|---|---|---|---|---|
-| 1 | `OPEN` | | | `struct kwcdev_open` | the file's handle again | |
+| 1 | `OPEN` | | | `struct rlcdev_open` | the file's handle again | |
 | 2 | `RELEASE` | | | | | |
 | 3 | `READ` | offset | length (≤ `max_io`) | | bytes read (0: end of file) | the bytes |
 | 4 | `WRITE` | offset | length (≤ `max_io`) | the bytes | bytes written | |
@@ -449,14 +450,14 @@ which it then answers soon; a cancel for a request already answered, or unknown,
 
 ```c
 /* One per eventq buffer; the driver gives the buffer back to the queue after it. */
-struct kwcdev_event {
-	__le32 type;			/* KWCDEV_EV_* */
+struct rlcdev_event {
+	__le32 type;			/* RLCDEV_EV_* */
 	__le32 node;
 	__le64 file;			/* READY */
-	__le32 events, events_seq;	/* READY: as in struct kwcdev_resp */
+	__le32 events, events_seq;	/* READY: as in struct rlcdev_resp */
 	__le32 mode;			/* NODE_ADD: permission bits (07777) */
 	__le32 uid, gid;		/* NODE_ADD: owner and group, in the initial user namespace */
-	__le32 flags;			/* NODE_ADD: KWCDEV_NODE_* */
+	__le32 flags;			/* NODE_ADD: RLCDEV_NODE_* */
 	__le64 size;			/* NODE_ADD, NODE_SIZE: what SEEK_END is relative to */
 	__le64 request;			/* CALLER_COPY: the request's id */
 	__le64 address;			/* CALLER_COPY: the caller's address */
@@ -464,13 +465,13 @@ struct kwcdev_event {
 	char name[64];			/* NODE_ADD: NUL-terminated, segments of [A-Za-z0-9._-] joined by '/' */
 };					/* 136 bytes */
 
-#define KWCDEV_EV_NODE_ADD		1
-#define KWCDEV_EV_NODE_REMOVE		2
-#define KWCDEV_EV_NODE_SIZE		3
-#define KWCDEV_EV_READY			4
-#define KWCDEV_EV_CALLER_COPY		5	/* M3; the bytes to the caller follow the event in its buffer */
+#define RLCDEV_EV_NODE_ADD		1
+#define RLCDEV_EV_NODE_REMOVE		2
+#define RLCDEV_EV_NODE_SIZE		3
+#define RLCDEV_EV_READY			4
+#define RLCDEV_EV_CALLER_COPY		5	/* M3; the bytes to the caller follow the event in its buffer */
 
-#define KWCDEV_NODE_SEEKABLE		0x1
+#define RLCDEV_NODE_SEEKABLE		0x1
 ```
 
 The host keeps the events it cannot send yet (no free buffer) in order, except that `READY` events are coalesced per
@@ -522,7 +523,7 @@ only then); with the graphics card both are offered, the card first.
   `AddAsync` waiting on it) with `ManagedDeviceUnavailableException` once the guest's user space is up without it:
   the guest's kwtty server answering, which the machine checks itself while something waits on `Ready` (as
   `SpawnAsync` waits for it). Built-in drivers bind during the initcalls, long before init starts kwtty, so a
-  kernel without kwcdev is told apart from one that is still booting. Without vsock there is no such check, and
+  kernel without rlcdev is told apart from one that is still booting. Without vsock there is no such check, and
   `Ready` waits (`AddAsync` takes a token).
 
 ## Public API
@@ -735,7 +736,7 @@ namespace Nunkernel;
 public sealed record LinuxMachineOptions
 {
     // ...
-    /// <summary>Offer kwcdev: character devices of the guest served by <see cref="ManagedDevice"/>s. Null, the default, offers nothing.</summary>
+    /// <summary>Offer rlcdev: character devices of the guest served by <see cref="ManagedDevice"/>s. Null, the default, offers nothing.</summary>
     public ManagedDevicesOptions? ManagedDevices { get; init; }
 }
 
@@ -833,7 +834,7 @@ registered under a name), added to the sandbox's machine and, since the containe
 ## Testing
 
 - **Unit tests** (`tests/Nunkernel.Host.Test`), with the existing `VirtioDriver` (a C# stand-in for kwvirtio and a
-  driver, on a `LinearMemory`) playing kwcdev: nodes announced at the first event kick, OPEN/READ/WRITE/IOCTL
+  driver, on a `LinearMemory`) playing rlcdev: nodes announced at the first event kick, OPEN/READ/WRITE/IOCTL
   answered, a held READ answered after a CANCEL with `-EINTR` and with data, readiness events coalesced, sequence
   numbers, malformed requests (lengths, unknown handles, oversized payloads), removal with requests in flight,
   `DisposeAsync` after the last call, inline dispatch answering inside the kick.
@@ -846,7 +847,7 @@ registered under a name), added to the sandbox's machine and, since the containe
 
 ## Milestones
 
-1. **The driver and the host's core.** kwcdev with OPEN, RELEASE, READ, WRITE, IOCTL (encoded commands), FLUSH,
+1. **The driver and the host's core.** rlcdev with OPEN, RELEASE, READ, WRITE, IOCTL (encoded commands), FLUSH,
    FSYNC, readiness and SIGIO, nodes at boot and hot-plugged, removal and hang-up; the patch in unkernel's Linux
    series (`kernel/patches/` gains a patch to unkernel that adds it, its defconfig line and the series entry), the
    kernel rebuilt (`eng/build-kernel.sh`, `eng/update-kernel.sh`); `ManagedDeviceTransport`, the public API without
@@ -854,11 +855,11 @@ registered under a name), added to the sandbox's machine and, since the containe
 2. **The helpers and the CLI.** `ManagedDevice.Create`, `FromPipe` (built); a sample (`samples/`) with a device of
    each kind; a CLI option for trying it (`--device NAME=echo`, a loopback device) and the measurements of
    [Performance](#performance).
-3. **Memory.** `KWCDEV_F_MMAP`: a node may have a shared region (its size in `NODE_ADD`), which the driver allocates
+3. **Memory.** `RLCDEV_F_MMAP`: a node may have a shared region (its size in `NODE_ADD`), which the driver allocates
    from contiguous pages, gives the host by address (`ManagedDeviceNode.SharedMemory`: a `Memory<byte>` over guest
    memory, read and written in place, as kwshm's exports) and maps for `mmap` with `MAP_SHARED`; whether
    `remap_pfn_range()` into kwemu's user address space works as for kwfb and the DRM GEM objects is checked first.
-   `KWCDEV_F_CALLER_MEMORY`: `DeviceIoctl.ReadCallerAsync(address, length)` and `WriteCallerAsync(address, bytes)`
+   `RLCDEV_F_CALLER_MEMORY`: `DeviceIoctl.ReadCallerAsync(address, length)` and `WriteCallerAsync(address, bytes)`
    for pointers inside an argument.
 4. **Snapshots** as above.
 
@@ -868,7 +869,7 @@ registered under a name), added to the sandbox's machine and, since the containe
   fail, so the driver cannot tell (the node is then in sysfs but not in `/dev`); the host could refuse a list of the
   kernel's names, or the driver could look the name up in devtmpfs first.
 - Whether the host should see each `close(2)` (FLUSH) by default: FUSE sends it always, a C driver rarely needs it.
-- uevent variables of the host's choosing (`KWCDEV_TAG=...` in `/sys/class/kwcdev/NAME/uevent`), for guests with
+- uevent variables of the host's choosing (`RLCDEV_TAG=...` in `/sys/class/rlcdev/NAME/uevent`), for guests with
   rules of their own.
 - A `Stream`-based helper (`ManagedDevice.FromStream`) beside `FromPipe`, for host streams that have no readiness
   (a background reader that fills a buffer and sets `In`).

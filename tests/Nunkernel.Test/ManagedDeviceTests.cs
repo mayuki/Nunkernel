@@ -4,7 +4,7 @@ using Nunkernel.Devices;
 
 namespace Nunkernel.Test;
 
-/// <summary>Managed devices with the real kernel: /dev nodes whose file operations C# answers (kwcdev).</summary>
+/// <summary>Managed devices with the real kernel: /dev nodes whose file operations C# answers (rlcdev).</summary>
 public class ManagedDeviceTests
 {
     private static readonly byte[] Greeting = "hello from C#\n"u8.ToArray();
@@ -43,7 +43,7 @@ public class ManagedDeviceTests
         var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var heldDisposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await using var machine = await StartAsync(cpus,
-            new ManagedDeviceDefinition("kwtest/greeting", ManagedDevice.Create(_ => new TextFile(Greeting)))
+            new ManagedDeviceDefinition("rltest/greeting", ManagedDevice.Create(_ => new TextFile(Greeting)))
             {
                 Seekable = true,
                 Size = Greeting.Length,
@@ -51,33 +51,33 @@ public class ManagedDeviceTests
                 UserId = 1000,
                 GroupId = 1001,
             },
-            new ManagedDeviceDefinition("kwtest/sink", ManagedDevice.Create(c =>
+            new ManagedDeviceDefinition("rltest/sink", ManagedDevice.Create(c =>
             {
                 writer = c;
                 return new SinkFile(written);
             })),
-            new ManagedDeviceDefinition("kwtest/disk", ManagedDevice.Create(_ => new DiskFile())),
-            new ManagedDeviceDefinition("kwtest/bell", ManagedDevice.Create(_ => new BellFile(ring: true))),
-            new ManagedDeviceDefinition("kwtest/quiet", ManagedDevice.Create(_ => new BellFile(ring: false))),
-            new ManagedDeviceDefinition("kwtest/held", ManagedDevice.Create(_ => new HeldFile(held, heldDisposed))),
-            new ManagedDeviceDefinition("kwtest/echo", ManagedDevice.FromPipe(EchoAsync)));
+            new ManagedDeviceDefinition("rltest/disk", ManagedDevice.Create(_ => new DiskFile())),
+            new ManagedDeviceDefinition("rltest/bell", ManagedDevice.Create(_ => new BellFile(ring: true))),
+            new ManagedDeviceDefinition("rltest/quiet", ManagedDevice.Create(_ => new BellFile(ring: false))),
+            new ManagedDeviceDefinition("rltest/held", ManagedDevice.Create(_ => new HeldFile(held, heldDisposed))),
+            new ManagedDeviceDefinition("rltest/echo", ManagedDevice.FromPipe(EchoAsync)));
         var devices = machine.ManagedDevices!;
         Assert.All(devices, n => Assert.True(n.IsCreated, n.Path));
-        var greeting = devices.Find("kwtest/greeting")!;
+        var greeting = devices.Find("rltest/greeting")!;
 
         string output = await ShellAsync(machine, """
-            stat -c '%A %u %g %t:%T' /dev/kwtest/greeting
-            cat /dev/kwtest/greeting
-            dd if=/dev/kwtest/greeting bs=1 skip=6 count=4 2>/dev/null; echo
-            printf 'abc' > /dev/kwtest/sink
-            blockdev --getsize64 /dev/kwtest/disk
-            read -t 20 line < /dev/kwtest/bell && echo "bell: $line"
-            read -t 1 line < /dev/kwtest/quiet || echo "quiet: $?"
-            exec 3<>/dev/kwtest/echo
+            stat -c '%A %u %g %t:%T' /dev/rltest/greeting
+            cat /dev/rltest/greeting
+            dd if=/dev/rltest/greeting bs=1 skip=6 count=4 2>/dev/null; echo
+            printf 'abc' > /dev/rltest/sink
+            blockdev --getsize64 /dev/rltest/disk
+            read -t 20 line < /dev/rltest/bell && echo "bell: $line"
+            read -t 1 line < /dev/rltest/quiet || echo "quiet: $?"
+            exec 3<>/dev/rltest/echo
             echo ping >&3
             read -t 20 line <&3 && echo "echo: $line"
             exec 3>&-
-            ls /sys/class/kwcdev | sort | xargs
+            ls /sys/class/rlcdev | sort | xargs
             """);
         Assert.Equal($"""
             crw-r----- 1000 1001 {greeting.Major:x}:{greeting.Minor:x}
@@ -87,19 +87,19 @@ public class ManagedDeviceTests
             bell: ring
             quiet: {QuietStatus(output)}
             echo: ping
-            kwtest!bell kwtest!disk kwtest!echo kwtest!greeting kwtest!held kwtest!quiet kwtest!sink
+            rltest!bell rltest!disk rltest!echo rltest!greeting rltest!held rltest!quiet rltest!sink
 
             """.ReplaceLineEndings("\n"), output);
         Assert.Equal("abc", written.ToString());
         Assert.Equal(("sh", 0u, FileAccess.Write), (writer!.Value.Command, writer.Value.UserId, writer.Value.Access));
 
         // A read the host holds: timeout's SIGTERM ends cat, and the host's handler is cancelled
-        var r = await machine.ExecuteAsync("sh", ["-c", "timeout 2 cat /dev/kwtest/held; echo rc=$?"], cancellationToken: Token);
+        var r = await machine.ExecuteAsync("sh", ["-c", "timeout 2 cat /dev/rltest/held; echo rc=$?"], cancellationToken: Token);
         Assert.Equal(0, r.ExitCode);
         Assert.NotEqual("rc=0\n", r.StandardOutput);
         await held.Task.WaitAsync(TimeSpan.FromSeconds(30), Token);
         await heldDisposed.Task.WaitAsync(TimeSpan.FromSeconds(30), Token);
-        Assert.Equal(0, devices.Find("kwtest/held")!.OpenFiles);
+        Assert.Equal(0, devices.Find("rltest/held")!.OpenFiles);
     }
 
     // busybox's read gives 128 + SIGALRM's number (142) when -t expires; others give 1

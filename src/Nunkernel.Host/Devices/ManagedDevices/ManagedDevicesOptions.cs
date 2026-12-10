@@ -1,8 +1,8 @@
 namespace Nunkernel.Devices;
 
 /// <summary>
-/// The kwcdev device: character devices of the guest served by <see cref="ManagedDevice"/>s (docs/managed-devices.md).
-/// The guest's kernel needs the kwcdev driver.
+/// The rlcdev device: character devices of the guest served by <see cref="ManagedDevice"/>s (docs/managed-devices.md).
+/// The guest's kernel needs the rlcdev driver.
 /// </summary>
 public sealed record ManagedDevicesOptions
 {

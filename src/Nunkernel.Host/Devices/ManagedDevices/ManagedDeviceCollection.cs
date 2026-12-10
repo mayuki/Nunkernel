@@ -25,7 +25,7 @@ public sealed class ManagedDeviceCollection : IReadOnlyCollection<ManagedDeviceN
     /// <summary>
     /// Completes when the guest's driver has started and made the nodes given at boot (before the guest's init runs;
     /// one it could not make is logged, and has failed); faults with <see cref="ManagedDeviceUnavailableException"/> when the guest's user space started without
-    /// it (a kernel without kwcdev; the machine checks this only with vsock) or the machine ended first.
+    /// it (a kernel without rlcdev; the machine checks this only with vsock) or the machine ended first.
     /// </summary>
     public Task Ready => Transport.Ready;
 
@@ -45,7 +45,7 @@ public sealed class ManagedDeviceCollection : IReadOnlyCollection<ManagedDeviceN
     /// </summary>
     /// <exception cref="ArgumentException">The definition is not valid (its name, mode or size).</exception>
     /// <exception cref="InvalidOperationException">A node of that name exists already, or there are <see cref="ManagedDevicesOptions.MaxNodes"/> nodes.</exception>
-    /// <exception cref="ManagedDeviceUnavailableException">The guest's kernel has no kwcdev driver.</exception>
+    /// <exception cref="ManagedDeviceUnavailableException">The guest's kernel has no rlcdev driver.</exception>
     /// <exception cref="DeviceException">The guest refused the node (EEXIST: the name is another node of the driver's; ENOMEM, ...).</exception>
     /// <exception cref="ObjectDisposedException">The machine has ended.</exception>
     public async ValueTask<ManagedDeviceNode> AddAsync(ManagedDeviceDefinition definition, CancellationToken cancellationToken = default)
@@ -77,7 +77,7 @@ public sealed class ManagedDeviceCollection : IReadOnlyCollection<ManagedDeviceN
         => AddAsync(new ManagedDeviceDefinition(name, device), cancellationToken);
 
     /// <summary>The guest's user space is up (its kwtty server answered): without the driver by now, there is none.</summary>
-    internal void UserSpaceStarted() => Transport.Unavailable("the guest's kernel has no kwcdev driver (its user space started without one)");
+    internal void UserSpaceStarted() => Transport.Unavailable("the guest's kernel has no rlcdev driver (its user space started without one)");
 
     /// <summary>The machine ended: every node goes, and nothing more is sent.</summary>
     internal void Stop(string reason) => Transport.Stop(reason);

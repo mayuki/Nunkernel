@@ -4,26 +4,26 @@ using System.Text;
 namespace Nunkernel.Devices;
 
 /// <summary>
-/// kwcdev's wire protocol (the guest's include/uapi/linux/virtio_kwcdev.h; docs/managed-devices.md, Wire protocol):
+/// rlcdev's wire protocol (the guest's include/uapi/linux/virtio_rlcdev.h; docs/managed-devices.md, Wire protocol):
 /// the device's ID, queues and configuration, and the layouts of requests, answers and events. Little endian.
 /// </summary>
-internal static class Kwcdev
+internal static class Rlcdev
 {
-    /// <summary>VIRTIO_ID_KWCDEV: "KW" and a number, far above the IDs the virtio specification assigns.</summary>
-    public const int DeviceId = 0x4b570001;
+    /// <summary>VIRTIO_ID_RLCDEV: "RL" and a number, far above the IDs the virtio specification assigns.</summary>
+    public const int DeviceId = 0x524c0001;
 
     public const int RequestQueue = 0, EventQueue = 1, CancelQueue = 2;
     public const int RequestQueueSize = 256, EventQueueSize = 64, CancelQueueSize = 16;
 
-    /// <summary>struct kwcdev_config: max_nodes, max_io, max_ioctl, event_size.</summary>
+    /// <summary>struct rlcdev_config: max_nodes, max_io, max_ioctl, event_size.</summary>
     public const int ConfigSize = 16;
-    /// <summary>struct kwcdev_req.</summary>
+    /// <summary>struct rlcdev_req.</summary>
     public const int RequestSize = 48;
-    /// <summary>struct kwcdev_open.</summary>
+    /// <summary>struct rlcdev_open.</summary>
     public const int OpenSize = 32;
-    /// <summary>struct kwcdev_resp.</summary>
+    /// <summary>struct rlcdev_resp.</summary>
     public const int ResponseSize = 40;
-    /// <summary>struct kwcdev_event.</summary>
+    /// <summary>struct rlcdev_event.</summary>
     public const int EventSize = 136;
     /// <summary>A cancelq chain: the request's id.</summary>
     public const int CancelSize = 8;
@@ -51,7 +51,7 @@ internal static class Kwcdev
         _ => $"op {op}",
     };
 
-    /// <summary>struct kwcdev_req.</summary>
+    /// <summary>struct rlcdev_req.</summary>
     public readonly record struct Request(ulong Id, uint Op, uint Node, ulong File, uint Pid, uint Flags, ulong Arg0, ulong Arg1)
     {
         public static Request Read(ReadOnlySpan<byte> b) => new(
@@ -77,7 +77,7 @@ internal static class Kwcdev
         }
     }
 
-    /// <summary>struct kwcdev_open: tid, uid, gid, reserved, comm[16].</summary>
+    /// <summary>struct rlcdev_open: tid, uid, gid, reserved, comm[16].</summary>
     public readonly record struct Open(uint Tid, uint Uid, uint Gid, string Comm)
     {
         public static Open Read(ReadOnlySpan<byte> b)
@@ -98,7 +98,7 @@ internal static class Kwcdev
         }
     }
 
-    /// <summary>struct kwcdev_resp.</summary>
+    /// <summary>struct rlcdev_resp.</summary>
     public readonly record struct Response(ulong Id, int Error, uint Length, ulong Value, uint Events, uint EventsSeq, uint OpenFlags)
     {
         public static Response Read(ReadOnlySpan<byte> b) => new(
@@ -123,7 +123,7 @@ internal static class Kwcdev
         }
     }
 
-    /// <summary>struct kwcdev_event.</summary>
+    /// <summary>struct rlcdev_event.</summary>
     public readonly record struct Event(uint Type, uint Node, ulong File = 0, uint Events = 0, uint EventsSeq = 0, uint Mode = 0, uint Uid = 0,
         uint Gid = 0, uint Flags = 0, ulong Size = 0, string Name = "")
     {

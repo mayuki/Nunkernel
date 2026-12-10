@@ -79,10 +79,10 @@ public sealed record LinuxMachineOptions
     /// </summary>
     public VirtioGpuOptions? Gpu { get; init; }
     /// <summary>
-    /// Offer kwcdev: character devices of the guest (<c>/dev/NAME</c>) whose open, read, write, ioctl, poll and close
+    /// Offer rlcdev: character devices of the guest (<c>/dev/NAME</c>) whose open, read, write, ioctl, poll and close
     /// <see cref="ManagedDevice"/>s answer (<see cref="LinuxMachine.ManagedDevices"/>; docs/managed-devices.md). The
     /// nodes of <see cref="ManagedDevicesOptions.Devices"/> are there before the guest's init runs. Null, the default,
-    /// offers nothing. The kernel needs the kwcdev driver; a machine with managed devices cannot be in a snapshot yet.
+    /// offers nothing. The kernel needs the rlcdev driver; a machine with managed devices cannot be in a snapshot yet.
     /// </summary>
     public ManagedDevicesOptions? ManagedDevices { get; init; }
     /// <summary>
@@ -613,7 +613,7 @@ public sealed class LinuxMachine : IAsyncDisposable
     /// <summary>
     /// Tells <see cref="ManagedDevices"/> when the guest's user space is up without its driver: the guest's kwtty
     /// server taking a connection means init has run, and built-in drivers bind during the initcalls before it, so a
-    /// kernel whose kwcdev has not started by then has none. Nothing is tried once the driver has started.
+    /// kernel whose rlcdev has not started by then has none. Nothing is tried once the driver has started.
     /// </summary>
     private async Task WatchManagedDevicesAsync(ManagedDeviceCollection devices, VsockHost vsock)
     {

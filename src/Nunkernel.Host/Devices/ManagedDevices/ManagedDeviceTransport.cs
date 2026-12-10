@@ -4,7 +4,7 @@ using System.Buffers.Binary;
 namespace Nunkernel.Devices;
 
 /// <summary>
-/// The host's side of kwcdev (docs/managed-devices.md): a virtio device model behind <see cref="VirtioHost"/> whose
+/// The host's side of rlcdev (docs/managed-devices.md): a virtio device model behind <see cref="VirtioHost"/> whose
 /// requests are the file operations of the guest's nodes, answered by <see cref="ManagedDevice"/>s and
 /// <see cref="ManagedDeviceFile"/>s, and whose events make and remove the nodes and carry the files' readiness.
 /// </summary>
@@ -54,13 +54,13 @@ internal sealed class ManagedDeviceTransport : IVirtioDevice
     }
 
     /// <summary>A request whose handler runs.</summary>
-    private sealed class Call(ManagedDeviceTransport transport, Virtqueue queue, VirtqChain chain, Kwcdev.Request request, byte[] message,
+    private sealed class Call(ManagedDeviceTransport transport, Virtqueue queue, VirtqChain chain, Rlcdev.Request request, byte[] message,
         ManagedDeviceNode node, OpenFile? file) : IThreadPoolWorkItem
     {
         public readonly ManagedDeviceTransport Transport = transport;
         public readonly Virtqueue Queue = queue;
         public readonly VirtqChain Chain = chain;
-        public readonly Kwcdev.Request Request = request;
+        public readonly Rlcdev.Request Request = request;
         /// <summary>The chain's readable bytes: the request, then its payload.</summary>
         public readonly byte[] Message = message;
         public readonly ManagedDeviceNode Node = node;
@@ -159,14 +159,14 @@ internal sealed class ManagedDeviceTransport : IVirtioDevice
             switch (node.State)
             {
                 case NodeState.Pending:
-                case NodeState.Announced when _nodeEvents.Contains((Kwcdev.EventNodeAdd, node)):
+                case NodeState.Announced when _nodeEvents.Contains((Rlcdev.EventNodeAdd, node)):
                     // The guest has not heard of it
                     Forget(node);
                     break;
                 case NodeState.Announced or NodeState.Live:
                     node.State = NodeState.Removing;
                     KillFiles(node);
-                    _nodeEvents.Add((Kwcdev.EventNodeRemove, node));
+                    _nodeEvents.Add((Rlcdev.EventNodeRemove, node));
                     Pump();
                     break;
             }
@@ -180,8 +180,8 @@ internal sealed class ManagedDeviceTransport : IVirtioDevice
         {
             if (node.CurrentSize == size) return;
             node.CurrentSize = size;
-            if (node.State is not (NodeState.Announced or NodeState.Live) || _nodeEvents.Contains((Kwcdev.EventNodeSize, node))) return;
-            _nodeEvents.Add((Kwcdev.EventNodeSize, node));
+            if (node.State is not (NodeState.Announced or NodeState.Live) || _nodeEvents.Contains((Rlcdev.EventNodeSize, node))) return;
+            _nodeEvents.Add((Rlcdev.EventNodeSize, node));
             Pump();
         }
     }
@@ -220,29 +220,29 @@ internal sealed class ManagedDeviceTransport : IVirtioDevice
                 Forget(node);
             }
         }
-        _ready.TrySetException(new ManagedDeviceUnavailableException($"the machine ended before the guest's kwcdev driver started ({reason})"));
+        _ready.TrySetException(new ManagedDeviceUnavailableException($"the machine ended before the guest's rlcdev driver started ({reason})"));
     }
 
     // ---- The device model ----
 
-    int IVirtioDevice.DeviceId => Kwcdev.DeviceId;
+    int IVirtioDevice.DeviceId => Rlcdev.DeviceId;
 
     ulong IVirtioDevice.Features => 0;
 
-    IReadOnlyList<int> IVirtioDevice.QueueSizes { get; } = [Kwcdev.RequestQueueSize, Kwcdev.EventQueueSize, Kwcdev.CancelQueueSize];
+    IReadOnlyList<int> IVirtioDevice.QueueSizes { get; } = [Rlcdev.RequestQueueSize, Rlcdev.EventQueueSize, Rlcdev.CancelQueueSize];
 
     void IVirtioDevice.Attach(Action configChanged)
     {
     }
 
-    // struct kwcdev_config
+    // struct rlcdev_config
     void IVirtioDevice.ReadConfig(int offset, Span<byte> destination)
     {
-        Span<byte> config = stackalloc byte[Kwcdev.ConfigSize];
+        Span<byte> config = stackalloc byte[Rlcdev.ConfigSize];
         BinaryPrimitives.WriteInt32LittleEndian(config, _options.MaxNodes);
         BinaryPrimitives.WriteInt32LittleEndian(config[4..], _options.MaxTransferSize);
         BinaryPrimitives.WriteInt32LittleEndian(config[8..], IoctlCommand.MaxSize);
-        BinaryPrimitives.WriteInt32LittleEndian(config[12..], Kwcdev.EventSize);
+        BinaryPrimitives.WriteInt32LittleEndian(config[12..], Rlcdev.EventSize);
         if (offset >= config.Length) return;
         config = config[offset..];
         config[..Math.Min(config.Length, destination.Length)].CopyTo(destination);
@@ -265,7 +265,7 @@ internal sealed class ManagedDeviceTransport : IVirtioDevice
     {
         switch (queue.Index)
         {
-            case Kwcdev.RequestQueue:
+            case Rlcdev.RequestQueue:
                 while (queue.Pop() is { } chain)
                 {
                     Interlocked.Increment(ref _requests);
@@ -274,25 +274,25 @@ internal sealed class ManagedDeviceTransport : IVirtioDevice
                     else ThreadPool.UnsafeQueueUserWorkItem(call, preferLocal: false);
                 }
                 break;
-            case Kwcdev.EventQueue:
+            case Rlcdev.EventQueue:
                 lock (_lock)
                 {
                     // The driver kicks its event buffers once it is ready: the first kick since a reset starts it
                     if (!_driverUp && !_stopped) DriverUp(queue);
                     while (queue.Pop() is { } chain)
                     {
-                        if (chain.WritableLength < Kwcdev.EventSize) throw new VirtioException($"kwcdev: an event buffer of {chain.WritableLength} bytes");
+                        if (chain.WritableLength < Rlcdev.EventSize) throw new VirtioException($"rlcdev: an event buffer of {chain.WritableLength} bytes");
                         _eventBuffers.Enqueue(chain);
                     }
                     Pump();
                 }
                 break;
-            case Kwcdev.CancelQueue:
+            case Rlcdev.CancelQueue:
                 while (queue.Pop() is { } chain)
                 {
-                    byte[] id = queue.Read(chain, Kwcdev.CancelSize);
+                    byte[] id = queue.Read(chain, Rlcdev.CancelSize);
                     CancellationTokenSource? cancel = null;
-                    if (id.Length == Kwcdev.CancelSize)
+                    if (id.Length == Rlcdev.CancelSize)
                     {
                         lock (_lock)
                         {
@@ -319,15 +319,15 @@ internal sealed class ManagedDeviceTransport : IVirtioDevice
     /// </summary>
     private Call? Accept(Virtqueue queue, VirtqChain chain)
     {
-        byte[] message = queue.Read(chain, Kwcdev.RequestSize + _maxPayload);
-        if (message.Length < Kwcdev.RequestSize)
+        byte[] message = queue.Read(chain, Rlcdev.RequestSize + _maxPayload);
+        if (message.Length < Rlcdev.RequestSize)
         {
             Answer(queue, chain, 0, -EINVAL);
             return null;
         }
-        var request = Kwcdev.Request.Read(message);
-        long payload = chain.ReadableLength - Kwcdev.RequestSize;
-        long room = chain.WritableLength - Kwcdev.ResponseSize;
+        var request = Rlcdev.Request.Read(message);
+        long payload = chain.ReadableLength - Rlcdev.RequestSize;
+        long room = chain.WritableLength - Rlcdev.ResponseSize;
         lock (_lock)
         {
             if (room < 0 || payload > _maxPayload || _stopped) return AnswerNow(_stopped ? -ENODEV : -EINVAL);
@@ -335,30 +335,30 @@ internal sealed class ManagedDeviceTransport : IVirtioDevice
             OpenFile? file = null;
             switch (request.Op)
             {
-                case Kwcdev.OpNodeStatus:
+                case Rlcdev.OpNodeStatus:
                     NodeStatus(request);
                     return AnswerNow(0);
-                case Kwcdev.OpRelease:
+                case Rlcdev.OpRelease:
                     Release(request.File);
                     return AnswerNow(0);
-                case Kwcdev.OpOpen:
+                case Rlcdev.OpOpen:
                     // The driver chooses the file's handle, one that names no file of it now
-                    if (payload < Kwcdev.OpenSize || request.File == 0 || _files.ContainsKey(request.File) || _opening.ContainsKey(request.File)) return AnswerNow(-EINVAL);
+                    if (payload < Rlcdev.OpenSize || request.File == 0 || _files.ContainsKey(request.File) || _opening.ContainsKey(request.File)) return AnswerNow(-EINVAL);
                     if (!_nodes.TryGetValue(request.Node, out node) || node.State is not (NodeState.Announced or NodeState.Live)) return AnswerNow(-ENODEV);
                     if (_files.Count + _opening.Count >= MaxOpenFiles) return AnswerNow(-EMFILE);
                     break;
-                case Kwcdev.OpRead or Kwcdev.OpWrite:
-                    if (request.Arg1 > (ulong)_options.MaxTransferSize || (long)request.Arg1 > (request.Op == Kwcdev.OpRead ? room : payload)) return AnswerNow(-EINVAL);
-                    goto case Kwcdev.OpFlush;
-                case Kwcdev.OpIoctl:
+                case Rlcdev.OpRead or Rlcdev.OpWrite:
+                    if (request.Arg1 > (ulong)_options.MaxTransferSize || (long)request.Arg1 > (request.Op == Rlcdev.OpRead ? room : payload)) return AnswerNow(-EINVAL);
+                    goto case Rlcdev.OpFlush;
+                case Rlcdev.OpIoctl:
                 {
                     var command = new IoctlCommand((uint)request.Arg0);
                     if ((command.Direction & IoctlDirection.Write) != 0 && payload < command.Size) return AnswerNow(-EINVAL);
                     if ((command.Direction & IoctlDirection.Read) != 0 && room < command.Size) return AnswerNow(-EINVAL);
-                    goto case Kwcdev.OpFlush;
+                    goto case Rlcdev.OpFlush;
                 }
-                case Kwcdev.OpFlush:
-                case Kwcdev.OpFsync:
+                case Rlcdev.OpFlush:
+                case Rlcdev.OpFsync:
                     if (!_files.TryGetValue(request.File, out file) || file.Node.Id != request.Node) return AnswerNow(-ENODEV);
                     node = file.Node;
                     break;
@@ -384,8 +384,8 @@ internal sealed class ManagedDeviceTransport : IVirtioDevice
     /// <summary>An answer with no payload and no readiness.</summary>
     private static void Answer(Virtqueue queue, VirtqChain chain, ulong id, int error)
     {
-        Span<byte> answer = stackalloc byte[Kwcdev.ResponseSize];
-        new Kwcdev.Response(id, error, 0, 0, 0, 0, 0).Write(answer);
+        Span<byte> answer = stackalloc byte[Rlcdev.ResponseSize];
+        new Rlcdev.Response(id, error, 0, 0, 0, 0, 0).Write(answer);
         queue.Complete(chain, answer);
     }
 
@@ -402,40 +402,40 @@ internal sealed class ManagedDeviceTransport : IVirtioDevice
         {
             switch (request.Op)
             {
-                case Kwcdev.OpOpen:
+                case Rlcdev.OpOpen:
                 {
-                    var open = Kwcdev.Open.Read(call.Message.AsSpan(Kwcdev.RequestSize));
+                    var open = Rlcdev.Open.Read(call.Message.AsSpan(Rlcdev.RequestSize));
                     var context = new DeviceOpenContext((int)request.Pid, (int)open.Tid, open.Uid, open.Gid, open.Comm, (DeviceOpenFlags)request.Flags);
                     opened = await call.Node.Definition.Device.OpenAsync(context, token).ConfigureAwait(false)
                         ?? throw new InvalidOperationException("OpenAsync returned null");
                     break;
                 }
-                case Kwcdev.OpRead:
+                case Rlcdev.OpRead:
                 {
                     int n = (int)request.Arg1;
-                    buffer = ArrayPool<byte>.Shared.Rent(Kwcdev.ResponseSize + n);
-                    int read = await call.File!.File.ReadAsync(buffer.AsMemory(Kwcdev.ResponseSize, n), Io(request), token).ConfigureAwait(false);
+                    buffer = ArrayPool<byte>.Shared.Rent(Rlcdev.ResponseSize + n);
+                    int read = await call.File!.File.ReadAsync(buffer.AsMemory(Rlcdev.ResponseSize, n), Io(request), token).ConfigureAwait(false);
                     if ((uint)read > (uint)n) throw new InvalidOperationException($"ReadAsync returned {read} for {n} bytes");
                     value = length = read;
                     break;
                 }
-                case Kwcdev.OpWrite:
+                case Rlcdev.OpWrite:
                 {
                     int n = (int)request.Arg1;
-                    int written = await call.File!.File.WriteAsync(call.Message.AsMemory(Kwcdev.RequestSize, n), Io(request), token).ConfigureAwait(false);
+                    int written = await call.File!.File.WriteAsync(call.Message.AsMemory(Rlcdev.RequestSize, n), Io(request), token).ConfigureAwait(false);
                     if ((uint)written > (uint)n) throw new InvalidOperationException($"WriteAsync returned {written} for {n} bytes");
                     value = written;
                     break;
                 }
-                case Kwcdev.OpIoctl:
+                case Rlcdev.OpIoctl:
                 {
                     var command = new IoctlCommand((uint)request.Arg0);
-                    ReadOnlyMemory<byte> input = (command.Direction & IoctlDirection.Write) != 0 ? call.Message.AsMemory(Kwcdev.RequestSize, command.Size) : default;
+                    ReadOnlyMemory<byte> input = (command.Direction & IoctlDirection.Write) != 0 ? call.Message.AsMemory(Rlcdev.RequestSize, command.Size) : default;
                     Memory<byte> output = default;
                     if ((command.Direction & IoctlDirection.Read) != 0)
                     {
-                        buffer = ArrayPool<byte>.Shared.Rent(Kwcdev.ResponseSize + command.Size);
-                        output = buffer.AsMemory(Kwcdev.ResponseSize, command.Size);
+                        buffer = ArrayPool<byte>.Shared.Rent(Rlcdev.ResponseSize + command.Size);
+                        output = buffer.AsMemory(Rlcdev.ResponseSize, command.Size);
                         if (input.IsEmpty) output.Span.Clear();
                         else input.Span.CopyTo(output.Span);
                     }
@@ -445,10 +445,10 @@ internal sealed class ManagedDeviceTransport : IVirtioDevice
                     length = output.Length;
                     break;
                 }
-                case Kwcdev.OpFlush:
+                case Rlcdev.OpFlush:
                     await call.File!.File.FlushAsync(token).ConfigureAwait(false);
                     break;
-                case Kwcdev.OpFsync:
+                case Rlcdev.OpFsync:
                     await call.File!.File.FsyncAsync(request.Arg0 != 0, token).ConfigureAwait(false);
                     break;
             }
@@ -461,7 +461,7 @@ internal sealed class ManagedDeviceTransport : IVirtioDevice
         Finish(call, error, value, buffer, length, opened);
     }
 
-    private static DeviceIoContext Io(Kwcdev.Request request) => new((long)request.Arg0, (DeviceOpenFlags)request.Flags, (int)request.Pid);
+    private static DeviceIoContext Io(Rlcdev.Request request) => new((long)request.Arg0, (DeviceOpenFlags)request.Flags, (int)request.Pid);
 
     /// <summary>A handler's exception as the guest's errno (negative).</summary>
     private int ErrnoOf(Call call, Exception ex)
@@ -473,10 +473,10 @@ internal sealed class ManagedDeviceTransport : IVirtioDevice
             case OperationCanceledException when call.Cancellation.IsCancellationRequested:
                 return -EINTR;
             case NotSupportedException:
-                return call.Request.Op == Kwcdev.OpIoctl ? -ENOTTY : -EINVAL;
+                return call.Request.Op == Rlcdev.OpIoctl ? -ENOTTY : -EINVAL;
         }
         Interlocked.Increment(ref _failures);
-        _log($"[host] managed device {call.Node.Path}: {Kwcdev.OpName(call.Request.Op)}: {ex.GetType().Name}: {ex.Message}");
+        _log($"[host] managed device {call.Node.Path}: {Rlcdev.OpName(call.Request.Op)}: {ex.GetType().Name}: {ex.Message}");
         return -EIO;
     }
 
@@ -489,7 +489,7 @@ internal sealed class ManagedDeviceTransport : IVirtioDevice
             if (_calls.TryGetValue(call.Request.Id, out var current) && current == call) _calls.Remove(call.Request.Id);
             var file = call.File;
             uint openFlags = 0;
-            if (call.Request.Op == Kwcdev.OpOpen)
+            if (call.Request.Op == Rlcdev.OpOpen)
             {
                 if (_opening.TryGetValue(call.Request.File, out var opening) && opening == call) _opening.Remove(call.Request.File);
                 if (opened is not null)
@@ -516,7 +516,7 @@ internal sealed class ManagedDeviceTransport : IVirtioDevice
                             _files.Add(file.Handle, file);
                             call.Node.Files.Add(file);
                             value = (long)file.Handle;
-                            if (opened.FlushWanted) openFlags = Kwcdev.OpenFlush;
+                            if (opened.FlushWanted) openFlags = Rlcdev.OpenFlush;
                         }
                     }
                 }
@@ -537,9 +537,9 @@ internal sealed class ManagedDeviceTransport : IVirtioDevice
                     if ((int)(sequence - file.SentSequence) > 0) file.SentSequence = sequence;
                 }
                 if (error != 0) length = 0;
-                Span<byte> header = buffer is null ? stackalloc byte[Kwcdev.ResponseSize] : buffer.AsSpan(0, Kwcdev.ResponseSize);
-                new Kwcdev.Response(call.Request.Id, error, (uint)length, error == 0 ? (ulong)value : 0, events, sequence, openFlags).Write(header);
-                call.Queue.Complete(call.Chain, buffer is null ? header : buffer.AsSpan(0, Kwcdev.ResponseSize + length));
+                Span<byte> header = buffer is null ? stackalloc byte[Rlcdev.ResponseSize] : buffer.AsSpan(0, Rlcdev.ResponseSize);
+                new Rlcdev.Response(call.Request.Id, error, (uint)length, error == 0 ? (ulong)value : 0, events, sequence, openFlags).Write(header);
+                call.Queue.Complete(call.Chain, buffer is null ? header : buffer.AsSpan(0, Rlcdev.ResponseSize + length));
             }
         }
         if (buffer is not null) ArrayPool<byte>.Shared.Return(buffer);
@@ -547,16 +547,16 @@ internal sealed class ManagedDeviceTransport : IVirtioDevice
     }
 
     /// <summary>NODE_STATUS: the driver made the node (or could not), or removed it.</summary>
-    private void NodeStatus(Kwcdev.Request request)
+    private void NodeStatus(Rlcdev.Request request)
     {
         if (!_nodes.TryGetValue(request.Node, out var node)) return;
         int error = (int)(uint)request.Arg1;
         switch ((uint)request.Arg0)
         {
-            case Kwcdev.EventNodeAdd when node.State is NodeState.Announced or NodeState.Removing:
+            case Rlcdev.EventNodeAdd when node.State is NodeState.Announced or NodeState.Removing:
                 if (error == 0)
                 {
-                    (node.Major, node.Minor) = Kwcdev.DecodeDevice((uint)(request.Arg1 >> 32));
+                    (node.Major, node.Minor) = Rlcdev.DecodeDevice((uint)(request.Arg1 >> 32));
                     if (node.State == NodeState.Announced) node.State = NodeState.Live;
                     node.Added.TrySetResult(ManagedDeviceNode.AddedOk);
                     Started(node);
@@ -566,7 +566,7 @@ internal sealed class ManagedDeviceTransport : IVirtioDevice
                 node.Added.TrySetResult(error is < 0 and > -4096 ? -error : EIO);
                 Forget(node);
                 break;
-            case Kwcdev.EventNodeRemove when node.State is NodeState.Removing:
+            case Rlcdev.EventNodeRemove when node.State is NodeState.Removing:
                 Forget(node);
                 break;
         }
@@ -585,7 +585,7 @@ internal sealed class ManagedDeviceTransport : IVirtioDevice
     private void Announce(ManagedDeviceNode node)
     {
         node.State = NodeState.Announced;
-        _nodeEvents.Add((Kwcdev.EventNodeAdd, node));
+        _nodeEvents.Add((Rlcdev.EventNodeAdd, node));
         Pump();
     }
 
@@ -720,17 +720,17 @@ internal sealed class ManagedDeviceTransport : IVirtioDevice
     private void Pump()
     {
         if (!_driverUp || _eventQueue is not { } queue) return;
-        Span<byte> buffer = stackalloc byte[Kwcdev.EventSize];
+        Span<byte> buffer = stackalloc byte[Rlcdev.EventSize];
         while (_eventBuffers.Count > 0)
         {
-            Kwcdev.Event e;
+            Rlcdev.Event e;
             if (_nodeEvents.Count > 0)
             {
                 var (type, node) = _nodeEvents[0];
                 _nodeEvents.RemoveAt(0);
                 var d = node.Definition;
-                e = type == Kwcdev.EventNodeAdd
-                    ? new(type, node.Id, Mode: (uint)d.Mode, Uid: d.UserId, Gid: d.GroupId, Flags: d.Seekable ? Kwcdev.NodeSeekable : 0, Size: (ulong)node.CurrentSize, Name: d.Name)
+                e = type == Rlcdev.EventNodeAdd
+                    ? new(type, node.Id, Mode: (uint)d.Mode, Uid: d.UserId, Gid: d.GroupId, Flags: d.Seekable ? Rlcdev.NodeSeekable : 0, Size: (ulong)node.CurrentSize, Name: d.Name)
                     : new(type, node.Id, Size: (ulong)node.CurrentSize);
             }
             else if (_readyFiles.TryDequeue(out var file))
@@ -741,7 +741,7 @@ internal sealed class ManagedDeviceTransport : IVirtioDevice
                 // An answer carried it already
                 if (sequence == file.SentSequence) continue;
                 file.SentSequence = sequence;
-                e = new(Kwcdev.EventReady, file.Node.Id, file.Handle, events, sequence);
+                e = new(Rlcdev.EventReady, file.Node.Id, file.Handle, events, sequence);
             }
             else
             {

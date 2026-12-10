@@ -591,7 +591,7 @@ nothing of it has run: the libraries are fetched and packaged as for x64 and the
 architecture, but which OpenGL such a machine offers the renderer (its driver's, or the OpenGL Compatibility Pack's
 on Direct3D 12), and whether virglrenderer is content with it, is not known.
 
-### Managed devices (kwcdev)
+### Managed devices (rlcdev)
 
 Character devices of the guest served by C# objects of the host ([managed-devices.md](managed-devices.md) has the
 design, the wire protocol and the API): the host names a node, `/dev/NAME` appears, and the file operations a guest
@@ -599,9 +599,9 @@ program makes on it (`open`, `read`, `write`, `ioctl`, `poll`, `fsync`, `close`)
 and the `ManagedDeviceFile`s it opens. The nodes are given at boot (`ManagedDevices` in `LinuxMachineOptions`; they
 exist before init runs) or added and removed while the machine runs (`LinuxMachine.ManagedDevices`).
 
-The guest's side is a driver of the kernel Nunkernel carries (`kernel/patches/0007-*`): kwcdev
-(`drivers/char/kwcdev.c`), bound to a virtio device of a private ID (`0x4b570001`) on kwvirtio. Each node is a device
-of the class `kwcdev` whose node devtmpfs makes with the host's mode and owner; each operation is a request on the
+The guest's side is a driver of the kernel Nunkernel carries (`kernel/patches/0007-*`): rlcdev
+(`drivers/char/rlcdev.c`), bound to a virtio device of a private ID (`0x524c0001`) on kwvirtio. Each node is a device
+of the class `rlcdev` whose node devtmpfs makes with the host's mode and owner; each operation is a request on the
 device's request queue that the caller sleeps on, cancelled through a queue of its own when a signal comes; each open
 file has a readiness mask that the host sends with its answers and in events, and which `poll`, `select`, `epoll`
 and `SIGIO` use without asking it. `ManagedDeviceTransport` is the host's model: it copies each request out of the

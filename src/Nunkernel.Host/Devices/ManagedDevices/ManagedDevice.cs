@@ -210,7 +210,7 @@ public sealed class DeviceException(LinuxErrno error, string? message = null) : 
     public LinuxErrno Error { get; } = error;
 }
 
-/// <summary>The guest's kernel has no kwcdev driver (or the machine ended before it started): its nodes cannot be made.</summary>
+/// <summary>The guest's kernel has no rlcdev driver (or the machine ended before it started): its nodes cannot be made.</summary>
 public sealed class ManagedDeviceUnavailableException(string message) : InvalidOperationException(message);
 
 /// <summary>Linux's errno values (the generic ones, which the guest kernel has), by their C names.</summary>

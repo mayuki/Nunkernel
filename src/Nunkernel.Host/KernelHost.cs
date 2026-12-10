@@ -72,9 +72,9 @@ public sealed record KernelOptions
     /// </summary>
     public VirtioGpuOptions? Gpu { get; init; }
     /// <summary>
-    /// Offer kwcdev over kwvirtio (<see cref="ManagedDeviceCollection"/>; docs/managed-devices.md): character devices of
+    /// Offer rlcdev over kwvirtio (<see cref="ManagedDeviceCollection"/>; docs/managed-devices.md): character devices of
     /// the guest whose file operations <see cref="ManagedDevice"/>s answer. Null, the default, offers nothing. The
-    /// kernel needs the kwcdev driver.
+    /// kernel needs the rlcdev driver.
     /// </summary>
     public ManagedDevicesOptions? ManagedDevices { get; init; }
     /// <summary>The guest's Ethernet device (kwnet), e.g. a <see cref="NetStack"/>; null for no network.</summary>
@@ -309,7 +309,7 @@ public sealed class KernelHost : IDisposable
     /// <summary>The virtio-gpu device, or null when the kernel is offered none (<see cref="KernelOptions.Gpu"/>).</summary>
     public VirtioGpu? Gpu { get; }
 
-    /// <summary>The nodes of kwcdev, or null when the kernel is offered none (<see cref="KernelOptions.ManagedDevices"/>).</summary>
+    /// <summary>The nodes of rlcdev, or null when the kernel is offered none (<see cref="KernelOptions.ManagedDevices"/>).</summary>
     public ManagedDeviceCollection? ManagedDevices { get; }
 
     /// <summary>The kernel has kwvirtio and asked for the host's virtio devices.</summary>
@@ -725,7 +725,7 @@ public sealed class KernelHost : IDisposable
         if (!SupportsSnapshots) throw new NotSupportedException("snapshot: this kernel cannot resume one (no kw_resume)");
         // virtio-gpu keeps resources and 3D contexts on the host, which a snapshot does not save
         if (Gpu is not null) throw new NotSupportedException("snapshot: a machine with a graphics card cannot be in a snapshot");
-        // kwcdev's queues and the requests in flight are not in a snapshot yet (docs/managed-devices.md, Snapshots)
+        // rlcdev's queues and the requests in flight are not in a snapshot yet (docs/managed-devices.md, Snapshots)
         if (ManagedDevices is not null) throw new NotSupportedException("snapshot: a machine with managed devices cannot be in a snapshot");
         for (int i = 0; i < _options.Disks.Count; i++)
         {

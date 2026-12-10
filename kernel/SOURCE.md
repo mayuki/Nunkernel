@@ -37,10 +37,10 @@ ways (each patch says what it does and what was measured), and one driver that `
   share one lookup in the data TLB: the first looks up the bytes of all of them, and the others are at a constant
   from the host address it found. Where those bytes are on two pages, the first access is looked up alone and the
   block is left after it, so every access still goes back to the interpreter exactly where it did before.
-- `0007`: kwcdev, the guest's side of managed devices ([../docs/managed-devices.md](../docs/managed-devices.md)):
+- `0007`: rlcdev, the guest's side of managed devices ([../docs/managed-devices.md](../docs/managed-devices.md)):
   character devices that the host names and whose file operations its C# code answers. It adds a patch to
   unkernel's Linux series (`kernel/patches/linux/`, after `kw_defconfig`) with the driver
-  (`drivers/char/kwcdev.c`), its wire format (`include/uapi/linux/virtio_kwcdev.h`) and `CONFIG_KWCDEV=y`. The
+  (`drivers/char/rlcdev.c`), its wire format (`include/uapi/linux/virtio_rlcdev.h`) and `CONFIG_RLCDEV=y`. The
   device is a virtio device of a private ID on kwvirtio; a host that does not offer it gets the kernel it had.
 
 The first two are for workloads that run a large amount of code a few times, the .NET SDK above all, on a host where
