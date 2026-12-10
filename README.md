@@ -54,7 +54,8 @@ Milestones M0–M7 of the design document work, and the precompiled kernel of M8
   does: the .NET SDK's commands, Node.js and shell workloads run 3 to 4 times as fast, a headless Chromium's
   layout and painting more, on one guest CPU or several (see [docs/guest-cpu-engine.md](docs/guest-cpu-engine.md)).
   For arm64 hosts it has a back end of its own, which copies most of the guest's instructions: built to a first
-  stage, and run on emulated arm64 CPUs and on Windows on Arm (nothing is timed there yet).
+  stage, run on emulated arm64 CPUs and on Windows on Arm, where a Node.js script runs close to four times as
+  fast as with kwemu's JIT.
 - **.NET in the guest**: CoreCLR apps (threads, GC, P/Invoke, sockets, `Process.Start`, ...), Native AOT apps,
   ASP.NET Core (Kestrel, reached from the host through a forwarded port) and even the .NET SDK (`dotnet new`,
   `dotnet build`, `dotnet run`) run on the Debian image as linux-arm64 programs.

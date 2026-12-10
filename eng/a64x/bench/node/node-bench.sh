@@ -4,6 +4,14 @@
 #   node-bench.sh [NODE_ROOT [SCRIPTS]]      defaults: /node (an unpacked node-v*-linux-arm64) and this directory
 N=${1:-/node}
 J=${2:-$(dirname "$0")}
+# Unpacked on Windows, the archive's symbolic links may be empty files (bin/npm is one): then npm would run as an
+# empty script, in no time and with no output. A root in /tmp stands in, with the link made here.
+if [ ! -s "$N/bin/npm" ]; then
+  mkdir -p /tmp/nr/bin
+  ln -sf "$N/bin/node" /tmp/nr/bin/node; ln -sfn "$N/lib" /tmp/nr/lib
+  ln -sf ../lib/node_modules/npm/bin/npm-cli.js /tmp/nr/bin/npm
+  N=/tmp/nr
+fi
 export PATH=$N/bin:$PATH HOME=/tmp/nh npm_config_update_notifier=false npm_config_fund=false npm_config_audit=false
 mkdir -p /tmp/nh; cd /tmp/nh
 now() { date +%s%N; }

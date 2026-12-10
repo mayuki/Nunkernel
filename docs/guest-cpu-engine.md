@@ -56,7 +56,8 @@ the host's side that translates the guest's AArch64 code straight to x64 machine
   floating point and vectors are the host's own. It was run on an emulated arm64 CPU and as an arm64 process
   under QEMU's user mode, where it computes what the x64 back end computes, in 2 to 4 host instructions a guest
   instruction for x64's 3 to 5 on the harness's kernels and 3.7 for 5.2 on a run of Node.js. On an arm64
-  machine it has run on Windows on Arm; nothing was timed there.
+  machine it was timed on Windows on Arm (a Snapdragon X Elite): the Node.js script takes 9.1 to 9.6 s there
+  for the 35 to 40 s of kwemu's JIT, close to four times, with the same output, and the tests pass.
 - **kwemu stays**: as the interpreter for the instructions without a translation and for the cases handed back,
   as the maker of every event the kernel sees but system calls and page faults, and as the whole CPU on hosts
   the engine does not cover (it makes x64 code, with AVX2, and arm64 code, for Linux and for Windows).
@@ -1098,8 +1099,8 @@ it):
 6. **The instructions still interpreted** (What it runs, above): 12,000 calls in a Speedometer run (CRC32
    first among them), a few hundred in the SDK's and Node's scripts. What is handed back is ten times that in
    Speedometer: FP results that are NaNs, which JavaScript has many of.
-7. **Other hosts**: on arm64 what the first stage leaves, and what it gives on an arm64 machine, in time
-   (below, An arm64 host). On Windows x64 (The engine on Windows, above): a run on a Windows machine; and, where
+7. **Other hosts**: on arm64 what the first stage leaves, each to be timed on an arm64 machine now that the
+   back end has been (below, An arm64 host). On Windows x64 (The engine on Windows, above): a run on a Windows machine; and, where
    the process has a shadow stack, the host's calls and returns for the guest's all the same, with the shadow
    stack kept in step: wherever the engine drops return addresses from the stack (when generated code is left,
    and at the megabyte), `INCSSP` would drop as many from the shadow stack, and a guest return that goes
@@ -1109,9 +1110,10 @@ it):
 ## An arm64 host
 
 Built as the engine's second back end, to its first stage. The machine of this document's measurements is not
-an arm64 one, so the back end was run there in every way that does not take one, and nothing below is a time:
-what was run says that the back end computes what the x64 one computes, and what it is worth is counted in
-host instructions. On an arm64 machine it has run on Windows on Arm (What was run, below).
+an arm64 one, so the back end was built and run there in every way that does not take one: what was run so says
+that the back end computes what the x64 one computes, and what it is worth was counted in host instructions.
+On an arm64 machine it then ran on Windows on Arm, and the times are from there (Timed on Windows on Arm,
+below).
 
 **Copied, rewritten or emulated.** On an arm64 host a guest instruction is a host instruction, and the back end
 (`Arm64Translator.cs`) decides, instruction by instruction, which of these it is:
@@ -1286,8 +1288,49 @@ branch inside it, so that the count of guest instructions is exact wherever the 
 A guest instruction is 16 to 22 bytes of code on the harness's programs and 33 on that run, with what lies
 behind the blocks (x64: 24 to 41 with its stubs).
 `-v` also says how often the instruction cache was told of new code: 259 thousand times on that run, once for
-every block and every link. What that costs is the host's to say (`-v` gives the time with the count), and is
-not measured on an arm64 machine.
+every block and every link. What that costs is the host's to say (`-v` gives the time with the count): on
+Windows on Arm, 0.4 µs each (below).
+
+**Timed on Windows on Arm.** A Snapdragon X Elite (X1E-80100, 12 cores, 3.4 GHz) with Windows 11 26H2 (build
+26300.10248) and .NET 11.0.0, the Node.js script of the section Node.js above (`node-bench.sh`, `--distro
+debian --mem 2048 --precompile`), seconds. This is another machine than the x64 hosts of that section, so the
+rows here are to be read against each other and not against those: both are from one session, four runs of
+each in turns, and the table is the third of each.
+
+| | Version | One line | The script (three runs) | `npm --version` | `npm ls -g` | crypto | zlib | Compiling | Workers | Whole |
+|---|---|---|---|---|---|---|---|---|---|---|
+| kwemu (JIT) | 0.11 | 0.44 | 3.22, 2.40, 2.36 | 2.10 | 12.1 | 1.38 | 5.78 | 3.66 | 1.48 | 35.3 |
+| `--cpu-native` | 0.15 | 0.47 | 0.95, 0.46, 0.45 | 0.64 | 3.7 | 0.16 | 1.23 | 0.41 | 0.31 | 9.1 |
+
+The four runs on the engine took 9.1, 9.1, 9.3 and 9.6 s and those with kwemu's JIT 34.8, 35.3, 35.6 and
+39.6 s: 3.6 to 4.3 times for the whole script, five times for the script of plain JavaScript once its code is
+made, nine for the crypto step and for code compiled and run once, and three for npm, which reads many small
+files through the mounted directory (the first `npm ls` after the machine had not read those files for a
+while took 18 s on the engine). Every step prints the same on both (the digests of all eight runs agree), and
+every step's exit code is 0. A run with nothing else in turn before it took 4.9 s without the two npm steps.
+Later in the same session the machine, idle and on mains power, ran everything 1.6 times as slowly (the engine
+13.9 and 14.4 s, kwemu's JIT 57.9 and 56.2 s, in turns), which is the machine's own doing and was not looked
+into: the proportion was the same, four times, and a time from this machine is to be read only against one
+taken in turn with it.
+
+What the engine did in a run: 15.2 G instructions as machine code and 144 by the interpreter in 22,000 calls
+(MRS and MSR of registers without a translation, nearly all); 230,000 blocks of 2.47 M instructions translated
+in 1.0 to 1.1 s (0.42 µs an instruction), into 86 MiB of code (35 bytes a guest instruction); 1.4 to 1.5 M
+exits, of them 0.35 to 0.44 M to fill a TLB entry, 0.25 M to link a jump, 0.21 M accesses in two pages and
+0.08 M each for page faults and for indirect branches. The whole run is 0.6 ns a guest instruction, with the
+kernel's work, the translating and the files in it.
+
+- **The instruction cache** was told of new code 505,000 times a run, in 0.19 to 0.20 s: 0.4 µs each with
+  `FlushInstructionCache`, and 2% of the run. Translating is 11% of it, five times as much.
+- **The look at a multiple of the size** shows in no time: with `NUNKERNEL_CPU_ALIGNED=0` three runs took 9.2,
+  10.0 and 9.2 s and the three without it, in turns with them, 9.7, 9.4 and 9.3 s. An instruction less in a
+  look whose other instructions wait for the same load is not time on this CPU, so the counts below say what
+  code is made and are a poor guide to what a change gives here.
+- **By the count** (`NUNKERNEL_CPU_COUNT=kinds`, a run of its own, which takes 19 s: the counting is not
+  free) the whole script takes 3.27 host instructions a guest instruction: the guest's own 1.02, looks into
+  the TLB 1.19, addresses 0.27, registers in the engine's state 0.14, the budget 0.36, transfers 0.29. 42 M
+  accesses were not at a multiple of their size (0.3% of the instructions that ran, six instructions each
+  that the count leaves out: the crypto and zlib steps have most of them).
 
 **What was run**, and what each run can and cannot show:
 
@@ -1315,7 +1358,12 @@ not measured on an arm64 machine.
 - **On Windows on Arm**: it runs there, which is the back end's first run on an arm64 CPU itself (its
   instruction cache, which an emulator may ignore, among what that takes) and of what only Windows has: the
   cache's memory from `VirtualAlloc`, `FlushInstructionCache` after every block and every link, X18 as the
-  thread's block. Which workloads ran there, and how fast, is not recorded here.
+  thread's block. So run: the Node.js script, which prints what it prints with kwemu's JIT (Timed on Windows
+  on Arm, above); the unit tests (`tests/Nunkernel.GuestCpu.Test`, 76 tests with the golden files of both
+  back ends' random tests, in 7 s); and the tests under the kernel (`GuestCpuTests`, all four: the shell workload against kwemu's
+  interpreter, processes on two CPUs against one, and CoreCLR's runtime checks on one CPU and on two, in 23 s).
+  Not run there: the random tests against Unicorn, the browser, the SDK script and several guest CPUs outside
+  the tests.
 - **Not run**: Linux on an arm64 machine, where it ran only as a process under QEMU's user mode.
 
 **What the first stage leaves** (in the order of what each should give):
@@ -1330,7 +1378,13 @@ not measured on an arm64 machine.
   branch out of its middle give the rest back on a way of its own; and three instructions look at the depth of
   the stack before every call, which an entry could look at once for all the calls its budget allows.
 - **The instruction cache**, told once for every block and every link (`-v` says how often and for how long):
-  what that costs on an arm64 machine is to be measured there before anything is changed.
+  2% of the Node.js script on Windows on Arm, so telling it of several links at once could give a hundredth
+  at most.
+- **Less translating**: a tenth of that script's time is making code, and every process of Node.js makes
+  node's code again for itself. That is as on x64 (Code shared, in What is left), and weighs as much here.
+- **A profile by time** on an arm64 machine before any of the above is built: a shorter look gave nothing
+  that a time shows (Timed on Windows on Arm), so what the count promises for the stack page's entry, the
+  budget and the calls is to be measured there in turns, change by change.
 - **One register for both TLBs**: with an entry for loads and an entry for stores side by side one base
   register would do, and a twenty-third guest register would have a host register (1 to 2% of the references).
 - **A host without LSE** (Armv8.0, such as the Cortex-A72): the atomic instructions are the interpreter's there,
@@ -1366,9 +1420,11 @@ So it would be a tier above the translator where it is available, not one in its
   script, and each CPU's engine translates for itself (788,000 blocks on two CPUs for 448,000 on one).
 - What a second, optimizing tier would give where guest code does stay in loops (numeric code, a JIT's own
   compiled loops): the SDK's hot code has none to speak of, and nothing else was profiled so.
-- An arm64 host's times: what is measured of the arm64 back end is from emulated CPUs, where instructions can
-  be counted and nothing timed. It runs on Windows on Arm, and what it gives there in time is not measured;
-  on Linux on an arm64 machine it has not run, and macOS has no back end.
+- An arm64 host's times beyond one script on one machine: the Node.js script was timed on Windows on Arm (a
+  Snapdragon X Elite), against kwemu's JIT there. The SDK script, the browser and Speedometer were not run
+  on an arm64 machine, nor was anything on several guest CPUs but the tests; where the time goes inside
+  generated code there is not profiled; on Linux on an arm64 machine the back end has not run, and macOS has
+  none.
 - Windows on x64: the engine's parts for it ran under Wine and on Linux itself, not on Windows, and nothing ran
   under a shadow stack (The engine on Windows).
 - Speedometer as the performance branch ran it (its main at 693a8c6): the scores here are of 3.1 as published,
@@ -1383,7 +1439,8 @@ So it would be a tier above the translator where it is available, not one in its
   arm64, Linux or Windows; elsewhere the option does nothing). The SDK workload: `eng/a64x/bench/sdk-bench.sh /sdk /tmp/w` in the
   guest (`--distro debian --mem 2048 --mount <linux-arm64 SDK>:/sdk:ro`).
 - Node.js: `sh /b/node/node-bench.sh /node` in the guest (`--distro debian --mem 2048 --mount <unpacked
-  node-v22-linux-arm64>:/node:ro --mount eng/a64x/bench:/b:ro`).
+  node-v22-linux-arm64>:/node:ro --mount eng/a64x/bench:/b:ro`). Where the archive was unpacked on Windows
+  and its symbolic links came out as empty files, the script makes `bin/npm`'s link in the guest.
 - The browser: `eng/a64x/bench/browser/fetch.sh INSTALLED OUT` on the host, with the guest's package list (the
   script says how to print it), then `sh /b/browser/browser-bench.sh` in the guest (`--distro debian --mem 3072
   --mount OUT/root:/br:ro --mount eng/a64x/bench:/b:ro`).
