@@ -55,6 +55,7 @@ internal sealed class WasiHost
     private readonly byte[][] _args;
     private readonly Dictionary<int, Fd> _fds;
     private readonly long _monoStart = System.Diagnostics.Stopwatch.GetTimestamp();
+    private long _monoOffset;
     private readonly StringBuilder _stderr = new();
 
     public WasiHost(KernelHost kernel, IReadOnlyList<string> args, IReadOnlyDictionary<string, byte[]> files)
@@ -79,7 +80,13 @@ internal sealed class WasiHost
     }
 
     public long MonotonicNs()
-        => TicksToNanoseconds(System.Diagnostics.Stopwatch.GetTimestamp() - _monoStart, System.Diagnostics.Stopwatch.Frequency);
+        => TicksToNanoseconds(System.Diagnostics.Stopwatch.GetTimestamp() - _monoStart, System.Diagnostics.Stopwatch.Frequency) + _monoOffset;
+
+    /// <summary>
+    /// A restored snapshot: the guest's monotonic clock (CLOCK_MONOTONIC and CLOCK_BOOTTIME) goes on from the value it
+    /// had at the snapshot. Only before the kernel runs.
+    /// </summary>
+    public void ContinueMonotonicFrom(long nanoseconds) => _monoOffset += nanoseconds - MonotonicNs();
 
     /// <summary>
     /// Stopwatch ticks as nanoseconds, in 64-bit arithmetic (whole seconds and the rest apart, so nothing overflows)

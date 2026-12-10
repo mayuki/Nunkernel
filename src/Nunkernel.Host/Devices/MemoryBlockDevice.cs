@@ -4,7 +4,11 @@ namespace Nunkernel.Devices;
 /// A disk kept in memory in 4 KiB blocks. Blocks never written read as zeros, or, with a base device, as the base's
 /// content: then this is a copy-on-write overlay and the base is never written. Writes are lost when it is disposed.
 /// </summary>
-public sealed class MemoryBlockDevice : IBlockDevice
+/// <remarks>
+/// Snapshots (<see cref="ISnapshotBlockDevice"/>): its blocks are not saved, so it can be in a snapshot only while
+/// nothing was written to it, as an empty disk or over a base that can be in a snapshot itself.
+/// </remarks>
+public sealed class MemoryBlockDevice : IBlockDevice, ISnapshotBlockDevice
 {
     public const int OverlayBlockSize = 4096;
 
@@ -13,6 +17,8 @@ public sealed class MemoryBlockDevice : IBlockDevice
     private readonly Lock _lock = new();
     // Block index -> content. An empty array is a block that reads as zeros (it hides the base).
     private readonly Dictionary<long, byte[]> _blocks = [];
+    // Anything changed its content (a write, or a block loaded): it can no longer be in a snapshot
+    private volatile bool _changed;
 
     /// <summary>An empty (all-zero) disk.</summary>
     public MemoryBlockDevice(long capacity, bool readOnly = false)
@@ -48,6 +54,7 @@ public sealed class MemoryBlockDevice : IBlockDevice
     {
         if (data.Length != OverlayBlockSize) throw new ArgumentException($"a block is {OverlayBlockSize} bytes", nameof(data));
         if ((index + 1) * OverlayBlockSize > Capacity) throw new ArgumentOutOfRangeException(nameof(index));
+        _changed = true;
         lock (_lock) _blocks[index] = data.ToArray();
     }
 
@@ -96,6 +103,7 @@ public sealed class MemoryBlockDevice : IBlockDevice
     {
         if (IsReadOnly) throw new InvalidOperationException("the disk is read-only");
         CheckRange(offset, buffer.Length);
+        _changed = true;
         int pos = 0;
         while (pos < buffer.Length)
         {
@@ -126,6 +134,7 @@ public sealed class MemoryBlockDevice : IBlockDevice
     {
         if (IsReadOnly) throw new InvalidOperationException("the disk is read-only");
         CheckRange(offset, length);
+        _changed = true;
         long end = offset + length;
         long first = (offset + OverlayBlockSize - 1) / OverlayBlockSize, last = end / OverlayBlockSize; // whole blocks [first, last)
         if (first >= last)
@@ -146,6 +155,18 @@ public sealed class MemoryBlockDevice : IBlockDevice
         if (end > last * OverlayBlockSize)
             await WriteAsync(last * OverlayBlockSize, new byte[end - last * OverlayBlockSize], cancellationToken).ConfigureAwait(false);
     }
+
+    public DiskSnapshotState GetSnapshotState()
+    {
+        if (_changed) throw new InvalidOperationException("an in-memory disk that was written cannot be in a snapshot (its blocks are not saved)");
+        if (_base is null) return new DiskSnapshotState("an in-memory disk", $"memory size={Capacity}", 0);
+        if (_base is not ISnapshotBlockDevice b) throw new InvalidOperationException("the base of this in-memory overlay cannot be in a snapshot");
+        var s = b.GetSnapshotState();
+        return s with { Identity = $"overlay {s.Identity}" };
+    }
+
+    /// <summary>Nothing to make durable: the state, as long as nothing was written.</summary>
+    public DiskSnapshotState Seal() => GetSnapshotState();
 
     private void CheckRange(long offset, long length)
     {

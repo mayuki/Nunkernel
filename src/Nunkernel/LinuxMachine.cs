@@ -170,6 +170,17 @@ public sealed record LinuxMachineOptions
     /// so does a process that cannot reserve the address space.
     /// </summary>
     public bool GuardedMemory { get; init; } = true;
+    /// <summary>
+    /// Resume this snapshot (<see cref="LinuxMachine.SnapshotAsync"/>) instead of booting. It needs the same kernel, the
+    /// same disks unchanged (<see cref="DistroImage"/>, <see cref="Disks"/> and <see cref="DataDiskPath"/> as they were;
+    /// <see cref="KernelSnapshot.DistroDisk"/> names the distro image) and the same devices (<see cref="EnableVsock"/>,
+    /// <see cref="Network"/> with the same MAC, <see cref="EnableShm"/>; no <see cref="Gpu"/>), and runs on the
+    /// snapshot's CPUs: <see cref="Cpus"/>, <see cref="MemoryMiB"/>, <see cref="CommandLine"/>,
+    /// <see cref="ExtraCommandLine"/> and <see cref="Initrd"/> do not apply. <see cref="LinuxMachine.StartAsync"/> fails
+    /// with a <see cref="SnapshotException"/> naming what does not match. Programs, port forwards and mounts of the old
+    /// machine do not survive (their vsock connections are reset in the guest), nor do the guest's TCP connections.
+    /// </summary>
+    public KernelSnapshot? Restore { get; init; }
 }
 
 /// <summary>Statistics of the running kernel.</summary>
@@ -211,7 +222,9 @@ public sealed class LinuxMachine : IAsyncDisposable
         _options = options;
         KernelPath = kernelPath;
         byte[] kernel = File.ReadAllBytes(kernelPath);
-        if (options.Cpus > 1)
+        // A restored machine runs on the snapshot's CPUs (each task is held on the CPU it ran on)
+        int cpus = options.Restore?.Cpus ?? options.Cpus;
+        if (cpus > 1)
         {
             // The SMP kernel of the bundle: its kernel patched, with the bundle's initramfs, command line and data disk
             if (KernelPatch.SmpKernelFromBundle(kernel) is { } smp)
@@ -233,13 +246,15 @@ public sealed class LinuxMachine : IAsyncDisposable
         {
             if (options.DistroImage is { } distro)
             {
-                var image = new FileBlockDevice(distro, readOnly: true);
+                var image = new FileBlockDevice(distro, readOnly: true) { SnapshotKind = "distro" };
                 _ownedDisks.Add(image);
                 disks.Add(image);
             }
             disks.AddRange(options.Disks);
             if (options.DataDiskPath is { } data)
             {
+                if (!File.Exists(data) && options.Restore is not null)
+                    throw new SnapshotException($"snapshot: the data disk {data} does not exist");
                 if (!File.Exists(data))
                 {
                     var template = KernelHost.GetBundledDataDiskTemplate(module)
@@ -260,7 +275,7 @@ public sealed class LinuxMachine : IAsyncDisposable
         _host = new KernelHost(module, new KernelOptions
         {
             MemoryMiB = options.MemoryMiB,
-            Cpus = options.Cpus,
+            Cpus = cpus,
             CommandLine = options.CommandLine,
             ExtraCommandLine = options.ExtraCommandLine,
             Initrd = options.Initrd,
@@ -284,6 +299,7 @@ public sealed class LinuxMachine : IAsyncDisposable
             JitCompilerThreads = options.JitCompilerThreads,
             PlaceTasks = options.PlaceTasks,
             GuardedMemory = options.GuardedMemory,
+            Restore = options.Restore,
         });
     }
 
@@ -419,6 +435,23 @@ public sealed class LinuxMachine : IAsyncDisposable
         StateChanged?.Invoke(this, LinuxMachineState.Running);
         _ = exited.ContinueWith(t => Complete(t.Result), CancellationToken.None,
             TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+    }
+
+    /// <summary>
+    /// Saves the running machine (<see cref="KernelHost.SnapshotAsync"/>): the kernel parks every task and the host
+    /// copies the guest's memory and seals the disks at the point where all the guest's state is in memory. Without
+    /// <see cref="SnapshotOptions.Stop"/> or <see cref="SnapshotOptions.Commit"/> the machine runs on, and its next write
+    /// to a disk makes the snapshot unrestorable with that disk; with either, it stops after the snapshot
+    /// (<see cref="LinuxMachineState.Stopped"/>). <see cref="KernelSnapshot.SaveAsync"/> writes it to a file, and
+    /// <see cref="LinuxMachineOptions.Restore"/> resumes it in a new machine.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The machine is not running, or a snapshot is in progress.</exception>
+    /// <exception cref="NotSupportedException">The machine cannot be in a snapshot (a graphics card, or a kernel without kw_resume).</exception>
+    /// <exception cref="SnapshotException">The snapshot failed (a disk that cannot be in one, a task that did not park, I/O in flight); the machine runs on.</exception>
+    public Task<KernelSnapshot> SnapshotAsync(SnapshotOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        if (State != LinuxMachineState.Running) throw new InvalidOperationException($"snapshot: the machine is {State}");
+        return _host.SnapshotAsync(options, cancellationToken);
     }
 
     /// <summary>Stops the kernel and waits for it to end (the guest does not shut down cleanly).</summary>

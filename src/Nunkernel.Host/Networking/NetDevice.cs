@@ -1,3 +1,4 @@
+using Nunkernel.Host;
 using Nunkernel.Runtime.Execution;
 
 namespace Nunkernel.Networking;
@@ -16,6 +17,8 @@ internal sealed class NetDevice
     private readonly Lock _lock = new();
     private readonly Queue<byte[]> _rx = new();
     private bool _closed;
+    // The MAC the guest's driver got when it started: what a snapshot keeps
+    private byte[]? _mac;
 
     public NetDevice(INetworkDevice? device, Func<LinearMemory> memory, Action<int> raiseIrq)
     {
@@ -51,8 +54,20 @@ internal sealed class NetDevice
     {
         if (_device is null) return -1;
         _memory().Write((ulong)mac, _device.MacAddress[..6]);
+        _mac = _device.MacAddress[..6].ToArray();
         _device.Attach(Deliver);
         return 0;
+    }
+
+    /// <summary>What a snapshot keeps: the MAC the driver got (null if it had not started); null without a network.</summary>
+    public NetworkSnapshot? SaveState() => _device is null ? null : new NetworkSnapshot(_mac);
+
+    /// <summary>A restored kernel's driver started in the snapshot: attach the device again, as its start did.</summary>
+    public void RestoreState(NetworkSnapshot state)
+    {
+        if (_device is null || state.Mac is null) return;
+        _mac = state.Mac;
+        _device.Attach(Deliver);
     }
 
     public long Send(long buffer, long length)

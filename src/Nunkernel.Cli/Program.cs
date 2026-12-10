@@ -36,6 +36,26 @@ if (opts.SaveAssembly is not null)
     return 0;
 }
 
+// --restore FILE: resume a snapshot instead of booting
+KernelSnapshot? restore = null;
+if (opts.Restore is not null)
+{
+    try
+    {
+        restore = await KernelSnapshot.LoadAsync(opts.Restore);
+    }
+    catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException or KeyNotFoundException or InvalidOperationException)
+    {
+        Console.Error.WriteLine($"[host] cannot load the snapshot {opts.Restore}: {ex.Message}");
+        return 2;
+    }
+    if (opts.CpusGiven && opts.Cpus != restore.Cpus)
+    {
+        Console.Error.WriteLine($"[host] --restore: the snapshot has {restore.Cpus} CPU(s), --cpus {opts.Cpus} given");
+        return 2;
+    }
+}
+
 var stdout = Console.OpenStandardOutput();
 var stderr = Console.OpenStandardError();
 var stdoutLock = new Lock();
@@ -45,9 +65,10 @@ if ((opts.Exec is not null || opts.Forwards.Count > 0 || opts.Mounts.Count > 0) 
     return 2;
 }
 
-// --distro NAME|FILE|none: by default alpine, unless the boot is a custom one (--initrd, --append or --disk)
+// --distro NAME|FILE|none: by default alpine, unless the boot is a custom one (--initrd, --append or --disk); a
+// restore's default is the image the snapshot names (or none)
 bool customBoot = opts.Initrd is not null || opts.Append is not null || opts.Disks.Count > 0;
-string? distroArg = opts.Distro ?? (customBoot ? null : "alpine");
+string? distroArg = opts.Distro ?? (restore is not null ? restore.DistroDisk?.Name ?? "none" : customBoot ? null : "alpine");
 string? distroPath = null;
 if (distroArg is not null and not "none")
 {
@@ -58,7 +79,7 @@ if (distroArg is not null and not "none")
         {
             distroPath = await DistroImages.FetchAsync(distroArg, new DistroFetchOptions { Progress = DownloadProgress() });
         }
-        catch (Exception ex) when (opts.Distro is null)
+        catch (Exception ex) when (opts.Distro is null && restore is null)
         {
             Console.Error.WriteLine($"[host] cannot get the default distro image (alpine): {ex.Message}; booting the base shell (--distro none)");
         }
@@ -76,7 +97,7 @@ if (distroArg is not null and not "none")
 }
 
 // --disk without a distro or initramfs boots root=/dev/wda without an initramfs
-bool diskBoot = opts.Disks.Count > 0 && distroPath is null && opts.Initrd is null;
+bool diskBoot = opts.Disks.Count > 0 && distroPath is null && opts.Initrd is null && restore is null;
 byte[]? initrd = opts.Initrd switch
 {
     null => diskBoot ? [] : null,
@@ -119,6 +140,8 @@ try
 }
 catch (IOException) { }
 
+if (restore is not null)
+    Console.Error.WriteLine($"[host] restoring {opts.Restore} ({restore.Memory.Size / 1048576} MiB{(restore.Cpus > 1 ? $", {restore.Cpus} CPUs" : "")})");
 var sw = Stopwatch.StartNew();
 await using var machine = LinuxMachine.Create(new LinuxMachineOptions
 {
@@ -157,6 +180,7 @@ await using var machine = LinuxMachine.Create(new LinuxMachineOptions
     PrecompilerOptions = new KernelPrecompilerOptions { Progress = PrecompileProgress() },
     GuardedMemory = !opts.CheckedMemory,
     Network = network,
+    Restore = restore,
     ConsoleCaptureLimit = 0,
     Log = msg => Console.Error.WriteLine(msg),
     Trace = opts.Verbose ? msg => Console.Error.WriteLine(msg) : null,
@@ -168,7 +192,7 @@ try
 }
 catch (Exception ex)
 {
-    Console.Error.WriteLine($"[host] boot failed: {ex.Message}");
+    Console.Error.WriteLine(restore is not null ? $"[host] restore failed: {ex.Message}" : $"[host] boot failed: {ex.Message}");
     if (opts.Verbose) Console.Error.WriteLine(ex);
     return ExitResult.CodeFatal;
 }
@@ -247,9 +271,10 @@ if (opts.Exec is not null)
 }
 bool interactive = opts.Input is null && !Console.IsInputRedirected;
 ConsoleMode? rawMode = null;
+var script = new ScriptInput(machine);
 if (opts.Input is not null)
 {
-    _ = Task.Run(() => ScriptInput.RunAsync(machine, opts.Input, cts.Token));
+    _ = Task.Run(() => script.RunAsync(opts.Input, cts.Token));
 }
 else if (interactive)
 {
@@ -272,6 +297,7 @@ Task finished = opts.TimeoutSeconds > 0
 
 cts.Cancel();
 rawMode?.Dispose();
+await script.Snapshots; // a {save=FILE} still being written
 
 int code;
 if (finished != exited)
@@ -394,6 +420,8 @@ internal sealed record CliOptions
     public IReadOnlyList<string> Forwards { get; init; } = [];
     public IReadOnlyList<string> Mounts { get; init; } = [];
     public string? SaveAssembly { get; init; }
+    public string? Restore { get; init; }
+    public bool CpusGiven { get; init; }
 
     public const string Usage = """
         usage: Nunkernel.Cli [options]
@@ -454,7 +482,12 @@ internal sealed record CliOptions
                              repeatable)
           --mount HOSTDIR:GUESTPATH[:ro]
                              mount a host directory in the guest (9p over vsock; repeatable)
-          --input "TEXT"     type TEXT into the console (\n = Enter, ^C = Ctrl-C, {N} = wait N seconds)
+          --input "TEXT"     type TEXT into the console (\n = Enter, ^C = Ctrl-C, {N} = wait N seconds,
+                             {save=FILE} = save a snapshot of the machine to FILE and run on, {suspend=FILE} = save
+                             it and stop)
+          --restore FILE     resume a snapshot instead of booting: the same kernel, --disk and --data images (unchanged
+                             since), devices (--no-net, --no-vsock, --shm) and CPUs; the distro image is the one the
+                             snapshot names unless --distro is given; --mem, --initrd and --append do not apply
           --timeout SECONDS  stop after SECONDS (exit code 124)
           -v, --verbose      timings and statistics
           --save-assembly PATH
@@ -463,6 +496,10 @@ internal sealed record CliOptions
                              --no-kernel-split, with every function whole; with --cpus above 1, the SMP kernel
                              (kernel/unkernel.smp.cil.dll)
         Interactive when stdin is a terminal; Ctrl-] quits.
+        Snapshots: a writable --disk or --data image gets an IMAGE.kwsnap with its write generation when a snapshot
+        first includes it; a restore refuses an image written after the snapshot, and the first write after a restore
+        makes the snapshot unrestorable. --mount and --forward sessions and the guest's TCP connections do not survive
+        a restore (the guest's ends are reset).
         Exit codes: 0 power off, 1 halt, 2 restart, 124 timeout, 253 panic, 254 trap, 255 fatal.
         """;
 
@@ -497,7 +534,7 @@ internal sealed record CliOptions
                     "--no-net" => o with { NoNet = true },
                     "--no-jit" => o with { NoJit = true },
                     "--jit-threads" => o with { JitThreads = int.Parse(Next()) },
-                    "--cpus" => o with { Cpus = int.Parse(Next()) },
+                    "--cpus" => o with { Cpus = int.Parse(Next()), CpusGiven = true },
                     "--jit-local-registers" => o with { JitLocalRegisters = true },
                     "--no-jit-simd" => o with { NoJitSimd = true },
                     "--jit-native" => o with { JitNative = true },
@@ -510,6 +547,7 @@ internal sealed record CliOptions
                     "--forward" => o with { Forwards = [.. o.Forwards, Next()] },
                     "--mount" => o with { Mounts = [.. o.Mounts, Next()] },
                     "--save-assembly" => o with { SaveAssembly = Next() },
+                    "--restore" => o with { Restore = Next() },
                     "-h" or "--help" => throw new OperationCanceledException(),
                     var a => throw new ArgumentException($"unknown option {a}"),
                 };
@@ -531,10 +569,18 @@ internal sealed record CliOptions
     }
 }
 
-/// <summary>The --input script: \n is Enter, ^C is Ctrl-C, {N} waits N seconds.</summary>
-internal static class ScriptInput
+/// <summary>
+/// The --input script: \n is Enter, ^C is Ctrl-C, {N} waits N seconds, {save=FILE} saves a snapshot of the machine to
+/// FILE and lets it run on, {suspend=FILE} saves one and stops the machine (only once the file is written).
+/// </summary>
+internal sealed class ScriptInput(LinuxMachine machine)
 {
-    public static async Task RunAsync(LinuxMachine machine, string script, CancellationToken ct)
+    private Task _snapshots = Task.CompletedTask;
+
+    /// <summary>Completes once the snapshots asked for so far are written.</summary>
+    public Task Snapshots => _snapshots;
+
+    public async Task RunAsync(string script, CancellationToken ct)
     {
         var text = new StringBuilder();
         for (int i = 0; i < script.Length && !ct.IsCancellationRequested; i++)
@@ -549,11 +595,10 @@ internal static class ScriptInput
             {
                 text.Append((char)(script[++i] - '@'));
             }
-            else if (c == '{' && script.IndexOf('}', i) is int end and > 0
-                && double.TryParse(script.AsSpan(i + 1, end - i - 1), System.Globalization.CultureInfo.InvariantCulture, out double seconds))
+            else if (c == '{' && script.IndexOf('}', i) is int end and > 0 && Token(script[(i + 1)..end]) is { } token)
             {
                 Flush();
-                await Task.Delay(TimeSpan.FromSeconds(seconds), ct).ConfigureAwait(false);
+                await token().ConfigureAwait(false);
                 i = end;
             }
             else
@@ -568,6 +613,61 @@ internal static class ScriptInput
             if (text.Length == 0) return;
             machine.SendConsoleInput(text.ToString());
             text.Clear();
+        }
+
+        Func<Task>? Token(string token)
+        {
+            if (double.TryParse(token, System.Globalization.CultureInfo.InvariantCulture, out double seconds))
+                return () => Task.Delay(TimeSpan.FromSeconds(seconds), ct);
+            if (token.StartsWith("save=", StringComparison.Ordinal) && token.Length > 5)
+                return () => Save(token[5..], stop: false);
+            if (token.StartsWith("suspend=", StringComparison.Ordinal) && token.Length > 8)
+                return () => Save(token[8..], stop: true);
+            return null;
+        }
+    }
+
+    // Saves wait for one another; the script goes on meanwhile
+    private Task Save(string file, bool stop)
+    {
+        _snapshots = _snapshots.ContinueWith(_ => SaveAsync(file, stop), TaskScheduler.Default).Unwrap();
+        return Task.CompletedTask;
+    }
+
+    private async Task SaveAsync(string file, bool stop)
+    {
+        var sw = Stopwatch.StartNew();
+        TimeSpan copied = TimeSpan.Zero, written = TimeSpan.Zero;
+        try
+        {
+            KernelSnapshot snapshot;
+            if (stop)
+            {
+                // The machine stops only once the file is written: a failed write leaves it running
+                snapshot = await machine.SnapshotAsync(new SnapshotOptions
+                {
+                    Commit = async (s, token) =>
+                    {
+                        copied = sw.Elapsed;
+                        await s.SaveAsync(file, token).ConfigureAwait(false);
+                        written = sw.Elapsed - copied;
+                    },
+                }).ConfigureAwait(false);
+            }
+            else
+            {
+                snapshot = await machine.SnapshotAsync().ConfigureAwait(false);
+                copied = sw.Elapsed;
+                await snapshot.SaveAsync(file).ConfigureAwait(false);
+                written = sw.Elapsed - copied;
+            }
+            Console.Error.WriteLine($"\r\n[host] snapshot: {file}, {new FileInfo(file).Length / 1048576.0:F1} MiB of {snapshot.Memory.Size / 1048576} MiB " +
+                $"({snapshot.FreeBytes / 1048576.0:F0} MiB free left out, parked and copied in {copied.TotalMilliseconds:F0} ms, written in {written.TotalMilliseconds:F0} ms)" +
+                (stop ? ", stopped" : ""));
+        }
+        catch (Exception ex) when (ex is SnapshotException or InvalidOperationException or NotSupportedException or IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine($"\r\n[host] snapshot failed: {ex.Message}");
         }
     }
 }

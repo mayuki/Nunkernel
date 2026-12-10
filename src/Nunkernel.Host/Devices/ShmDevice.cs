@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Text;
+using Nunkernel.Host;
 using Nunkernel.Runtime.Execution;
 
 namespace Nunkernel.Devices;
@@ -28,6 +29,8 @@ public sealed class ShmExport
     internal ShmExport(uint id, uint flags, uint generation, ulong size, ReadOnlySpan<uint> pages, Func<LinearMemory> memory)
     {
         Id = id;
+        Flags = flags;
+        PageList = pages.ToArray();
         Size = size;
         Pages = pages.Length;
         Writable = (flags & ShmDevice.FlagWritable) != 0;
@@ -67,6 +70,12 @@ public sealed class ShmExport
     public uint Generation { get; }
     /// <summary>Runs of consecutive pages in the page list.</summary>
     public int Runs => _runOffset.Length;
+
+    /// <summary>The flags the kernel announced (<see cref="ShmDevice.FlagWritable"/>, <see cref="ShmDevice.FlagGuest"/>).</summary>
+    internal uint Flags { get; }
+
+    /// <summary>The linear address of each page, as the kernel announced them.</summary>
+    internal uint[] PageList { get; }
 
     /// <summary>
     /// The guest released the export, or a refresh replaced its page list: the pages may be another file's now.
@@ -282,6 +291,24 @@ public sealed class ShmDevice
             p.Done.TrySetException(ErrnoError(-result, p.What));
         }
         else p.Done.TrySetResult(result);
+    }
+
+    /// <summary>Requests the kernel has not answered yet, which a snapshot would lose, or null.</summary>
+    internal string? SnapshotBlocker()
+    {
+        lock (_lock) return _queue.Count > 0 || _pending.Count > 0 ? "shm requests" : null;
+    }
+
+    /// <summary>What a snapshot keeps: the driver's start and the exports with their pages (the kernel keeps them held); null without the device.</summary>
+    internal ShmSnapshot? SaveState()
+        => _enabled ? new ShmSnapshot(Ready, [.. _exports.Values.OrderBy(e => e.Id).Select(e => new ShmExportSnapshot(e.Id, e.Flags, e.Generation, e.Size, e.PageList))]) : null;
+
+    /// <summary>A restored kernel's driver started in the snapshot, with these exports: the restored kernel does not announce them again.</summary>
+    internal void RestoreState(ShmSnapshot state)
+    {
+        if (!_enabled || !state.Started) return;
+        Ready = true;
+        foreach (var e in state.Exports) _exports[e.Id] = new ShmExport(e.Id, e.Flags, e.Generation, e.Size, e.Pages, _memory);
     }
 
     /// <summary>The kernel exited: fail what is pending and forget every export.</summary>

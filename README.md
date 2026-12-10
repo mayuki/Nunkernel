@@ -62,10 +62,13 @@ Milestones M0–M7 of the design document work, and the precompiled kernel of M8
   its own, with menus and popups, the keyboard and mouse, high DPI and window controls. foot, GTK 3 and weston's
   clients run, and with the graphics card's 3D, GL apps render on the host's GPU (linux-dmabuf): Chromium composites
   and rasterizes there.
+- **Snapshots**: a running machine is saved (its memory without the pages the kernel reports free: 23 MiB of a
+  256 MiB base shell, in 25 ms) and resumed in another machine or process, its programs where they were. Disks are
+  not copied but checked: a restore refuses a disk written since the snapshot.
 - A public API, `LinuxMachine`.
 
 Not supported yet: host commands run by the guest, pty sessions over vsock, sound and the other devices,
-the memory64 kernel, snapshots; the Windows clipboard and input methods for GUI apps. The 3D of the graphics card is
+the memory64 kernel, host directories and connections across a snapshot's restore; the Windows clipboard and input methods for GUI apps. The 3D of the graphics card is
 built for Windows on arm64 as for x64, but has only run on x64.
 See [docs/architecture.md](docs/architecture.md).
 
@@ -147,7 +150,8 @@ As upstream's CLI, it boots Alpine with networking by default. Started from a te
 | `--no-kernel-split` | Compile every function of the kernel in one method: the JIT then leaves the largest unoptimized, kwemu's interpreter among them (by default they are split; a precompiled kernel has them whole either way, crossgen2 optimizes them whatever their size) |
 | `--precompile` | Run the kernel precompiled to native code (ReadyToRun): guest code runs about 5% faster without the guest JIT and, with it, a tenth faster right after the start and 3% once warm, and the kernel boots in a second. The first run builds the image (about 10 s) and downloads crossgen2 once; the image is cached per kernel |
 | `--checked-memory` | Check every guest memory access against the bounds. By default 8 GiB of address space is reserved behind the guest memory and accesses are unchecked, which is markedly faster; an access out of bounds (a kernel or JIT bug) then ends the process with an access violation instead of the "trap" exit |
-| `--input "TEXT"` | Text to type into the console. `\n` is Enter, `^C` is Ctrl-C, `{N}` waits N seconds |
+| `--input "TEXT"` | Text to type into the console. `\n` is Enter, `^C` is Ctrl-C, `{N}` waits N seconds, `{save=FILE}` saves a snapshot of the machine to FILE and lets it run on, `{suspend=FILE}` saves one and stops the machine once the file is written |
+| `--restore FILE` | Resume a snapshot instead of booting. It needs the same kernel, `--disk` and `--data` images unchanged since, the same devices (`--no-net`, `--no-vsock`, `--shm`) and the snapshot's CPUs; the distro image is the one the snapshot names unless `--distro` is given; `--mem`, `--initrd` and `--append` do not apply |
 | `--timeout SECONDS` | Stop after SECONDS (exit code 124) |
 | `-v`, `--verbose` | Timings, statistics (the guest JIT's too) and host diagnostics |
 | `--save-assembly PATH` | Compile the kernel to CIL, save it as an assembly and exit (what `eng/update-kernel` does for `kernel/unkernel.cil.dll`); with `--no-kernel-split`, with every function whole; with `--cpus` above 1, the SMP kernel (`kernel/unkernel.smp.cil.dll`) |
@@ -163,6 +167,16 @@ dotnet run --project src/Nunkernel.Cli -c Release -- --distro none --data data.i
 ```bash
 dotnet run --project src/Nunkernel.Cli -c Release -- --mount .:/work --exec 'ls -la /work'
 ```
+
+```bash
+dotnet run --project src/Nunkernel.Cli -c Release -- --data data.img --input 'echo hello > /tmp/note\n{2}{suspend=alpine.snap}'
+dotnet run --project src/Nunkernel.Cli -c Release -- --data data.img --restore alpine.snap --exec 'cat /tmp/note'
+```
+
+A writable `--disk` or `--data` image gets an `IMAGE.kwsnap` next to it with its write generation, the first time a
+snapshot includes it; the guest's first write after a snapshot or restore starts a new generation, and the snapshot
+can no longer be restored with that image. Mounts, port forwards and the guest's TCP connections do not survive a
+restore (the guest's ends are reset); mount and forward again.
 
 The exit codes match the upstream CLI: 0 power off, 1 halt, 2 restart, 124 timeout, 253 panic, 254 trap, 255 host error.
 With `--exec` the exit code is the command's.
@@ -218,6 +232,7 @@ rasterization on `virgl`. Without the library, or with `--no-gl`, apps render in
 
 ```csharp
 using Nunkernel;
+using Nunkernel.Host;
 using Nunkernel.Networking;
 
 string alpine = await DistroImages.FetchAsync("alpine");
@@ -249,7 +264,17 @@ using var forward = machine.ForwardPort(8080, 80);
 await using var mount = await machine.MountAsync(".", "/work", readOnly: true);
 Console.WriteLine((await machine.ExecuteAsync("ls", ["/work"])).StandardOutput);
 
-await machine.StopAsync();
+// Save the machine and stop it; resume it later, in this process or another
+var snapshot = await machine.SnapshotAsync(new SnapshotOptions { Commit = (s, ct) => s.SaveAsync("alpine.snap", ct) });
+await using var restored = LinuxMachine.Create(new LinuxMachineOptions
+{
+    KernelPath = "kernel/unkernel.wasm",
+    DistroImage = alpine,
+    DataDiskPath = "data.img",
+    Network = network,
+    Restore = await KernelSnapshot.LoadAsync("alpine.snap"),
+});
+await restored.StartAsync();
 ```
 
 `StartAsync` runs the kernel's saved assembly (`unkernel.cil.dll` next to the kernel, `KernelAssembly`) when it is
@@ -266,6 +291,11 @@ runtime's compile of kwemu's interpreter does better without (6% off the same bo
 your own gets that by setting the property in its project.
 Disks are `IBlockDevice`s: `FileBlockDevice`, `MemoryBlockDevice` (also a copy-on-write overlay over another device) or your own.
 The console API (`SendConsoleInput`, `WaitForConsoleOutputAsync`) automates the console expect-style.
+`SnapshotAsync` saves the running machine: without options it runs on (its next disk write makes the snapshot
+unrestorable with that disk), with `Stop` it stops right after the copy, and with `Commit` it waits at the snapshot
+point while the snapshot is stored and stops only once that succeeded (a failed or timed-out commit throws
+`SnapshotCommitException` and the machine runs on). Disks in a snapshot are `ISnapshotBlockDevice`s: `FileBlockDevice`,
+and a `MemoryBlockDevice` as long as nothing wrote it.
 `Gpu = new VirtioGpuOptions { Virgl = VirglMode.Preferred }` offers the guest a graphics card, with 3D where the host
 can (`machine.Gpu`: the display's picture and its frames, a resource's picture read back from the GPU, counters).
 
@@ -281,7 +311,7 @@ can (`machine.Gpu`: the display's picture and its frames, a resource's picture r
 | `src/Nunkernel.Desktop.Windows` | The desktop app for Windows (WPF): boots the guest, serves its Wayland relay, a window per app window |
 | `src/Nunkernel.Tools.Inspect` | Prints the imports, exports and instruction statistics of a Wasm module as JSON |
 | `tests/Nunkernel.Runtime.Test` | Compiler unit tests (Wasm modules built in C#) |
-| `tests/Nunkernel.Host.Test` | Task switcher, block device, vsock, 9p backend, network stack, virtio transport and graphics card unit tests |
+| `tests/Nunkernel.Host.Test` | Task switcher, block device, vsock, 9p backend, network stack, virtio transport, graphics card and snapshot format unit tests |
 | `tests/Nunkernel.Test` | Integration tests that boot the kernel (skipped without the kernel) |
 | `tests/Nunkernel.Wayland.Test` | Compositor unit tests against a scripted relay (no guest) |
 | `tests/guest` | .NET programs for the guest (runtime checks, an ASP.NET Core app), built into `artifacts/guest` |
