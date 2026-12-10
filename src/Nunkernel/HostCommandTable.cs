@@ -454,7 +454,9 @@ public sealed class HostCommandTable : IReadOnlyCollection<HostCommand>
                 ops.AddRange([c.ReplaceExisting ? "bind" : "link", c.Name, path]);
                 made.Add((path, c.Name));
             }
-            if (guestNames is not null && guestNames.SetEquals(names) && ops.Count == 0)
+            // Names restored from a snapshot are what the table had when the guest's were not known (a snapshot
+            // before the first sync, or after a failed one): sync at least once before trusting them
+            if (verified && guestNames is not null && guestNames.SetEquals(names) && ops.Count == 0)
             {
                 lock (_lock) _verified = true;
                 return [];
