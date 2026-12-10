@@ -4,13 +4,19 @@ using System.Runtime.CompilerServices;
 
 namespace Nunkernel.GuestCpu;
 
-// The engine's own interpreter, for blocks made as CIL (CpuEngineOptions.IlInterpret). Code is the caller's
-// interpreter's until it has been reached often enough for a block, and while the block waits for the JIT
-// (CpuEngineOptions.IlHot); leaving the engine for each such stretch, a dozen instructions, cost fifty times what
-// the instructions do. Here the engine runs them itself where they are integer code, branches, loads and stores,
-// which is nearly all of what is met: straight from the words, with nothing decoded ahead or kept, as code that
-// is run a few times wants it. Anything else (FP and SIMD arithmetic, exclusives and atomics, system instructions,
-// an access that lies in two pages) is the caller's interpreter's as before, from that instruction on.
+// The engine's own interpreter: every instruction of the guest's CPU (ARMv8.0-A at EL0 with FP, AdvSIMD and the
+// optional features of kwemu's contract), straight from the words, with nothing decoded ahead or kept.
+//
+// It is the first tier of blocks made as CIL (CpuEngineOptions.IlInterpret): code is interpreted until it has been
+// reached often enough for a block, and while the block waits for the JIT (CpuEngineOptions.IlHot). And it is what
+// every back end falls back on (CpuEngineOptions.Complete): an instruction without a translation, one that hands
+// itself back, an access in two pages that faults, the last instructions of a slice that no block fits into.
+// With it the engine needs no other interpreter behind it, and says itself what an instruction that does not
+// run raises (CpuExit.Fault, Illegal, Breakpoint, Misaligned).
+//
+// Integer code, branches, loads and stores, which is nearly all of what is met, are in the loop below; the rest
+// (FP and SIMD, exclusives and atomics, system instructions, an access that lies in two pages) is one call each
+// (CpuEngine.Interpreter.Rare.cs and the files beside it).
 //
 // A stretch ends where a branch is taken. Where that leads on in the same page, to code that has no block and is
 // not about to have one, the interpreter counts the arrival itself (PageCode.Heat, as the run loop does for code
@@ -33,9 +39,15 @@ public sealed unsafe partial class CpuEngine
         Fault,
         /// <summary>An SVC has retired.</summary>
         Syscall,
+        /// <summary>The word at pc is no instruction of this CPU's, or one that EL0 may not run.</summary>
+        Illegal,
+        /// <summary>BRK.</summary>
+        Breakpoint,
+        /// <summary>An exclusive or acquire/release access at an address that is not a multiple of its size (<see cref="FaultAddress"/>).</summary>
+        Misaligned,
     }
 
-    private bool _own;
+    private bool _own, _whole;
     private long _tlbIndexMask;
     private Left _left;
     private long _ownInstructions, _ownStretches, _ownLeftOver;
@@ -44,6 +56,7 @@ public sealed unsafe partial class CpuEngine
     private void StartOwn()
     {
         _own = _il is not null && Opt.IlInterpret && !Opt.FixedOffset;
+        _whole = Opt.Complete && !Opt.FixedOffset;
         _tlbIndexMask = (long)(Opt.TlbEntries - 1) << 4;
         _hotLess1 = (ushort)(Math.Clamp(Opt.IlHot, 1, BlockThere - 1) - 1);
     }
@@ -58,7 +71,9 @@ public sealed unsafe partial class CpuEngine
         // (a slice that has ended is the caller's to end, and an interrupt its to report)
         if (!_own || !(b.Pending || b == _notMade) || budget <= 0 || **(uint**)(_state + SIrq) != 0)
         {
-            exit = NotMade(b);
+            // (the engine alone: a slice's end and an interrupt are a stop, whenever they are found: another CPU
+            // may have raised the interrupt since the run loop looked)
+            exit = _whole && (budget <= 0 || **(uint**)(_state + SIrq) != 0) ? CpuExit.Stop : NotMade(b);
             return false;
         }
         exit = CpuExit.Interpret;
@@ -67,6 +82,7 @@ public sealed unsafe partial class CpuEngine
         if (b.Pending) { b.PendingHits++; _ilPendingHits++; }
         PageCode page = b.Page;
         // (for a caller that takes a block at a time, a stretch at a time)
+        _stepBudget = budget;
         int ran = Interpret(x, page.Source, (int)Math.Min(budget, int.MaxValue), Opt.NoChain ? null : page.Heat, out Left left);
         budget -= ran;
         _ownInstructions += ran;
@@ -83,10 +99,73 @@ public sealed unsafe partial class CpuEngine
             case Left.Syscall:
                 exit = CpuExit.Syscall;
                 return false;
+            case Left.Illegal or Left.Breakpoint or Left.Misaligned when _whole:
+                exit = Raised(left, *(uint*)(page.Source + (x[32] & 0xFFF)));
+                return false;
             default:
                 _ownLeftOver++;
                 ExitCount = StretchAt(page.Source, x[32]);
                 ExitWord = *(uint*)(page.Source + (x[32] & 0xFFF));
+                return false;
+        }
+    }
+
+    private CpuExit Raised(Left left, uint word)
+    {
+        ExitWord = word;
+        return left switch { Left.Illegal => CpuExit.Illegal, Left.Breakpoint => CpuExit.Breakpoint, _ => CpuExit.Misaligned };
+    }
+
+    /// <summary>
+    /// With <see cref="CpuEngineOptions.Complete"/>: up to count instructions from the pc in x by the interpreter,
+    /// whatever they are. True: on at the pc it left. False: the way out is exit.
+    /// </summary>
+    private bool Step(ulong* x, ref long budget, long count, out CpuExit exit)
+    {
+        exit = CpuExit.Stop;
+        ulong pc = x[32];
+        if ((pc & 3) != 0)
+        {
+            FaultAddress = pc;
+            exit = CpuExit.Misaligned;
+            return false;
+        }
+        if (PageAt(pc >> 12) is not { } page)
+        {
+            // (a full cache is emptied first: then the page is looked for again)
+            if (CacheFull && pc >> 48 == 0 && _pages.ResolveExec(pc >> 12) != null) { FlushCode(); return true; }
+            FaultAddress = pc;
+            FaultWrite = false;
+            FaultExec = true;
+            _faults++;
+            exit = CpuExit.Fault;
+            return false;
+        }
+        _stepBudget = budget;
+        int ran = Interpret(x, page.Source, (int)Math.Min(Math.Min(budget, count), int.MaxValue), null, out Left left);
+        budget -= ran;
+        _ownInstructions += ran;
+        _ownStretches++;
+        switch (left)
+        {
+            case Left.Done:
+                return true;
+            case Left.Fault:
+                _faults++;
+                exit = CpuExit.Fault;
+                return false;
+            case Left.Syscall:
+                exit = CpuExit.Syscall;
+                return false;
+            case Left.NotOwn:
+                // (not yet the interpreter's: the caller's, one instruction)
+                _ownLeftOver++;
+                ExitCount = 1;
+                ExitWord = *(uint*)(page.Source + (x[32] & 0xFFF));
+                exit = CpuExit.Unsupported;
+                return false;
+            default:
+                exit = Raised(left, *(uint*)(page.Source + (x[32] & 0xFFF)));
                 return false;
         }
     }
@@ -98,14 +177,19 @@ public sealed unsafe partial class CpuEngine
     /// </summary>
     public CpuExit InterpretAlone(byte* regs, ref long budget, int count)
     {
-        if (_il is null || Opt.FixedOffset) throw new InvalidOperationException("the engine's interpreter is for blocks made as CIL, with the TLB");
+        if (Opt.FixedOffset) throw new InvalidOperationException("the engine's interpreter looks guest memory up in the TLB");
         _tlbIndexMask = (long)(Opt.TlbEntries - 1) << 4;
         ulong* x = (ulong*)regs;
         ulong pc = x[32];
         if ((pc & 3) != 0 || PageAt(pc >> 12) is not { } page) return CpuExit.NoBlock;
+        _runBudget = _stepBudget = budget;
         int ran = Interpret(x, page.Source, count, null, out Left left);
         budget -= ran;
-        return left switch { Left.Done => CpuExit.Block, Left.Fault => CpuExit.Fault, Left.Syscall => CpuExit.Syscall, _ => CpuExit.Unsupported };
+        return left switch
+        {
+            Left.Done => CpuExit.Block, Left.Fault => CpuExit.Fault, Left.Syscall => CpuExit.Syscall, Left.NotOwn => CpuExit.Unsupported,
+            _ => Raised(left, *(uint*)(page.Source + (x[32] & 0xFFF))),
+        };
     }
 
     // By condition (without its lowest bit, which inverts): the values of NZCV (N 8, Z 4, C 2, V 1) it holds for
@@ -195,6 +279,7 @@ public sealed unsafe partial class CpuEngine
         {
             FaultAddress = ea;
             FaultWrite = write;
+            FaultExec = false;
             _left = Left.Fault;
             return null;
         }
@@ -244,7 +329,8 @@ public sealed unsafe partial class CpuEngine
     {
         byte* state = _state;
         ulong pc = x[32], start = pc;
-        uint f = *(uint*)(state + SFlags) & 15;
+        // (NZCV as four bits, N to V: what blocks made as CIL keep; the machine code's form is the host's)
+        uint f = _il is not null ? *(uint*)(state + SFlags) & 15 : NzcvFromFlags(Flags) >> 28;
         int ran = 0, further = 0;
         ushort hot = _hotLess1;
         left = Left.Done;
@@ -286,7 +372,7 @@ public sealed unsafe partial class CpuEngine
                         case 4:
                             {
                                 // AND, ORR, EOR (Xd: 31 is SP) and ANDS of an immediate
-                                if (!LogicalImmediate(w, out ulong imm)) goto notOwn;
+                                if (!LogicalImmediate(w, out ulong imm)) goto rare;
                                 ulong a = rn == 31 ? 0 : x[rn];
                                 uint opc = (w >> 29) & 3;
                                 ulong r = opc == 1 ? a | imm : opc == 2 ? a ^ imm : a & imm;
@@ -304,7 +390,7 @@ public sealed unsafe partial class CpuEngine
                                 // MOVN, MOVZ, MOVK
                                 uint opc = (w >> 29) & 3;
                                 int shift = (int)((w >> 21) & 3) * 16;
-                                if (opc == 1 || (!sf && shift > 16)) goto notOwn;
+                                if (opc == 1 || (!sf && shift > 16)) goto rare;
                                 ulong imm = (ulong)((w >> 5) & 0xFFFF) << shift;
                                 ulong r = opc == 0 ? ~imm : opc == 2 ? imm : ((rd == 31 ? 0 : x[rd]) & ~(0xFFFFUL << shift)) | imm;
                                 if (rd != 31) x[rd] = sf ? r : (uint)r;
@@ -315,7 +401,7 @@ public sealed unsafe partial class CpuEngine
                                 // SBFM, BFM, UBFM: a field of Xn at the bottom of Xd, or the bottom of Xn as a field of Xd
                                 uint opc = (w >> 29) & 3;
                                 int immr = (int)(w >> 16) & 63, imms = (int)(w >> 10) & 63, size = sf ? 64 : 32;
-                                if (opc == 3 || ((w >> 22) & 1) != (sf ? 1u : 0) || immr >= size || imms >= size) goto notOwn;
+                                if (opc == 3 || ((w >> 22) & 1) != (sf ? 1u : 0) || immr >= size || imms >= size) goto rare;
                                 ulong src = rn == 31 ? 0 : x[rn];
                                 int width, at;
                                 if (imms >= immr) { width = imms - immr + 1; at = 0; src >>= immr; }
@@ -331,7 +417,7 @@ public sealed unsafe partial class CpuEngine
                             {
                                 // EXTR
                                 int lsb = (int)(w >> 10) & 63;
-                                if ((w & 0x60200000) != 0 || ((w >> 22) & 1) != (sf ? 1u : 0) || (!sf && lsb >= 32)) goto notOwn;
+                                if ((w & 0x60200000) != 0 || ((w >> 22) & 1) != (sf ? 1u : 0) || (!sf && lsb >= 32)) goto rare;
                                 ulong high = rn == 31 ? 0 : x[rn], low = rm == 31 ? 0 : x[rm], r;
                                 if (sf) r = lsb == 0 ? low : low >> lsb | high << (64 - lsb);
                                 else r = lsb == 0 ? (uint)low : (uint)low >> lsb | (uint)high << (32 - lsb);
@@ -339,7 +425,7 @@ public sealed unsafe partial class CpuEngine
                                 break;
                             }
                         default:
-                            goto notOwn;
+                            goto rare;
                     }
                     break;
 
@@ -381,7 +467,7 @@ public sealed unsafe partial class CpuEngine
                     {
                         // BR, BLR, RET
                         uint opc = (w >> 21) & 3;
-                        if (opc == 3) goto notOwn;
+                        if (opc == 3) goto rare;
                         ulong target = rn == 31 ? 0 : x[rn];
                         if (opc == 1) x[30] = pc + 4;
                         pc = target;
@@ -390,7 +476,7 @@ public sealed unsafe partial class CpuEngine
                     if ((w & 0xFFE0001F) == 0xD4000001)
                     {
                         // SVC: retired, pc behind it
-                        if (!Opt.SvcExits) goto notOwn;
+                        if (!Opt.SvcExits) { left = Left.NotOwn; goto done; }
                         pc += 4;
                         ran++;
                         left = Left.Syscall;
@@ -400,7 +486,7 @@ public sealed unsafe partial class CpuEngine
                     if ((w & 0xFFFFF01F) == 0xD503301F)
                     {
                         // DSB, DMB, ISB: nothing for one CPU
-                        if ((w >> 5 & 7) is not (4 or 5 or 6)) goto notOwn;
+                        if ((w >> 5 & 7) is not (4 or 5 or 6)) goto rare;
                         if (Opt.Peers is not null) Interlocked.MemoryBarrier();
                         break;
                     }
@@ -412,7 +498,7 @@ public sealed unsafe partial class CpuEngine
                         else if (rd != 31) x[rd] = *tpidr;
                         break;
                     }
-                    goto notOwn;
+                    goto rare;
 
                 taken19:
                     pc += (ulong)((long)((int)(w << 8) >> 13) << 2);
@@ -423,11 +509,12 @@ public sealed unsafe partial class CpuEngine
                         uint cls = (w >> 28) & 3;
                         bool vec = (w & 1 << 26) != 0;
                         int size = (int)(w >> 30);
-                        if (cls == 0) goto notOwn; // exclusives, acquire and release, compare and swap; structures
+                        if (cls == 0) goto rare; // exclusives, acquire and release, compare and swap; structures
                         if (cls == 1)
                         {
                             // LDR and LDRSW of a literal; PRFM
-                            if (size == 3) { if (vec) goto notOwn; break; }
+                            if ((w & 1 << 24) != 0) goto rare;
+                            if (size == 3) { if (vec) goto rare; break; }
                             ulong at = pc + (ulong)((long)((int)(w << 8) >> 13) << 2);
                             int scale = vec ? 2 + size : size == 1 ? 3 : 2;
                             byte* h = HostOf(state, at, 1 << scale, false);
@@ -441,7 +528,7 @@ public sealed unsafe partial class CpuEngine
                             // LDP, STP, LDPSW, and the pairs of V registers; the no-allocate forms as the others
                             int mode = (int)(w >> 23) & 3, rt2 = (int)(w >> 10) & 31;
                             bool load = (w & 1 << 22) != 0;
-                            if (size == 3 || (!vec && size == 1 && (!load || mode == 0))) goto notOwn;
+                            if (size == 3 || (!vec && size == 1 && (!load || mode == 0))) goto rare;
                             int scale = vec ? 2 + size : size == 2 ? 3 : 2, bytes = 1 << scale;
                             long disp = (long)((int)(w << 10) >> 25) << scale;
                             ulong ea = x[rn] + (ulong)(mode == 1 ? 0 : disp);
@@ -486,13 +573,13 @@ public sealed unsafe partial class CpuEngine
                             uint opc = (w >> 22) & 3;
                             bool indexed = (w & 1 << 24) == 0 && (w & 1 << 21) == 0;
                             int mode = (int)(w >> 10) & 3;
-                            if ((w & 1 << 24) == 0 && (w & 1 << 21) != 0 && (mode != 2 || (w & 1 << 14) == 0)) goto notOwn; // atomics; with authentication
+                            if ((w & 1 << 24) == 0 && (w & 1 << 21) != 0 && (mode != 2 || (w & 1 << 14) == 0)) goto rare; // atomics; with authentication
                             bool load;
                             int scale = size;
                             if (vec)
                             {
-                                if ((opc & 2) != 0) { if (size != 0) goto notOwn; scale = 4; }
-                                if (indexed && mode == 2) goto notOwn;
+                                if ((opc & 2) != 0) { if (size != 0) goto rare; scale = 4; }
+                                if (indexed && mode == 2) goto rare;
                                 load = (opc & 1) != 0;
                             }
                             else
@@ -500,10 +587,10 @@ public sealed unsafe partial class CpuEngine
                                 if (opc == 2 && size == 3)
                                 {
                                     // PRFM: nothing (it has no forms with write-back)
-                                    if (indexed && mode != 0) goto notOwn;
+                                    if (indexed && mode != 0) goto rare;
                                     break;
                                 }
-                                if (opc == 3 && size >= 2) goto notOwn;
+                                if (opc == 3 && size >= 2) goto rare;
                                 load = opc != 0;
                             }
                             ulong ea = x[rn];
@@ -552,7 +639,7 @@ public sealed unsafe partial class CpuEngine
                         if ((w & 1 << 24) == 0)
                         {
                             // AND, BIC, ORR, ORN, EOR, EON, ANDS, BICS of a shifted register
-                            if (!sf && imm6 >= 32) goto notOwn;
+                            if (!sf && imm6 >= 32) goto rare;
                             ulong a = rn == 31 ? 0 : x[rn], b = Shifted(rm == 31 ? 0 : x[rm], type, imm6, sf);
                             if ((w & 1 << 21) != 0) b = ~b;
                             uint opc = (w >> 29) & 3;
@@ -566,7 +653,7 @@ public sealed unsafe partial class CpuEngine
                         if ((w & 1 << 21) == 0)
                         {
                             // ADD, ADDS, SUB, SUBS of a shifted register
-                            if (type == 3 || (!sf && imm6 >= 32)) goto notOwn;
+                            if (type == 3 || (!sf && imm6 >= 32)) goto rare;
                             left0 = rn == 31 ? 0 : x[rn];
                             right = Shifted(rm == 31 ? 0 : x[rm], type, imm6, sf);
                         }
@@ -574,7 +661,7 @@ public sealed unsafe partial class CpuEngine
                         {
                             // and of an extended one (Xn and, without flags, Xd: 31 is SP)
                             int by = (int)(w >> 10) & 7;
-                            if (type != 0 || by > 4) goto notOwn;
+                            if (type != 0 || by > 4) goto rare;
                             left0 = x[rn];
                             right = rm == 31 ? 0 : x[rm];
                             right = ((w >> 13) & 7) switch
@@ -596,7 +683,7 @@ public sealed unsafe partial class CpuEngine
                         case 0:
                             {
                                 // ADC, ADCS, SBC, SBCS
-                                if ((w & 0xFC00) != 0) goto notOwn;
+                                if ((w & 0xFC00) != 0) goto rare;
                                 ulong a = rn == 31 ? 0 : x[rn], b = rm == 31 ? 0 : x[rm];
                                 if ((w & 1 << 30) != 0) b = ~b;
                                 uint carry = f >> 1 & 1;
@@ -609,7 +696,7 @@ public sealed unsafe partial class CpuEngine
                         case 2:
                             {
                                 // CCMN, CCMP, of a register or an immediate
-                                if ((w & 0x20000410) != 0x20000000) goto notOwn;
+                                if ((w & 0x20000410) != 0x20000000) goto rare;
                                 if (!Holds((w >> 12) & 15, f)) { f = w & 15; break; }
                                 ulong a = rn == 31 ? 0 : x[rn], b = (w & 1 << 11) != 0 ? (ulong)rm : rm == 31 ? 0 : x[rm];
                                 bool sub = (w & 1 << 30) != 0;
@@ -620,7 +707,7 @@ public sealed unsafe partial class CpuEngine
                         case 4:
                             {
                                 // CSEL, CSINC, CSINV, CSNEG
-                                if ((w & 0x20000800) != 0) goto notOwn;
+                                if ((w & 0x20000800) != 0) goto rare;
                                 ulong r;
                                 if (Holds((w >> 12) & 15, f)) r = rn == 31 ? 0 : x[rn];
                                 else
@@ -634,23 +721,23 @@ public sealed unsafe partial class CpuEngine
                             }
                         case 6:
                             {
-                                if ((w & 1 << 29) != 0) goto notOwn;
+                                if ((w & 1 << 29) != 0) goto rare;
                                 uint opcode = (w >> 10) & 63;
                                 ulong a = rn == 31 ? 0 : x[rn], r;
                                 if ((w & 1 << 30) != 0)
                                 {
                                     // RBIT, REV16, REV, REV32, CLZ, CLS
-                                    if (rm != 0) goto notOwn;
+                                    if (rm != 0) goto rare;
                                     if (!sf) a = (uint)a;
                                     switch (opcode)
                                     {
                                         case 0: r = sf ? ReverseBits(a) : ReverseBits(a << 32); break;
                                         case 1: r = (a & 0xFF00FF00FF00FF00) >> 8 | (a & 0x00FF00FF00FF00FF) << 8; break;
                                         case 2: r = sf ? (ulong)BinaryPrimitives.ReverseEndianness((uint)(a >> 32)) << 32 | BinaryPrimitives.ReverseEndianness((uint)a) : BinaryPrimitives.ReverseEndianness((uint)a); break;
-                                        case 3: if (!sf) goto notOwn; r = BinaryPrimitives.ReverseEndianness(a); break;
+                                        case 3: if (!sf) goto rare; r = BinaryPrimitives.ReverseEndianness(a); break;
                                         case 4: r = sf ? (ulong)BitOperations.LeadingZeroCount(a) : (ulong)BitOperations.LeadingZeroCount((uint)a); break;
                                         case 5: r = sf ? (ulong)BitOperations.LeadingZeroCount(a ^ (ulong)((long)a >> 1)) - 1 : (ulong)BitOperations.LeadingZeroCount((uint)a ^ (uint)((int)a >> 1)) - 1; break;
-                                        default: goto notOwn;
+                                        default: goto rare;
                                     }
                                 }
                                 else
@@ -666,7 +753,7 @@ public sealed unsafe partial class CpuEngine
                                             else r = b == 0 ? 0 : b == uint.MaxValue ? 0 - a : (ulong)((int)a / (int)b);
                                             break;
                                         case 8 or 9 or 10 or 11: r = Shifted(a, opcode - 8, (int)b & (sf ? 63 : 31), sf); break;
-                                        default: goto notOwn;
+                                        default: goto rare;
                                     }
                                 }
                                 if (rd != 31) x[rd] = sf ? r : (uint)r;
@@ -675,38 +762,52 @@ public sealed unsafe partial class CpuEngine
                         case >= 8:
                             {
                                 // MADD, MSUB, SMADDL, SMSUBL, UMADDL, UMSUBL, SMULH, UMULH
-                                if ((w & 0x60000000) != 0) goto notOwn;
+                                if ((w & 0x60000000) != 0) goto rare;
                                 uint kind = (w >> 21) & 7;
                                 int ra = (int)(w >> 10) & 31;
                                 bool minus = (w & 1 << 15) != 0;
                                 ulong a = rn == 31 ? 0 : x[rn], b = rm == 31 ? 0 : x[rm], add = ra == 31 ? 0 : x[ra], r;
                                 if (kind == 0) r = a * b;
-                                else if (!sf) goto notOwn;
+                                else if (!sf) goto rare;
                                 else if (kind == 1) r = (ulong)((long)(int)a * (int)b);
                                 else if (kind == 5) r = (ulong)(uint)a * (uint)b;
                                 else if (kind is 2 or 6)
                                 {
-                                    if (minus) goto notOwn;
+                                    if (minus) goto rare;
                                     if (rd != 31) x[rd] = kind == 2 ? (ulong)Math.BigMul((long)a, (long)b, out _) : Math.BigMul(a, b, out _);
                                     break;
                                 }
-                                else goto notOwn;
+                                else goto rare;
                                 r = minus ? add - r : add + r;
                                 if (rd != 31) x[rd] = sf ? r : (uint)r;
                                 break;
                             }
                         default:
-                            goto notOwn;
+                            goto rare;
                     }
                     break;
 
                 default:
-                    goto notOwn;
+                    goto rare;
             }
             ran++;
             pc += 4;
             if ((pc & 0xFFF) == 0) break; // (the page's end)
             continue;
+        missed:
+            // (bytes in two pages are found the long way; a fault is the instruction's end)
+            if (_left != Left.NotOwn) { left = _left; goto done; }
+        rare:
+            {
+                // The rest of the instruction set, an instruction a call: it changes nothing unless it retires
+                _ranInStep = ran;
+                Left how = Rare(x, w, pc, ref f);
+                if (how != Left.Done) { left = how; goto done; }
+                ran++;
+                pc += 4;
+                if ((pc & 0xFFF) == 0) break;
+                continue;
+            }
         taken:
             // A branch was taken, and a stretch ends. On with the next where that is in this page, has no block and
             // is not to have one now, and nothing waits for the run loop (which counts as this does: Heat)
@@ -720,13 +821,8 @@ public sealed unsafe partial class CpuEngine
     done:
         _ownMore = further;
         x[32] = pc;
-        *(uint*)(state + SFlags) = f;
+        if (_il is not null) *(uint*)(state + SFlags) = f;
+        else Flags = FlagsFromNzcv(f << 28);
         return ran;
-    notOwn:
-        left = Left.NotOwn;
-        goto done;
-    missed:
-        left = _left;
-        goto done;
     }
 }

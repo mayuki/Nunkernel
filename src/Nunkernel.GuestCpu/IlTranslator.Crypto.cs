@@ -25,26 +25,47 @@ internal sealed unsafe partial class IlTranslator
     private static readonly MethodInfo s_crypto = typeof(IlTranslator).GetMethod(nameof(CryptoOp), BindingFlags.NonPublic | BindingFlags.Static)!;
     private static readonly MethodInfo s_crc = typeof(IlTranslator).GetMethod(nameof(Crc), BindingFlags.NonPublic | BindingFlags.Static)!;
 
+    /// <summary>Which of the cryptographic extensions' instructions a word is, or -1.</summary>
+    private static int CryptoOf(uint w)
+    {
+        if ((w & 0xFFFFCC00) == 0x4E284800) return CoAese + (int)((w >> 12) & 3);
+        if ((w & 0xFFE08C00) == 0x5E000000 && ((w >> 12) & 7) != 7) return CoSha1c + (int)((w >> 12) & 7);
+        if ((w & 0xFFFFCC00) == 0x5E280800 && ((w >> 12) & 3) != 3) return CoSha1h + (int)((w >> 12) & 3);
+        if ((w & 0xFFE0F000) == 0xCE608000) return ((w >> 10) & 3) switch { 0 => CoSha512h, 1 => CoSha512h2, 2 => CoSha512su1, _ => CoRax1 };
+        if ((w & 0xFFFFFC00) == 0xCEC08000) return CoSha512su0;
+        if ((w & 0xFFE08000) == 0xCE000000) return CoEor3;
+        if ((w & 0xFFE08000) == 0xCE200000) return CoBcax;
+        if ((w & 0xFFE00000) == 0xCE800000) return CoXar;
+        if ((w & 0xBFE0FC00) == 0x2E209C00) return CoPmul;
+        if ((w & 0xBF20FC00) == 0x0E20E000 && ((w >> 22) & 3) is 0 or 3) return ((w >> 22) & 3) == 0 ? CoPmull8 : CoPmull64;
+        return -1;
+    }
+
+    /// <summary>The helper's last argument for the word: the instruction and what else it needs of the word.</summary>
+    private static int CryptoHow(uint w, int op)
+    {
+        // (Q: PMUL's width; PMULL2's upper halves)
+        int q = (int)(w >> 30) & 1, extra = op is CoEor3 or CoBcax ? (int)(w >> 10) & 31 : op == CoXar ? (int)(w >> 10) & 63 : q;
+        return op | extra << 8;
+    }
+
+    /// <summary>For the interpreter: runs the word on the register file if it is one of these instructions.</summary>
+    internal static bool CryptoRun(byte* regs, uint w)
+    {
+        int op = CryptoOf(w);
+        if (op < 0) return false;
+        CryptoOp(regs, (int)w & 31, (int)(w >> 5) & 31, (int)(w >> 16) & 31, CryptoHow(w, op));
+        return true;
+    }
+
     /// <summary>The words of the cryptographic extensions this translator has; with emit, their code.</summary>
     private bool Crypto(uint w, bool emit)
     {
-        int rm = (int)(w >> 16) & 31, ra = (int)(w >> 10) & 31, rn = (int)(w >> 5) & 31, rd = (int)w & 31;
-        int op;
-        if ((w & 0xFFFFCC00) == 0x4E284800) op = CoAese + (int)((w >> 12) & 3);
-        else if ((w & 0xFFE08C00) == 0x5E000000 && ((w >> 12) & 7) != 7) op = CoSha1c + (int)((w >> 12) & 7);
-        else if ((w & 0xFFFFCC00) == 0x5E280800 && ((w >> 12) & 3) != 3) op = CoSha1h + (int)((w >> 12) & 3);
-        else if ((w & 0xFFE0F000) == 0xCE608000) op = ((w >> 10) & 3) switch { 0 => CoSha512h, 1 => CoSha512h2, 2 => CoSha512su1, _ => CoRax1 };
-        else if ((w & 0xFFFFFC00) == 0xCEC08000) op = CoSha512su0;
-        else if ((w & 0xFFE08000) == 0xCE000000) op = CoEor3;
-        else if ((w & 0xFFE08000) == 0xCE200000) op = CoBcax;
-        else if ((w & 0xFFE00000) == 0xCE800000) op = CoXar;
-        else if ((w & 0xBFE0FC00) == 0x2E209C00) op = CoPmul;
-        else if ((w & 0xBF20FC00) == 0x0E20E000 && ((w >> 22) & 3) is 0 or 3) op = ((w >> 22) & 3) == 0 ? CoPmull8 : CoPmull64;
-        else return false;
+        int rm = (int)(w >> 16) & 31, rn = (int)(w >> 5) & 31, rd = (int)w & 31;
+        int op = CryptoOf(w);
+        if (op < 0) return false;
         if (!emit) return true;
-        // (Q: PMUL's width; PMULL2's upper halves)
-        int q = (int)(w >> 30) & 1, extra = op is CoEor3 or CoBcax ? ra : op == CoXar ? (int)(w >> 10) & 63 : q;
-        E(OpCodes.Ldarg_0); I4(rd); I4(rn); I4(rm); I4(op | extra << 8);
+        E(OpCodes.Ldarg_0); I4(rd); I4(rn); I4(rm); I4(CryptoHow(w, op));
         Call(s_crypto);
         return true;
     }
@@ -346,7 +367,7 @@ internal sealed unsafe partial class IlTranslator
     }
 
     /// <summary>CRC32B, H, W, X (how: the bytes' size 0 to 3; bit 2: CRC32C, Castagnoli's polynomial) of the accumulator and the value.</summary>
-    private static ulong Crc(ulong acc, ulong value, int how)
+    internal static ulong Crc(ulong acc, ulong value, int how)
     {
         uint crc = (uint)acc;
         int size = how & 3;

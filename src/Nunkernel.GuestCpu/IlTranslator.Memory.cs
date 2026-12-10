@@ -438,7 +438,7 @@ internal sealed unsafe partial class IlTranslator
     private static readonly MethodInfo s_sharedStore = typeof(IlTranslator).GetMethod(nameof(SharedStore), BindingFlags.NonPublic | BindingFlags.Static)!;
 
     /// <summary>The bytes at h (1 &lt;&lt; size of them) set to value where they hold expected: what they held, zero-extended.</summary>
-    private static ulong SharedCas(nint h, ulong expected, ulong value, int size) => size switch
+    internal static ulong SharedCas(nint h, ulong expected, ulong value, int size) => size switch
     {
         0 => Interlocked.CompareExchange(ref *(byte*)h, (byte)value, (byte)expected),
         1 => Interlocked.CompareExchange(ref *(ushort*)h, (ushort)value, (ushort)expected),
@@ -447,7 +447,7 @@ internal sealed unsafe partial class IlTranslator
     };
 
     /// <summary>STLR with others: an exchange.</summary>
-    private static void SharedStore(nint h, ulong value, int size)
+    internal static void SharedStore(nint h, ulong value, int size)
     {
         switch (size)
         {
@@ -462,7 +462,7 @@ internal sealed unsafe partial class IlTranslator
     /// LDADD, LDCLR, LDEOR, LDSET, LDSMAX, LDSMIN, LDUMAX, LDUMIN, SWP (how bits 0 to 3: 0 to 8; bits 4, 5: the size)
     /// with others: what the bytes held, the operation's result stored for it atomically.
     /// </summary>
-    private static ulong SharedRmw(nint h, ulong operand, int how)
+    internal static ulong SharedRmw(nint h, ulong operand, int how)
     {
         int op = how & 15, size = how >> 4, bits = 8 << size;
         ulong mask = size == 3 ? ulong.MaxValue : (1UL << bits) - 1;

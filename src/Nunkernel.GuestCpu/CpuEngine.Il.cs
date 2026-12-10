@@ -403,11 +403,21 @@ public sealed unsafe partial class CpuEngine
         if (*(int*)(_state + SPoll) != 0) TakeAnnounced();
         while (true)
         {
+            // (the engine alone: a slice ends where its budget does, or an interrupt waits)
+            if (_whole && (budget <= 0 || **(uint**)(_state + SIrq) != 0)) return CpuExit.Stop;
             Block? block = LookupOrMake(pc);
-            if (block is null) return CpuExit.NoBlock;
+            if (block is null)
+            {
+                if (!_whole) return CpuExit.NoBlock;
+                if (NoCode(pc) is { } why) return why;
+                continue;
+            }
             if (block.Entry == 0)
             {
-                if (!RunOwn(block, x, ref budget, out CpuExit way)) return way;
+                // Code that is not made yet is the first tier's; an instruction that has no CIL is the interpreter's too
+                CpuExit way;
+                bool on = _whole && !(_own && (block.Pending || block == _notMade)) ? Step(x, ref budget, CountOf(block), out way) : RunOwn(block, x, ref budget, out way);
+                if (!on) return way;
                 if (Opt.NoChain) return CpuExit.Block;
                 continue;
             }
@@ -438,6 +448,8 @@ public sealed unsafe partial class CpuEngine
                             host = *(nint*)site.Cell;
                             goto enter;
                         }
+                        // (the engine alone: the loop's start says what there is at pc, and what to do without)
+                        if (_whole && LookupOrMake(site.Target) is not { Entry: not 0 }) continue;
                         if (LookupOrMake(site.Target) is not { } target) return CpuExit.NoBlock;
                         if (target.Entry == 0)
                         {
@@ -470,6 +482,7 @@ public sealed unsafe partial class CpuEngine
                             host = *(nint*)(entry + 8);
                             goto enter;
                         }
+                        if (_whole && LookupOrMake(pc) is not { Entry: not 0 }) continue;
                         if (LookupOrMake(pc) is not { } target) return CpuExit.NoBlock;
                         if (target.Entry == 0)
                         {
@@ -504,6 +517,7 @@ public sealed unsafe partial class CpuEngine
                         {
                             FaultAddress = address;
                             FaultWrite = write;
+                            FaultExec = false;
                             _faults++;
                             return CpuExit.Fault;
                         }
@@ -520,6 +534,12 @@ public sealed unsafe partial class CpuEngine
                             goto enter;
                         }
                         _handBacks++;
+                        if (_whole)
+                        {
+                            if (!Step(x, ref budget, 1, out CpuExit way)) return way;
+                            if (Opt.NoChain) return CpuExit.Block;
+                            continue;
+                        }
                         return CpuExit.HandBack;
                     }
                 case ExitBounce:
@@ -533,6 +553,12 @@ public sealed unsafe partial class CpuEngine
                 case ExitHandBack:
                     budget += *(int*)(_state + SInfo) >> 8;
                     _handBacks++;
+                    if (_whole)
+                    {
+                        if (!Step(x, ref budget, 1, out CpuExit way)) return way;
+                        if (Opt.NoChain) return CpuExit.Block;
+                        continue;
+                    }
                     return CpuExit.HandBack;
                 case ExitSyscall:
                     return CpuExit.Syscall;
@@ -540,6 +566,13 @@ public sealed unsafe partial class CpuEngine
                     if (*(int*)(_state + SPoll) != 0)
                     {
                         TakeAnnounced();
+                        continue;
+                    }
+                    if (_whole && budget > 0 && **(uint**)(_state + SIrq) == 0)
+                    {
+                        // The budget does not cover the block: the slice's last instructions one by one, to its end
+                        if (!Step(x, ref budget, budget, out CpuExit way)) return way;
+                        if (Opt.NoChain) return CpuExit.Block;
                         continue;
                     }
                     return CpuExit.Stop;

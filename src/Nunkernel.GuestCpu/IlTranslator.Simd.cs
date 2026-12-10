@@ -100,7 +100,7 @@ internal sealed unsafe partial class IlTranslator
     }
 
     /// <summary>VFPExpandImm: an FP immediate of FMOV as the bits of a single or a double.</summary>
-    private static ulong FpImm(int imm8, bool dbl)
+    internal static ulong FpImm(int imm8, bool dbl)
     {
         ulong sign = (ulong)(imm8 >> 7) & 1, b6 = (ulong)(imm8 >> 6) & 1, low = (ulong)imm8 & 0x3F;
         if (dbl) return sign << 63 | (b6 ^ 1) << 62 | (b6 != 0 ? 0xFFUL : 0) << 54 | low << 48;

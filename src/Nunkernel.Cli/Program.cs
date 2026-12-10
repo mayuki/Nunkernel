@@ -373,6 +373,8 @@ static void PrintStatistics(LinuxMachine machine, Stopwatch sw)
         var e = c.Engine;
         long all = c.NativeInstructions + c.Interpreted;
         Console.Error.WriteLine($"[host] cpu: {c.NativeInstructions:N0} instructions as machine code, {c.Interpreted:N0} interpreted ({100.0 * c.Interpreted / Math.Max(1, all):F2}%) in {c.InterpreterCalls:N0} calls; {c.Runs:N0} runs, {e.NativeExits:N0} exits from machine code ({e.LinkExits:N0} to link, {e.IndirectMisses:N0} indirect, {e.TlbFills:N0} TLB fills, {e.Faults:N0} faults, {e.HandBacks:N0} handed back, {e.TwoPageAccesses:N0} accesses in two pages)");
+        Console.Error.WriteLine(c.KwemuCalls.Sum() == 0 ? "[host] cpu: kwemu's run loop was not called"
+            : "[host] cpu: kwemu's run loop called " + string.Join(", ", c.KwemuCalls.Select((n, k) => (n, k)).Where(p => p.n != 0).Select(p => $"{p.n:N0} times for {GuestCpuStatistics.KwemuReasons[p.k]}")));
         if (c.InRun > TimeSpan.Zero)
             Console.Error.WriteLine($"[host] cpu: {c.InRun.TotalMilliseconds:F0} ms in kw_run, of which {c.InEngine.TotalMilliseconds:F0} ms in the engine ({e.InBlocks.TotalMilliseconds:F0} in blocks made as CIL) and {c.InInterpreter.TotalMilliseconds:F0} ms in kwemu's interpreter for it");
         if (e.IlBytes > 0)

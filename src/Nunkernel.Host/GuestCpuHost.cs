@@ -14,7 +14,18 @@ namespace Nunkernel.Host;
 /// <param name="Untranslated">The instructions without a translation that the interpreter was called for most (the first of a run), by their word with the register fields cleared, and how often.</param>
 public sealed record GuestCpuStatistics(
     CpuEngineStatistics Engine, long Runs, long NativeInstructions, long Interpreted, long InterpreterCalls, IReadOnlyList<(uint Word, long Count)> Untranslated,
-    TimeSpan InEngine = default, TimeSpan InInterpreter = default, TimeSpan InRun = default);
+    TimeSpan InEngine = default, TimeSpan InInterpreter = default, TimeSpan InRun = default)
+{
+    /// <summary>
+    /// Calls of kwemu's own run loop, by what they were for (<see cref="KwemuReasons"/>): none when the engine
+    /// runs every instruction and makes every event itself.
+    /// </summary>
+    public IReadOnlyList<long> KwemuCalls { get; init; } = [];
+
+    /// <summary>What <see cref="KwemuCalls"/> counts, in its order.</summary>
+    public static IReadOnlyList<string> KwemuReasons { get; } =
+        ["a slice with nothing left, or an interrupt, at the entry", "the last instructions of a slice, or an interrupt", "no code at the pc", "an instruction without a translation", "an instruction handed back", "code not made yet"];
+}
 
 /// <summary>
 /// The guest's CPU on the host's side (docs/guest-cpu-engine.md): where the kernel calls kwemu's run loop, the host
@@ -50,7 +61,9 @@ public sealed record GuestCpuStatistics(
 /// </remarks>
 internal sealed unsafe class GuestCpuHost : IDisposable
 {
-    private const int EventBudget = 0, EventSyscall = 1, EventFault = 2, AccessRead = 0, AccessWrite = 1;
+    private const int EventBudget = 0, EventSyscall = 1, EventFault = 2, EventIllegal = 3, EventBreakpoint = 4, EventMisaligned = 5, EventInterrupt = 6;
+    private const int AccessRead = 0, AccessWrite = 1, AccessExec = 2;
+    private const int ForEntry = 0, ForSliceEnd = 1, ForNoCode = 2, ForUntranslated = 3, ForHandBack = 4, ForNotMade = 5;
     // struct kw_cpu's public fields
     private const int CpuPhysBase = 0, CpuPgd = 8, CpuIrqPending = 16, CpuBudget = 24, CpuIcount = 32, CpuEvKind = 40, CpuEvAccess = 44, CpuEvAddr = 48, CpuEvInsn = 56;
     private const int RegsNzcv = 264;
@@ -93,6 +106,9 @@ internal sealed unsafe class GuestCpuHost : IDisposable
             // it has been reached so often, NUNKERNEL_CPU_IL_HOT; then its block is compiled in the background.
             // 0: at once, before it runs)
             IlHot = Env("NUNKERNEL_CPU_IL_HOT") is { } hot ? int.Parse(hot) : DefaultIlHot,
+            // The engine runs every instruction itself, behind its blocks by its interpreter, and the host makes
+            // every event. (NUNKERNEL_CPU_KWEMU=1: kwemu's interpreter behind the blocks, as before, to compare.)
+            Complete = Env("NUNKERNEL_CPU_KWEMU") != "1",
         };
     }
 
@@ -134,7 +150,10 @@ internal sealed unsafe class GuestCpuHost : IDisposable
             return new(engine, cores.Sum(c => c.Runs), cores.Sum(c => c.Native) - engine.OwnInstructions, cores.Sum(c => c.Interpreted), cores.Sum(c => c.InterpreterCalls),
                 [.. untranslated.Select(p => (Word: p.Key, Count: p.Value)).OrderByDescending(p => p.Count).Take(40)],
                 Stopwatch.GetElapsedTime(0, cores.Sum(c => c.EngineTicks)), Stopwatch.GetElapsedTime(0, cores.Sum(c => c.InterpreterTicks)),
-                Stopwatch.GetElapsedTime(0, cores.Sum(c => c.RunTicks)));
+                Stopwatch.GetElapsedTime(0, cores.Sum(c => c.RunTicks)))
+            {
+                KwemuCalls = [.. Enumerable.Range(0, GuestCpuStatistics.KwemuReasons.Count).Select(k => cores.Sum(c => c.Kwemu[k]))],
+            };
         }
     }
 
@@ -236,6 +255,7 @@ internal sealed unsafe class GuestCpuHost : IDisposable
         public readonly CpuEngine Engine;
         public readonly Dictionary<uint, long> Untranslated = [], HandedBack = [];
         public long Runs, Native, Interpreted, InterpreterCalls;
+        public readonly long[] Kwemu = new long[6]; // (calls of kwemu's run loop, by ForEntry and the others)
         public long EngineTicks, InterpreterTicks, RunTicks; // (NUNKERNEL_CPU_TIMES=1)
         public ulong FlushFrom;
         private readonly byte* _mem;
@@ -294,8 +314,9 @@ internal sealed unsafe class GuestCpuHost : IDisposable
         /// kwemu runs from regs within the budget of the CPU's structure. If generated code has run an IC IVAU since
         /// kwemu ran last, kwemu has not seen it: what it decoded is checked again first, which its flush asks for.
         /// </summary>
-        private int Interpret(long regsAddress)
+        private int Interpret(long regsAddress, int why)
         {
+            Kwemu[why]++;
             if (Engine.TakeCodeAnnounced())
             {
                 _flushingKwemu = true; // (the flush calls the host like any other, and this one is not the kernel's)
@@ -330,7 +351,13 @@ internal sealed unsafe class GuestCpuHost : IDisposable
             _setPgd = false;
             long budget = *(long*)(cpu + CpuBudget), slice = budget;
             ulong irq = *(ulong*)(cpu + CpuIrqPending);
-            if (budget <= 0 || (irq != 0 && *(uint*)(_mem + irq) != 0)) return Interpret(regsAddress);
+            bool whole = Host._options.Complete;
+            if (budget <= 0 || (irq != 0 && *(uint*)(_mem + irq) != 0))
+            {
+                if (!whole) return Interpret(regsAddress, ForEntry);
+                // As kwemu has it: an interrupt that waits first, then a slice with nothing left; nothing has run
+                return Event(cpu, irq != 0 && *(uint*)(_mem + irq) != 0 ? EventInterrupt : EventBudget);
+            }
             // (with several CPUs generated code reads the word at every block, and leaves as for the end of a slice:
             // kwemu then finds the interrupt on its entry)
             Engine.InterruptWord = irq != 0 ? (uint*)(_mem + irq) : null;
@@ -344,6 +371,7 @@ internal sealed unsafe class GuestCpuHost : IDisposable
             {
                 long before = budget;
                 long t0 = s_times ? Stopwatch.GetTimestamp() : 0;
+                Engine.CounterBase = *(long*)(cpu + CpuIcount); // (the guest's counter counts its instructions)
                 CpuExit exit = Engine.Run((byte*)regs, ref budget);
                 if (s_times) EngineTicks += Stopwatch.GetTimestamp() - t0;
                 long ran = before - budget;
@@ -366,6 +394,13 @@ internal sealed unsafe class GuestCpuHost : IDisposable
                         // The budget does not cover the next block (or an interrupt is pending)
                         *nzcv = CpuEngine.NzcvFromFlags(Engine.Flags);
                         *(long*)(cpu + CpuBudget) = budget;
+                        if (whole)
+                        {
+                            // (the engine ran the slice to its last instruction, or found an interrupt waiting)
+                            if (irq != 0 && *(uint*)(_mem + irq) != 0) return Event(cpu, EventInterrupt);
+                            if (budget <= 0) return Event(cpu, EventBudget);
+                            continue;
+                        }
                         if ((budget == 0 || slice >= LongSlice) && !(irq != 0 && *(uint*)(_mem + irq) != 0))
                         {
                             // A slice of the kernel's usual length is over here, some instructions early: what is
@@ -378,7 +413,7 @@ internal sealed unsafe class GuestCpuHost : IDisposable
                         }
                         // A short one (a single step, the end of a profiler's period) is kwemu's to end exactly,
                         // and an interrupt is kwemu's to report
-                        return Interpret(regsAddress);
+                        return Interpret(regsAddress, ForSliceEnd);
                     case CpuExit.NoBlock:
                         break; // no code there: kwemu raises the fault
                     case CpuExit.Syscall:
@@ -393,11 +428,17 @@ internal sealed unsafe class GuestCpuHost : IDisposable
                         // An access to a page that is not there for it: the event as kwemu makes it, pc at the instruction
                         *nzcv = CpuEngine.NzcvFromFlags(Engine.Flags);
                         *(long*)(cpu + CpuBudget) = budget;
-                        *(uint*)(cpu + CpuEvKind) = EventFault;
-                        *(uint*)(cpu + CpuEvAccess) = (uint)(Engine.FaultWrite ? AccessWrite : AccessRead);
-                        *(ulong*)(cpu + CpuEvAddr) = Engine.FaultAddress;
-                        *(ulong*)(cpu + CpuEvInsn) = 0;
-                        return EventFault;
+                        return Event(cpu, EventFault, Engine.FaultExec ? AccessExec : Engine.FaultWrite ? AccessWrite : AccessRead, Engine.FaultAddress);
+                    case CpuExit.Illegal or CpuExit.Breakpoint:
+                        // No instruction of the guest's CPU, or one EL0 may not run; a BRK: pc at it, and its word
+                        *nzcv = CpuEngine.NzcvFromFlags(Engine.Flags);
+                        *(long*)(cpu + CpuBudget) = budget;
+                        return Event(cpu, exit == CpuExit.Illegal ? EventIllegal : EventBreakpoint, 0, regs[32], Engine.ExitWord);
+                    case CpuExit.Misaligned:
+                        // A pc that is not a multiple of four, or an exclusive access that is not aligned: the address
+                        *nzcv = CpuEngine.NzcvFromFlags(Engine.Flags);
+                        *(long*)(cpu + CpuBudget) = budget;
+                        return Event(cpu, EventMisaligned, 0, Engine.FaultAddress);
                     case CpuExit.Interpret:
                         // Code not made yet, or compiled meanwhile: kwemu's till then
                         count = Engine.ExitCount;
@@ -440,7 +481,7 @@ internal sealed unsafe class GuestCpuHost : IDisposable
                             if (budget > 0) continue;
                             *nzcv = CpuEngine.NzcvFromFlags(Engine.Flags);
                             *(long*)(cpu + CpuBudget) = budget;
-                            return Interpret(regsAddress);
+                            return Interpret(regsAddress, ForHandBack);
                         }
                         break;
                     default:
@@ -451,7 +492,7 @@ internal sealed unsafe class GuestCpuHost : IDisposable
                 *nzcv = CpuEngine.NzcvFromFlags(Engine.Flags);
                 *(long*)(cpu + CpuBudget) = part;
                 long t1 = s_times ? Stopwatch.GetTimestamp() : 0;
-                int ev = Interpret(regsAddress);
+                int ev = Interpret(regsAddress, exit switch { CpuExit.NoBlock => ForNoCode, CpuExit.Unsupported => ForUntranslated, CpuExit.HandBack => ForHandBack, _ => ForNotMade });
                 if (s_times) InterpreterTicks += Stopwatch.GetTimestamp() - t1;
                 long done = part - *(long*)(cpu + CpuBudget);
                 budget -= done;
@@ -464,6 +505,16 @@ internal sealed unsafe class GuestCpuHost : IDisposable
                 }
                 Engine.Flags = CpuEngine.FlagsFromNzcv(*nzcv);
             }
+        }
+
+        /// <summary>An event in the CPU's structure, as kwemu leaves one: its kind is what kw_run returns.</summary>
+        private static int Event(byte* cpu, int kind, int access = 0, ulong address = 0, ulong word = 0)
+        {
+            *(uint*)(cpu + CpuEvKind) = (uint)kind;
+            *(uint*)(cpu + CpuEvAccess) = (uint)access;
+            *(ulong*)(cpu + CpuEvAddr) = address;
+            *(ulong*)(cpu + CpuEvInsn) = word;
+            return kind;
         }
 
         /// <summary>

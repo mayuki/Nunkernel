@@ -42,6 +42,19 @@ public enum CpuExit
     /// <see cref="CpuEngine.ExitCount"/> instructions from there.
     /// </summary>
     Interpret,
+    /// <summary>
+    /// With <see cref="CpuEngineOptions.Complete"/>: the word at pc (<see cref="CpuEngine.ExitWord"/>) is no
+    /// instruction of the guest's CPU, or one that EL0 may not run. Nothing of it has happened.
+    /// </summary>
+    Illegal,
+    /// <summary>With <see cref="CpuEngineOptions.Complete"/>: a BRK at pc (<see cref="CpuEngine.ExitWord"/>).</summary>
+    Breakpoint,
+    /// <summary>
+    /// With <see cref="CpuEngineOptions.Complete"/>: the pc is not a multiple of four, or the instruction at pc
+    /// makes an exclusive or acquire/release access that is not aligned to its size (<see cref="CpuEngine.FaultAddress"/>:
+    /// the pc, or the access's address).
+    /// </summary>
+    Misaligned,
 }
 
 /// <summary>What <see cref="CpuEngine.Translate"/> made of a pc.</summary>
@@ -119,6 +132,15 @@ public sealed class CpuEngineOptions
     public int AdaptBlocks { get; init; } = int.TryParse(Environment.GetEnvironmentVariable("NUNKERNEL_CPU_ADAPT_BLOCKS"), out int n) && n > 0 ? n : 32;
     /// <summary>An SVC ends the run with <see cref="CpuExit.Syscall"/>; false: it is an instruction without a translation.</summary>
     public bool SvcExits { get; init; }
+    /// <summary>
+    /// The engine runs every instruction itself (CpuEngine.Interpreter.cs behind its blocks) and raises what an
+    /// instruction raises: <see cref="CpuEngine.Run"/> then comes back with <see cref="CpuExit.Stop"/> (the budget
+    /// used up to the last instruction, or an interrupt pending), <see cref="CpuExit.Syscall"/>,
+    /// <see cref="CpuExit.Fault"/> (of code too: <see cref="CpuEngine.FaultExec"/>), <see cref="CpuExit.Illegal"/>,
+    /// <see cref="CpuExit.Breakpoint"/> or <see cref="CpuExit.Misaligned"/>, and with nothing that asks for
+    /// another interpreter. Not with <see cref="FixedOffset"/>.
+    /// </summary>
+    public bool Complete { get; init; }
     /// <summary>Read the interrupt word at every block (several CPUs); false: only the budget ends a slice.</summary>
     public bool PollInterrupts { get; init; }
     /// <summary>
@@ -457,6 +479,8 @@ public sealed unsafe partial class CpuEngine : IDisposable
     public ulong FaultAddress { get; private set; }
     /// <summary>After <see cref="CpuExit.Fault"/>: whether the access is a store (or an atomic instruction, which needs to write).</summary>
     public bool FaultWrite { get; private set; }
+    /// <summary>Of a <see cref="CpuExit.Fault"/>: the page at pc is not one the guest may run code from.</summary>
+    public bool FaultExec { get; private set; }
 
     /// <summary>
     /// Whether this process can have an engine: it makes x64 code for Linux and for Windows (their two calling
@@ -961,10 +985,25 @@ public sealed unsafe partial class CpuEngine : IDisposable
     /// </summary>
     public CpuExit Run(byte* regs, ref long budget)
     {
-        long before = budget;
+        long before = _runBudget = budget;
         CpuExit exit = _il is not null ? RunBlocksIl(regs, ref budget) : RunBlocks(regs, ref budget);
         _lives.Ran += before - budget;
         return exit;
+    }
+
+    /// <summary>
+    /// With <see cref="CpuEngineOptions.Complete"/>: no block was found or made for pc. Null: there is one now, or
+    /// will be (the cache was full, and is empty); else what the guest's jump there raises.
+    /// </summary>
+    private CpuExit? NoCode(ulong pc)
+    {
+        if (Translate(pc) != TranslateResult.NotExecutable) return null;
+        FaultAddress = pc;
+        if ((pc & 3) != 0) return CpuExit.Misaligned;
+        FaultWrite = false;
+        FaultExec = true;
+        _faults++;
+        return CpuExit.Fault;
     }
 
     private CpuExit RunBlocks(byte* regs, ref long budget)
@@ -976,10 +1015,24 @@ public sealed unsafe partial class CpuEngine : IDisposable
         if (OperatingSystem.IsWindows()) *(nuint*)(_state + SSpFloor) = StackFloor();
         while (true)
         {
+            // (the engine alone: a slice ends where its budget does, or an interrupt waits)
+            if (_whole && (budget <= 0 || **(uint**)(_state + SIrq) != 0)) return CpuExit.Stop;
             Block? block = LookupOrMake(pc);
-            if (block is null) return CpuExit.NoBlock;
+            if (block is null)
+            {
+                if (!_whole) return CpuExit.NoBlock;
+                if (NoCode(pc) is { } why) return why;
+                continue;
+            }
             if (block.Entry == 0)
             {
+                if (_whole)
+                {
+                    // Instructions without a translation: the interpreter's
+                    if (!Step(x, ref budget, block.InterpCount, out CpuExit way)) return way;
+                    if (Opt.NoChain) return CpuExit.Block;
+                    continue;
+                }
                 ExitCount = block.InterpCount;
                 ExitWord = block.FirstWord;
                 return CpuExit.Unsupported;
@@ -1086,6 +1139,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
                             // (A group's range is checked by an instruction that makes such an access itself.)
                             FaultAddress = address;
                             FaultWrite = write;
+                            FaultExec = false;
                             _faults++;
                             return CpuExit.Fault;
                         }
@@ -1097,6 +1151,12 @@ public sealed unsafe partial class CpuEngine : IDisposable
                         }
                         // The interpreter's (of a group: its first access, and the block starts again behind it)
                         _handBacks++;
+                        if (_whole)
+                        {
+                            if (!Step(x, ref budget, 1, out CpuExit way)) return way;
+                            if (Opt.NoChain) return CpuExit.Block;
+                            continue;
+                        }
                         return CpuExit.HandBack;
                     }
                 case ExitBounce:
@@ -1123,6 +1183,12 @@ public sealed unsafe partial class CpuEngine : IDisposable
                     // The instruction at pc found a case that is the interpreter's (a misaligned atomic access, say)
                     budget += *(int*)(_state + SInfo) >> 8;
                     _handBacks++;
+                    if (_whole)
+                    {
+                        if (!Step(x, ref budget, 1, out CpuExit way)) return way;
+                        if (Opt.NoChain) return CpuExit.Block;
+                        continue;
+                    }
                     return CpuExit.HandBack;
                 case ExitSyscall:
                     return CpuExit.Syscall;
@@ -1134,6 +1200,13 @@ public sealed unsafe partial class CpuEngine : IDisposable
                         continue;
                     }
                     if (Opt.AdaptRegisters) Sample(pc);
+                    if (_whole && budget > 0 && **(uint**)(_state + SIrq) == 0)
+                    {
+                        // The budget does not cover the block: the slice's last instructions one by one, to its end
+                        if (!Step(x, ref budget, budget, out CpuExit way)) return way;
+                        if (Opt.NoChain) return CpuExit.Block;
+                        continue;
+                    }
                     return CpuExit.Stop;
                 case ExitUnsupported or ExitGone:
                     if (Opt.NoChain && reason == ExitUnsupported) return CpuExit.Block;
