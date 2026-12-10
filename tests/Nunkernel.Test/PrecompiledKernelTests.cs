@@ -13,7 +13,7 @@ public class PrecompiledKernelTests
 {
     private static CancellationToken Token => TestContext.Current.CancellationToken;
 
-    // Interpreted by kwemu (the guest JIT is off): kw_run and the decoder are the functions precompiling changes most
+    // Interpreted (no code is made for the guest's code): the kernel's own code takes the larger part of the time
     private const string Workload = "seq 1 3000 | awk '{ s += $1 * $1 } END { print s }'; uname -m; echo $(( 123456789 * 987 % 1000003 ))";
 
     /// <summary>The precompiled image, built when it is not cached; skips when crossgen2 cannot be had here.</summary>
@@ -108,7 +108,7 @@ public class PrecompiledKernelTests
             using var pe = new PEReader(File.OpenRead(image));
             var md = pe.GetMetadataReader();
             var names = md.MethodDefinitions.Select(h => md.GetString(md.GetMethodDefinition(h).Name)).ToHashSet();
-            Assert.Contains(".La64.decode.exec", names);
+            Assert.Contains("ZSTD_decompressBlock_internal", names);
             Assert.DoesNotContain(names, n => n.Contains("$region", StringComparison.Ordinal));
         }
         finally

@@ -142,6 +142,7 @@ internal sealed class SecondaryCpu
         if (_cpuSeat is { } cpu) imports.AddFunction(M, KernelSideCpu.Import, new Func<long, long, int, int, int>((a, b, slot, flags) => cpu.Hook(a, b, slot)));
         else imports.AddFunction(M, "kw_host_jit_compile", new Func<long, long, int, int, int>((ptr, len, slot, flags) => Jit.Compile(ptr, len, slot, flags, _host.Memory)));
         imports.AddFunction(M, "kw_host_jit_free", new Action<int>(Jit.Free));
+        _cpuSeat?.AddImports(imports);
     }
 
     public void Stop()

@@ -28,41 +28,45 @@ public sealed record GuestCpuStatistics(
 }
 
 /// <summary>
-/// The kernel's CPU for guest code (docs/guest-cpu-engine.md): kwemu's contract with the kernel (upstream
-/// include/kw_emu.h) answered by the engine (<see cref="CpuEngine"/>). Where the kernel calls kwemu's run loop, the
+/// The kernel's CPU for guest code (docs/guest-cpu-engine.md): the kernel's contract with its CPU (upstream
+/// include/kw_emu.h, which upstream's emulator kwemu answers) answered by the engine (<see cref="CpuEngine"/>). The
 /// guest's code runs on the engine, which has every instruction of the guest's CPU (its blocks, and its own
-/// interpreter behind them), and every event the kernel sees is made here as the contract has them. kwemu's own run
-/// loop is not called.
+/// interpreter behind them), and every event the kernel sees is made here as the contract has them.
 /// </summary>
 /// <remarks>
 /// <para>
 /// This is a part of the kernel, not of its host: it reads the kernel's structures (<c>struct kw_cpu</c>,
-/// <c>struct kw_regs</c>, the page tables) and stands where kwemu stands in it, and it is under the kernel's
-/// license. A host has no reference to this assembly. It finds <see cref="KernelCpu"/> by name beside the kernel,
-/// hands it the kernel's module before that is compiled (<see cref="Prepare"/>), each instance's memory
-/// (<see cref="Seat.Attach"/>) and the one import that the prepared kernel's functions call
-/// (<see cref="Import"/>, <see cref="Seat.Hook"/>), and prints what it reports. Everything a host uses is public
-/// and of types of the runtime's own, so that it can be found and called without this assembly's types.
+/// <c>struct kw_regs</c>, the page tables) and stands where kwemu stands in upstream's kernel, and it is under the
+/// kernel's license. A host has no reference to this assembly. It finds <see cref="KernelCpu"/> by name beside the
+/// kernel, gives it each instance's memory (<see cref="Seat.Attach"/>) and binds the kernel's imports to it, and
+/// prints what it reports. Everything a host uses is public and of types of the runtime's own, so that it can be
+/// found and called without this assembly's types.
 /// </para>
 /// <para>
-/// NUNKERNEL_CPU_KWEMU=1 has it as it was before the engine had an interpreter for everything, to compare: kwemu
-/// itself, the body of that loop, is then called for what the engine's blocks do not have (an instruction without
-/// a translation, one that hands itself back, an interrupt, the end of a short slice) and makes those events.
+/// The repository's kernel is built without kwemu (eng/build-kernel.sh): the functions of the contract are there
+/// calls of imports of the module <see cref="ImportModule"/> (kernel/cpu/kw_emu.c), which are
+/// <see cref="Seat.Imports"/>: all of the contract is answered here, and the kernel has no other CPU.
 /// </para>
 /// <para>
-/// The kernel's Wasm is rewritten for it (<see cref="KernelCpuHooks"/>). The engine reads the guest's page tables
-/// itself, as kwemu does (the Sv48 layout of include/kw_emu.h: it never writes an entry, and where an entry lacks a
-/// bit the access is a fault, which the kernel answers), and drops what it knows at the kernel's flushes. Code is
-/// translated the first time it is reached; kwemu's own JIT is off.
+/// A kernel that has kwemu in it (upstream's, or one built with --kwemu) can be run on this CPU too: its Wasm is
+/// rewritten when it is loaded (<see cref="Prepare"/>, <see cref="KernelCpuHooks"/>), so that kwemu's run loop and
+/// the flushes that are functions of the file call the one import <see cref="Import"/>
+/// (<see cref="Seat.Hook"/>); what the linker has put into the kernel's own functions (kw_cpu_init, kw_set_isa)
+/// stays kwemu's. With NUNKERNEL_CPU_KWEMU=1 such a kernel has it as it was before the engine had an interpreter
+/// for everything, to compare: kwemu itself, the body of that loop, is then called for what the engine's blocks
+/// do not have (an instruction without a translation, one that hands itself back, an interrupt, the end of a
+/// short slice) and makes those events.
+/// </para>
+/// <para>
+/// The engine reads the guest's page tables itself, as kwemu does (the Sv48 layout of include/kw_emu.h: it never
+/// writes an entry, and where an entry lacks a bit the access is a fault, which the kernel answers), and drops
+/// what it knows at the kernel's flushes. Code is translated the first time it is reached.
 /// </para>
 /// <para>
 /// What is weaker than kwemu: a store into code takes effect when the code's page is next entered from another
 /// page, at the next IC IVAU of the code or at a flush of its mapping, not at the next instruction: as on hardware,
 /// which asks for the IC IVAU. NZCV in an event's registers is what the guest's code can still read: flags that the code is about to
-/// set again without reading them may be older ones. The monitor of LDXR and STXR is the engine's own (closed at
-/// every entry from the kernel, which is where the kernel clears kwemu's). A slice of 4,096 instructions or more
-/// may end before its budget is used up, by fewer instructions than a block has (64): the budget that is left and
-/// the count of instructions are exact, the place of the slice's end is not kwemu's.
+/// set again without reading them may be older ones.
 /// </para>
 /// <para>
 /// Several CPUs (an SMP kernel): every CPU is an instance of the kernel in threads of its own, with its own
@@ -70,7 +74,7 @@ public sealed record GuestCpuStatistics(
 /// engines know of each other (<see cref="CpuEnginePeers"/>): atomic instructions are the host's locked ones, an
 /// IC IVAU on one CPU reaches every engine before it runs another block, and generated code reads the CPU's word of
 /// pending interrupts at every block, as kwemu does, so that another CPU's request (a TLB flush, say) does not wait
-/// for the end of a slice. The kernel has every CPU flush its own TLB, which is the hook of that CPU.
+/// for the end of a slice. The kernel has every CPU flush its own TLB.
 /// </para>
 /// </remarks>
 public sealed unsafe class KernelCpu : IDisposable
@@ -89,19 +93,27 @@ public sealed unsafe class KernelCpu : IDisposable
     private const int DefaultIlHot = 256;
     private const ulong PteV = 1, PteR = 2, PteW = 4, PteX = 8, PteU = 16, PteA = 64, PteD = 128, PpnMask = (1UL << 44) - 1;
 
-    private readonly CpuEngineOptions _options;
+    private readonly CpuEngineOptions _options, _optionsAlone;
     private readonly bool _countHandBacks = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_UNTRANSLATED") is not null;
     private readonly Lock _gate = new();
     private volatile Core[] _cores = [];
 
     /// <param name="severalCpus">The kernel may start more CPUs than one: their engines are peers.</param>
-    public KernelCpu(bool severalCpus = false)
+    /// <param name="interpret">Make no code for the guest's code: the engine's interpreter runs all of it (as NUNKERNEL_CPU_BACKEND=none).</param>
+    public KernelCpu(bool severalCpus = false, bool interpret = false)
     {
         // (NUNKERNEL_CPU_CACHE_MB: the size of a CPU's code cache; NUNKERNEL_CPU_MAP, _TLB, _GROUPS: the guest
         // registers held in host registers, as 31,8,9,...; the TLB's entries; 0 for no access groups: to try others)
         static string? Env(string name) => Environment.GetEnvironmentVariable(name) is { Length: > 0 } v ? v : null;
         var defaults = new CpuEngineOptions();
-        _options = new CpuEngineOptions
+        CpuEnginePeers? peers = severalCpus ? new CpuEnginePeers() : null;
+        // The engine runs every instruction itself, behind its blocks by its interpreter, and every event is made
+        // here. (NUNKERNEL_CPU_KWEMU=1, for a kernel that has kwemu in it: kwemu's interpreter behind the blocks, as
+        // before, to compare. A kernel whose CPU this is has no other.)
+        _options = Options(Env("NUNKERNEL_CPU_KWEMU") != "1");
+        _optionsAlone = _options.Complete ? _options : Options(true);
+
+        CpuEngineOptions Options(bool complete) => new()
         {
             SvcExits = true,
             CodeCacheBytes = Env("NUNKERNEL_CPU_CACHE_MB") is { } mb ? int.Parse(mb) << 20 : defaults.CodeCacheBytes,
@@ -112,18 +124,17 @@ public sealed unsafe class KernelCpu : IDisposable
             // (each address space with the registers its own code refers to most, unless a map is given or
             // NUNKERNEL_CPU_ADAPT=0 says no)
             AdaptRegisters = Env("NUNKERNEL_CPU_MAP") is null && Env("NUNKERNEL_CPU_ADAPT") != "0",
-            Peers = severalCpus ? new CpuEnginePeers() : null,
+            Peers = peers,
             PollInterrupts = severalCpus,
             // Where the engine makes no machine code of its own, its blocks are CIL for the runtime's JIT; where the
             // runtime compiles no dynamic methods either, it makes no blocks and interprets (NUNKERNEL_CPU_BACKEND=none too)
-            Backend = CpuEngine.IsSupported || defaults.Backend == CpuBackend.None ? defaults.Backend : CpuEngine.IlSupported ? CpuBackend.Il : CpuBackend.None,
+            Backend = interpret ? CpuBackend.None
+                : CpuEngine.IsSupported || defaults.Backend == CpuBackend.None ? defaults.Backend : CpuEngine.IlSupported ? CpuBackend.Il : CpuBackend.None,
             // (blocks made as CIL: code is interpreted, by the engine itself where it can and else by kwemu, until
             // it has been reached so often, NUNKERNEL_CPU_IL_HOT; then its block is compiled in the background.
             // 0: at once, before it runs)
             IlHot = Env("NUNKERNEL_CPU_IL_HOT") is { } hot ? int.Parse(hot) : DefaultIlHot,
-            // The engine runs every instruction itself, behind its blocks by its interpreter, and the host makes
-            // every event. (NUNKERNEL_CPU_KWEMU=1: kwemu's interpreter behind the blocks, as before, to compare.)
-            Complete = Env("NUNKERNEL_CPU_KWEMU") != "1",
+            Complete = complete,
         };
     }
 
@@ -155,6 +166,17 @@ public sealed unsafe class KernelCpu : IDisposable
 
     /// <summary>Whether a module is a prepared kernel (<see cref="Prepare"/>): by its exports' names.</summary>
     public static bool IsPrepared(IEnumerable<string> exports) => exports.Contains(RunExport);
+
+    /// <summary>
+    /// The module of the imports of a kernel whose CPU this is: a kernel that is linked with kernel/cpu/kw_emu.c in
+    /// kwemu's place (eng/build-kernel.sh), in which the functions of the contract are calls of these imports. A
+    /// host binds each to the function of the same name in <see cref="Seat.Imports"/>. Such a kernel needs no
+    /// preparing, and has no other CPU.
+    /// </summary>
+    public const string ImportModule = KernelCpuHooks.ImportModule;
+
+    /// <summary>The version of the contract that this CPU answers (KW_ABI_VERSION of include/kw_emu.h).</summary>
+    public const int AbiVersion = 4;
 
     /// <summary>Whether the engine's blocks are CIL for the runtime's JIT here (<see cref="CpuBackend.Il"/>), and not machine code of its own.</summary>
     public bool MakesCil => _options.Backend == CpuBackend.Il;
@@ -261,14 +283,18 @@ public sealed unsafe class KernelCpu : IDisposable
         long all = c.NativeInstructions + c.Interpreted;
         List<string> lines = [];
         lines.Add($"[host] cpu: {c.NativeInstructions:N0} instructions as machine code, {c.Interpreted:N0} interpreted ({100.0 * c.Interpreted / Math.Max(1, all):F2}%) in {c.InterpreterCalls:N0} calls; {c.Runs:N0} runs, {e.NativeExits:N0} exits from machine code ({e.LinkExits:N0} to link, {e.IndirectMisses:N0} indirect, {e.TlbFills:N0} TLB fills, {e.Faults:N0} faults, {e.HandBacks:N0} handed back, {e.TwoPageAccesses:N0} accesses in two pages)");
-        lines.Add(c.KwemuCalls.Sum() == 0 ? "[host] cpu: kwemu's run loop was not called"
+        // (a kernel whose CPU this is has no kwemu to call)
+        bool alone = _cores is { Length: > 0 } cores && cores.All(core => core.Seat.Alone);
+        lines.Add(alone ? "[host] cpu: the kernel has no kwemu: this is its CPU for guest code"
+            : c.KwemuCalls.Sum() == 0 ? "[host] cpu: kwemu's run loop was not called"
             : "[host] cpu: kwemu's run loop called " + string.Join(", ", c.KwemuCalls.Select((n, k) => (n, k)).Where(p => p.n != 0).Select(p => $"{p.n:N0} times for {GuestCpuStatistics.KwemuReasons[p.k]}")));
         if (c.InRun > TimeSpan.Zero)
             lines.Add($"[host] cpu: {c.InRun.TotalMilliseconds:F0} ms in kw_run, of which {c.InEngine.TotalMilliseconds:F0} ms in the engine ({e.InBlocks.TotalMilliseconds:F0} in blocks made as CIL) and {c.InInterpreter.TotalMilliseconds:F0} ms in kwemu's interpreter for it");
         if (e.IlBytes > 0)
             lines.Add($"[host] cpu: blocks as CIL: {e.IlBytes / 1024:N0} KiB of CIL, the JIT's part {e.JitTime.TotalMilliseconds:F0} ms; {e.IlCompiledLater:N0} compiled in the background (waiting for the JIT {e.JitWait.TotalMilliseconds / Math.Max(1, e.IlCompiledLater + e.IlPromoted):F1} ms each), {e.IlPromoted:N0} promoted to regions, {e.IlStretches:N0} stretches interpreted before their code was made and {e.IlPendingHits:N0} before it was compiled");
         if (e.OwnStretches > 0)
-            lines.Add($"[host] cpu: the engine's own interpreter: {e.OwnInstructions:N0} instructions in {e.OwnStretches:N0} stretches, {e.OwnLeftOver:N0} of them left to kwemu's from an instruction that is not its own");
+            lines.Add($"[host] cpu: the engine's own interpreter: {e.OwnInstructions:N0} instructions in {e.OwnStretches:N0} stretches"
+                + (alone ? "" : $", {e.OwnLeftOver:N0} of them left to kwemu's from an instruction that is not its own"));
         lines.Add($"[host] cpu: {e.Blocks:N0} blocks of {e.Instructions:N0} instructions translated in {e.TranslateTime.TotalMilliseconds:F0} ms, {e.CodeBytes / 1024:N0} KiB of code and {e.StubBytes / 1024:N0} KiB of stubs; {e.Invalidated:N0} blocks invalidated, {e.StoresIntoCode:N0} pages of code stored into, {e.PageRefills:N0} page slots filled ({e.PagesChecked:N0} pages checked block by block), {e.Flushes:N0} flushes of the mappings, {e.CacheFlushes} of the code; {e.Switches:N0} changes of the address space ({e.BroughtBack:N0} entries brought back in {e.SwitchTime.TotalMilliseconds:F0} ms){(e.Announced > 0 ? $"; {e.Announced:N0} pages checked for other CPUs' new code" : "")}");
         if (e.MapChanges != 0)
             lines.Add($"[host] cpu: {e.RegisterMaps} register maps, changed {e.MapChanges:N0} times for an address space");
@@ -321,6 +347,47 @@ public sealed unsafe class KernelCpu : IDisposable
         internal ulong MemSize;
 
         internal Seat(KernelCpu host) => _host = host;
+
+        /// <summary>Whether the kernel has no CPU but this one: it was attached without kwemu's exports.</summary>
+        internal bool Alone => Interpret is null;
+
+        /// <summary>
+        /// The functions of the contract, for the imports of a kernel whose CPU this is (<see cref="ImportModule"/>):
+        /// by the imports' names, each a delegate of the import's own signature (the kernel's pointers and 64-bit
+        /// values are long, its 32-bit values int).
+        /// </summary>
+        public IReadOnlyDictionary<string, Delegate> Imports => new Dictionary<string, Delegate>
+        {
+            ["kw_cpu_init"] = new Action<long, long, int>(CpuInit),
+            ["kw_run"] = new Func<long, long, int>((cpu, regs) => CoreOf(cpu, make: true)!.Run(regs)),
+            ["kw_set_pgd"] = new Action<long, long>((cpu, pgd) => CoreOf(cpu, make: true)!.SetPgd((ulong)pgd)),
+            ["kw_flush_tlb_all"] = new Action<long>(cpu => CoreOf(cpu, make: false)?.FlushAll()),
+            ["kw_flush_tlb_range"] = new Action<long, long, long>((cpu, start, end) =>
+            {
+                if (CoreOf(cpu, make: false) is not { } core) return;
+                core.FlushFrom = (ulong)start;
+                core.FlushRange((ulong)end);
+            }),
+            ["kw_clear_reservation"] = new Action<long>(cpu => CoreOf(cpu, make: false)?.ClearReservation()),
+            ["kw_isa_supported"] = new Func<long>(() => (long)CpuEngine.IsaAll),
+            ["kw_set_isa"] = new Func<long, long, long>((cpu, isa) => (long)CoreOf(cpu, make: true)!.SetIsa((ulong)isa)),
+            ["kw_host_reset"] = new Action<long>(cpu => CoreOf(cpu, make: true)!.Reset()),
+        };
+
+        /// <summary>
+        /// kw_cpu_init: the CPU's block is cleared and the CPU is as new, with every optional part of the
+        /// instruction set. The kernel says how large it has made the block and which version of the contract it
+        /// was built with (kernel/cpu/kw_emu.c).
+        /// </summary>
+        private void CpuInit(long cpu, long size, int abi)
+        {
+            if (abi != AbiVersion)
+                throw new InvalidOperationException($"the kernel was built with version {abi} of its contract with its CPU (include/kw_emu.h); this CPU answers version {AbiVersion}");
+            if (size < Core.BlockUsed || (ulong)cpu > MemSize || (ulong)size > MemSize - (ulong)cpu)
+                throw new InvalidOperationException($"kw_cpu_init: a CPU's block of {size} bytes at {cpu:x}");
+            NativeMemory.Clear(Mem + cpu, (nuint)size);
+            CoreOf(cpu, make: true)!.Reset();
+        }
 
         /// <summary>
         /// The instantiated kernel: its memory, and its exports of kwemu's own run loop and flush
@@ -395,6 +462,7 @@ public sealed unsafe class KernelCpu : IDisposable
         public ulong FlushFrom;
         private readonly byte* _mem;
         private readonly ulong _memSize;
+        private readonly bool _whole; // (the engine runs everything: no call of kwemu's run loop)
         private ulong _physBase, _pgd = ulong.MaxValue;
         private bool _flushingKwemu;
 
@@ -402,7 +470,52 @@ public sealed unsafe class KernelCpu : IDisposable
         {
             Host = host; Seat = seat; Address = address;
             _mem = seat.Mem; _memSize = seat.MemSize;
-            Engine = new CpuEngine(host._options, this);
+            _whole = seat.Alone || host._options.Complete;
+            Engine = new CpuEngine(seat.Alone ? host._optionsAlone : host._options, this);
+            // (a kernel that was restored from a snapshot has set its CPU's options in another process)
+            if (seat.Alone && *(ulong*)(_mem + address + BlockMagic) == Magic) Engine.SetIsa(*(ulong*)(_mem + address + BlockIsa));
+        }
+
+        // What this CPU keeps in the block behind struct kw_cpu's public fields, which is the CPU's own and is in a
+        // snapshot of the kernel's memory: a word that says the rest is its own, and the optional parts of the
+        // instruction set that the kernel left on (kw_set_isa). Only in a kernel that has no kwemu: there the
+        // block is kwemu's.
+        public const int BlockMagic = 128, BlockIsa = 136, BlockUsed = 144;
+        private const ulong Magic = 0x3155_5043_4B4E_554E; // "NUNKCPU1"
+
+        /// <summary>kw_set_pgd: another address space is the CPU's, or the same one with nothing known of it.</summary>
+        public void SetPgd(ulong pgd)
+        {
+            *(ulong*)(_mem + Address + CpuPgd) = pgd;
+            Engine.Monitor = null;
+            FlushAll();
+        }
+
+        /// <summary>kw_clear_reservation.</summary>
+        public void ClearReservation() => Engine.Monitor = null;
+
+        /// <summary>kw_set_isa: the optional parts of the instruction set that are run from now on, which is the result.</summary>
+        public ulong SetIsa(ulong isa)
+        {
+            isa = Engine.SetIsa(isa);
+            *(ulong*)(_mem + Address + BlockMagic) = Magic;
+            *(ulong*)(_mem + Address + BlockIsa) = isa;
+            return isa;
+        }
+
+        /// <summary>
+        /// kw_cpu_init and kw_host_reset: nothing that was known of any address space or made of any code stays.
+        /// (The optional parts of the instruction set are what the block says: all of them in a block just cleared.)
+        /// </summary>
+        public void Reset()
+        {
+            _setPgd = false;
+            _pgd = ulong.MaxValue;
+            ForgetWalks();
+            Engine.Monitor = null;
+            Engine.SetIsa(*(ulong*)(_mem + Address + BlockMagic) == Magic ? *(ulong*)(_mem + Address + BlockIsa) : CpuEngine.IsaAll);
+            Engine.ForgetCode();
+            Engine.FlushAll();
         }
 
         /// <summary>
@@ -486,7 +599,7 @@ public sealed unsafe class KernelCpu : IDisposable
             _setPgd = false;
             long budget = *(long*)(cpu + CpuBudget), slice = budget;
             ulong irq = *(ulong*)(cpu + CpuIrqPending);
-            bool whole = Host._options.Complete;
+            bool whole = _whole;
             if (budget <= 0 || (irq != 0 && *(uint*)(_mem + irq) != 0))
             {
                 if (!whole) return Interpret(regsAddress, ForEntry);

@@ -84,7 +84,11 @@ public sealed record LinuxMachineOptions
     /// ownership and disposes it.
     /// </summary>
     public INetworkDevice? Network { get; init; }
-    /// <summary>Offer kwemu's JIT tier (hot guest code translated to Wasm, then compiled to CIL); false interprets only.</summary>
+    /// <summary>
+    /// Make code for the guest's code; false interprets only. The repository's kernel runs the guest's code on the
+    /// kernel's own CPU engine (kernel/cpu), which translates it to machine code or to CIL. A kernel that has kwemu
+    /// in it (upstream's) is offered kwemu's JIT tier: hot guest code translated to Wasm, then compiled to CIL.
+    /// </summary>
     public bool EnableJit { get; init; } = true;
     /// <summary>
     /// With the JIT: compiled blocks enter one another by tail calls instead of returning to kwemu's run loop for every
@@ -103,10 +107,12 @@ public sealed record LinuxMachineOptions
     /// </summary>
     public bool EnableJitSimd { get; init; } = true;
     /// <summary>
-    /// Run the guest's code on the kernel's own CPU engine instead of kwemu's JIT (experimental, off by default):
-    /// AArch64 translated straight to machine code or to CIL, and interpreted where it is not. See
-    /// <see cref="KernelOptions.EnableGuestCpu"/>. The kernel's side brings the engine and rewrites the kernel for
-    /// it (kernel/cpu), so the kernel's saved assembly is not used.
+    /// For a kernel that has kwemu in it: run the guest's code on the kernel's own CPU engine instead of kwemu's
+    /// JIT (off by default): AArch64 translated straight to machine code or to CIL, and interpreted where it is
+    /// not. See <see cref="KernelOptions.EnableGuestCpu"/>. The kernel's side brings the engine and rewrites such a
+    /// kernel for it (kernel/cpu), so the kernel's saved assembly is not used. The repository's kernel has no
+    /// kwemu and no other CPU than the engine: there this only says that code is to be made whatever
+    /// <see cref="EnableJit"/> says.
     /// </summary>
     public bool EnableGuestCpu { get; init; }
     /// <summary>

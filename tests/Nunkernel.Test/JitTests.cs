@@ -2,7 +2,11 @@ using Nunkernel.Runtime.Execution;
 
 namespace Nunkernel.Test;
 
-/// <summary>kwemu's JIT tier: hot guest code compiled to Wasm by kwemu, then to CIL by the host.</summary>
+/// <summary>
+/// kwemu's JIT tier: hot guest code compiled to Wasm by kwemu, then to CIL by the host. For a kernel that has kwemu
+/// in it (upstream's, or one built with eng/build-kernel.sh --kwemu: NUNKERNEL_KERNEL); with the repository's
+/// kernel, whose CPU is the kernel's own engine, these are skipped (GuestCpuTests are its tests).
+/// </summary>
 public class JitTests
 {
     private static CancellationToken Token => TestContext.Current.CancellationToken;
@@ -23,6 +27,8 @@ public class JitTests
             EnableJitRegisterHomes = registerHomes, EnableJitSimd = simd,
         });
         await m.StartAsync(Token);
+        // (the repository's kernel has no kwemu in it: these are for a kernel that has, NUNKERNEL_KERNEL)
+        Assert.SkipWhen(m.GuestCpuCounters is not null, "the kernel has no kwemu, and so no JIT of kwemu's: its CPU for guest code is the kernel's own (kernel/cpu)");
         Assert.Equal(guardedMemory && LinearMemory.IsGuardSupported, m.GuardedMemory);
         var r = await m.ExecuteAsync("sh", ["-c", Workload], new GuestProcessOptions { Timeout = TimeSpan.FromMinutes(3) }, Token);
         Assert.Equal(0, r.ExitCode);

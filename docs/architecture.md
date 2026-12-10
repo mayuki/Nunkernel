@@ -33,11 +33,18 @@ kernel file carries and whose distro images go with them (`release`: the npm pac
 `unkernel@0.3.0-261207-8a09fc1`, upstream commit `8a09fc1`, the same).
 The repository carries the kernel as `kernel/unkernel.wasm`, with its CIL (see
 [The saved kernel assembly](#the-saved-kernel-assembly)). `eng/build-kernel.sh` builds it with upstream's own
-`kernel/build.sh` from that commit and the patches in `kernel/patches/`: kwemu's nursery of decoded blocks and its
+`kernel/build.sh` from that commit, without kwemu, the emulator of the guest's CPU that upstream links into its
+kernel: `kernel/cpu/kw_emu.c` is linked in its place, in which the functions of the kernel's contract with its CPU
+are calls of imports (the module `kw_emu`), and the CPU itself is the engine of `kernel/cpu`
+([guest-cpu-engine.md](guest-cpu-engine.md)), which the host finds beside the application and binds those imports
+to. What this document says of kwemu (its interpreter, the kernel's functions that are too large, the guest JIT and
+`JitHost`) is of a kernel that has kwemu in it: upstream's own, which runs as before, or one built with
+`eng/build-kernel.sh --kwemu` and the patches in `kernel/patches/` (kwemu's nursery of decoded blocks and its
 block table four times larger, its compile threshold 2^18 instructions instead of 2^17, the interpreter's loop kept
 apart from its cold paths, an exec TLB of 4,096 sets instead of 256, the next block's table entry read ahead, and
-in compiled code one data-TLB lookup for a block's accesses through the same base register
-(why: [dotnet-guest-performance.md](dotnet-guest-performance.md)). `kernel/SOURCE.md` says where the GPL source is and how
+in compiled code one data-TLB lookup for a block's accesses through the same base register; why:
+[dotnet-guest-performance.md](dotnet-guest-performance.md)), which is what the repository's kernel was when those
+parts were written and measured. `kernel/SOURCE.md` says where the GPL source is and how
 the file is built. It has the layout of upstream's `dist/unkernel.wasm`: the UP `vmlinux32.wasm` (32-bit memory and
 table, i64 pointers in the code) with these custom sections:
 
@@ -593,7 +600,10 @@ on Direct3D 12), and whether virglrenderer is content with it, is not known.
 
 ## Guest JIT (M6)
 
-kwemu, the aarch64 emulator inside the kernel, has a JIT tier: it translates hot blocks of guest code (regions of up
+(For a kernel with kwemu. The repository's kernel has none: its guest code runs on the kernel's own CPU engine,
+[guest-cpu-engine.md](guest-cpu-engine.md).)
+
+kwemu, the aarch64 emulator inside upstream's kernel, has a JIT tier: it translates hot blocks of guest code (regions of up
 to 16 blocks) into small Wasm modules and asks the host to install each one in a slot of the kernel's function table;
 it then enters the block through `call_indirect` instead of interpreting it. The modules import `env.memory` and
 `env.table` from the kernel and export `f(x, cpu, irqp, jl) -> i64`. `JitHost` implements the three imports

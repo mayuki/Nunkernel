@@ -88,6 +88,8 @@ internal unsafe sealed partial class Translator : ITranslator
 
     private Fc Classify(uint w)
     {
+        // (a part of the instruction set that the CPU is told to leave out: no instruction, for every back end)
+        if (_e.LeftOut(w)) return Fc.Unknown;
         uint op0 = (w >> 25) & 0xF;
         switch (op0)
         {

@@ -79,7 +79,9 @@ public class SmpTests
         Assert.True(r.ExitCode == 0, r.StandardError);
         Assert.StartsWith("5000\n", r.StandardOutput);
 
-        if (jit) Assert.True(m.JitStatistics.Compiled > 0, "no block was compiled");
+        // Code was made for the guest's code: blocks of the kernel's own CPU, or modules of kwemu's JIT in a kernel that has it
+        if (m.GuestCpuCounters is { } cpu) Assert.Equal(jit, cpu["blocks"] > 0);
+        else if (jit) Assert.True(m.JitStatistics.Compiled > 0, "no block was compiled");
         Assert.Equal(0, m.JitStatistics.Failed);
     }
 

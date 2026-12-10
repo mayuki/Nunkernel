@@ -55,8 +55,15 @@ public class GuestCpuTests
         Assert.True(NotInBlocks(cpu) * 100 < cpu["instructionsInBlocks"], $"{NotInBlocks(cpu):N0} instructions ran outside the blocks, of {cpu["instructionsInBlocks"]:N0}");
         Assert.StartsWith("421.208834342082 1.782438e+05\n", translated.Output);
 
+        // The interpreter: the engine's own, which is all there is in the repository's kernel (it makes no blocks
+        // then); kwemu's in a kernel that has kwemu, which the engine then has no part in
         var interpreted = await RunAsync(engine: false);
-        Assert.Null(interpreted.Cpu);
+        if (interpreted.Cpu is { } alone)
+        {
+            Assert.Equal(0, alone["blocks"]);
+            Assert.Equal(0, alone["instructionsInBlocks"]);
+            Assert.True(alone["instructionsInterpreted"] > 100_000_000, $"only {alone["instructionsInterpreted"]:N0} instructions were interpreted");
+        }
         Assert.Equal(interpreted.Output, translated.Output);
     }
 

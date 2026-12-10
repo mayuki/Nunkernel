@@ -47,7 +47,8 @@ public class KernelAssemblyTests
             using (var pe = new PEReader(File.OpenRead(assembly)))
             {
                 var md = pe.GetMetadataReader();
-                Assert.Contains(md.MethodDefinitions, h => md.GetString(md.GetMethodDefinition(h).Name).StartsWith(".La64.decode.exec$region", StringComparison.Ordinal));
+                // (a function of Linux that is too large as one method, in every kernel; in a kernel with kwemu, kwemu's decoder too)
+                Assert.Contains(md.MethodDefinitions, h => md.GetString(md.GetMethodDefinition(h).Name).StartsWith("ZSTD_decompressBlock_internal$region", StringComparison.Ordinal));
             }
 
             await using var m = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = kernelPath, MemoryMiB = 128, EnableJit = false });

@@ -473,11 +473,12 @@ internal sealed record CliOptions
           --gl               that device with 3D: the guest's Mesa (its virtio_gpu driver) renders on the host's
                              OpenGL through virglrenderer (Windows; eng/fetch-virglrenderer gets the native library).
                              Without it, or without OpenGL, the device is as with --gpu
-          --no-jit           interpret guest code only (by default kwemu's JIT tier compiles hot code)
+          --no-jit           interpret guest code only (by default code is made for it: the kernel's CPU translates
+                             it to machine code or to CIL; in a kernel with kwemu, kwemu's JIT tier compiles hot code)
           --cpus N           the guest's CPUs (default 1; at most 16). More than one run the bundle's SMP kernel, a
                              CPU on threads of its own each: guest programs run at the same time
-          --jit-threads N    background threads compiling the guest JIT's code (default: the processors less one,
-                             four at most)
+          --jit-threads N    kwemu's JIT, in a kernel that has it: background threads compiling its code (default:
+                             the processors less one, four at most). So are the other --jit options
           --jit-local-registers
                              compiled guest code copies the guest's registers into locals when it is entered and
                              back when it is left, as kwemu emits it (slower; by default it works on kwemu's
@@ -488,10 +489,10 @@ internal sealed record CliOptions
                              (a spike; x64 Linux only; by default it is compiled to CIL in the background)
           --jit-tiered       the guest JIT's code runs as machine code first, and its hot modules are compiled to
                              CIL in the background (a spike; x64 Linux only)
-          --cpu-native       run the guest's code on the host's own engine instead of kwemu's JIT: AArch64
-                             translated straight to machine code, kwemu's interpreter for what has no translation
-                             (experimental; x64 and arm64, Linux and Windows; with --cpus every CPU has an engine
-                             of its own)
+          --cpu-native       for a kernel that has kwemu in it (upstream's; the repository's has none and runs on
+                             its own CPU engine always): run the guest's code on that engine instead of kwemu's
+                             JIT, AArch64 translated straight to machine code or to CIL and interpreted where it
+                             is not (with --cpus every CPU has an engine of its own)
           --no-kernel-split  compile every function of the kernel in one method: the JIT then leaves the largest
                              unoptimized, kwemu's interpreter among them (by default they are split; a precompiled
                              kernel has them whole either way, crossgen2 optimizes them whatever their size)

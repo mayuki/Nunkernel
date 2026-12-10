@@ -54,6 +54,16 @@ internal sealed class KernelSideCpu : IDisposable
     /// <summary>It in a few words, for the log.</summary>
     public static string Description => Static<string>("Description");
 
+    /// <summary>
+    /// The module of the imports by which a kernel calls its CPU where the CPU is not in the kernel's file (the
+    /// repository's kernel, which is built without kwemu: kernel/cpu/kw_emu.c): each is bound to the function of
+    /// its name in <see cref="Seat.Imports"/>. Such a kernel has no other CPU for guest code than its side's.
+    /// </summary>
+    public const string ImportModule = "kw_emu";
+
+    /// <summary>Whether a kernel's CPU for guest code is outside its module: it imports the functions of <see cref="ImportModule"/>.</summary>
+    public static bool IsOutside(Nunkernel.Runtime.Wasm.WasmModule kernel) => kernel.Imports.Any(i => i.Module == ImportModule);
+
     /// <summary>The import of the kernel that a prepared kernel's functions call: bound to <see cref="Seat.Hook"/>.</summary>
     public static string Import => (string)s_type.Value!.GetField("Import")!.GetRawConstantValue()!;
 
@@ -79,10 +89,11 @@ internal sealed class KernelSideCpu : IDisposable
     private readonly Func<string[]> _report;
 
     /// <param name="severalCpus">The kernel may start more CPUs than one.</param>
-    public KernelSideCpu(bool severalCpus)
+    /// <param name="interpret">It makes no code for the guest's code and interprets all of it.</param>
+    public KernelSideCpu(bool severalCpus, bool interpret = false)
     {
         Type type = s_type.Value!;
-        _cpu = Activator.CreateInstance(type, [(object)severalCpus])!; // (its constructor's one argument, not Activator's own flag)
+        _cpu = Activator.CreateInstance(type, [(object)severalCpus, (object)interpret])!; // (its constructor's arguments, not Activator's own flag)
         _newSeat = type.GetMethod("NewSeat")!.CreateDelegate<Func<object>>(_cpu);
         _counters = type.GetProperty("Counters")!.GetMethod!.CreateDelegate<Func<IReadOnlyDictionary<string, long>>>(_cpu);
         _report = type.GetMethod("Report")!.CreateDelegate<Func<string[]>>(_cpu);
@@ -120,12 +131,25 @@ internal sealed class KernelSideCpu : IDisposable
         /// <summary>What the kernel's import is bound to: (a, b, slot) of a call from one of the prepared kernel's functions.</summary>
         public Func<long, long, int, int> Hook { get; }
 
+        /// <summary>The functions for the imports of <see cref="ImportModule"/>, by the imports' names.</summary>
+        public IReadOnlyDictionary<string, Delegate> Imports
+            => (IReadOnlyDictionary<string, Delegate>)_seat.GetType().GetProperty("Imports")!.GetValue(_seat)!;
+
+        /// <summary>Binds the imports of <see cref="ImportModule"/> to the kernel side's functions.</summary>
+        public void AddImports(WasmImports imports)
+        {
+            foreach (var (name, function) in Imports) imports.AddFunction(ImportModule, name, function);
+        }
+
         /// <summary>The instantiated kernel: its memory, and the exports the kernel's side asks for by name where the kernel has them.</summary>
         public unsafe void Attach(WasmInstance instance)
         {
             Type type = _seat.GetType().DeclaringType!;
             string run = (string)type.GetField("RunExport")!.GetRawConstantValue()!, flush = (string)type.GetField("FlushExport")!.GetRawConstantValue()!;
-            _attach((nint)instance.Memory.Pointer, instance.Memory.Size, instance.GetFunction<Func<long, long, int>>(run), instance.GetFunction<Action<long>>(flush));
+            // (a kernel whose CPU is outside its file has no kwemu, and none of its exports)
+            _attach((nint)instance.Memory.Pointer, instance.Memory.Size,
+                instance.HasExport(run) ? instance.GetFunction<Func<long, long, int>>(run) : null,
+                instance.HasExport(flush) ? instance.GetFunction<Action<long>>(flush) : null);
         }
     }
 }

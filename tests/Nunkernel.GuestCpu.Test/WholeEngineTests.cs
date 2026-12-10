@@ -260,6 +260,68 @@ public unsafe class WholeEngineTests
         Assert.Equal(0x11UL, m.X(5));
     }
 
+    // An instruction of each optional part of the instruction set (the contract's KW_ISA bits), and one of the
+    // same class that is of no part: left out, the first is no instruction and the second runs as before
+    public static TheoryData<CpuBackend, ulong, uint, uint> OptionalParts
+    {
+        get
+        {
+            var data = new TheoryData<CpuBackend, ulong, uint, uint>();
+            (ulong Part, uint Word, uint Beside)[] parts =
+            [
+                (CpuEngine.IsaAes, 0x4E284820, 0x4E205820),    // AESE V0.16B, V1.16B; CNT V0.16B, V1.16B
+                (CpuEngine.IsaPmull, 0x0EE2E020, 0x0E22E020),  // PMULL V0.1Q, V1.1D, V2.1D; PMULL V0.8H, V1.8B, V2.8B
+                (CpuEngine.IsaSha1, 0x5E280820, 0x5EE0B820),   // SHA1H S0, S1; ABS D0, D1 (of the scalars)
+                (CpuEngine.IsaSha2, 0x5E024020, 0x5EE0B820),   // SHA256H Q0, Q1, V2.4S
+                (CpuEngine.IsaCrc32, 0x1AC24020, 0x1AC20820),  // CRC32B W0, W1, W2; UDIV W0, W1, W2
+                (CpuEngine.IsaLse, 0xF8220020, 0xF8BFC020),    // LDADD X2, X0, [X1]; LDAPR X0, [X1]
+                (CpuEngine.IsaSha512, 0xCE628020, 0x4E205820), // SHA512H Q0, Q1, V2.2D
+                (CpuEngine.IsaSha3, 0xCE020C20, 0x4E205820),   // EOR3 V0.16B, V1.16B, V2.16B, V3.16B
+            ];
+            foreach (CpuBackend backend in new[] { CpuBackend.Native, CpuBackend.Il, CpuBackend.None })
+                foreach (var (part, word, beside) in parts)
+                    data.Add(backend, part, word, beside);
+            return data;
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(OptionalParts))]
+    public void AnOptionalPartThatIsLeftOutIsNoInstruction(CpuBackend backend, ulong part, uint word, uint beside)
+    {
+        // The instruction, then MRS X9, ID_AA64ISAR0_EL1, then the one beside it
+        using var m = NewMachine(backend, Nop, beside, 0xD5380609, word, Udf);
+        m.Map(0x60_0000, TestMachine.SparePage + 1, write: true);
+        m.X(1) = 0x60_0000;
+        // With every part: all three run, and the CPU says it has them all
+        Assert.Equal(CpuExit.Illegal, m.Run(out long used));
+        Assert.Equal(4, used);
+        Assert.Equal(At + 16, m.Pc);
+        Assert.Equal(0x100212120UL, m.X(9));
+
+        // Without the part (and without SHA-512 where SHA-256 goes): the word is none, where it stands
+        ulong left = CpuEngine.IsaAll & ~part;
+        ulong now = m.Engine.SetIsa(left);
+        Assert.Equal(part == CpuEngine.IsaSha2 ? left & ~CpuEngine.IsaSha512 : left, now);
+        Assert.Equal(now, m.Engine.Isa);
+        m.Pc = At;
+        m.X(1) = 0x60_0000;
+        Assert.Equal(CpuExit.Illegal, m.Run(out used));
+        Assert.Equal(3, used);
+        Assert.Equal(At + 12, m.Pc);
+        Assert.Equal(word, m.Engine.ExitWord);
+        // (and the CPU says so of itself: the part's field of ID_AA64ISAR0_EL1 is lower or nothing)
+        Assert.True(m.X(9) < 0x100212120UL, $"ID_AA64ISAR0_EL1 is {m.X(9):x}");
+
+        // With it again: as at first
+        Assert.Equal(CpuEngine.IsaAll, m.Engine.SetIsa(CpuEngine.IsaAll));
+        m.Pc = At;
+        m.X(1) = 0x60_0000;
+        Assert.Equal(CpuExit.Illegal, m.Run(out used));
+        Assert.Equal(4, used);
+        Assert.Equal(0x100212120UL, m.X(9));
+    }
+
     [Theory]
     [MemberData(nameof(Backends))]
     public void TheProgramsRunAsTheInterpreterAloneRunsThem(CpuBackend backend)

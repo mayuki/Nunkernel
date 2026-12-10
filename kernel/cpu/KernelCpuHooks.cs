@@ -27,6 +27,12 @@ namespace Nunkernel.GuestCpu;
 /// </remarks>
 public static class KernelCpuHooks
 {
+    /// <summary>
+    /// The module of the imports that are the contract's functions in a kernel that has no kwemu in it
+    /// (kernel/cpu/kw_emu.c). Such a kernel calls <see cref="KernelCpu"/> by them and has nothing to rewrite.
+    /// </summary>
+    public const string ImportModule = "kw_emu";
+
     /// <summary>The export of kwemu's own run loop in a rewritten kernel: (cpu, regs) -> event.</summary>
     public const string RunExport = "nunkernel_kw_run";
 
@@ -50,7 +56,10 @@ public static class KernelCpuHooks
     private const string FlushRange = "kw_flush_tlb_range";
     private const byte I32 = 0x7F, I64 = 0x7E;
 
-    /// <summary>The kernel with its guest CPU's functions rewritten, or null (and why) when it does not have them as this expects.</summary>
+    /// <summary>
+    /// The kernel with its guest CPU's functions rewritten, or null (and why) when it does not have them as this
+    /// expects. A kernel whose CPU is outside its module (<see cref="ImportModule"/>) is returned as it is.
+    /// </summary>
     public static byte[]? Rewrite(ReadOnlySpan<byte> wasm, out string? reason)
     {
         try
@@ -77,6 +86,7 @@ public static class KernelCpuHooks
         var bodies = new List<(int Start, int End)>();
         var names = new Dictionary<string, int>();
         int importedFunctions = 0, compileImport = -1;
+        bool own = false; // (the kernel's CPU is outside its module already: it imports the contract's functions)
         for (int i = 8; i < wasm.Length;)
         {
             byte id = wasm[i++];
@@ -103,6 +113,7 @@ public static class KernelCpuHooks
                             case 0:
                                 ReadU32(wasm, ref p);
                                 if (module == "unkernel" && name == "kw_host_jit_compile") compileImport = importedFunctions;
+                                own |= module == ImportModule;
                                 importedFunctions++;
                                 break;
                             case 1: p++; SkipLimits(wasm, ref p); break;
@@ -141,6 +152,7 @@ public static class KernelCpuHooks
             }
             i = end;
         }
+        if (own) return wasm.ToArray();
         if (compileImport < 0) { reason = "it does not import kw_host_jit_compile"; return null; }
         if (bodies.Count != funcTypes.Count) throw new InvalidDataException("function and code sections differ");
 

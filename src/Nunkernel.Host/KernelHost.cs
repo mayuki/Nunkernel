@@ -94,11 +94,13 @@ public sealed record KernelOptions
     /// </summary>
     public bool EnableJitSimd { get; init; } = true;
     /// <summary>
-    /// Run the guest's code on the kernel's own CPU engine (experimental, off by default; docs/guest-cpu-engine.md),
-    /// which the kernel's side brings (<see cref="KernelSideCpu"/>), and not on kwemu: AArch64 translated straight
-    /// to machine code or to CIL the first time it is reached, interpreted where it is not, with kwemu's JIT off.
-    /// The kernel must have been prepared for it (<see cref="KernelSideCpu.Prepare"/>, which LinuxMachine does).
-    /// With an SMP kernel every CPU has an engine of its own.
+    /// For a kernel that has kwemu in it: run the guest's code on the kernel's own CPU engine
+    /// (docs/guest-cpu-engine.md), which the kernel's side brings (<see cref="KernelSideCpu"/>), and not on kwemu:
+    /// AArch64 translated straight to machine code or to CIL the first time it is reached, interpreted where it is
+    /// not, with kwemu's JIT off. The kernel must have been prepared for it (<see cref="KernelSideCpu.Prepare"/>,
+    /// which LinuxMachine does). With an SMP kernel every CPU has an engine of its own. A kernel whose CPU is
+    /// outside its file (<see cref="KernelSideCpu.IsOutside"/>: the repository's) runs on that engine whatever
+    /// this says; with <see cref="EnableJit"/> off and this off, the engine makes no code and interprets.
     /// </summary>
     public bool EnableGuestCpu { get; init; }
     /// <summary>
@@ -235,7 +237,17 @@ public sealed class KernelHost : IDisposable
             Gpu = VirtioGpu.TryCreate(gpu, () => Memory, Log);
             if (Gpu is not null) _virtio.Add(Gpu);
         }
-        if (options.EnableGuestCpu)
+        if (KernelSideCpu.IsOutside(module))
+        {
+            // The kernel has no CPU for guest code in its file: its side's is the only one, whatever the options say
+            if (!KernelSideCpu.IsSupported)
+                throw new InvalidOperationException($"the kernel's CPU for guest code is not in its file (it imports the functions of \"{KernelSideCpu.ImportModule}\"), and {KernelSideCpu.Unsupported}");
+            // (without the JIT, and without a word for the engine: no code is made for the guest's code)
+            _cpu = new KernelSideCpu(severalCpus: Cpus > 1, interpret: !options.EnableJit && !options.EnableGuestCpu);
+            _cpuSeat = _cpu.NewSeat();
+            foreach (string note in _cpu.Notes) Log($"[host] {note}");
+        }
+        else if (options.EnableGuestCpu)
         {
             if (!KernelSideCpu.IsSupported) Log($"[host] {KernelSideCpu.Unsupported}: kwemu runs the guest's code");
             else if (!KernelSideCpu.IsPrepared(module.Exports.Select(e => e.Name))) Log("[host] the kernel is not prepared for the guest CPU engine (KernelSideCpu.Prepare): kwemu runs the guest's code");
@@ -982,6 +994,8 @@ public sealed class KernelHost : IDisposable
         if (_cpuSeat is { } cpu) imports.AddFunction(M, KernelSideCpu.Import, new Func<long, long, int, int, int>((a, b, slot, flags) => cpu.Hook(a, b, slot)));
         else imports.AddFunction(M, "kw_host_jit_compile", new Func<long, long, int, int, int>((ptr, len, slot, flags) => _jit.Compile(ptr, len, slot, flags, Memory)));
         imports.AddFunction(M, "kw_host_jit_free", new Action<int>(_jit.Free));
+        // A kernel whose CPU is outside its file calls it by imports of its own (KernelSideCpu.ImportModule)
+        _cpuSeat?.AddImports(imports);
 
         // kwblk
         imports.AddFunction(M, "wasm_driver_block_info", new Func<int, long, int>(_block.Info));

@@ -18,7 +18,7 @@ public sealed unsafe partial class CpuEngine
     private const int KFpcr = 268, KFpsr = 272, KV = 288;
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private Left Rare(ulong* x, uint w, ulong pc, ref uint f) => ((w >> 25) & 15) switch
+    private Left Rare(ulong* x, uint w, ulong pc, ref uint f) => LeftOut(w) ? Left.Illegal : ((w >> 25) & 15) switch
     {
         10 or 11 => RareSystem(x, w, ref f),
         4 or 6 or 12 or 14 => RareMemory(x, w, pc),
@@ -616,6 +616,24 @@ public sealed unsafe partial class CpuEngine
     /// The values are what kwemu's CPU has there (read in a guest: the registers of the ID space but for a few all
     /// zero), since the guest's programs were built and tested against them.
     /// </summary>
+    /// <summary>
+    /// ID_AA64ISAR0_EL1 for the optional parts that are run: AES (4: 2 with PMULL), SHA1 (8), SHA2 (12: 2 with
+    /// SHA-512), CRC32 (16), Atomic (20: 2), SHA3 (32). With all of them 0x100212120, which is what kwemu's says.
+    /// </summary>
+    private ulong Isar0
+    {
+        get
+        {
+            ulong isa = Isa;
+            return ((isa & IsaAes) != 0 ? (isa & IsaPmull) != 0 ? 2UL : 1 : 0) << 4
+                | ((isa & IsaSha1) != 0 ? 1UL : 0) << 8
+                | ((isa & IsaSha2) != 0 ? (isa & IsaSha512) != 0 ? 2UL : 1 : 0) << 12
+                | ((isa & IsaCrc32) != 0 ? 1UL : 0) << 16
+                | ((isa & IsaLse) != 0 ? 2UL : 0) << 20
+                | ((isa & IsaSha3) != 0 ? 1UL : 0) << 32;
+        }
+    }
+
     private bool Identification(uint w, out ulong value)
     {
         value = 0;
@@ -635,7 +653,8 @@ public sealed unsafe partial class CpuEngine
                 default:
                     // ID_AA64PFR0_EL1 (EL0 and EL1 in AArch64, FP and AdvSIMD), ID_AA64DFR0_EL1, ID_AA64ISAR0_EL1
                     // (AES with PMULL, SHA-1, SHA-256 with SHA-512, CRC32, the LSE atomics, SHA-3), ID_AA64MMFR0_EL1
-                    value = (crm, op2) switch { (4, 0) => 0x11, (5, 0) => 0x6, (6, 0) => 0x100212120, (7, 0) => 0x111FF000000, _ => 0 };
+                    // (ID_AA64ISAR0_EL1 says of the optional parts what the CPU runs of them: SetIsa)
+                    value = (crm, op2) switch { (4, 0) => 0x11, (5, 0) => 0x6, (6, 0) => Isar0, (7, 0) => 0x111FF000000, _ => 0 };
                     return true;
             }
         }

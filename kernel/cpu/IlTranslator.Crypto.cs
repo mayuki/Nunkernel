@@ -43,6 +43,18 @@ internal sealed unsafe partial class IlTranslator
         return -1;
     }
 
+    /// <summary>The optional part of the instruction set (<see cref="CpuEngine.IsaAll"/>) that a word of these extensions belongs to, or 0.</summary>
+    internal static ulong IsaOfCrypto(uint w) => CryptoOf(w) switch
+    {
+        >= CoAese and <= CoAesimc => CpuEngine.IsaAes,
+        (>= CoSha1c and <= CoSha1su0) or CoSha1h or CoSha1su1 => CpuEngine.IsaSha1,
+        (>= CoSha256h and <= CoSha256su1) or CoSha256su0 => CpuEngine.IsaSha2,
+        >= CoSha512h and <= CoSha512su1 => CpuEngine.IsaSha512,
+        CoRax1 or CoEor3 or CoBcax or CoXar => CpuEngine.IsaSha3,
+        CoPmull64 => CpuEngine.IsaPmull,
+        _ => 0, // (PMUL and PMULL of bytes are AdvSIMD's own)
+    };
+
     /// <summary>The helper's last argument for the word: the instruction and what else it needs of the word.</summary>
     private static int CryptoHow(uint w, int op)
     {

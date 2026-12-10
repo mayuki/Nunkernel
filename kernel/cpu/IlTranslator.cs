@@ -564,6 +564,7 @@ internal sealed unsafe partial class IlTranslator
     /// <summary>What an instruction is to the block: Unknown where this translator has none for it.</summary>
     private Fc Classify(uint w)
     {
+        if (_e.LeftOut(w)) return Fc.Unknown;
         // FP and SIMD: this translator's own say, for the machine code's depends on the host's vector extensions
         // (none on arm64). What it has of them ends no block; FCMP sets NZCV,
         // FCSEL reads NZCV, FCCMP reads and sets it.

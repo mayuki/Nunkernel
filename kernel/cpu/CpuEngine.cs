@@ -1766,6 +1766,55 @@ public sealed unsafe partial class CpuEngine : IDisposable
     /// <summary>Whether the instruction has a translation (for the harness).</summary>
     internal bool CanTranslate(uint word) => _il?.Supported(word) ?? _translator.Supported(word);
 
+    // ---- the optional parts of the instruction set ----
+
+    /// <summary>
+    /// The parts of the instruction set beyond ARMv8.0-A with FP and AdvSIMD that a CPU may be told to leave out,
+    /// a bit each: the bits of the kernel's contract (KW_ISA_*, which are the kernel's AT_HWCAP features). PMULL is
+    /// the one of 64-bit elements; the atomics are CAS, CASP, SWP and the LD&lt;op&gt;.
+    /// </summary>
+    public const ulong IsaAes = 1 << 0, IsaPmull = 1 << 1, IsaSha1 = 1 << 2, IsaSha2 = 1 << 3, IsaCrc32 = 1 << 4, IsaLse = 1 << 5,
+        IsaSha512 = 1 << 6, IsaSha3 = 1 << 7, IsaAll = 0xFF;
+
+    private ulong _isaOff; // (what is left out: nothing, but for a kernel that says so)
+
+    /// <summary>The optional parts that this CPU runs: every one, until <see cref="SetIsa"/> says otherwise.</summary>
+    public ulong Isa => IsaAll & ~_isaOff;
+
+    /// <summary>
+    /// Runs the parts in isa that there are and no other: an instruction of a part that is left out is no
+    /// instruction of this CPU's (<see cref="CpuExit.Illegal"/>, as any word that is none). SHA-512 goes with
+    /// SHA-256 and not without it. What is translated goes, since it was made for the parts as they were: not
+    /// while the engine runs. The parts that are run now.
+    /// </summary>
+    public ulong SetIsa(ulong isa)
+    {
+        isa &= IsaAll;
+        if ((isa & IsaSha2) == 0) isa &= ~IsaSha512;
+        if (isa != Isa)
+        {
+            _isaOff = IsaAll & ~isa;
+            if (!_alone) FlushCode();
+        }
+        return isa;
+    }
+
+    /// <summary>Whether a word is an instruction of a part that this CPU leaves out.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool LeftOut(uint w) => _isaOff != 0 && (IsaOf(w) & _isaOff) != 0;
+
+    /// <summary>The optional part a word is an instruction of, or 0.</summary>
+    internal static ulong IsaOf(uint w)
+    {
+        // CRC32B/H/W/X and CRC32CB/H/W/X: sf 0 0 11010110 Rm 010 C sz Rn Rd
+        if ((w & 0x7FE0E000) == 0x1AC04000) return IsaCrc32;
+        // CAS (size 0010001 L 1 Rs o0 11111 Rn Rt), CASP (0 sz 0010000 L 1 Rs o0 11111 Rn Rt), and the atomic
+        // memory operations (size 111 0 00 A R 1 Rs o3 opc 00 Rn Rt) but LDAPR, which is among their encodings
+        if ((w & 0x3FA07C00) == 0x08A07C00 || (w & 0xBFA07C00) == 0x08207C00) return IsaLse;
+        if ((w & 0x3F200C00) == 0x38200000) return (w & 0x3FFFFC00) == 0x38BFC000 ? 0 : IsaLse;
+        return ((w >> 25) & 7) == 7 ? IlTranslator.IsaOfCrypto(w) : 0;
+    }
+
     /// <summary>A place for a block's source words and what it read beside them, for <see cref="Check"/>.</summary>
     internal int ArenaAdd(ReadOnlySpan<uint> words)
     {
@@ -1790,6 +1839,12 @@ public sealed unsafe partial class CpuEngine : IDisposable
         if (!page.ByPc.TryGetValue(Key(pc), out Block? b) || b.Entry == 0) return 0;
         pageId = page.Id;
         return b.Entry;
+    }
+
+    /// <summary>Everything translated goes, for a CPU that starts anew. Not while the engine runs.</summary>
+    public void ForgetCode()
+    {
+        if (!_alone) FlushCode();
     }
 
     /// <summary>Everything translated goes: the cache is full.</summary>
