@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Mayuki Sawatari
-using static Nunkernel.GuestCpu.Asm;
+using static Rulidot.GuestCpu.Asm;
 
-namespace Nunkernel.GuestCpu;
+namespace Rulidot.GuestCpu;
 
 // Accesses in groups. Most loads and stores of a block go through a few base registers at small constant offsets:
 // a frame through SP or the frame pointer, an object through the register that holds it. The accesses of such a

@@ -4,7 +4,7 @@
  * The kernel's end of its CPU for guest code, where that CPU is not in the kernel's module.
  *
  * The kernel calls its CPU by the contract of upstream unkernel's include/kw_emu.h, and upstream links a CPU that
- * answers it, kwemu, into the kernel. Nunkernel's kernel is linked with this file in kwemu's place (KWEMU=, by
+ * answers it, kwemu, into the kernel. Rulidot's kernel is linked with this file in kwemu's place (KWEMU=, by
  * eng/build-kernel.sh): each function of the contract is a call of an import of the module "kw_emu", and the
  * imports are the kernel's CPU of kernel/cpu (KernelCpu.Seat.Imports). There is nothing of a CPU here.
  *

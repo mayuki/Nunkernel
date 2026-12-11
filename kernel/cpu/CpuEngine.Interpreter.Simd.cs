@@ -4,7 +4,7 @@ using System.Numerics;
 
 using System.Runtime.Intrinsics;
 
-namespace Nunkernel.GuestCpu;
+namespace Rulidot.GuestCpu;
 
 // The interpreter's AdvSIMD (CpuEngine.Interpreter.Rare.cs): every class of the instruction set's vector and scalar
 // forms, lane by lane on copies of the registers, as the Arm ARM's pseudocode has each; floating-point lanes by

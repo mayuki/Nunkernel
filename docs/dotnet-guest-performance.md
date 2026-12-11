@@ -8,21 +8,21 @@ four fifths of the guest's work is the .NET JIT compiling methods inside the gue
 
 ## Method
 
-- **Versions.** Nunkernel at 8ed13fc with the unkernel build pinned in `upstream/manifest.json` (0.3.0-261202, kwemu at
+- **Versions.** Rulidot at 8ed13fc with the unkernel build pinned in `upstream/manifest.json` (0.3.0-261202, kwemu at
   b033dc7). Later commits are not in these numbers; da06536 (the guest's registers stay in kwemu's register file in the
   guest JIT's modules) changes how fast compiled code runs.
 - **Guest view.** `/proc/stat` before and after each command (user, system, idle, iowait), and a startup hook
   (`DOTNET_STARTUP_HOOKS`) in every .NET process that prints, at exit, its lifetime, its CPU time and what
   `System.Runtime.JitInfo` and the GC counted.
-- **Host view.** `NUNKERNEL_PROFILE=1` (or `=N` for a line every N ms; `HostProfile`) reports how long the kernel's
+- **Host view.** `RULIDOT_PROFILE=1` (or `=N` for a line every N ms; `HostProfile`) reports how long the kernel's
   thread waited in `poll_oneoff` (the guest has nothing to run: it waits for 9p replies, block requests or timers)
   against how long it ran, what the 9p server and kwblk spent, and how long the guest JIT's modules waited for a
   compiler thread.
 - **Host CPU profile.** `perf record -e cpu-clock` with `DOTNET_PerfMapEnabled=1`; the precompiled kernel's methods
-  come from crossgen2's perf map (`NUNKERNEL_PERFMAP_DIR=dir` with a fresh `NUNKERNEL_CACHE_DIR`; the image is mapped
+  come from crossgen2's perf map (`RULIDOT_PERFMAP_DIR=dir` with a fresh `RULIDOT_CACHE_DIR`; the image is mapped
   flat, so an address is the map's base + file offset, and RVA = file offset − `.text`'s file offset + its RVA).
   Samples of the kernel's task threads are classified as kwemu's interpreter (`kw_run`, `.La64.decode.*`), the
-  guest JIT's modules (`Nunkernel.Linked.*` in the perf map), kwemu's translator and other helpers (`.La64.*`,
+  guest JIT's modules (`Rulidot.Linked.*` in the perf map), kwemu's translator and other helpers (`.La64.*`,
   `.Lemu.*`), the rest of the Linux kernel, and the host's runtime and OS.
 - The guest kernel has no perf events (`perf_event_open` is ENOSYS), so what the guest's own code does was not
   sampled.
@@ -113,7 +113,7 @@ starts cold as well. Interpreted code therefore stays two thirds of the time eve
 
 The number of slots is not what limits it. The kernel has 1,024 (`jitcore.Stub(0..1023)`, generated when the
 kernel is built; the function table is fixed at 8,615 entries), but at most 560 modules were live at once. Where
-kwemu releases them was traced with the kernel's call stack at each `kw_host_jit_free` (`NUNKERNEL_PROFILE`; the
+kwemu releases them was traced with the kernel's call stack at each `kw_host_jit_free` (`RULIDOT_PROFILE`; the
 kernel is CIL, so its functions are frames) and read in its Wasm. Over hello, `--version`, `dotnet new` and a
 first build (6,377 modules compiled, 5,978 released):
 
@@ -128,7 +128,7 @@ The ring shares kwemu's table of decoded ops (`Cpu` + 1967880, 458,752 entries o
 layout of its static `Cpu`) with the interpreter's area below it: entries 0 to 327,679 (5 MiB) hold the blocks the
 interpreter decodes, filled from `Cpu` + 136 upwards and flushed whole when fewer than 81 entries are left; the ring
 above holds the ops of the blocks that belong to compiled regions (`install` copies them there). The border can be
-moved for an experiment (`NUNKERNEL_KW_RING=BASE:SIZE`, applied in `kw_host_jit_caps`, which `kw_cpu_setup` calls
+moved for an experiment (`RULIDOT_KW_RING=BASE:SIZE`, applied in `kw_host_jit_caps`, which `kw_cpu_setup` calls
 while both are empty), but the table cannot grow. csc on a small program and a first build (one run each; csc varies
 by about 5% between identical runs):
 
@@ -160,7 +160,7 @@ Turning the guest JIT off (`--no-jit`) shows how little it gains here: hello 0.7
 58,935 bytes in the precompiled kernel. In the SDK run it takes 64.5% of the kernel thread (perf `cpu-clock`);
 compiled modules take 31.9%, and the decoder function kw_run does not inline (`.La64.decode.exec`) 1.5%. Samples
 were mapped from the native code to IL with the image's debug info (crossgen2 records statement boundaries), and
-from IL to Wasm offsets with a map the compiler can write (`NUNKERNEL_ILMAP`, a diagnostic not committed). Code with
+from IL to Wasm offsets with a map the compiler can write (`RULIDOT_ILMAP`, a diagnostic not committed). Code with
 no IL mapping (31% of the samples) was attributed by which op handler reaches it from the dispatch's jump table; 6%
 was placed by the nearest mapped code.
 
@@ -222,7 +222,7 @@ beyond the noise: csc 11–13%, the builds 7–10% and the whole boot 7–9% (ag
 six runs). The nursery and table alone gain 3–7%, which only the incremental build shows outside the range of
 b033dc7's runs.
 
-kwemu's counters (`-Dkwemu-stats`, read at exit by `NUNKERNEL_KWSTATS=1` through `kw_debug_stats`, as upstream's host
+kwemu's counters (`-Dkwemu-stats`, read at exit by `RULIDOT_KWSTATS=1` through `kw_debug_stats`, as upstream's host
 does; about 32 G guest instructions per boot; b033dc7 over four boots, the others one each):
 
 | | b033dc7 | Nursery and table ×4 | HEAD + nursery and table ×4 |
@@ -247,7 +247,7 @@ nurseries on V8 and found no gain (`.agents/a64/performance.md`, Rejected design
 a quarter of the interpreter, they pay together with the larger data TLBs.
 
 Most hand-backs are not an op handed back. A slot holds a stub until its module arrives, and the stub returns "handed
-back before op 0". Upstream's hosts compile inside `kw_host_jit_compile`, so their stubs do not run. Nunkernel returns
+back before op 0". Upstream's hosts compile inside `kw_host_jit_compile`, so their stubs do not run. Rulidot returns
 from it at once and compiles on background threads, 17–19 ms from the request to the code in its slot (2–3 ms of it in
 the queue), and kwemu marks the module's blocks compiled when the call returns. Every pass through one of them in that
 window calls the stub and then runs interpreted: 44–55 M calls a boot (63% of the hand-backs on b033dc7, 95% with HEAD's
@@ -260,7 +260,7 @@ The ×4 rows were first measured without widening the member lists, and that bui
 blocks a 16-bit entry names another block, so `freeSlot` left a freed slot's members above index 65,534 marked compiled
 in that slot: 116 M calls a boot went straight into a freed slot's stub and about 75 M more reached one by chaining
 (none in the corrected build), hand-backs read 219–275 M (190 M with HEAD's data TLBs), kwemu freed three slots per
-compile (60–75 K against 21–23 K) and Nunkernel warned "free of slot N, which holds no compiled block". In the one boot
+compile (60–75 K against 21–23 K) and Rulidot warned "free of slot N, which holds no compiled block". In the one boot
 that counted it, no call reached another module's code, though nothing in kwemu checks for that: the tenured ring
 evicts a block, which clears its mark, before the pool's hand comes back to its slot (the hand never found a slot in
 use; at most 585 of the 1,024 held a module). Every guest command succeeded, and the timings were within the noise of
@@ -276,10 +276,10 @@ whose translation had existed: what a cache of compiled code keyed by the code, 
 Stats builds of kwemu got counters for this (`eng/kwemu-cache-study.patch`, against b033dc7; not upstream's): per
 table entry, the instructions its block ran outside compiled code and why, and a call to the host at each decode and
 each compile (through `kw_host_jit_compile` with a slot no table has, so the kernel's imports stay the same). The host
-(`NUNKERNEL_KWCACHE=1`, `KwCacheProfile`) hashes each decoded block's instruction bytes with its offset in the page
+(`RULIDOT_KWCACHE=1`, `KwCacheProfile`) hashes each decoded block's instruction bytes with its offset in the page
 ("contents") and notes whether those contents were decoded or compiled before: under the same address space and pc
 (the same process), at the same physical address (another process that maps the same page), or anywhere.
-`NUNKERNEL_KWCACHE_SAVE` and `NUNKERNEL_KWCACHE_LOAD` carry the contents of one boot to the next. The boot is the one
+`RULIDOT_KWCACHE_SAVE` and `RULIDOT_KWCACHE_LOAD` carry the contents of one boot to the next. The boot is the one
 used above (hello three times, csc three times, `dotnet new`, restore, build, build again), run as root so that the
 script can mark the end of each command on the kernel's console. kwemu's own counters agree with the added ones
 (instructions in total, in compiled code, counting down, after a hand-back).
@@ -370,9 +370,9 @@ longer (the tenured ring of decoded blocks and the pool of module slots, both fo
 ops, `npool` 4,096, `KW_CPU_SIZE` 40 MiB) and compiling sooner (`-Dkwemu-jit-threshold=32768`, a quarter of the
 default 131,072 instructions). Both came out slower, so the threshold was also raised, up to sixteen times the
 default, and the JIT tier turned off. The base is upstream HEAD a406e9d with the nursery and block table ×4 (Trying
-changes in kwemu), on Nunkernel at this branch's head, which has da06536 and is faster than the tables above (csc 18 s
+changes in kwemu), on Rulidot at this branch's head, which has da06536 and is faster than the tables above (csc 18 s
 against 21.5 s); the boot is the same script. One more variant is the base with every module compiled once more on a
-thread of its own and thrown away (`NUNKERNEL_JIT_EXTRA=1`: the compilers' work doubled, the wait for a module
+thread of its own and thrown away (`RULIDOT_JIT_EXTRA=1`: the compilers' work doubled, the wait for a module
 unchanged). Runs of different variants were taken in turns; the host's speed drifted by 5–7% over the day.
 
 | kwemu (HEAD, nursery and table ×4) | Runs | csc | `new` | `restore` | `build` | `build --no-incremental` | Whole boot |
@@ -455,7 +455,7 @@ one block of one method, both chosen at random) measures the cost of a call by h
 
 | Methods in use | 1 | 8 | 32 | 128 | 512 | 2,048 |
 |---|---|---|---|---|---|---|
-| A collectible assembly each (Nunkernel's modules; 3 runs) | 23–26 ns | 37–40 ns | 56–65 ns | 105–124 ns | 230–298 ns | 581–693 ns |
+| A collectible assembly each (Rulidot's modules; 3 runs) | 23–26 ns | 37–40 ns | 56–65 ns | 105–124 ns | 230–298 ns | 581–693 ns |
 | A collectible assembly for every 64 (2 runs) | 22–23 ns | 32–33 ns | 37–43 ns | 100–129 ns | 191–206 ns | 463–527 ns |
 | A DynamicMethod each (2 runs) | 23–25 ns | 33–36 ns | 39–40 ns | 88–112 ns | 151–298 ns | 392–592 ns |
 | An assembly each that is never unloaded (2 runs) | 22–32 ns | 33–45 ns | 42–48 ns | 88–104 ns | 231–262 ns | 460–495 ns |
@@ -485,7 +485,7 @@ ones that pay least, and each costs 12 ms of a compiler thread and 14 KB of nati
 caches. Past 2^19 the interpreter's extra work outweighs what is saved. Upstream found
 the same shape with a slow host (jitcore.zig, `max_cost_shift`: 2^18 beat 2^17 by 7%, 2^19 was worse again) and lets
 a host ask for it: a positive result N of `kw_host_jit_compile` multiplies the threshold by 2^(N−1), bounded at 2 in
-0.3.0. Nunkernel returned 0 until this measurement and returns 2 since (`NUNKERNEL_JIT_COST=0` gives kwemu's own
+0.3.0. Rulidot returned 0 until this measurement and returns 2 since (`RULIDOT_JIT_COST=0` gives kwemu's own
 threshold back): the kernel of the unkernel build it ships (kwemu b033dc7, its own nursery and table) then compiles
 at 2^18:
 
@@ -532,14 +532,14 @@ build id), by the function sampled (no call stacks, so a phase's helpers that se
 | – register allocation and its liveness | 28 s | `doRegisterAllocation` 10.4 s |
 | – lowering, code generation, emission | 21 s | |
 | The runtime (`libcoreclr.so`) | 19.4 s | `JITInlineTrackingMap::AddInliningDontTakeLock` 6.6 s, the JIT's memory 2.7 s |
-| Nunkernel's compiler, Wasm to IL | 8.9 s | Reading the Wasm 2.8 s; Reflection.Emit 0.7 s more |
+| Rulidot's compiler, Wasm to IL | 8.9 s | Reading the Wasm 2.8 s; Reflection.Emit 0.7 s more |
 | Host OS | 8.1 s | |
 | libc (`malloc`, `memset`) | 5.5 s | |
 
 The finalizer thread's 25.0 s are the unloading of the modules' assemblies, 1.2 ms a module: 18.7 s in the runtime
 (`ExecutableAllocator::ReleaseWorker` 10.7 s) and 5.7 s in the host OS (unmapping and the TLB shootdowns that follow).
 
-The JIT's time grows in proportion to the IL (the short boot, `NUNKERNEL_JIT_DUMP`, which writes each module and a
+The JIT's time grows in proportion to the IL (the short boot, `RULIDOT_JIT_DUMP`, which writes each module and a
 line of sizes and times): 0.55 ms per KB of IL for modules of 5 to 30 KB of IL and 0.67 ms above. The 22% of the
 modules above 30 KB of IL take 59% of it. Smaller methods would not compile faster; less IL would. Wasm to IL takes
 2.7 ms a module in the short boot, where the compiler's own code is still unoptimized, and 0.4 ms over a whole boot.
@@ -547,7 +547,7 @@ modules above 30 KB of IL take 59% of it. Smaller methods would not compile fast
 **Size.** By the JIT's own list (`DOTNET_JitDisasmSummary`), a module is 10.3 KB of Wasm, 15.8 KB of IL and 13.2 KB of
 native code on average (median 7.7 KB of native code, a tenth above 35 KB, the largest 63 KB). The native code is 0.84
 times the IL and 1.28 times the Wasm: the 110 bytes per guest instruction are about 85 bytes of Wasm to begin with,
-and what Nunkernel's compiler and RyuJIT add to them is a quarter. A module has 5,100 to 5,500 Wasm instructions:
+and what Rulidot's compiler and RyuJIT add to them is a quarter. A module has 5,100 to 5,500 Wasm instructions:
 `i64.const` is a third of its bytes (1,070 a module, 3.5 bytes each), `local.get`, `local.set` and `local.tee`
 another third, loads 9% (250 a module). Of its 139 `if`s, 129 have a body that does not fall through: it sets the
 guest PC and a reason and ends in a `br` to the module's exit or to its dispatch loop (side exits, slow paths,
@@ -558,7 +558,7 @@ RyuJIT already moves those bodies out of the way (`DOTNET_JitDisasm`, 111 module
 `dotnet --version`): the code a block runs straight through comes first, and what is only jumped to from far before
 it starts 47% into the method on average. In the part before it, guards are a compare and a forward jump. A tenth of
 a module's instructions read or write the stack frame (270 bytes on average, up to 984): values that found no
-register. One to five calls are inlined per module (helpers of Nunkernel's runtime); each is recorded in the
+register. One to five calls are inlined per module (helpers of Rulidot's runtime); each is recorded in the
 runtime's map of inlinings, whose 6.6 s are 3% of the compile in the first half of the boot and in the second.
 
 The runtime maps JIT-compiled code twice, once to write and once to execute (W^X); the release of a module's code
@@ -569,14 +569,14 @@ boot between them included (308 and 318 s, the default 282, 291 and 355 s).
 
 **What follows.**
 
-- How the IL is emitted is not where the compile's time goes: Reflection.Emit and Nunkernel's compiler are 4% of it.
+- How the IL is emitted is not where the compile's time goes: Reflection.Emit and Rulidot's compiler are 4% of it.
   Four fifths are RyuJIT optimizing, in proportion to the IL, and the runtime offers a method full optimization or
   none (`AggressiveOptimization`, `NoOptimization`), nothing between.
 - The compile is a smaller prize than it was. By the calibration's measure (250 s more of compiler CPU cost the guest
   9%), the compilers' work at 2^18 costs about 4% of the boot and at 2^19 2%.
 - An assembly per module costs a thread of its own to unload (25 s) and the mappings above, which W^X does not
   explain: 37 K mappings for some 550 live modules and those waiting to be unloaded.
-- Nunkernel's share of the code's size is small, and its layout is already the right one. The Wasm is kwemu's; two
+- Rulidot's share of the code's size is small, and its layout is already the right one. The Wasm is kwemu's; two
   fifths of it are the bodies that leave a block's straight path, and they are out of that path in the native code.
 
 ## The repository's own kernel
@@ -637,7 +637,7 @@ initramfs, command line and data disk template, and the distro images are that r
 same file as before). Since a406e9d upstream moved Linux to 7.3.8, brings the other CPUs up after boot instead of
 in `smp_init()` (the first time CPU 0 idles for 20 ms once init runs; `kw.smp=boot` as before), has the commits of
 329c3e2 above, keeps a fork child's affinity in a cpuset, and its `/init` turns the guest's address-space
-randomisation off (`kw.aslr=1` turns it on; Nunkernel's `--append` replaces the bundled command line, so
+randomisation off (`kw.aslr=1` turns it on; Rulidot's `--append` replaces the bundled command line, so
 `--append "console=hvc0 rdinit=/init kw.aslr=1"`). The six patches apply as they are, and the sixth now also leaves
 a group open across a CRC32 op translated inline, as across a vector op (Accesses that share a data-TLB lookup);
 kwemu's unit tests pass in all six configurations (183 each). Against the kernel before it (a406e9d with the six
@@ -657,15 +657,15 @@ boot above with the previous section's kernel: `kw_run` has 64.2% of the kernel 
 **Large pages for the guest's memory.** The costliest instruction of `kw_run` is the load of a block-table entry's
 PC, with 12.7% of the function's samples: the table has 7.3 MB with the first patch, and an entry is found by a
 hash of the PC. The table is part of the guest's memory, like the decoded ops (22.5 MB), the software TLBs and the
-guest's RAM. Nunkernel reserves that memory with `mmap` and commits it with `mprotect`, and Linux backs it with
+guest's RAM. Rulidot reserves that memory with `mmap` and commits it with `mprotect`, and Linux backs it with
 4 KiB pages unless transparent huge pages are given to everything; this host, like most distributions, gives them
 to memory that asks (`madvise` in `/sys/kernel/mm/transparent_hugepage/enabled`). A guarded memory now asks
-(`madvise` with `MADV_HUGEPAGE`; `NUNKERNEL_HUGEPAGES=0` leaves it out). Four rounds, interleaved, the previous
+(`madvise` with `MADV_HUGEPAGE`; `RULIDOT_HUGEPAGES=0` leaves it out). Four rounds, interleaved, the previous
 section's kernel in both rows:
 
 | Guest memory | Runs | csc | `new` | `restore` | `build` | `build --no-incremental` | Whole boot |
 |---|---|---|---|---|---|---|---|
-| 4 KiB pages (`NUNKERNEL_HUGEPAGES=0`) | 4 | 16.1 s (14.0–19.4) | 38.6 s | 22.5 s | 66.0 s (62.7–71.0) | 67.4 s (64.6–70.1) | 246 s (235–265) |
+| 4 KiB pages (`RULIDOT_HUGEPAGES=0`) | 4 | 16.1 s (14.0–19.4) | 38.6 s | 22.5 s | 66.0 s (62.7–71.0) | 67.4 s (64.6–70.1) | 246 s (235–265) |
 | Large pages asked for | 4 | 15.2 s (13.6–18.0) | 37.9 s | 21.2 s | 61.3 s (58.0–67.0) | 59.8 s (59.2–60.5) | 229 s (222–238) |
 
 Every boot with large pages is shorter than the one with small pages before it (by 32, 18, 11 and 7 s): 7% over the
@@ -790,7 +790,7 @@ The larger exec TLB makes every boot shorter than its neighbour: by 26, 12 and 1
 with the new one (6%); both together, 52, 18 and 22 s (13%). The host process's peak memory does not differ (1,534 to
 1,581 MiB over the twelve boots).
 
-`Nunkernel.Cli` and the Windows app are now built without dynamic PGO (`<TieredPGO>false</TieredPGO>` in their
+`Rulidot.Cli` and the Windows app are now built without dynamic PGO (`<TieredPGO>false</TieredPGO>` in their
 projects). It is a setting of the process, so a host of its own sets it in its own project;
 `DOTNET_TieredPGO=1` in the environment turns it on again. An earlier comparison found no difference that held
 (architecture.md): the interpreter ran from the image's code then, which dynamic PGO does not touch. Short
@@ -819,7 +819,7 @@ Each boot is shorter than the one before it, by 9, 6 and 20 s (6%). In a profile
 samples where it had 95,853, the loop 52.1 K where it had 56.4 K. The two instructions after the lookup's read have
 3.6% of the loop's samples, and the instructions after the reads ahead 12.9%: the wait has moved there, where the
 processor has the block's own ops to go on with. Compiling a dropped load to a prefetch instruction (`prefetcht0`,
-tried in Nunkernel's compiler for guarded memories) changed nothing, 190.7 s (183–195) against 190.0 s (188–194) in
+tried in Rulidot's compiler for guarded memories) changed nothing, 190.7 s (183–195) against 190.0 s (188–194) in
 three rounds, and is not in.
 
 The kernel committed at this point has these five patches. Three rounds, interleaved, of the previous section's
@@ -850,7 +850,7 @@ compilation (What the guest adds on a second CPU).
 the loop's samples). A read issued one block ahead has the time of one block to arrive: the loop's 52.1 K samples at
 499 Hz are 104 s for 1.8 G blocks, 58 ns each. So `chain` was given a second step: it reads the note of the block
 it expects next (the block that ran after that one the last time), and then that block's table entry, the first way
-of its set and its first op. And for the processor not to wait for such reads at all, Nunkernel's compiler was made,
+of its set and its first op. And for the processor not to wait for such reads at all, Rulidot's compiler was made,
 for the test, to compile a load whose value is dropped to `prefetcht0` on a guarded memory (581 loads of that
 kernel, 6 of them in the loop). Three rounds, interleaved:
 
@@ -916,7 +916,7 @@ for itself. (That is not where the loss comes from: the next two parts.)
 **What two CPUs could share.** Each CPU's kwemu decodes and compiles for itself, and architecture.md puts the cost
 of a second CPU for programs like these there. A store of decoded blocks and compiled modules for all CPUs is a large
 change to kwemu and to the host (below), so what it could yield was measured first. A kernel with counters
-(`-Dkwemu-stats`; `NUNKERNEL_KWSTATS=1` prints every CPU's) looks, at each decode and at each pass through a block
+(`-Dkwemu-stats`; `RULIDOT_KWSTATS=1` prints every CPU's) looks, at each decode and at each pass through a block
 that is still counting towards its compile, whether the other CPU's block table holds the same block (the same pc
 and the same host address of its page) and whether it is compiled there. One boot of the benchmark each:
 
@@ -992,7 +992,7 @@ one. A second CPU then costs this workload nothing, and gives it nothing: it has
 CPU the runtime's own rule keeps the worker away, and that rule is worth a third of the boot: with the multiplier at
 1 the boot takes 294 s against 194 s.
 
-Nothing here is Nunkernel's or kwemu's to change: the clock is right and the guest is slow. A guest clock that runs
+Nothing here is Rulidot's or kwemu's to change: the clock is right and the guest is slow. A guest clock that runs
 slower would move every such threshold at once, and was tried: with the monotonic clock ten times slower (for the
 test, the host divided its reading and multiplied the kernel's waits) the boot takes 175–183 s on two CPUs against
 194–199 s, which is what the delay gives, and 182 s on one against 185–194 s. But every sleep and timeout in the
@@ -1003,7 +1003,7 @@ CPUs.
 **A dispatch per handler.** The dispatch of an op, 16% of the loop's samples, is one indirect jump for all ops:
 kwemu's `runOps` is a loop around a `br_table` of 89 targets, and Wasm's structured control flow leaves it no other
 form (upstream tried a threaded `switch`, which becomes a `br_table` per handler in a loop seven times larger, and
-found it much slower; kwemu.md, Rejected designs). CIL has no such limit. For the test, Nunkernel's compiler
+found it much slower; kwemu.md, Rejected designs). CIL has no such limit. For the test, Rulidot's compiler
 recognized the shape, a loop whose head is blocks and plain instructions up to a `br_table`, with a block that the
 handlers leave through, followed by plain instructions and the `br` back to the loop, and at each of the 79 `br`s by
 which a handler continues it compiled the instructions that advance to the next op, the head's that fetch it and a
@@ -1024,7 +1024,7 @@ the five arrive in the same argument registers at every handler, which is what t
 kwemu was built with it as an option, in two forms: the function is taken from a table of 256 by the op's first byte
 (81 `return_call_indirect`), or a `switch` over the kind has direct tail calls for arms (a `br_table` in each
 function, 6,645 `return_call`). The Wasm tail-call feature goes through wasm-ld and Binaryen's lowering as the build
-has them, Nunkernel compiles both instructions already (the guest JIT's modules enter one another by them: `tail.`
+has them, Rulidot compiles both instructions already (the guest JIT's modules enter one another by them: `tail.`
 before a `calli` or a `call`), crossgen2 precompiles the functions and they reach tier 1; kwemu's unit tests pass
 with both forms. Interpreting only (the workloads and rounds of the dispatch per handler), with the table the
 workloads take 150.2 s (148.9–150.6) against 130.6 s (130.6–132.6): 15% slower, each of them by 9–16%. In three more
@@ -1147,10 +1147,10 @@ built.
 
 ## Modules that share an assembly
 
-What a module costs left one item that was Nunkernel's own choice: every module of the guest JIT was a collectible
+What a module costs left one item that was Rulidot's own choice: every module of the guest JIT was a collectible
 assembly of its own, and the runtime gives each such assembly heaps, a block of code and memory mappings of its own
 and unloads each one on the finalizer thread. A compiler thread now puts sixteen modules, one after another, into
-one assembly (`LinkedAssembly`, `JitHost.ModulesPerAssembly`; `NUNKERNEL_JIT_GROUP=1` gives every module its own
+one assembly (`LinkedAssembly`, `JitHost.ModulesPerAssembly`; `RULIDOT_JIT_GROUP=1` gives every module its own
 again). A module keeps globals of its own and its slot of the function table, and its code is what the JIT made of
 it before. What changes is when the code goes: with its assembly, once all the assembly's modules are released and
 no thread runs any of them.
@@ -1191,7 +1191,7 @@ default took 180 s with 3.9 K mappings and 1,372 MiB.)
 **The compile threshold, again.** A module's assembly was a part of what a compile cost when the threshold was
 calibrated, so 2^18, 2^19 and 2^20 were run once more with sixteen modules in an assembly: the repository's kernel
 (built with 2^18) and a kernel built with 2^19, each with the host's factor of 2 and without it
-(`NUNKERNEL_JIT_COST=0`), which gives 2^19 twice. Three rounds, interleaved:
+(`RULIDOT_JIT_COST=0`), which gives 2^19 twice. Three rounds, interleaved:
 
 | Threshold | Kernel built with | csc | `new` | `restore` | `build` | `build --no-incremental` | Whole boot | Memory mappings at their peak |
 |---|---|---|---|---|---|---|---|---|
@@ -1277,15 +1277,15 @@ page is ready and posts its metrics back (what Speedometer's own end-to-end test
 are in `eng/browser-bench/`: `install.sh` makes the data disk, `run.sh` runs the hosts in turn and `table.py` makes
 the table below. A run is one iteration (`iterationCount=1`); the hosts ran in a rotating order, three rounds. The
 score is 1000 divided by the geometric mean of the suites' times in ms; Speedometer's own ten iterations would narrow
-the spread, and only the ratios are compared. The hosts: Nunkernel at 7a2105e (the repository's kernel, 8a09fc1 with
-the six patches); Nunkernel's main at 87d46c3 (the release 0.3.0-261202's kernel, unmodified); upstream's npm CLI
+the spread, and only the ratios are compared. The hosts: Rulidot at 7a2105e (the repository's kernel, 8a09fc1 with
+the six patches); Rulidot's main at 87d46c3 (the release 0.3.0-261202's kernel, unmodified); upstream's npm CLI
 0.3.0-261207-8a09fc1 on Node.js 24.22 with its own kernel (8a09fc1 as released); and the same CLI with the
 repository's kernel (`--kernel`).
 
 | Host | Runs | Score | Against the branch | To the page ready | A run, boot included | Host's peak RSS |
 |---|---|---|---|---|---|---|
-| Nunkernel (this branch) | 3 | 0.132 (0.127–0.138) | 1 | 25.9 s | 387 s | 1,298 MiB |
-| Nunkernel's main | 3 | 0.076 (0.073–0.081) | 0.57 | 46.9 s | 666 s | 1,241 MiB |
+| Rulidot (this branch) | 3 | 0.132 (0.127–0.138) | 1 | 25.9 s | 387 s | 1,298 MiB |
+| Rulidot's main | 3 | 0.076 (0.073–0.081) | 0.57 | 46.9 s | 666 s | 1,241 MiB |
 | Upstream on Node.js, its kernel | 3 | 0.095 (0.091–0.098) | 0.72 | 36.6 s | 526 s | 1,096 MiB |
 | Upstream on Node.js, the repository's kernel | 3 | 0.114 (0.112–0.118) | 0.86 | 32.7 s | 452 s | 1,090 MiB |
 | Chromium 158 on the container itself (Playwright's x64 build) | 1 | 11.26 | 85 | 0.4 s | 5 s | |
@@ -1295,12 +1295,12 @@ scores: the branch against main 1.75 (1.58–1.88), against upstream on Node.js 
 Node.js 1.20 (1.14–1.29); the branch against Node.js with the same kernel 1.16 (1.11–1.23), which is the two hosts
 alone. By suite, the branch is 1.32 (Charts-chartjs) to 2.10 times (TodoMVC-WebComponents, TodoMVC-React-Redux) as
 fast as main, the patches make Node.js 1.07 (TodoMVC-React-Complex-DOM) to 1.39 times (Perf-Dashboard) as fast, and
-Nunkernel is 0.99 (TodoMVC-Preact-Complex-DOM) to 1.35 times (TodoMVC-Vue) as fast as Node.js on the same kernel.
+Rulidot is 0.99 (TodoMVC-Preact-Complex-DOM) to 1.35 times (TodoMVC-Vue) as fast as Node.js on the same kernel.
 
 What main lacks is everything this branch has since 87d46c3: the kernel's update and its six patches, and on the
 host's side twice kwemu's compile threshold, large pages for the guest's memory, the runtime without dynamic PGO and
 the shared assemblies. The patches are worth a fifth of the score on V8 too, all twenty suites gaining, so they are
-not tied to RyuJIT. The guest's memory is most of the host's here, and Nunkernel's peak is 18% above Node.js's.
+not tied to RyuJIT. The guest's memory is most of the host's here, and Rulidot's peak is 18% above Node.js's.
 Emulated, the browser runs at about an 85th of its speed on the container itself (a 120th on upstream as released).
 
 ## A native first tier (a spike)
@@ -1334,7 +1334,7 @@ each:
 | native code only (`--jit-native`) | 13.7 s, 12.2 |
 | native first, promoted at 100,000 entries | 13.1 s, 11.1 |
 | native first, all promoted at once | 12.7 s, 11.0 |
-| CIL, kwemu's own threshold (2^18, `NUNKERNEL_JIT_COST=0`) | 11.9 s, 11.4 |
+| CIL, kwemu's own threshold (2^18, `RULIDOT_JIT_COST=0`) | 11.9 s, 11.4 |
 | native code only, 2^18 | 13.2 s, 13.6 |
 | native first, all promoted at once, 2^18 | 11.8 s, 11.8 |
 
@@ -1391,7 +1391,7 @@ cores; kwemu lets the host raise its threshold but not lower it, and the reposit
   sooner: a quarter of the threshold is 4.5 times the modules, more than three compiler threads deliver.
 - Compiling less: a compile threshold of 2^19 instructions instead of 2^17 makes the boot 10% faster with the larger
   nursery and table (2^18: 7%; 2^20 and more: nothing). kwemu takes the factor from the host, bounded at 2
-  (`max_cost_shift`), so Nunkernel returns 2 from `kw_host_jit_compile` (`NUNKERNEL_JIT_COST=0` returns 0 as before):
+  (`max_cost_shift`), so Rulidot returns 2 from `kw_host_jit_compile` (`RULIDOT_JIT_COST=0` returns 0 as before):
   that is 2^18 with the release's kernel (6% over the boot in four pairs of runs; 2^19 gains nothing more there) and
   2^19 with the repository's, which is built with 2^18. Together with its nursery and table that takes a tenth off
   the boot against the release's kernel at 2^18 (The repository's own kernel). With sixteen modules in an assembly
@@ -1400,10 +1400,10 @@ cores; kwemu lets the host raise its threshold but not lower it, and the reposit
 - A cheaper compile as a first tier (A native first tier): native code a millisecond after kwemu asks, promoted to
   CIL when hot, gains nothing on this boot, where the wait and the compilers' work are a few percent; it is a lever for
   a lower threshold or a host with fewer cores, not for this one.
-- On Nunkernel's side, the guest JIT's modules themselves (What a module costs): what is left is small. The compile
+- On Rulidot's side, the guest JIT's modules themselves (What a module costs): what is left is small. The compile
   is RyuJIT's time in proportion to the IL, and at 2^18 costs the guest about 4%; the native code is 1.28 times
   kwemu's Wasm and laid out with the exits out of the way. A collectible assembly per module was the part that was
-  Nunkernel's choice: 25 s of a thread to unload them, 37 K memory mappings at 2^18 and 53–55 K at 2^17 against
+  Rulidot's choice: 25 s of a thread to unload them, 37 K memory mappings at 2^18 and 53–55 K at 2^17 against
   Linux's default limit of 65,530, and every module's code at the same offsets of blocks of its own, which costs up
   to 1.7 times in a benchmark of calls into a few dozen methods and nothing measurable with hundreds. Sixteen
   modules share an assembly now: 3% off the boot, an eighth of the mappings and 200 MiB less memory at the peak

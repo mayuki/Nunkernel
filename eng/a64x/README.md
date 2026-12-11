@@ -13,8 +13,8 @@ dotnet bin/Release/net10.0/a64x.dll bench/out/kb.a64                    # seven 
 dotnet bin/Release/net10.0/a64x.dll --fixed-offset bench/out/kb.a64     # the same with guest memory at a fixed offset
 dotnet bin/Release/net10.0/a64x.dll bench/out/cold.a64 16               # 40,000 functions, sixteen passes
 bench/count.sh                                                          # kb's host instructions a guest instruction, by part
-NUNKERNEL_CPU_COUNT=1 dotnet bin/Release/net10.0/a64x.dll bench/out/kb.a64   # the same count for any run (A64X_DUMP=prefix: the code)
-NUNKERNEL_CPU_COUNT=kinds dotnet bin/Release/net10.0/a64x.dll --host arm64 bench/out/kb.a64   # arm64: also by what the instructions are for
+RULIDOT_CPU_COUNT=1 dotnet bin/Release/net10.0/a64x.dll bench/out/kb.a64   # the same count for any run (A64X_DUMP=prefix: the code)
+RULIDOT_CPU_COUNT=kinds dotnet bin/Release/net10.0/a64x.dll --host arm64 bench/out/kb.a64   # arm64: also by what the instructions are for
 dotnet bin/Release/net10.0/a64x.dll --translate-all FILE.so             # the translator's own speed on a real binary
 dotnet bin/Release/net10.0/a64x.dll --il bench/out/kb.a64               # the engine with its blocks made as CIL for RyuJIT
 
@@ -27,7 +27,7 @@ dotnet bin/Release/net10.0/a64x.dll --fuzz 1000000 --seed 1 --fpsr      # random
 
 ## Random tests against Unicorn
 
-With `NUNKERNEL_CPU_BACKEND=il` the tests below, as `--il` the programs, run the engine with its blocks made as CIL
+With `RULIDOT_CPU_BACKEND=il` the tests below, as `--il` the programs, run the engine with its blocks made as CIL
 (docs/guest-cpu-engine.md, Blocks made as CIL); the words drawn are then those that backend has.
 
 `--fuzz N` runs N tests of one to eight instructions: random words that the engine has translations for (or, with
@@ -47,31 +47,31 @@ instruction is given to Unicorn, which should stop at it too: the words it runs 
 (`FUZZ_TOP=n` of them), to be looked at by hand. They should all be of extensions that the guest's CPU has not and
 Unicorn's has (arithmetic of halves, RDM, FCMA, the dot products, SM3 and SM4, LOR, RCPC2, pointer authentication).
 
-The unit tests replay such runs without Unicorn (`tests/Nunkernel.GuestCpu.Test/GoldenTests.cs`), against digests
+The unit tests replay such runs without Unicorn (`tests/Rulidot.GuestCpu.Test/GoldenTests.cs`), against digests
 recorded here. When the set of translated instructions changes, the tests drawn change with it; make the files again,
 once the comparison itself is clean:
 
 ```bash
-G=../../tests/Nunkernel.GuestCpu.Test/Golden
+G=../../tests/Rulidot.GuestCpu.Test/Golden
 dotnet bin/Release/net10.0/a64x.dll --fuzz 300000 --seed 1001 --fpsr --record $G/fuzz.txt
 FUZZ_SIMD=1 dotnet bin/Release/net10.0/a64x.dll --fuzz 300000 --seed 2002 --fpsr --record $G/fuzz-vectors.txt
 # blocks made as CIL: fewer tests (each is a method for the JIT), the same files on any host
-NUNKERNEL_CPU_BACKEND=il dotnet bin/Release/net10.0/a64x.dll --fuzz 20000 --seed 1001 --fpsr --record $G/fuzz-il.txt
-NUNKERNEL_CPU_BACKEND=il FUZZ_SIMD=1 dotnet bin/Release/net10.0/a64x.dll --fuzz 20000 --seed 2002 --fpsr --record $G/fuzz-il-vectors.txt
+RULIDOT_CPU_BACKEND=il dotnet bin/Release/net10.0/a64x.dll --fuzz 20000 --seed 1001 --fpsr --record $G/fuzz-il.txt
+RULIDOT_CPU_BACKEND=il FUZZ_SIMD=1 dotnet bin/Release/net10.0/a64x.dll --fuzz 20000 --seed 2002 --fpsr --record $G/fuzz-il-vectors.txt
 # the engine's interpreter: any word, FPCR's modes at random (the same files on any host)
-export NUNKERNEL_CPU_BACKEND=il FUZZ_OWN=1 FUZZ_ANY=1 FUZZ_FPCR=1
+export RULIDOT_CPU_BACKEND=il FUZZ_OWN=1 FUZZ_ANY=1 FUZZ_FPCR=1
 dotnet bin/Release/net10.0/a64x.dll --fuzz 100000 --seed 2001 --fpsr --record $G/fuzz-own.txt
 FUZZ_SIMD=1 dotnet bin/Release/net10.0/a64x.dll --fuzz 100000 --seed 2002 --fpsr --record $G/fuzz-own-vectors.txt
 ```
 
-`gen-programs.py` makes `tests/Nunkernel.GuestCpu.Test/Programs.cs` from `Programs.s` there (needs
+`gen-programs.py` makes `tests/Rulidot.GuestCpu.Test/Programs.cs` from `Programs.s` there (needs
 `aarch64-linux-gnu-as`).
 
 ## The arm64 back end without an arm64 machine
 
 `--host arm64` has the engine make arm64 code on an x64 machine and run it on an emulated CPU: Unicorn again, given
 the process's memory at its own addresses (`kernel/cpu/Arm64Emulated.cs`). Every option above applies,
-at a hundredth of the speed, and `NUNKERNEL_CPU_HOST=arm64` does the same for anything else that makes an engine
+at a hundredth of the speed, and `RULIDOT_CPU_HOST=arm64` does the same for anything else that makes an engine
 (the CLI, the unit tests). The arm64 back end's golden files are recorded so:
 
 ```bash

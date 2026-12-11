@@ -1,5 +1,5 @@
 using System.Runtime.InteropServices;
-using Nunkernel.GuestCpu;
+using Rulidot.GuestCpu;
 
 namespace A64x;
 

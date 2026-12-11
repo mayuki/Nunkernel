@@ -7,14 +7,14 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 
-namespace Nunkernel.GuestCpu;
+namespace Rulidot.GuestCpu;
 
 /// <summary>Counters of the kernel's CPU for guest code (<see cref="KernelCpu"/>).</summary>
 /// <param name="Engine">The engine's own: blocks, code, exits, its interpreter.</param>
 /// <param name="Runs">Calls of kw_run.</param>
 /// <param name="NativeInstructions">Guest instructions that ran as blocks' code.</param>
-/// <param name="InEngine">With NUNKERNEL_CPU_TIMES=1: the time in the engine.</param>
-/// <param name="InRun">With NUNKERNEL_CPU_TIMES=1: the time in kw_run as a whole.</param>
+/// <param name="InEngine">With RULIDOT_CPU_TIMES=1: the time in the engine.</param>
+/// <param name="InRun">With RULIDOT_CPU_TIMES=1: the time in kw_run as a whole.</param>
 public sealed record GuestCpuStatistics(CpuEngineStatistics Engine, long Runs, long NativeInstructions, TimeSpan InEngine = default, TimeSpan InRun = default);
 
 /// <summary>
@@ -81,7 +81,7 @@ public sealed unsafe partial class KernelCpu : IDisposable
     /// What the engine makes of the guest's code, by name (<see cref="Engines"/>): "interpreter", nothing, its
     /// interpreter runs all of it; "il", blocks of hot code as CIL for the runtime's JIT, with the interpreter for
     /// the rest; "jit", blocks as machine code of the engine's own (x64 or arm64), with the interpreter for what has
-    /// no translation. Null: the best this process can have, or what NUNKERNEL_CPU_BACKEND says (il, none). One
+    /// no translation. Null: the best this process can have, or what RULIDOT_CPU_BACKEND says (il, none). One
     /// that this process cannot have gives way to the next (jit, il, interpreter), and <see cref="Notes"/> says so.
     /// </param>
     /// <param name="shared">
@@ -90,7 +90,7 @@ public sealed unsafe partial class KernelCpu : IDisposable
     /// </param>
     public KernelCpu(bool severalCpus = false, string? engine = null, object? shared = null)
     {
-        // (NUNKERNEL_CPU_CACHE_MB: the size of a CPU's code cache; NUNKERNEL_CPU_MAP, _TLB, _GROUPS: the guest
+        // (RULIDOT_CPU_CACHE_MB: the size of a CPU's code cache; RULIDOT_CPU_MAP, _TLB, _GROUPS: the guest
         // registers held in host registers, as 31,8,9,...; the TLB's entries; 0 for no access groups: to try others)
         static string? Env(string name) => Environment.GetEnvironmentVariable(name) is { Length: > 0 } v ? v : null;
         var defaults = new CpuEngineOptions();
@@ -111,23 +111,23 @@ public sealed unsafe partial class KernelCpu : IDisposable
         _options = new CpuEngineOptions
         {
             SvcExits = true,
-            CodeCacheBytes = Env("NUNKERNEL_CPU_CACHE_MB") is { } mb ? int.Parse(mb) << 20 : defaults.CodeCacheBytes,
-            Mapped = Env("NUNKERNEL_CPU_MAP") is { } map ? [.. map.Split(',').Select(int.Parse)] : defaults.Mapped,
-            TlbEntries = Env("NUNKERNEL_CPU_TLB") is { } tlb ? int.Parse(tlb) : defaults.TlbEntries,
-            AccessGroups = Env("NUNKERNEL_CPU_GROUPS") != "0",
-            Spaces = Env("NUNKERNEL_CPU_SPACES") is { } spaces ? int.Parse(spaces) : defaults.Spaces,
+            CodeCacheBytes = Env("RULIDOT_CPU_CACHE_MB") is { } mb ? int.Parse(mb) << 20 : defaults.CodeCacheBytes,
+            Mapped = Env("RULIDOT_CPU_MAP") is { } map ? [.. map.Split(',').Select(int.Parse)] : defaults.Mapped,
+            TlbEntries = Env("RULIDOT_CPU_TLB") is { } tlb ? int.Parse(tlb) : defaults.TlbEntries,
+            AccessGroups = Env("RULIDOT_CPU_GROUPS") != "0",
+            Spaces = Env("RULIDOT_CPU_SPACES") is { } spaces ? int.Parse(spaces) : defaults.Spaces,
             // (each address space with the registers its own code refers to most, unless a map is given or
-            // NUNKERNEL_CPU_ADAPT=0 says no)
-            AdaptRegisters = Env("NUNKERNEL_CPU_MAP") is null && Env("NUNKERNEL_CPU_ADAPT") != "0",
+            // RULIDOT_CPU_ADAPT=0 says no)
+            AdaptRegisters = Env("RULIDOT_CPU_MAP") is null && Env("RULIDOT_CPU_ADAPT") != "0",
             Peers = severalCpus || shared is not null ? new CpuEnginePeers(shared) : null,
             PollInterrupts = severalCpus,
             // Where the engine makes no machine code of its own, its blocks are CIL for the runtime's JIT; where the
-            // runtime compiles no dynamic methods either, it makes no blocks and interprets (NUNKERNEL_CPU_BACKEND=none too)
+            // runtime compiles no dynamic methods either, it makes no blocks and interprets (RULIDOT_CPU_BACKEND=none too)
             Backend = backend,
             // (blocks made as CIL: code is interpreted by the engine until
-            // it has been reached so often, NUNKERNEL_CPU_IL_HOT; then its block is compiled in the background.
+            // it has been reached so often, RULIDOT_CPU_IL_HOT; then its block is compiled in the background.
             // 0: at once, before it runs)
-            IlHot = Env("NUNKERNEL_CPU_IL_HOT") is { } hot ? int.Parse(hot) : DefaultIlHot,
+            IlHot = Env("RULIDOT_CPU_IL_HOT") is { } hot ? int.Parse(hot) : DefaultIlHot,
             // The engine runs every instruction itself, behind its blocks by its interpreter
             Complete = true,
         };
@@ -185,14 +185,14 @@ public sealed unsafe partial class KernelCpu : IDisposable
 
     /// <summary>
     /// The engine in a few words, for a log: what it makes of the guest's code (the instruction set of its machine
-    /// code, CIL, or nothing), and whether an emulated CPU runs its code (NUNKERNEL_CPU_HOST, for testing).
+    /// code, CIL, or nothing), and whether an emulated CPU runs its code (RULIDOT_CPU_HOST, for testing).
     /// </summary>
     public string Description => _options.Backend switch
     {
         CpuBackend.None => "the guest CPU engine, its interpreter alone",
         CpuBackend.Il => "the guest CPU engine, blocks as CIL for the runtime's JIT",
         _ => $"the guest CPU engine, {(CpuEngine.DefaultHost == System.Runtime.InteropServices.Architecture.Arm64 ? "arm64" : "x64")} code"
-            + (CpuEngine.DefaultHostIsEmulated ? " on an emulated CPU (NUNKERNEL_CPU_HOST)" : ""),
+            + (CpuEngine.DefaultHostIsEmulated ? " on an emulated CPU (RULIDOT_CPU_HOST)" : ""),
     };
 
     /// <summary>
@@ -270,7 +270,7 @@ public sealed unsafe partial class KernelCpu : IDisposable
         if (e.Veneers != 0)
             lines.Add($"[host] cpu: {e.Veneers:N0} veneers, for jumps to blocks that a branch does not reach");
         if (e.HostInstructions != 0)
-            lines.Add($"[host] cpu: {e.HostInstructions:N0} host instructions in the blocks' own code, {(double)e.HostInstructions / Math.Max(1, c.NativeInstructions):F4} a guest instruction (NUNKERNEL_CPU_COUNT)");
+            lines.Add($"[host] cpu: {e.HostInstructions:N0} host instructions in the blocks' own code, {(double)e.HostInstructions / Math.Max(1, c.NativeInstructions):F4} a guest instruction (RULIDOT_CPU_COUNT)");
         if (e.HostInstructionsOf is { } of)
             lines.Add("[host] cpu: of them, a guest instruction: " + string.Join(", ", of.Select((n, k) => $"{CpuEngineStatistics.KindNames[k]} {(double)n / Math.Max(1, c.NativeInstructions):F3}")));
         if (e.UnalignedLooks != 0)
@@ -323,7 +323,7 @@ public sealed unsafe partial class KernelCpu : IDisposable
             if (!_asked.TryGetValue("instances", out string? count) || int.Parse(count, CultureInfo.InvariantCulture) <= 1)
                 return _host = new KernelCpu(false, engine);
             AppDomain all = AppDomain.CurrentDomain;
-            string key = $"Nunkernel.Kernel.Cpu.Peers@{(nint)Mem:x}";
+            string key = $"Rulidot.Kernel.Cpu.Peers@{(nint)Mem:x}";
             lock (all)
             {
                 // (what is shared, and how many CPUs have it)
@@ -515,8 +515,8 @@ public sealed unsafe partial class KernelCpu : IDisposable
 
     public void Dispose()
     {
-        // (NUNKERNEL_CPU_DUMP=file: the first CPU's code, before the engines go)
-        if (Environment.GetEnvironmentVariable("NUNKERNEL_CPU_DUMP") is { Length: > 0 } dump && _cores.Length > 0) _cores[0].Engine.DumpCode(dump);
+        // (RULIDOT_CPU_DUMP=file: the first CPU's code, before the engines go)
+        if (Environment.GetEnvironmentVariable("RULIDOT_CPU_DUMP") is { Length: > 0 } dump && _cores.Length > 0) _cores[0].Engine.DumpCode(dump);
         foreach (Core c in _cores) c.Engine.Dispose();
     }
 
@@ -528,7 +528,7 @@ public sealed unsafe partial class KernelCpu : IDisposable
         public readonly long Address;
         public readonly CpuEngine Engine;
         public long Runs, Native;
-        public long EngineTicks, RunTicks; // (NUNKERNEL_CPU_TIMES=1)
+        public long EngineTicks, RunTicks; // (RULIDOT_CPU_TIMES=1)
         public ulong FlushFrom;
         private readonly byte* _mem;
         private readonly ulong _memSize;
@@ -613,8 +613,8 @@ public sealed unsafe partial class KernelCpu : IDisposable
             return true;
         }
 
-        // (diagnostics: NUNKERNEL_CPU_TIMES=1 times the engine and kw_run as a whole)
-        private static readonly bool s_times = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_TIMES") == "1";
+        // (diagnostics: RULIDOT_CPU_TIMES=1 times the engine and kw_run as a whole)
+        private static readonly bool s_times = Environment.GetEnvironmentVariable("RULIDOT_CPU_TIMES") == "1";
 
         /// <summary>kw_run: runs guest code from regs until an event, which is the result.</summary>
         public int Run(long regsAddress)

@@ -1,11 +1,11 @@
-# Nunkernel
+# Rulidot
 
-Nunkernel runs the Linux kernel of [unkernel](https://github.com/pithings/unkernel) (WebAssembly) on .NET (CoreCLR) by compiling it to CIL.
+Rulidot runs the Linux kernel of [unkernel](https://github.com/pithings/unkernel) (WebAssembly) on .NET (CoreCLR) by compiling it to CIL.
 The upstream JavaScript host is rewritten in C#, so Linux boots from managed code only: no Node.js, no Wasmtime, no native DLLs
 (the one exception is optional: OpenGL for the guest on Windows, through virglrenderer).
 
 ```text
-$ dotnet run --project src/Nunkernel.Cli -c Release
+$ dotnet run --project src/Rulidot.Cli -c Release
 [    0.000000] Linux version 7.3.8+ (unkernel@unkernel) (clang version 22.1.8 ...
 ...
 [    0.377477] kwblk: wda: 3 MiB, ro
@@ -66,9 +66,9 @@ Milestones M0–M7 of the design document work, and the precompiled kernel of M8
 - **.NET in the guest**: CoreCLR apps (threads, GC, P/Invoke, sockets, `Process.Start`, ...), Native AOT apps,
   ASP.NET Core (Kestrel, reached from the host through a forwarded port) and even the .NET SDK (`dotnet new`,
   `dotnet build`, `dotnet run`) run on the Debian image as linux-arm64 programs.
-- **Linux GUI apps**: a Wayland compositor in C# (`Nunkernel.Wayland`, platform-independent, without a UI of its own)
+- **Linux GUI apps**: a Wayland compositor in C# (`Rulidot.Wayland`, platform-independent, without a UI of its own)
   serves the guest's Wayland relay over vsock and reads the apps' buffers in place through kwshm (the guest's shared
-  memory device). On Windows, the desktop app (`Nunkernel.Desktop.Windows`, WPF) shows each app window as a window of
+  memory device). On Windows, the desktop app (`Rulidot.Desktop.Windows`, WPF) shows each app window as a window of
   its own, with menus and popups, the keyboard and mouse, high DPI and window controls. foot, GTK 3 and weston's
   clients run, and with the graphics card's 3D, GL apps render on the host's GPU (linux-dmabuf): Chromium composites
   and rasterizes there.
@@ -89,7 +89,7 @@ See [docs/architecture.md](docs/architecture.md).
 
 The kernel is in the repository: `kernel/unkernel.wasm`, upstream unkernel's kernel built from the source pinned in
 `upstream/manifest.json` without kwemu, upstream's emulator of the guest's CPU: the kernel's CPU is the engine of
-`kernel/cpu`, built with the rest (`Nunkernel.Kernel.Cpu.dll`) and put into the kernel's saved assemblies, which the kernel calls through imports
+`kernel/cpu`, built with the rest (`Rulidot.Kernel.Cpu.dll`) and put into the kernel's saved assemblies, which the kernel calls through imports
 ([kernel/SOURCE.md](kernel/SOURCE.md)); and
 `kernel/unkernel.cil.dll`, that kernel compiled to CIL (`kernel/unkernel.smp.cil.dll` is the same for the SMP kernel
 of the same build, which the kernel file carries as a patch and `--cpus` above 1 runs; `eng/update-kernel` saves
@@ -97,13 +97,13 @@ both). They are GPL-2.0 (see [License](#license)).
 `eng/build-kernel.sh` builds the kernel from source (Linux; see [kernel/SOURCE.md](kernel/SOURCE.md)). Upstream's own
 kernel, which has kwemu in it and asks its host to serve kwemu's JIT, does not run on this host any more.
 
-The saved CIL is tied to the source of `src/Nunkernel.Runtime`. After that changes, the kernel is compiled at
+The saved CIL is tied to the source of `src/Rulidot.Runtime`. After that changes, the kernel is compiled at
 start-up as before, until `eng/update-kernel.sh` (or `eng/update-kernel.ps1`) saves it again.
 Distro images are downloaded on first use from the matching upstream release and kept in a cache directory
-(`~/.cache/nunkernel`, `%LOCALAPPDATA%\Nunkernel\cache` on Windows, or `NUNKERNEL_CACHE_DIR`).
+(`~/.cache/rulidot`, `%LOCALAPPDATA%\Rulidot\cache` on Windows, or `RULIDOT_CACHE_DIR`).
 Precompiled kernels (`--precompile`) go to the same cache. They are built with crossgen2 of the running runtime's version
 (the `Microsoft.NETCore.App.Crossgen2.<rid>` package), taken from the NuGet packages folder or downloaded once from nuget.org
-(`NUNKERNEL_CROSSGEN2` points at another crossgen2 executable).
+(`RULIDOT_CROSSGEN2` points at another crossgen2 executable).
 
 OpenGL for the guest (optional, Windows only) needs the native virglrenderer, which the repository does not carry:
 
@@ -116,13 +116,13 @@ The script (`eng/fetch-virglrenderer.sh` does the same from a POSIX shell) downl
 1.3 MB an architecture), checks their SHA-256 and puts the three DLLs and their licenses into
 `artifacts/virglrenderer/win-x64` and `artifacts/virglrenderer/win-arm64` (name one to fetch only that:
 `eng/fetch-virglrenderer.ps1 win-arm64`). A build after that copies them next to the apps (`runtimes/<rid>/native`),
-and a process loads its own architecture's. `NUNKERNEL_VIRGLRENDERER` names another directory to load them from.
+and a process loads its own architecture's. `RULIDOT_VIRGLRENDERER` names another directory to load them from.
 Without the library everything else works as before, and the guest renders in software.
 
 ## Usage
 
 ```bash
-dotnet run --project src/Nunkernel.Cli -c Release
+dotnet run --project src/Rulidot.Cli -c Release
 ```
 
 As upstream's CLI, it boots Alpine with networking by default. Started from a terminal, the CLI is interactive.
@@ -161,24 +161,24 @@ As upstream's CLI, it boots Alpine with networking by default. Started from a te
 | `--save-assembly PATH` | Compile the kernel to CIL, save it as an assembly and exit (what `eng/update-kernel` does for `kernel/unkernel.cil.dll`); with `--no-kernel-split`, with every function whole; with `--cpus` above 1, the SMP kernel (`kernel/unkernel.smp.cil.dll`) |
 
 ```bash
-dotnet run --project src/Nunkernel.Cli -c Release -- --exec 'cat /etc/os-release; id'
+dotnet run --project src/Rulidot.Cli -c Release -- --exec 'cat /etc/os-release; id'
 ```
 
 ```bash
-dotnet run --project src/Nunkernel.Cli -c Release -- --distro none --data data.img
+dotnet run --project src/Rulidot.Cli -c Release -- --distro none --data data.img
 ```
 
 ```bash
-dotnet run --project src/Nunkernel.Cli -c Release -- --mount .:/work --exec 'ls -la /work'
+dotnet run --project src/Rulidot.Cli -c Release -- --mount .:/work --exec 'ls -la /work'
 ```
 
 ```bash
-dotnet run --project src/Nunkernel.Cli -c Release -- --mount .:/work --command /usr/local/bin/hostgit=git --exec 'cd /work && hostgit log -1 --oneline'
+dotnet run --project src/Rulidot.Cli -c Release -- --mount .:/work --command /usr/local/bin/hostgit=git --exec 'cd /work && hostgit log -1 --oneline'
 ```
 
 ```bash
-dotnet run --project src/Nunkernel.Cli -c Release -- --data data.img --mount work:/work --input 'echo hello > /tmp/note\n{4}{suspend=alpine.snap}'
-dotnet run --project src/Nunkernel.Cli -c Release -- --data data.img --mount work:/work --restore alpine.snap --exec 'cat /tmp/note; ls /work'
+dotnet run --project src/Rulidot.Cli -c Release -- --data data.img --mount work:/work --input 'echo hello > /tmp/note\n{4}{suspend=alpine.snap}'
+dotnet run --project src/Rulidot.Cli -c Release -- --data data.img --mount work:/work --restore alpine.snap --exec 'cat /tmp/note; ls /work'
 ```
 
 A writable `--disk` or `--data` image gets an `IMAGE.kwsnap` next to it with its write generation, the first time a
@@ -198,7 +198,7 @@ globalization (the images have no ICU) and mount the output:
 
 ```bash
 dotnet publish MyApp -c Release -r linux-arm64 --self-contained -p:InvariantGlobalization=true -o out
-dotnet run --project src/Nunkernel.Cli -c Release -- --distro debian --mem 1024 --mount out:/app:ro --exec /app/MyApp
+dotnet run --project src/Rulidot.Cli -c Release -- --distro debian --mem 1024 --mount out:/app:ro --exec /app/MyApp
 ```
 
 `--precompile` makes such programs start several times faster. `eng/build-guest-aot.sh` shows a Native AOT cross build
@@ -208,13 +208,13 @@ dotnet run --project src/Nunkernel.Cli -c Release -- --distro debian --mem 1024 
 ### Linux GUI apps (Windows)
 
 ```powershell
-dotnet run --project src/Nunkernel.Desktop.Windows -c Release -- --run-root "apt-get update && apt-get install -y foot gtk-3-examples" --run foot
+dotnet run --project src/Rulidot.Desktop.Windows -c Release -- --run-root "apt-get update && apt-get install -y foot gtk-3-examples" --run foot
 ```
 
 The desktop app for Windows boots Debian with the Wayland relay (`kw.wayland=1`), kwshm and the network, and opens a window with
 the guest's console log and a command box: a command runs in the guest as `user` with the Wayland environment
 (`apt-get ...` runs as root), and each window the app opens shows up as a window of its own on the Windows desktop.
-Installed packages stay on the data disk (`%LOCALAPPDATA%\Nunkernel\desktop\debian-data.img`), and the log is written
+Installed packages stay on the data disk (`%LOCALAPPDATA%\Rulidot\desktop\debian-data.img`), and the log is written
 next to it (`desktop.log`).
 
 GL apps render on the host's GPU once `eng/fetch-virglrenderer.ps1` has fetched virglrenderer (see
@@ -234,14 +234,14 @@ rasterization on `virgl`. Without the library, or with `--no-gl`, apps render in
 | `--no-precompile` | Run the kernel compiled at start-up instead of the precompiled one |
 | `--no-gl` | No graphics card for the guest: GL apps render in software (by default they render on the host's GPU when virglrenderer is there) |
 | `--verbose` | Log the compositor's protocol traces (window, pointer and state changes) |
-| `--control` | Listen on the named pipe `nunkernel-desktop` for commands from scripts: `run`, `exec CMD`, `windows`, `screenshot DIR`, `stats`, `counters`, `type TEXT`, `key NAME`, `click X Y`, `wheel X Y VALUE120 [COUNT [INTERVAL]]` |
+| `--control` | Listen on the named pipe `rulidot-desktop` for commands from scripts: `run`, `exec CMD`, `windows`, `screenshot DIR`, `stats`, `counters`, `type TEXT`, `key NAME`, `click X Y`, `wheel X Y VALUE120 [COUNT [INTERVAL]]` |
 
 ### As a library
 
 ```csharp
-using Nunkernel;
-using Nunkernel.Host;
-using Nunkernel.Networking;
+using Rulidot;
+using Rulidot.Host;
+using Rulidot.Networking;
 
 string alpine = await DistroImages.FetchAsync("alpine");
 using var network = new NetStack(new NetStackOptions { HostLoopback = true });
@@ -312,7 +312,7 @@ The guest runs on a guarded memory by default (`GuardedMemory`): 8 GiB of addres
 memory accesses need no bounds checks. `GuardedMemory = false` checks every access instead, slower, but a kernel bug
 then ends the machine with a trap rather than the process with an access violation.
 On Linux that memory asks for large pages (transparent huge pages; 7% off the boot of the .NET SDK benchmark where the
-system gives them on request); `NUNKERNEL_HUGEPAGES=0` in the environment leaves the request out.
+system gives them on request); `RULIDOT_HUGEPAGES=0` in the environment leaves the request out.
 The repository's apps are built without dynamic PGO (`<TieredPGO>false</TieredPGO>` in the project file), which the
 runtime's compile of kwemu's interpreter did better without when the kernel had kwemu (6% off the same boot with
 `Precompile`); a host of your own gets that by setting the property in its project.
@@ -342,15 +342,15 @@ Pulling OCI (Docker) images and running them, each container in a Linux machine 
 Docker Engine API daemon (for the docker CLI, Testcontainers and Aspire) and a Docker-like CLI, `nunc`: the design,
 what was checked on the guest kernel and the milestones are in [docs/containers.md](docs/containers.md). So far
 images are pulled (their linux/arm64 variants, from Docker Hub, ghcr.io, mcr.microsoft.com and other registries,
-with the credentials of `docker login`) and kept in a store (`NUNKERNEL_CONTAINERS_DIR`, default
-`~/.local/share/nunkernel/containers`), each layer made an erofs image that every container's root shares (under
+with the credentials of `docker login`) and kept in a store (`RULIDOT_CONTAINERS_DIR`, default
+`~/.local/share/rulidot/containers`), each layer made an erofs image that every container's root shares (under
 an overlay), and containers run, each in a helper process of its own (so they outlive the command that starts
 them), with volumes, bind mounts and tmpfs, files copied in and out, published TCP and UDP ports, networks on which
 containers reach each other by name, alias and address (TCP and UDP), terminals (`-it`), health checks and restart policies; the daemon serves the Docker Engine API to the `docker` CLI,
 to Testcontainers and to Aspire:
 
 ```bash
-alias nunc='dotnet run --project src/Nunkernel.Containers.Cli -c Release --'
+alias nunc='dotnet run --project src/Rulidot.Containers.Cli -c Release --'
 nunc pull redis:7-alpine
 nunc images
 nunc run --rm alpine sh -c 'cat /etc/os-release; id'
@@ -375,19 +375,19 @@ by the daemon itself):
 
 ```bash
 nunc daemon &                  # prints DOCKER_HOST, keeps a helper with the kernel loaded ready; containers go on after it ends
-export DOCKER_HOST=unix://$HOME/.local/share/nunkernel/containers/run/docker.sock
+export DOCKER_HOST=unix://$HOME/.local/share/rulidot/containers/run/docker.sock
 docker run --rm -p 8080:80 -d --name web nginx:alpine && curl -s localhost:8080 | head -4
 docker exec web nginx -v; docker logs web; docker rm -f web
 dotnet test                    # Testcontainers finds the daemon through DOCKER_HOST
 ```
 
 Aspire, through the `docker` CLI pointed at the daemon, with the container tunnel off (containers reach the host's
-processes at `host.docker.internal`); `samples/Nunkernel.Containers.AspireCheck` is an AppHost that checks Redis,
+processes at `host.docker.internal`); `samples/Rulidot.Containers.AspireCheck` is an AppHost that checks Redis,
 PostgreSQL, nginx and name resolution between its containers by itself:
 
 ```bash
 export ASPIRE_CONTAINER_RUNTIME=docker ASPIRE_ENABLE_CONTAINER_TUNNEL=false
-cd samples/Nunkernel.Containers.AspireCheck && aspire run
+cd samples/Rulidot.Containers.AspireCheck && aspire run
 ```
 
 From .NET:
@@ -409,22 +409,22 @@ var ping = await redis.ExecAsync(["redis-cli", "ping"]);
 
 | Project | Contents |
 |---|---|
-| `src/Nunkernel.Runtime` | Wasm parser, Wasm-to-CIL compiler (Reflection.Emit, dynamic or saved assemblies), linear memory, instantiation |
-| `src/Nunkernel.Host` | The kernel host: WASI, unkernel imports, task switching, IRQs, console, devices (block, vsock, 9p, network, shared memory, virtio-gpu) |
-| `src/Nunkernel` | The public API: `LinuxMachine`, guest programs, port forwarding, mounts, distro images, the kernel precompiler |
-| `src/Nunkernel.Cli` | The console CLI |
-| `src/Nunkernel.Containers` | Containers (docs/containers.md): image references, the registry client, the image store, sandboxes (a machine per container) and its guest agent, volumes, networks |
-| `src/Nunkernel.Containers.Cli` | `nunc`, the Docker-like CLI for containers (images, containers, volumes, networks, `cp`, `daemon`) |
-| `src/Nunkernel.Containers.DockerApi` | The Docker Engine API daemon (an HTTP/1.1 server of its own on a Unix socket, a named pipe or TCP), with Testcontainers' Ryuk emulated |
-| `src/Nunkernel.Wayland` | A Wayland compositor for the apps behind the guest's relay: the relay's link protocol, the Wayland protocols, buffers, input; platform-independent, no UI |
-| `src/Nunkernel.Desktop.Windows` | The desktop app for Windows (WPF): boots the guest, serves its Wayland relay, a window per app window |
-| `src/Nunkernel.Tools.Inspect` | Prints the imports, exports and instruction statistics of a Wasm module as JSON |
-| `tests/Nunkernel.Runtime.Test` | Compiler unit tests (Wasm modules built in C#) |
-| `tests/Nunkernel.Host.Test` | Task switcher, block device, vsock, 9p backend, network stack, virtio transport, graphics card and snapshot format unit tests |
-| `tests/Nunkernel.Test` | Integration tests that boot the kernel (skipped without the kernel), and the host commands' sessions against a scripted kwcmd |
-| `tests/Nunkernel.Containers.Test` | Containers tests: references, credentials, pulls against a registry in memory, containers in real machines, networks, the Docker Engine API with raw requests and Testcontainers (skipped without the kernel) |
-| `samples/Nunkernel.Containers.AspireCheck` | An Aspire AppHost that checks itself against `nunc daemon` (not in the solution: it needs the Aspire CLI and the `docker` CLI) |
-| `tests/Nunkernel.Wayland.Test` | Compositor unit tests against a scripted relay (no guest) |
+| `src/Rulidot.Runtime` | Wasm parser, Wasm-to-CIL compiler (Reflection.Emit, dynamic or saved assemblies), linear memory, instantiation |
+| `src/Rulidot.Host` | The kernel host: WASI, unkernel imports, task switching, IRQs, console, devices (block, vsock, 9p, network, shared memory, virtio-gpu) |
+| `src/Rulidot` | The public API: `LinuxMachine`, guest programs, port forwarding, mounts, distro images, the kernel precompiler |
+| `src/Rulidot.Cli` | The console CLI |
+| `src/Rulidot.Containers` | Containers (docs/containers.md): image references, the registry client, the image store, sandboxes (a machine per container) and its guest agent, volumes, networks |
+| `src/Rulidot.Containers.Cli` | `nunc`, the Docker-like CLI for containers (images, containers, volumes, networks, `cp`, `daemon`) |
+| `src/Rulidot.Containers.DockerApi` | The Docker Engine API daemon (an HTTP/1.1 server of its own on a Unix socket, a named pipe or TCP), with Testcontainers' Ryuk emulated |
+| `src/Rulidot.Wayland` | A Wayland compositor for the apps behind the guest's relay: the relay's link protocol, the Wayland protocols, buffers, input; platform-independent, no UI |
+| `src/Rulidot.Desktop.Windows` | The desktop app for Windows (WPF): boots the guest, serves its Wayland relay, a window per app window |
+| `src/Rulidot.Tools.Inspect` | Prints the imports, exports and instruction statistics of a Wasm module as JSON |
+| `tests/Rulidot.Runtime.Test` | Compiler unit tests (Wasm modules built in C#) |
+| `tests/Rulidot.Host.Test` | Task switcher, block device, vsock, 9p backend, network stack, virtio transport, graphics card and snapshot format unit tests |
+| `tests/Rulidot.Test` | Integration tests that boot the kernel (skipped without the kernel), and the host commands' sessions against a scripted kwcmd |
+| `tests/Rulidot.Containers.Test` | Containers tests: references, credentials, pulls against a registry in memory, containers in real machines, networks, the Docker Engine API with raw requests and Testcontainers (skipped without the kernel) |
+| `samples/Rulidot.Containers.AspireCheck` | An Aspire AppHost that checks itself against `nunc daemon` (not in the solution: it needs the Aspire CLI and the `docker` CLI) |
+| `tests/Rulidot.Wayland.Test` | Compositor unit tests against a scripted relay (no guest) |
 | `tests/guest` | .NET programs for the guest (runtime checks, an ASP.NET Core app), built into `artifacts/guest` |
 | `kernel/` | The kernel (`unkernel.wasm`: upstream's, built with the patches in `patches/`) and its CIL (`unkernel.cil.dll`, and `unkernel.smp.cil.dll` for several CPUs), GPL-2.0, with where their source is (`SOURCE.md`) |
 | `upstream/manifest.json` | The upstream commit and release the kernel is built from, and hashes |
@@ -445,7 +445,7 @@ and are skipped elsewhere.
 
 ## License
 
-Nunkernel's own code is under the [MIT license](LICENSE). Everything that comes from elsewhere keeps its upstream
+Rulidot's own code is under the [MIT license](LICENSE). Everything that comes from elsewhere keeps its upstream
 license; [THIRD-PARTY.md](THIRD-PARTY.md) lists what and where:
 
 - Parts of the host are ports of upstream unkernel's JavaScript SDK (MIT, © Pooya Parsa); its notice is in

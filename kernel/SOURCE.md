@@ -2,11 +2,11 @@
 
 | File | What | License |
 |---|---|---|
-| `unkernel.wasm` | The kernel Nunkernel runs: upstream unkernel's kernel, built from source without kwemu, upstream's emulator of the guest's CPU: the kernel's end of its contract with its CPU (`cpu/kw_emu.c`) is linked in kwemu's place; and with a driver of Nunkernel's own (`patches/`). With the base initramfs, the command line and the data disk template of an upstream release, and the SMP kernel of the same build as a patch. The commits, the release and the SHA-256 are in [../upstream/manifest.json](../upstream/manifest.json) | GPL-2.0-only |
-| `unkernel.cil.dll` | `unkernel.wasm` compiled to CIL by Nunkernel's compiler (`KernelAssembly.SaveAsync`, for a guarded memory, the functions too large for the JIT split), with the kernel's CPU of `cpu/` in the same assembly (`eng/update-kernel`) | GPL-2.0-only (the CPU's part GPL-2.0-or-later) |
+| `unkernel.wasm` | The kernel Rulidot runs: upstream unkernel's kernel, built from source without kwemu, upstream's emulator of the guest's CPU: the kernel's end of its contract with its CPU (`cpu/kw_emu.c`) is linked in kwemu's place; and with a driver of Rulidot's own (`patches/`). With the base initramfs, the command line and the data disk template of an upstream release, and the SMP kernel of the same build as a patch. The commits, the release and the SHA-256 are in [../upstream/manifest.json](../upstream/manifest.json) | GPL-2.0-only |
+| `unkernel.cil.dll` | `unkernel.wasm` compiled to CIL by Rulidot's compiler (`KernelAssembly.SaveAsync`, for a guarded memory, the functions too large for the JIT split), with the kernel's CPU of `cpu/` in the same assembly (`eng/update-kernel`) | GPL-2.0-only (the CPU's part GPL-2.0-or-later) |
 | `unkernel.smp.cil.dll` | The SMP kernel that `unkernel.wasm` carries as a patch (its custom section `unkernel.kernel.smp.kwpatch`, applied by `KernelPatch`), compiled to CIL the same way | GPL-2.0-only |
-| `cpu/` | The kernel's CPU for guest code, in source: Nunkernel's engine, which runs the guest's code where upstream's kernel has kwemu, built as `Nunkernel.Kernel.Cpu.dll`; and `cpu/kw_emu.c`, by which the kernel calls it | GPL-2.0-or-later |
-| `patches/` | Nunkernel's changes to unkernel's sources, as patches to the pinned commit: the size of a CPU's block, and a driver added to Linux (rlcdev) | GPL-2.0-or-later, as the file of unkernel it changes |
+| `cpu/` | The kernel's CPU for guest code, in source: Rulidot's engine, which runs the guest's code where upstream's kernel has kwemu, built as `Rulidot.Kernel.Cpu.dll`; and `cpu/kw_emu.c`, by which the kernel calls it | GPL-2.0-or-later |
+| `patches/` | Rulidot's changes to unkernel's sources, as patches to the pinned commit: the size of a CPU's block, and a driver added to Linux (rlcdev) | GPL-2.0-or-later, as the file of unkernel it changes |
 | `COPYING` | The text of the GNU General Public License, version 2 | |
 
 The binaries are covered by the GNU General Public License, version 2 ([COPYING](COPYING)). See
@@ -19,7 +19,7 @@ functions (`include/kw_emu.h` upstream: `kw_cpu_init`, `kw_run`, `kw_set_pgd`, t
 others; the register file, the events, the page tables). The repository's kernel has no kwemu. Its CPU is `cpu/`:
 an engine that answers the same contract by translating the guest's AArch64 code to the host's machine code or to
 CIL, and by an interpreter of its own for everything ([../docs/guest-cpu-engine.md](../docs/guest-cpu-engine.md)).
-It is a part of the kernel, written by Nunkernel's author from the architecture's description and kwemu's
+It is a part of the kernel, written by Rulidot's author from the architecture's description and kwemu's
 interface, with none of kwemu's code, and is under GPL-2.0-or-later like kwemu.
 
 The kernel's Wasm and its CPU meet in `cpu/kw_emu.c`, which is linked into the kernel where upstream links kwemu
@@ -29,10 +29,10 @@ has what the kernel's host and the kernel's CPU say to each other, as exports of
 `kw_emu_text`, `kw_emu_close`, with a page of the kernel's memory for the words): a host knows the kernel by its
 imports and exports, and nothing of its CPU.
 
-The CPU is not in `unkernel.wasm`. It is built from `cpu/` as an assembly, `Nunkernel.Kernel.Cpu.dll`, and
+The CPU is not in `unkernel.wasm`. It is built from `cpu/` as an assembly, `Rulidot.Kernel.Cpu.dll`, and
 `eng/update-kernel` puts that assembly into the kernel's saved ones (`unkernel.cil.dll`, `unkernel.smp.cil.dll`):
 the kernel and its CPU are one file there, in which the kernel's code calls its CPU's (the imports of `kw_emu`
-are calls of `Nunkernel.GuestCpu.KwEmu`'s methods, compiled so), and the host binds nothing of it. The assembly of its
+are calls of `Rulidot.GuestCpu.KwEmu`'s methods, compiled so), and the host binds nothing of it. The assembly of its
 own still lies beside the application, for a kernel that is compiled when the machine starts and has no saved
 assembly to be in.
 
@@ -55,7 +55,7 @@ Until the kernel was built without kwemu, `patches/` held six changes to kwemu i
 table, a later compile threshold, the interpreter's loop apart from its cold paths, a larger exec TLB, the next
 block read ahead, shared data-TLB lookups in compiled code). They went with kwemu; the repository's history has
 them, and [../docs/dotnet-guest-performance.md](../docs/dotnet-guest-performance.md) what each was measured to
-give. Upstream's own kernel, which has kwemu in it, does not run on Nunkernel's host any more: the host serves no
+give. Upstream's own kernel, which has kwemu in it, does not run on Rulidot's host any more: the host serves no
 JIT of kwemu's.
 
 ## Corresponding source
@@ -67,7 +67,7 @@ The complete corresponding source of `unkernel.wasm` is:
   contract with the kernel's CPU (`include/kw_emu.h`), the patched toolchain (`kernel/patches/llvm`,
   `kernel/tools`) and the scripts that build the kernel (`kernel/build.sh`). (kwemu, in its `src/`, is no part of
   this kernel.)
-- **Nunkernel's patch** to that commit, [patches/](patches/), **the kernel's end of its CPU**,
+- **Rulidot's patch** to that commit, [patches/](patches/), **the kernel's end of its CPU**,
   [cpu/kw_emu.c](cpu/kw_emu.c), which is linked into it, and the script that builds the file from all of this, [../eng/build-kernel.sh](../eng/build-kernel.sh).
 - **Linux** 7.3.8, the stable release from <https://www.kernel.org/>, to which unkernel's patches apply.
 - For the base initramfs, the command line and the data disk template, which are taken as they are from
@@ -80,8 +80,8 @@ The CPU that the kernel calls through `cpu/kw_emu.c` is in source beside it, in 
 
 The corresponding source of `unkernel.cil.dll` and `unkernel.smp.cil.dll` is the source of `unkernel.wasm` above
 together with this repository at the same commit: they are built from `unkernel.wasm` (the SMP kernel is the same
-source tree built with `CONFIG_SMP`, carried in the file as a patch) by `src/Nunkernel.Runtime` and
-`src/Nunkernel.Host` (`KernelPatch`) with `eng/update-kernel.sh` (or `eng/update-kernel.ps1`).
+source tree built with `CONFIG_SMP`, carried in the file as a patch) by `src/Rulidot.Runtime` and
+`src/Rulidot.Host` (`KernelPatch`) with `eng/update-kernel.sh` (or `eng/update-kernel.ps1`).
 
 ## Building
 
@@ -122,8 +122,8 @@ patch).
    `unkernel.cil.dll` and `unkernel.smp.cil.dll` again.
 4. Commit `kernel/` and `upstream/manifest.json`.
 
-`unkernel.cil.dll` and `unkernel.smp.cil.dll` are tied to the source of `src/Nunkernel.Runtime`: after any change to
-it, the files are stale and Nunkernel compiles the kernel at start-up as it would without them (the integration tests
+`unkernel.cil.dll` and `unkernel.smp.cil.dll` are tied to the source of `src/Rulidot.Runtime`: after any change to
+it, the files are stale and Rulidot compiles the kernel at start-up as it would without them (the integration tests
 `TheRepositorysKernelAssemblyIsCurrent` and `TheRepositorysSmpKernelAssemblyIsCurrent` report that as skipped). Save
 them again with `eng/update-kernel` when they should be current, typically for a release, rather than with every
 change: each version stays in the history.

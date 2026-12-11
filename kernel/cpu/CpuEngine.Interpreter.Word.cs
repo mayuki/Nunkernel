@@ -4,7 +4,7 @@ using System.Buffers.Binary;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 
-namespace Nunkernel.GuestCpu;
+namespace Rulidot.GuestCpu;
 
 // The interpreter's instructions from their words, one a call: integer code, branches, loads and stores decoded
 // as they are run, and the rest of the instruction set behind them (CpuEngine.Interpreter.Rare.cs). It is what the

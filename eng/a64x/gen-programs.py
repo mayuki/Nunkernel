@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# Makes tests/Nunkernel.GuestCpu.Test/Programs.cs from Programs.s (needs aarch64-linux-gnu binutils):
-#   python3 eng/a64x/gen-programs.py tests/Nunkernel.GuestCpu.Test
+# Makes tests/Rulidot.GuestCpu.Test/Programs.cs from Programs.s (needs aarch64-linux-gnu binutils):
+#   python3 eng/a64x/gen-programs.py tests/Rulidot.GuestCpu.Test
 import re, subprocess, sys, tempfile, os
 
 d = sys.argv[1]
@@ -29,7 +29,7 @@ for at in sorted(words):
 if run: runs.append(run)
 labels = [(a, n) for a, n in labels if not n.startswith('Pad')]
 
-out = ['// Made by eng/a64x/gen-programs.py from Programs.s: do not edit.', '', 'namespace Nunkernel.GuestCpu.Test;', '',
+out = ['// Made by eng/a64x/gen-programs.py from Programs.s: do not edit.', '', 'namespace Rulidot.GuestCpu.Test;', '',
        '/// <summary>The machine code of Programs.s, in runs by their offsets, and where each program starts.</summary>', 'internal static class Programs', '{']
 for a, n in labels: out.append(f'    public const int {n} = 0x{a:x};')
 out += ['', '    public static readonly (int At, uint[] Words)[] Runs =', '    [']

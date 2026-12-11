@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>nunc</AssemblyName>
+    <RootNamespace>Rulidot.Containers.Cli</RootNamespace>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <!-- As the main CLI: no dynamic PGO for the kernel's interpreter (docs/architecture.md, Huge functions) -->
+    <TieredPGO>false</TieredPGO>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Using Include="Rulidot.Containers.DockerApi" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="System.CommandLine" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Rulidot.Containers\Rulidot.Containers.csproj" />
+    <ProjectReference Include="..\Rulidot.Containers.DockerApi\Rulidot.Containers.DockerApi.csproj" />
+  </ItemGroup>
+
+</Project>

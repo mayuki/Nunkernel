@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Runs the benchmarks under qemu-system-aarch64 (TCG, one vCPU, one TCG thread): boots Debian's arm64 "nocloud" image
-# and works in a chroot of the Debian root that Nunkernel's guest uses.
+# and works in a chroot of the Debian root that Rulidot's guest uses.
 #   qemu-system.py DIR [CPU]
 # DIR holds nocloud.qcow2 (cloud.debian.org, debian-13-nocloud-arm64.qcow2), root.img (ext4 of the unpacked
 # debian.erofs: mke2fs -t ext4 -d ROOT root.img) and sdk.img (ext4 of the linux-arm64 SDK with sdk-bench.sh, kb.a64

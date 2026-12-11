@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Fetches the native libraries guest GL needs on Windows (virglrenderer, libepoxy and winpthreads: the MSYS2 packages
 # pinned in eng/virglrenderer.txt) into artifacts/virglrenderer/RID, where the virtio-gpu device looks for them
-# (Nunkernel.Cli --gl, the desktop app). Each package is checked against its SHA-256; its licence is kept beside its
+# (Rulidot.Cli --gl, the desktop app). Each package is checked against its SHA-256; its licence is kept beside its
 # DLL. Usage: eng/fetch-virglrenderer.sh [RID...] (default: win-x64 and win-arm64; the process picks its own).
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

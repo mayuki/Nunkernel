@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Mayuki Sawatari
 using System.Runtime.InteropServices;
 
-namespace Nunkernel.GuestCpu;
+namespace Rulidot.GuestCpu;
 
 /// <summary>
 /// An arm64 CPU for the arm64 back end's code where the process's own CPU is another: Unicorn (libunicorn.so.2,

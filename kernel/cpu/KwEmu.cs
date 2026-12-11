@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Mayuki Sawatari
-namespace Nunkernel.GuestCpu;
+namespace Rulidot.GuestCpu;
 
 /// <summary>
 /// The kernel's imports of the module "kw_emu" (kernel/cpu/kw_emu.c: the functions of the contract with the
@@ -20,7 +20,7 @@ namespace Nunkernel.GuestCpu;
 /// assembly itself says which type its imports of the module are calls of, and a host asks the type only what it
 /// must know before it loads a kernel: <see cref="IsSupported"/>, <see cref="Unsupported"/> and
 /// <see cref="SourceHash"/>. Where the kernel is compiled when it starts and this is of an assembly beside the
-/// application, that assembly names the type (its metadata "Nunkernel.ImportProvider": the module, "=", this
+/// application, that assembly names the type (its metadata "Rulidot.ImportProvider": the module, "=", this
 /// type), and a host also asks it for the imports' functions and gives it the instance's memory
 /// (<see cref="Open"/>), which the kernel's code and state do there in the kernel's own assembly.
 /// </remarks>

@@ -1,4 +1,4 @@
-#:project ../src/Nunkernel/Nunkernel.csproj
+#:project ../src/Rulidot/Rulidot.csproj
 #:property TieredPGO=false
 #:property PublishAot=false
 #:property JsonSerializerIsReflectionEnabledByDefault=true
@@ -15,10 +15,10 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Text;
-using Nunkernel;
-using Nunkernel.Devices;
-using Nunkernel.Host;
-using Nunkernel.Runtime.Wasm;
+using Rulidot;
+using Rulidot.Devices;
+using Rulidot.Host;
+using Rulidot.Runtime.Wasm;
 
 string? distro = args.FirstOrDefault();
 string kernel = LinuxMachine.FindKernel() ?? throw new InvalidOperationException("no kernel (kernel/unkernel.wasm)");

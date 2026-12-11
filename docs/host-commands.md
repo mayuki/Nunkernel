@@ -10,7 +10,7 @@ It is built (milestones 1 to 4): `HostCommand`, `LinuxMachineOptions.Commands`, 
 (`HostCommandTable`) and the CLI's `--command`. [As built](#as-built) lists where the implementation departs from
 the design or adds to it. What is marked *verified* was first run in this repository's guest with a throwaway host
 side of the protocol, `eng/host-commands-spike.cs` (see [Reproducing](#reproducing)); the integration tests
-(`tests/Nunkernel.Test/HostCommandTests.cs`) check the same on the implementation.
+(`tests/Rulidot.Test/HostCommandTests.cs`) check the same on the implementation.
 
 ## In short
 
@@ -20,11 +20,11 @@ side of the protocol, `eng/host-commands-spike.cs` (see [Reproducing](#reproduci
   its stdin, stdout and stderr and ends with the exit status the host sends. `kwbox cmd sync NAME...` makes
   `/run/kw/bin/NAME -> /usr/bin/kwbox` for exactly the names given, and kwtty puts `/run/kw/bin` first on `PATH`.
   kwbox is in every root (the kw layer is the top lower layer of each distro's overlay, and the base shell's root
-  is the initramfs), so Alpine, Debian and the base shell all have it. What Nunkernel lacked was the host's half.
+  is the initramfs), so Alpine, Debian and the base shell all have it. What Rulidot lacked was the host's half.
 - **The host's half** is a port of upstream's `commands.ts`: a vsock listener on port 1020, one session per guest
   process, the wire format of kwcmd version 1 (kwtty's framing with six frame types of its own), and
   `kwbox cmd sync` run as root through kwtty whenever the set of names changes.
-- **What Nunkernel adds to upstream's design:** a C# API (`HostCommand`, `HostCommandContext`, `Stream`s,
+- **What Rulidot adds to upstream's design:** a C# API (`HostCommand`, `HostCommandContext`, `Stream`s,
   `TextReader`/`TextWriter`, a `CancellationToken` for a guest process that is gone), and **commands at absolute
   paths** such as `/bin/myapp`, not only names in `/run/kw/bin`: links known when the machine is created go into a
   second cpio archive appended to the initramfs where the root can take them (present from the first process,
@@ -163,8 +163,8 @@ guest's user, which the host cannot verify.
  your method: ValueTask<HostCommandResult> Handler(HostCommandContext context)
 ```
 
-The host side lives in `src/Nunkernel` (next to `GuestProcess`, whose `Kwtty` framing it shares), not in
-`Nunkernel.Host`: it needs `LinuxMachine` for kwtty (the sync), for the mounts (host paths) and for the context's
+The host side lives in `src/Rulidot` (next to `GuestProcess`, whose `Kwtty` framing it shares), not in
+`Rulidot.Host`: it needs `LinuxMachine` for kwtty (the sync), for the mounts (host paths) and for the context's
 `Machine`.
 
 ## The protocol (kwcmd, version 1)
@@ -286,12 +286,12 @@ as the container sees them. vsock is not namespaced, so kwcmd reaches the host f
 ## Host API
 
 The API follows `GuestProcess` and `GuestMount`: records for what is configured, a context object for a running
-call, `ValueTask`s, `Stream`s. All of it is in `Nunkernel`.
+call, `ValueTask`s, `Stream`s. All of it is in `Rulidot`.
 
 ### Commands and their registration
 
 ```csharp
-namespace Nunkernel;
+namespace Rulidot;
 
 /// <summary>A method of the host that the guest runs as a program: called once per guest process that runs it.</summary>
 public delegate ValueTask<HostCommandResult> HostCommandHandler(HostCommandContext context);
@@ -481,7 +481,7 @@ public static class HostCommandExtensions
 **System.CommandLine.** The repository's CLIs use System.CommandLine (3.0); a `RootCommand` maps onto a host
 command directly, since `Command.Parse(IReadOnlyList<string>)` takes the guest's arguments and
 `InvocationConfiguration` takes the output writers. `ProcessTerminationTimeout = null` keeps it from handling the
-host process's Ctrl-C, which is not the guest's. A sample, not part of `Nunkernel` (which does not reference the
+host process's Ctrl-C, which is not the guest's. A sample, not part of `Rulidot` (which does not reference the
 package):
 
 ```csharp
@@ -567,14 +567,14 @@ programs with arguments of its choosing, so it is opt-in, and the docs say so.
 
 ## The CLI
 
-`Nunkernel.Cli` cannot take C# methods, but it can expose host programs:
+`Rulidot.Cli` cannot take C# methods, but it can expose host programs:
 
 | Option | Description |
 |---|---|
 | `--command NAME\|PATH=PROGRAM` | A host command that runs the host program PROGRAM with the guest's arguments (`FromProcess`), the working directory mapped through `--mount` (the host's current directory otherwise), stdio relayed. Repeatable. It lets the guest run that host program with arguments of its choosing |
 
 ```bash
-dotnet run --project src/Nunkernel.Cli -c Release -- --mount .:/work --command /usr/local/bin/hostgit=git --exec 'cd /work && hostgit log -1 --oneline'
+dotnet run --project src/Rulidot.Cli -c Release -- --mount .:/work --command /usr/local/bin/hostgit=git --exec 'cd /work && hostgit log -1 --oneline'
 ```
 
 ## Containers
@@ -648,31 +648,31 @@ What the implementation does beyond the design above, or otherwise:
 
 | File | Contents |
 |---|---|
-| `src/Nunkernel/HostCommand.cs` | `HostCommand`, `HostCommandHandler`, `HostCommandResult`, `HostCommandTerminal`, `HostCommandException`, the name and path rules |
-| `src/Nunkernel/HostCommandContext.cs` | The context, its stdin stream (pull, keeps the rest of a frame for the next read, a cancelled read keeps the answer for the next), output streams (16 KiB frames under the session's send lock), text readers and writers, `TryGetHostPath` over `GuestMount` |
-| `src/Nunkernel/HostCommandTable.cs` | The listener on port 1020, the session cap, the table, syncs and the run-time link script (serialized, over `ExecuteAsync` as root), boot gating, snapshot record and restore |
-| `src/Nunkernel/HostCommandSession.cs` | One connection: ARG/ENV/START, ERROR, running the handler, EXIT, logging |
-| `src/Nunkernel/GuestProcess.cs` | `Kwtty` gains kwcmd's frame types (START 1, STDIN 9, ARG 10, ENV 11); the framing is shared |
-| `src/Nunkernel/Initramfs.cs` | A newc writer (`InitramfsArchive`: directories, files, symlinks) and the list of names in an archive, for the boot links; the containers' generated initramfs (their design's sandbox section) can use it too |
-| `src/Nunkernel/LinuxMachine.cs` | `Commands` option and property; the initramfs appended at start; `SpawnAsync` waits for the first sync |
-| `src/Nunkernel/HostCommandExtensions.cs` | The extension members, `FromProcess` |
-| `src/Nunkernel.Host/KernelSnapshot.cs` | `VsockSnapshot.Commands` (names, paths, which were boot links or bind mounts) |
-| `src/Nunkernel.Cli/Program.cs` | `--command` |
+| `src/Rulidot/HostCommand.cs` | `HostCommand`, `HostCommandHandler`, `HostCommandResult`, `HostCommandTerminal`, `HostCommandException`, the name and path rules |
+| `src/Rulidot/HostCommandContext.cs` | The context, its stdin stream (pull, keeps the rest of a frame for the next read, a cancelled read keeps the answer for the next), output streams (16 KiB frames under the session's send lock), text readers and writers, `TryGetHostPath` over `GuestMount` |
+| `src/Rulidot/HostCommandTable.cs` | The listener on port 1020, the session cap, the table, syncs and the run-time link script (serialized, over `ExecuteAsync` as root), boot gating, snapshot record and restore |
+| `src/Rulidot/HostCommandSession.cs` | One connection: ARG/ENV/START, ERROR, running the handler, EXIT, logging |
+| `src/Rulidot/GuestProcess.cs` | `Kwtty` gains kwcmd's frame types (START 1, STDIN 9, ARG 10, ENV 11); the framing is shared |
+| `src/Rulidot/Initramfs.cs` | A newc writer (`InitramfsArchive`: directories, files, symlinks) and the list of names in an archive, for the boot links; the containers' generated initramfs (their design's sandbox section) can use it too |
+| `src/Rulidot/LinuxMachine.cs` | `Commands` option and property; the initramfs appended at start; `SpawnAsync` waits for the first sync |
+| `src/Rulidot/HostCommandExtensions.cs` | The extension members, `FromProcess` |
+| `src/Rulidot.Host/KernelSnapshot.cs` | `VsockSnapshot.Commands` (names, paths, which were boot links or bind mounts) |
+| `src/Rulidot.Cli/Program.cs` | `--command` |
 
 About 1,600 lines of C# (`HostCommandTable.cs` 630, `HostCommandContext.cs` 370), and 840 of tests.
 
 ## Tests
 
-- **Unit** (`tests/Nunkernel.Test/HostCommandSessionTests.cs`, no guest): the table's sessions against a scripted
+- **Unit** (`tests/Rulidot.Test/HostCommandSessionTests.cs`, no guest): the table's sessions against a scripted
   kwcmd on the host's end of vsock: arguments, environment (the last of a name wins), START's fields; ERROR for an
   unknown name and an old version, a reset for a START that is short or missing; the stdin pull (one STDIN for a
   DATA read in parts, nothing asked again at its end, a cancelled read keeping the answer); output in 16 KiB frames;
   EXIT for a signal, stderr and exit 1 for a throw; `Aborted` and `IOException` once the guest process is gone; the
   table before the start, an equal command, a stopped table, ENODEV and EADDRINUSE. The name and path rules, value
   equality, results. The newc writer and reader (later archives win, gzip, junk after), and where boot links go in
-  the base shell's root and in a distro's. `tests/Nunkernel.Host.Test/SnapshotTests.cs` round-trips
+  the base shell's root and in a distro's. `tests/Rulidot.Host.Test/SnapshotTests.cs` round-trips
   `VsockSnapshot.Commands` through the file format.
-- **Integration** (`tests/Nunkernel.Test/HostCommandTests.cs`, skipped without the kernel): arguments, environment,
+- **Integration** (`tests/Rulidot.Test/HostCommandTests.cs`, skipped without the kernel): arguments, environment,
   working directory and a boot link; a megabyte through stdin and stdout; a throw, a signal and an unknown name; a
   killed process and a closed pipe (`Aborted`, `IOException`); another user; a terminal's START; commands added and
   removed while the machine runs, by name and at a run-time path, and the dangling link after; a file refused, taken
@@ -725,5 +725,5 @@ runs every check of [What was checked](#what-was-checked) and prints what the gu
 Inspecting the guest's half needs no host side at all:
 
 ```bash
-dotnet run --project src/Nunkernel.Cli -c Release -- --distro none --no-net --user root --exec 'kwbox cmd sync myapp; ls -l /run/kw/bin; echo $PATH; myapp; echo rc=$?'
+dotnet run --project src/Rulidot.Cli -c Release -- --distro none --no-net --user root --exec 'kwbox cmd sync myapp; ls -l /run/kw/bin; echo $PATH; myapp; echo rc=$?'
 ```

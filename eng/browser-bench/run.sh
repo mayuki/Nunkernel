@@ -3,7 +3,7 @@
 # (Another workload: a browser). Speedometer (index.html?QUERY, default iterationCount=1) in headless Chromium on
 # Debian in the guest, for each host in turn, ROUNDS rounds (default 3) in a rotating order, LIMIT_S (default 3600)
 # for a run; then table.py's table. A HOST is
-#   nunkernel[:CHECKOUT]   Nunkernel from a checkout built in Release (default this one), with its own kernel
+#   rulidot[:CHECKOUT]   Rulidot from a checkout built in Release (default this one), with its own kernel
 #   engine[:CHECKOUT]      the same with --cpu-native, for a checkout from when the kernel had kwemu and the CPU
 #                          engine was an option (docs/guest-cpu-engine.md); this checkout's CLI has no such option
 #   node[:KERNEL]          upstream's npm CLI on Node.js, with the package's kernel or the file KERNEL
@@ -14,9 +14,9 @@
 # UNKERNEL_CLI, the package's dist/cli.mjs, for node hosts; NODE (default node); OUT, the logs' directory (default
 # artifacts/browser-bench/logs: NAME-rN.log, escapes stripped in NAME-rN.clean.log); DISTRO (default debian, a name
 # or an image file, for both hosts); MEM (default 2048); CPUS (default 1).
-# NUNKERNEL_OPTIONS: more options for the CLI of nunkernel and engine hosts (-v for the engine's counters).
-# Example: run.sh branch=nunkernel main=nunkernel:../nk-main node=node node6=node:kernel/unkernel.wasm
-#          run.sh kwemu=nunkernel engine=engine
+# RULIDOT_OPTIONS: more options for the CLI of rulidot and engine hosts (-v for the engine's counters).
+# Example: run.sh branch=rulidot main=rulidot:../nk-main node=node node6=node:kernel/unkernel.wasm
+#          run.sh kwemu=rulidot engine=engine
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
@@ -41,9 +41,9 @@ for a in "$@"; do
   name=${a%%=*} host=${a#*=}
   case $host in
     node:*) host=node:$(abs "${host#node:}") ;;
-    nunkernel:* | engine:*) host=${host%%:*}:$(cd "${host#*:}" && pwd) ;;
-    node | nunkernel | engine) ;;
-    *) echo "$a: a host is nunkernel[:CHECKOUT], engine[:CHECKOUT] or node[:KERNEL]" >&2; exit 2 ;;
+    rulidot:* | engine:*) host=${host%%:*}:$(cd "${host#*:}" && pwd) ;;
+    node | rulidot | engine) ;;
+    *) echo "$a: a host is rulidot[:CHECKOUT], engine[:CHECKOUT] or node[:KERNEL]" >&2; exit 2 ;;
   esac
   [ "${host%%:*}" = node ] && : "${UNKERNEL_CLI:?the dist/cli.mjs of the npm package unkernel}"
   names+=("$name") hosts+=("$host")
@@ -64,9 +64,9 @@ one() { # NAME HOST TAG
       --mount "$SPEEDOMETER:/sp:ro" --mount "$here:/bench:ro" --timeout $((limit + 600)) --input "$in") \
       > "$log" 2>&1 < /dev/null
   else
-    local -a more=(${NUNKERNEL_OPTIONS:-})
+    local -a more=(${RULIDOT_OPTIONS:-})
     [ "${2%%:*}" = engine ] && more+=(--cpu-native)
-    (cd "${arg:-$repo}" && python3 -I "$here/maxrss.py" dotnet src/Nunkernel.Cli/bin/Release/net10.0/Nunkernel.Cli.dll \
+    (cd "${arg:-$repo}" && python3 -I "$here/maxrss.py" dotnet src/Rulidot.Cli/bin/Release/net10.0/Rulidot.Cli.dll \
       --distro "$DISTRO" --precompile --mem "$MEM" --cpus "$CPUS" --data "$DATA" --snapshot --user root "${more[@]}" \
       --mount "$SPEEDOMETER:/sp:ro" --mount "$here:/bench:ro" --timeout $((limit + 600)) \
       --exec "python3 -I /bench/sp-run.py /sp '$query' $limit") > "$log" 2>&1 < /dev/null

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Mayuki Sawatari
-using static Nunkernel.GuestCpu.Arm64Asm;
+using static Rulidot.GuestCpu.Arm64Asm;
 
-namespace Nunkernel.GuestCpu;
+namespace Rulidot.GuestCpu;
 
 /// <summary>
 /// AArch64 user code for an arm64 host. A guest instruction is a host instruction, so the work is to decide what

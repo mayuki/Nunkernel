@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Mayuki Sawatari
-using static Nunkernel.GuestCpu.Asm;
+using static Rulidot.GuestCpu.Asm;
 
-namespace Nunkernel.GuestCpu;
+namespace Rulidot.GuestCpu;
 
 // Scalar floating point. The registers are in the register file; XMM0..XMM3 carry what an instruction works on.
 //

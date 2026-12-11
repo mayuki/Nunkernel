@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <!-- No dynamic PGO, as in Rulidot.Cli. -->
+    <TieredPGO>false</TieredPGO>
+    <Description>Linux GUI apps of a Rulidot guest as Windows windows: a WPF host for the Wayland compositor.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Rulidot\Rulidot.csproj" />
+    <ProjectReference Include="..\Rulidot.Wayland\Rulidot.Wayland.csproj" />
+  </ItemGroup>
+
+</Project>

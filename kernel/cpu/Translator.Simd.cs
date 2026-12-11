@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Mayuki Sawatari
 using System.Numerics;
-using static Nunkernel.GuestCpu.Asm;
+using static Rulidot.GuestCpu.Asm;
 
-namespace Nunkernel.GuestCpu;
+namespace Rulidot.GuestCpu;
 
 // AdvSIMD, the part that the guests at hand run: integer vectors as the host's (AVX2, 128 bits). An instruction is
 // decoded once, for its class and for its code: with emit false nothing is written.

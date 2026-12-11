@@ -6,7 +6,7 @@ using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.Intrinsics.X86;
 
-namespace Nunkernel.GuestCpu;
+namespace Rulidot.GuestCpu;
 
 // Data processing: what each instruction computes, as IL on the registers' locals. A method here first checks that
 // it has a translation for the word and returns false where it has none; with emit false it stops there.

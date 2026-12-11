@@ -3,7 +3,7 @@
 using System.Reflection;
 using System.Reflection.Emit;
 
-namespace Nunkernel.GuestCpu;
+namespace Rulidot.GuestCpu;
 
 // AdvSIMD's shifts by a register (SSHL, USHL and their rounded and saturating kin), its saturating shifts by an
 // immediate (narrowing too), SQXTN, UQXTN, SQXTUN, SQABS, SQNEG, SQDMULH, SQRDMULH, SUQADD and USQADD, of vectors

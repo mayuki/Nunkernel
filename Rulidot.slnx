@@ -1,0 +1,27 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Rulidot/Rulidot.csproj" />
+    <Project Path="src/Rulidot.Runtime/Rulidot.Runtime.csproj" />
+    <Project Path="kernel/cpu/Rulidot.Kernel.Cpu.csproj" />
+    <Project Path="src/Rulidot.Host/Rulidot.Host.csproj" />
+    <Project Path="src/Rulidot.Cli/Rulidot.Cli.csproj" />
+    <Project Path="src/Rulidot.Containers/Rulidot.Containers.csproj" />
+    <Project Path="src/Rulidot.Containers.Cli/Rulidot.Containers.Cli.csproj" />
+    <Project Path="src/Rulidot.Containers.DockerApi/Rulidot.Containers.DockerApi.csproj" />
+    <Project Path="src/Rulidot.Wayland/Rulidot.Wayland.csproj" />
+    <Project Path="src/Rulidot.Desktop.Windows/Rulidot.Desktop.Windows.csproj" />
+    <Project Path="src/Rulidot.Tools.Inspect/Rulidot.Tools.Inspect.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Rulidot.Containers.Test/Rulidot.Containers.Test.csproj" />
+    <Project Path="tests/Rulidot.GuestCpu.Test/Rulidot.GuestCpu.Test.csproj" />
+    <Project Path="tests/Rulidot.Host.Test/Rulidot.Host.Test.csproj" />
+    <Project Path="tests/Rulidot.Runtime.Test/Rulidot.Runtime.Test.csproj" />
+    <Project Path="tests/Rulidot.Test/Rulidot.Test.csproj" />
+    <Project Path="tests/Rulidot.Wayland.Test/Rulidot.Wayland.Test.csproj" />
+  </Folder>
+  <Folder Name="/tests/guest/">
+    <Project Path="tests/guest/Rulidot.GuestApp/Rulidot.GuestApp.csproj" />
+    <Project Path="tests/guest/Rulidot.GuestWeb/Rulidot.GuestWeb.csproj" />
+  </Folder>
+</Solution>

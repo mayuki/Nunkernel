@@ -1,8 +1,8 @@
 # Containers: research and design
 
-This document is the research and the design for running OCI (Docker) images on Nunkernel: pulling an image,
+This document is the research and the design for running OCI (Docker) images on Rulidot: pulling an image,
 running it as a container, and connecting that to the ecosystem through a Docker-compatible API, so that
-[Aspire](https://aspire.dev) and [Testcontainers for .NET](https://dotnet.testcontainers.org) can use Nunkernel in
+[Aspire](https://aspire.dev) and [Testcontainers for .NET](https://dotnet.testcontainers.org) can use Rulidot in
 place of Docker. Milestones 1 to 7 are built (see [Milestones](#milestones)): images, containers in helper
 processes, volumes and files, the Engine API daemon, networks, machines that are taken apart when they end (their
 kernel kept for the next one, and helper processes kept ready by the daemon), terminals (`run -it`, `attach`,
@@ -31,7 +31,7 @@ guest, with the commands in [Reproducing](#reproducing).
   enters new mount, PID, UTS and IPC namespaces (`unshare`), moves the root in place (`mount --move` and `chroot`:
   `pivot_root` is not allowed out of an initramfs) and runs the entrypoint as PID 1. `docker exec` is `nsenter`
   into those namespaces. Both run over kwtty, so stdio, exit status and signals use what `LinuxMachine` already has.
-- **Three layers of API.** A library (`Nunkernel.Containers`: images, containers, networks, volumes), a Docker
+- **Three layers of API.** A library (`Rulidot.Containers`: images, containers, networks, volumes), a Docker
   Engine API daemon on top of it (an HTTP/1.1 server of its own on a Unix socket, a named pipe or TCP), and a CLI
   (`nunc`) that a human uses like `docker`.
 - **Testcontainers: feasible**, as a client of the Engine API: it pins API version 1.44 and uses some 30 endpoints.
@@ -93,7 +93,7 @@ runtime. Running it in the guest was refused by this session's permission policy
 
 ### Machines in one process
 
-A file-based app (`#:project src/Nunkernel`) started machines with `kw.root=base`, 512 MiB and the precompiled
+A file-based app (`#:project src/Rulidot`) started machines with `kw.root=base`, 512 MiB and the precompiled
 kernel, and ran a shell loop of 20,000 iterations in each:
 
 | | Wall time | Working set | Threads |
@@ -144,11 +144,11 @@ isolation against a hostile guest beyond what the machine already gives.
 
 ```text
  Aspire (DCP) ── docker CLI ──┐
- Testcontainers (Docker.DotNet)┼─► Docker Engine API daemon     Nunkernel.Containers.DockerApi (HTTP/1.1:
+ Testcontainers (Docker.DotNet)┼─► Docker Engine API daemon     Rulidot.Containers.DockerApi (HTTP/1.1:
  nunc (CLI) ───────────────────┘   (unix socket / npipe / tcp)   versioned routes, hijacked streams, events, Ryuk)
  a .NET program ─────────────────────────┐        │
                                          ▼        ▼
-                              ContainerEngine                    Nunkernel.Containers
+                              ContainerEngine                    Rulidot.Containers
             ┌──────────────┬──────────────┼──────────────┬───────────────┐
         ImageStore     Containers      Networks        Volumes        Events, logs
    (registry client,  (records,      (virtual nets,  (ext4 images,
@@ -240,8 +240,8 @@ through the daemon, the client's `X-Registry-Auth`. Media types: OCI and Docker 
 `tar+gzip` and `tar+zstd` (`ZstandardStream`, in `System.IO.Compression` from .NET 11; on .NET 10 zstd layers are
 refused). Schema 1 manifests and foreign (non-distributable) layers are refused.
 
-**Store.** Under the engine's directory (`NUNKERNEL_CONTAINERS_DIR`; default `~/.local/share/nunkernel/containers`,
-`%LOCALAPPDATA%\Nunkernel\containers` on Windows), not the download cache, since containers and volumes are data:
+**Store.** Under the engine's directory (`RULIDOT_CONTAINERS_DIR`; default `~/.local/share/rulidot/containers`,
+`%LOCALAPPDATA%\Rulidot\containers` on Windows), not the download cache, since containers and volumes are data:
 
 ```text
 blobs/sha256/<hex>          manifests, configs and compressed layers as pulled (kept for push and save; prunable)
@@ -301,7 +301,7 @@ disk at the container's first start, as the prototype did.)
   `/data/kw-layers` on the disk and `containers/<id>/layers` on the host say that the container's root is made of
   the layers, so its later starts mount them again (making images that went missing); a container with a disk and
   no such file (made before) keeps its unpacked root, and `ContainerEngineOptions.ShareImageLayers`
-  (`NUNKERNEL_CONTAINERS_SHARED_LAYERS=0`) makes new containers unpack theirs as before.
+  (`RULIDOT_CONTAINERS_SHARED_LAYERS=0`) makes new containers unpack theirs as before.
 - Renaming a directory of a lower layer fails with `EXDEV` (the overlay's `redirect_dir` is off, as Docker's
   overlay2 has it by default) and `mv` copies instead.
 
@@ -432,7 +432,7 @@ step, and an Ethernet switch between the stacks the one after.
 - **Not yet:** the network address on `eth0` (above), IPv6, `--network host` and `container:`, `--dns` options,
   and `/etc/hosts` entries for networks connected after the start.
 
-**As built in milestone 9: UDP** (`NetStack.OpenInboundUdp`, `UdpPortForward` in `Nunkernel.Host`;
+**As built in milestone 9: UDP** (`NetStack.OpenInboundUdp`, `UdpPortForward` in `Rulidot.Host`;
 `Networks/PeerDatagrams.cs`, `ContainerNetworkBackend.OpenUdp`, the helper's `udp` request):
 
 - **Inbound flows.** A `NetStack` takes UDP from the host as well as giving it out: `OpenInboundUdp(source, port,
@@ -601,21 +601,21 @@ measurements above show that a process keeps about 85 MiB for every machine it h
   |---|---|---|
   | A helper per container (`--warm-helpers 0`) | 1.77 s | 1.26–1.50 s |
   | A helper kept ready (`--warm-helpers 1`) | 1.25–1.32 s (a helper that has only warmed up) | 0.74–0.92 s (the same helper each time) |
-  | In process (`NUNKERNEL_CONTAINERS_IN_PROCESS=1`, for comparison) | 1.48 s | 0.75–0.85 s |
+  | In process (`RULIDOT_CONTAINERS_IN_PROCESS=1`, for comparison) | 1.48 s | 0.75–0.85 s |
 
   A burst of four `docker run -d` at once took 1.74 s, with four helpers (the ready one and three started for it),
   one of which stayed ready afterwards.
 
 ### The Docker Engine API daemon
 
-`Nunkernel.Containers.DockerApi`, listening on a Unix socket (`run/docker.sock` in the store), a named pipe on
-Windows (`\\.\pipe\nunkernel_engine`) and optionally `tcp://127.0.0.1:PORT`, without TLS. `nunc daemon` runs it in
+`Rulidot.Containers.DockerApi`, listening on a Unix socket (`run/docker.sock` in the store), a named pipe on
+Windows (`\\.\pipe\rulidot_engine`) and optionally `tcp://127.0.0.1:PORT`, without TLS. `nunc daemon` runs it in
 the foreground; `nunc context` prints the `DOCKER_HOST` line and the `docker context create` command.
 
 - **Versions.** Routes are accepted with and without `/v1.NN`, from 1.44 (what Testcontainers pins) up to the
   version reported; `_ping` (GET and HEAD) answers `API-Version` with the highest
   version implemented, and the `docker` CLI negotiates down to it. `/version` reports `Os: linux`,
-  `Arch: arm64`, `ApiVersion`, `MinAPIVersion: 1.44` and a component naming Nunkernel. `/info` reports the store,
+  `Arch: arm64`, `ApiVersion`, `MinAPIVersion: 1.44` and a component naming Rulidot. `/info` reports the store,
   counts, `OSType: linux`, `Architecture: aarch64`, `IndexServerAddress`, CPUs and memory.
 - **Wire details.** JSON in either case (clients send `TTY`, `HostIp`); errors as `{"message"}` with Docker's
   statuses (404 for unknown objects, which clients branch on; 409 for a name in use or a running container) and
@@ -660,11 +660,11 @@ the foreground; `nunc context` prints the `DOCKER_HOST` line and the `docker con
   client sees the end of the output and can still send), and a watch for clients that go away during a long
   response (wait, followed logs, events, stats).
 - **Versions.** API 1.47 (Docker 27) reported, 1.24 the minimum; any `/vN.NN` prefix is accepted, and the `docker`
-  CLI negotiates down to 1.47. `/version` reports `27.5.1-nunkernel`: a Docker version, so that tools comparing
-  versions accept it, the one that goes with API 1.47, with Nunkernel's own in `Components`
+  CLI negotiates down to 1.47. `/version` reports `27.5.1-rulidot`: a Docker version, so that tools comparing
+  versions accept it, the one that goes with API 1.47, with Rulidot's own in `Components`
   (`DockerApiOptions.Version` changes it). `KernelVersion` is the bundled kernel's release, read from its banner
   (`ContainerEngine.KernelRelease`, `7.3.8+` now). `aspire doctor` warns below 28, which needs API 1.48: milestone
-  5 moved to API 1.48 and `28.0.4-nunkernel` (below).
+  5 moved to API 1.48 and `28.0.4-rulidot` (below).
 - **Containers.** Create maps the body to a `ContainerSpec` (`DockerSpecs.FromCreateBody`): `Image`, `Cmd`,
   `Entrypoint` (`[""]` clears the image's), `Env`, `WorkingDir`, `User`, `Hostname`, `Labels`, `ExposedPorts`,
   `Tty` (a terminal since milestone 7, below), `OpenStdin`, `StopSignal`, `StopTimeout`, `Volumes`
@@ -710,7 +710,7 @@ the foreground; `nunc context` prints the `DOCKER_HOST` line and the `docker con
   subnet, 403 for removing `bridge` or a network with running containers ("has active endpoints") and for aliases
   on `bridge`. Events `create`, `connect`, `disconnect` and `destroy` (type `network`, with the container), which
   DCP's `docker events --filter type=network` reads; Ryuk removes labelled networks too.
-- **Versions.** API 1.48 and `28.0.4-nunkernel`: `aspire doctor` wants Docker 28 or later. At 1.48 the `docker`
+- **Versions.** API 1.48 and `28.0.4-rulidot`: `aspire doctor` wants Docker 28 or later. At 1.48 the `docker`
   CLI sends `EndpointsConfig: {"default": {}}` for a container created without `--network`; `default` is read as
   `bridge` (a 404 there would make the CLI pull the image and create again).
 
@@ -744,7 +744,7 @@ the foreground; `nunc context` prints the `DOCKER_HOST` line and the `docker con
 
 ### The CLI
 
-`nunc` (`Nunkernel.Containers.Cli`) has Docker's command names and the flags that matter, so that a human types
+`nunc` (`Rulidot.Containers.Cli`) has Docker's command names and the flags that matter, so that a human types
 what they would type for `docker`:
 
 ```text
@@ -763,7 +763,7 @@ nunc system info | df | prune         nunc daemon [--socket PATH] [--tcp [ADDR:]
 It talks to the daemon over the Engine API when one is running (so the CLI is also a client test of the daemon), and
 otherwise runs the engine in its own process: images and inspection work on the store directly, and containers run
 in sandbox helper processes, so `run -d` and `start` leave them running and any `nunc` reaches them
-(`NUNKERNEL_CONTAINERS_IN_PROCESS=1` keeps a container in the command's own process instead). Options for the machines (`--precompile`,
+(`RULIDOT_CONTAINERS_IN_PROCESS=1` keeps a container in the command's own process instead). Options for the machines (`--precompile`,
 `--kernel`) are the main CLI's.
 
 With `-t` (`run`, `create`, `exec`) the container gets a terminal the size of the CLI's window. `run -it`, `start -ai`,
@@ -807,7 +807,7 @@ What Aspire 13.6 and 17.0 (and the DCP versions they ship) require, from their s
   `buildx`, `push` and `compose`).
 
 **Verified in milestone 5** with Aspire 17.0.1 (the Aspire CLI and the DCP it ships) and the `docker` CLI 29.
-`samples/Nunkernel.Containers.AspireCheck` is an AppHost that checks itself: Redis 7 (served over TLS, as Aspire 17
+`samples/Rulidot.Containers.AspireCheck` is an AppHost that checks itself: Redis 7 (served over TLS, as Aspire 17
 serves it once a developer certificate exists), PostgreSQL 17 with a database, nginx, a process on the host, a
 container that pings Redis at `cache.dev.internal` with `redis-cli`, and one that fetches a page from the host
 process at `host.docker.internal`; the AppHost then reads and writes Redis, queries PostgreSQL and fetches nginx's
@@ -827,7 +827,7 @@ Set-up:
 
 ```bash
 nunc daemon &                                   # or a service
-export DOCKER_HOST=unix://$HOME/.local/share/nunkernel/containers/run/docker.sock   # or `docker context use` (nunc context)
+export DOCKER_HOST=unix://$HOME/.local/share/rulidot/containers/run/docker.sock   # or `docker context use` (nunc context)
 export ASPIRE_CONTAINER_RUNTIME=docker ASPIRE_ENABLE_CONTAINER_TUNNEL=false
 aspire run
 ```
@@ -875,7 +875,7 @@ What Testcontainers for .NET 4.17 (and `main`, 4.18) requires, from its sources 
 Set-up:
 
 ```bash
-export DOCKER_HOST=unix://$HOME/.local/share/nunkernel/containers/run/docker.sock   # Windows: npipe://./pipe/nunkernel_engine
+export DOCKER_HOST=unix://$HOME/.local/share/rulidot/containers/run/docker.sock   # Windows: npipe://./pipe/rulidot_engine
 dotnet test
 ```
 
@@ -885,7 +885,7 @@ and its own module tests (PostgreSQL, Redis, RabbitMQ, Kafka, ...) are a ready a
 ## Public API (sketch)
 
 ```csharp
-using Nunkernel.Containers;
+using Rulidot.Containers;
 
 await using var engine = await ContainerEngine.OpenAsync(new ContainerEngineOptions
 {
@@ -917,17 +917,17 @@ await redis.RemoveAsync(removeVolumes: true);
 
 Containers, networks and volumes are also reachable by ID and name (`engine.Containers.Get("cache")`), and the engine
 raises events (`engine.Events`). The daemon is a thin translation of the Engine API onto these types, which keeps the
-Docker shapes (inspect JSON, filters) in `Nunkernel.Containers.DockerApi` rather than in the library.
+Docker shapes (inspect JSON, filters) in `Rulidot.Containers.DockerApi` rather than in the library.
 
 ## Projects
 
 | Project | Contents | State |
 |---|---|---|
-| `src/Nunkernel.Containers` | The engine: image references, registry client, store, layer conversion, sandboxes, networks, volumes | health checks and restart policies (7): `ContainerHealthCheck`, `ContainerHealth`, `ContainerRestartPolicy`, `ContainerStatus.Restarting`, `Container.WaitUntilHealthyAsync`/`UpdateRestartPolicyAsync`, `ContainerService.StartByRestartPolicyAsync`, `HealthMonitor`; images (milestone 1): `ContainerEngine`, `ImageService`, `RegistryClient`, `DockerConfigCredentials`; containers (milestone 2): `ContainerService`, `Container`, `ContainerSpec`, `ContainerProcess`, `Sandbox` and the shell agent; helper processes (2b): `ContainerSandboxHelper`, `SandboxHelperCommand`, and kept ready (7): `ContainerEngineOptions.WarmSandboxHelpers`, `HelperPool`, the helper's `--pool`; storage (3): `VolumeService`, `ContainerMount`, `Container.CopyToAsync`/`CopyFromAsync`/`StatPathAsync`, `DataDisk`; networks (5): `NetworkService`, `ContainerNetworkBackend`, `ContainerSpec.NetworkMode`/`Networks`, the helper's `connect`; terminals (7): `ContainerSpec.Tty`/`ConsoleSize`, `TerminalSize`, `ContainerExecOptions.Tty`/`ConsoleSize`, `Container.ResizeAsync`, `ContainerProcess.IsTerminal`/`ResizeAsync`, the helper's `resize` |
-| `src/Nunkernel.Containers.Cli` | `nunc`, the Docker-like CLI (System.CommandLine) | images: `pull`, `images`, `rmi`, `tag`, `image ...`; containers: `run [-d]`, `create`, `start [-a]`, `stop`, `kill`, `restart`, `rm`, `ps`, `logs`, `exec`, `attach`, `port`, `wait`, `inspect`, `container ...`, with each container in a helper process (`nunc __sandbox`); storage: `-v`, `--mount`, `--tmpfs`, `volume create`/`ls`/`inspect`/`rm`/`prune`, `cp`; `daemon` (`--warm-helpers`, 7), `context`, `system info`/`df`/`prune`; networks: `network create`/`ls`/`inspect`/`connect`/`disconnect`/`rm`/`prune`, `--network`, `--network-alias`, `--ip`; terminals (7): `-t`, `--detach-keys`, raw mode and window sizes (`ConsoleTerminal`, `TerminalAttachment`); `--restart`, `--health-*`, `--no-healthcheck`, `update --restart`, health in `ps` |
-| `src/Nunkernel.Containers.DockerApi` | The Engine API daemon (its own HTTP/1.1 server, no ASP.NET Core) | milestone 4: `DockerApiServer`, `DockerApiOptions`, `DockerShapes` (Docker's JSON for images, containers, volumes; the CLI's `inspect` uses it), `DockerSpecs` (create bodies and `-v` binds to specs), the endpoints, the Ryuk emulation; milestone 5: the network endpoints and events, API 1.48; milestone 7: terminals, the resize endpoints, `DetachKeys`; health and restart policies in create, inspect, `ps` and events, `update`, the start by restart policy (`DockerApiOptions.StartContainersByRestartPolicy`) |
-| `tests/Nunkernel.Containers.Test` | Unit tests, and tests that boot sandboxes (skipped without the kernel) | references, credentials, pulls against a registry in memory; containers of an image made from the guest's own BusyBox (layers, whiteouts, users, environment, ports, exec, stop, restart, tmpfs, bind mounts, volumes, copying files), in process and in helper processes reached by other engines, and helpers kept ready (taken, given back, ended with the pool); networks (names, aliases, addresses, the bridge, the gateway, `none`) in process and in helper processes; terminals (sizes, `TERM`, resizes, input, Ctrl-C) in process, in helper processes and over the Engine API; health checks and restart policies (Docker's rules without a machine, then in process, in helper processes, over the Engine API and with Testcontainers); the Engine API with raw requests and with Testcontainers |
-| `samples/Nunkernel.Containers.AspireCheck` | An Aspire AppHost that checks itself against the daemon (not in the solution: it needs the Aspire CLI and the `docker` CLI) | milestone 5 |
+| `src/Rulidot.Containers` | The engine: image references, registry client, store, layer conversion, sandboxes, networks, volumes | health checks and restart policies (7): `ContainerHealthCheck`, `ContainerHealth`, `ContainerRestartPolicy`, `ContainerStatus.Restarting`, `Container.WaitUntilHealthyAsync`/`UpdateRestartPolicyAsync`, `ContainerService.StartByRestartPolicyAsync`, `HealthMonitor`; images (milestone 1): `ContainerEngine`, `ImageService`, `RegistryClient`, `DockerConfigCredentials`; containers (milestone 2): `ContainerService`, `Container`, `ContainerSpec`, `ContainerProcess`, `Sandbox` and the shell agent; helper processes (2b): `ContainerSandboxHelper`, `SandboxHelperCommand`, and kept ready (7): `ContainerEngineOptions.WarmSandboxHelpers`, `HelperPool`, the helper's `--pool`; storage (3): `VolumeService`, `ContainerMount`, `Container.CopyToAsync`/`CopyFromAsync`/`StatPathAsync`, `DataDisk`; networks (5): `NetworkService`, `ContainerNetworkBackend`, `ContainerSpec.NetworkMode`/`Networks`, the helper's `connect`; terminals (7): `ContainerSpec.Tty`/`ConsoleSize`, `TerminalSize`, `ContainerExecOptions.Tty`/`ConsoleSize`, `Container.ResizeAsync`, `ContainerProcess.IsTerminal`/`ResizeAsync`, the helper's `resize` |
+| `src/Rulidot.Containers.Cli` | `nunc`, the Docker-like CLI (System.CommandLine) | images: `pull`, `images`, `rmi`, `tag`, `image ...`; containers: `run [-d]`, `create`, `start [-a]`, `stop`, `kill`, `restart`, `rm`, `ps`, `logs`, `exec`, `attach`, `port`, `wait`, `inspect`, `container ...`, with each container in a helper process (`nunc __sandbox`); storage: `-v`, `--mount`, `--tmpfs`, `volume create`/`ls`/`inspect`/`rm`/`prune`, `cp`; `daemon` (`--warm-helpers`, 7), `context`, `system info`/`df`/`prune`; networks: `network create`/`ls`/`inspect`/`connect`/`disconnect`/`rm`/`prune`, `--network`, `--network-alias`, `--ip`; terminals (7): `-t`, `--detach-keys`, raw mode and window sizes (`ConsoleTerminal`, `TerminalAttachment`); `--restart`, `--health-*`, `--no-healthcheck`, `update --restart`, health in `ps` |
+| `src/Rulidot.Containers.DockerApi` | The Engine API daemon (its own HTTP/1.1 server, no ASP.NET Core) | milestone 4: `DockerApiServer`, `DockerApiOptions`, `DockerShapes` (Docker's JSON for images, containers, volumes; the CLI's `inspect` uses it), `DockerSpecs` (create bodies and `-v` binds to specs), the endpoints, the Ryuk emulation; milestone 5: the network endpoints and events, API 1.48; milestone 7: terminals, the resize endpoints, `DetachKeys`; health and restart policies in create, inspect, `ps` and events, `update`, the start by restart policy (`DockerApiOptions.StartContainersByRestartPolicy`) |
+| `tests/Rulidot.Containers.Test` | Unit tests, and tests that boot sandboxes (skipped without the kernel) | references, credentials, pulls against a registry in memory; containers of an image made from the guest's own BusyBox (layers, whiteouts, users, environment, ports, exec, stop, restart, tmpfs, bind mounts, volumes, copying files), in process and in helper processes reached by other engines, and helpers kept ready (taken, given back, ended with the pool); networks (names, aliases, addresses, the bridge, the gateway, `none`) in process and in helper processes; terminals (sizes, `TERM`, resizes, input, Ctrl-C) in process, in helper processes and over the Engine API; health checks and restart policies (Docker's rules without a machine, then in process, in helper processes, over the Engine API and with Testcontainers); the Engine API with raw requests and with Testcontainers |
+| `samples/Rulidot.Containers.AspireCheck` | An Aspire AppHost that checks itself against the daemon (not in the solution: it needs the Aspire CLI and the `docker` CLI) | milestone 5 |
 
 ## Milestones
 
@@ -954,11 +954,11 @@ Docker shapes (inspect JSON, filters) in `Nunkernel.Containers.DockerApi` rather
    are still to be run.
 5. **Networks and Aspire** (done; see Networking, As built, and Aspire, Verified). Networks with names, aliases
    and routes between sandboxes; `host.docker.internal`; the `docker` CLI's commands as DCP runs them; API 1.48;
-   persistent containers across restarts. Tested with `aspire run` on `samples/Nunkernel.Containers.AspireCheck`
+   persistent containers across restarts. Tested with `aspire run` on `samples/Rulidot.Containers.AspireCheck`
    (Redis, PostgreSQL, nginx, a process on the host, containers reaching each other by name), `aspire doctor`,
    Testcontainers' networks, the `docker` CLI's `network` commands.
 6. **Processes** (done; see Processes and architecture.md, Exit, Tear-down). Machine tear-down and kernel reuse in
-   `Nunkernel.Host` (the helper process came with 2b): a disposed machine's threads are waited for (an idle CPU of
+   `Rulidot.Host` (the helper process came with 2b): a disposed machine's threads are waited for (an idle CPU of
    an SMP kernel woken), its kernel's static state is cleared, its memory freed, and its loaded kernel goes to the
    next machine. Tested with machines in a row and at once, on one CPU and two, and the containers' suites.
 7. **Terminals, health, restarts, warm helpers** (done).
@@ -994,8 +994,8 @@ Docker shapes (inspect JSON, filters) in `Nunkernel.Containers.DockerApi` rather
   default). Ten containers are a few GiB.
 - **Windows hosts.** Everything is managed code and runs there in principle (the named pipe for the daemon, Docker's
   static `docker.exe` for Aspire), but none of it has been run on Windows.
-- **Docker's version number.** Decided: `/version` reports a Docker version with Nunkernel's own in `Components`,
-  as Podman does with its API: `27.5.1-nunkernel` (API 1.47) in milestone 4, `28.0.4-nunkernel` (API 1.48) since
+- **Docker's version number.** Decided: `/version` reports a Docker version with Rulidot's own in `Components`,
+  as Podman does with its API: `27.5.1-rulidot` (API 1.47) in milestone 4, `28.0.4-rulidot` (API 1.48) since
   milestone 5, which `aspire doctor` accepts. A later API version is worth taking when a client needs it.
 - **crun.** Not run yet (see What was checked). If it runs under kwemu it gives Docker's process semantics
   (groups, capabilities, rlimits, seccomp) for free, and the agent shrinks to setting up the root and the mounts.
@@ -1007,7 +1007,7 @@ Docker shapes (inspect JSON, filters) in `Nunkernel.Containers.DockerApi` rather
 The kernel features (as root on Alpine, or on the base shell with `--distro none`):
 
 ```bash
-dotnet run --project src/Nunkernel.Cli -c Release -- --precompile --user root --exec \
+dotnet run --project src/Rulidot.Cli -c Release -- --precompile --user root --exec \
   'cat /proc/filesystems; ls -l /proc/self/ns; cat /sys/fs/cgroup/cgroup.controllers;
    unshare -m -u -i -n -p -f --mount-proc sh -c "echo pid=\$\$; hostname ctr; ip link; ps";
    ip link add v0 type veth peer name v1 && ip link add br0 type bridge && echo ok'
@@ -1017,7 +1017,7 @@ A container root on the base shell, given the image's layers (`layer0.tar.gz`, .
 (any OCI client fetches them; the prototype used a 60-line Python script against `registry-1.docker.io`):
 
 ```bash
-dotnet run --project src/Nunkernel.Cli -c Release -- --precompile --distro none --mem 1024 --user root \
+dotnet run --project src/Rulidot.Cli -c Release -- --precompile --distro none --mem 1024 --user root \
   --mount img:/img:ro --forward 16379:6379 --exec '
   R=/tmp/ctr/rootfs; mkdir -p /tmp/ctr && mount -t tmpfs -o size=512m tmpfs /tmp/ctr && mkdir -p $R
   for l in /img/layer*.tar.gz; do tar -xzf $l -C $R; done
@@ -1028,7 +1028,7 @@ dotnet run --project src/Nunkernel.Cli -c Release -- --precompile --distro none 
     mount --rbind $R $R; cd $R && mount --move . / && exec chroot . sh -c \"cd /data && exec docker-entrypoint.sh redis-server --protected-mode no\""'
 ```
 
-Machines in one process: a file-based app with `#:project src/Nunkernel/Nunkernel.csproj` that creates
+Machines in one process: a file-based app with `#:project src/Rulidot/Rulidot.csproj` that creates
 `LinuxMachine`s with `ExtraCommandLine = "kw.root=base"` and `Precompile = true`, starts them, and runs
 `ExecuteAsync` on each (`dotnet run app.cs -c Release`).
 
@@ -1037,6 +1037,6 @@ Networks and Aspire, with the daemon running and `DOCKER_HOST` set (it prints `[
 ```bash
 docker network create app && docker run -d --name api --network app --network-alias backend nginx:alpine
 docker run --rm --network app alpine wget -qO- http://backend/ | head -4
-cd samples/Nunkernel.Containers.AspireCheck
+cd samples/Rulidot.Containers.AspireCheck
 ASPIRE_CONTAINER_RUNTIME=docker ASPIRE_ENABLE_CONTAINER_TUNNEL=false aspire run
 ```

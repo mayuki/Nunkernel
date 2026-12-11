@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Mayuki Sawatari
 using System.Runtime.InteropServices;
 
-namespace Nunkernel.GuestCpu;
+namespace Rulidot.GuestCpu;
 
 /// <summary>What the engine asks of the part that knows the host's instructions.</summary>
 internal interface ITranslator

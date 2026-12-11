@@ -4,7 +4,7 @@ using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.Intrinsics;
 
-namespace Nunkernel.GuestCpu;
+namespace Rulidot.GuestCpu;
 
 // AdvSIMD integer arithmetic as the runtime's portable vectors (System.Runtime.Intrinsics.Vector128): the JIT makes
 // each a host instruction or a few, SSE and AVX on x64 and the same AdvSIMD on arm64. The registers are read from
