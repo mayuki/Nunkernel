@@ -384,6 +384,7 @@ public sealed unsafe partial class CpuEngine
         lap.Target = 0;
         lap.Source = source;
         lap.Pages = null;
+        lap.Plain = _alone && heat is null;
         if (_alone && !Opt.NoChain)
         {
             // (an engine that makes no blocks: the loop goes on in a page it has been in before, while the engine
@@ -396,10 +397,7 @@ public sealed unsafe partial class CpuEngine
             r->ToOp = lap.ToOp;
             r->Id = page.Id;
         }
-        // (the first stretch: to the page's end at most)
-        int most = Math.Min(count, (int)((source + 0x1000 - lap.At) >> 2));
-        lap.Rest = count - most;
-        lap.End = lap.At + ((nint)most << 2);
+        lap.Left = count;
         fixed (ushort* reached = heat)
         {
             lap.Heat = reached;
@@ -418,20 +416,17 @@ public sealed unsafe partial class CpuEngine
                     // From its word: an instruction without a form of the loop's, or an access the TLB has no entry for
                     ulong here = (ulong)((nint)lap.At + lap.ToPc);
                     uint flags = lap.F;
-                    _ranInStep = count - lap.Rest - (int)((lap.End - lap.At) >> 2);
+                    _ranInStep = count - lap.Left;
                     long stored = _unprotected;
                     Way way = One(x, *(uint*)lap.At, ref here, ref flags);
                     lap.F = flags;
                     if (way == Way.Next)
                     {
+                        // (at the page's end the loop finds that for itself. Where it stored into a page of code,
+                        // which may be this one, the loop goes on once the page's ops are compared with it: the
+                        // run loop comes back here by OpsOf)
                         lap.At += 4;
-                        if (lap.At != lap.End)
-                        {
-                            if (_unprotected == stored) continue;
-                            // It stored into a page of code, which may be this one: the loop goes on once the
-                            // page's ops are compared with it (the run loop comes back here by OpsOf)
-                            lap.Rest += (int)((lap.End - lap.At) >> 2);
-                        }
+                        if (--lap.Left != 0 && _unprotected == stored) continue;
                     }
                     else if (way == Way.Taken)
                     {
@@ -443,9 +438,8 @@ public sealed unsafe partial class CpuEngine
                     else
                     {
                         // (an SVC has retired; anything else has not run)
-                        if (way == Way.Syscall) { lap.At += 4; left = Left.Syscall; }
+                        if (way == Way.Syscall) { lap.At += 4; lap.Left--; left = Left.Syscall; }
                         else { left = _left; _leftWord = *(uint*)lap.At; }
-                        lap.Rest += (int)((lap.End - lap.At) >> 2);
                     }
                     lap.Target = (ulong)((nint)lap.At + lap.ToPc);
                 }
@@ -456,7 +450,7 @@ public sealed unsafe partial class CpuEngine
         x[32] = lap.Target;
         if (_managed) *(uint*)(state + SFlags) = lap.F;
         else Flags = FlagsFromNzcv(lap.F << 28);
-        return count - lap.Rest;
+        return count - lap.Left;
     }
 
     /// <summary>Why <see cref="Loop"/> came back.</summary>
@@ -473,21 +467,21 @@ public sealed unsafe partial class CpuEngine
     /// <summary>What <see cref="Loop"/> goes by, and where it is when it comes back.</summary>
     private struct Lap
     {
-        // The instruction that runs is at At, in the host's memory, and the stretch ends at End: the page's end, or
-        // the last of the instructions asked for. pc is At and ToPc; the instruction's op is at At, four times
-        // (an op is four words), and ToOp
-        public byte* At, End;
+        // The instruction that runs is at At, in the host's memory, and Left of them may run, that one with them.
+        // pc is At and ToPc; the instruction's op is at At, four times (an op is four words), and ToOp. After a
+        // page's last instruction the ops have one more, which says that the page has ended (Kind.End)
+        public byte* At;
         public byte* Source;    // the page's bytes
         public nint ToPc, ToOp;
         public ulong Mask;      // the TLB's index, in an address shifted by 8
         public ulong Target;    // where a branch was taken to, and the pc when the loop is done
         public ushort* Heat;    // PageCode.Heat, or null
         public Reached* Pages;  // (an engine that makes no blocks) the pages of code the loop may go on in, or null
-        public int Rest;        // of the instructions asked for, those that are not the running stretch's: a stretch is
-                                // counted when it starts, and what it does not run is given back where it ends
+        public int Left;
         public uint F;          // NZCV (N 8, Z 4, C 2, V 1)
         public int More;        // stretches after the first
         public ushort Hot;
+        public bool Plain;      // the engine makes no blocks and counts no code: a branch inside the page is the loop's own
         public bool Alone;      // the engine makes no blocks
         public bool Jump;       // the instruction at At has run, from its word, and branched to Target
         public bool Shared;     // the CPU is one of several: what is atomic among them is One's
@@ -514,11 +508,12 @@ public sealed unsafe partial class CpuEngine
     /// </summary>
     private static Why Loop(ulong* x, byte* state, Lap* lap)
     {
-        byte* at = lap->At, end = lap->End;
+        byte* at = lap->At;
         nint toPc = lap->ToPc, toOp = lap->ToOp;
         uint f = lap->F;
         ulong target;
-        int rest;
+        int left = lap->Left;
+        nint by, isTaken;
         Why why = Why.Done;
         if (lap->Jump)
         {
@@ -533,6 +528,8 @@ public sealed unsafe partial class CpuEngine
             case Kind.None:
                 why = Why.Decode;
                 goto back;
+            case Kind.End:
+                goto ended;
 
             case Kind.Nop:
                 break;
@@ -1083,41 +1080,27 @@ public sealed unsafe partial class CpuEngine
                 }
 
             // ---- branches ----
+            // (one that stays in the page goes on at the instruction it leads to, taken or not, with nothing
+            // that is decided by which: `jump`. by: how far from this instruction; isTaken: all ones or none)
             case Kind.B:
-                target = (ulong)((nint)at + toPc + (nint)op->Imm);
-                goto taken;
+                by = (nint)op->Imm;
+                isTaken = -1;
+                goto jump;
             case Kind.Bl:
                 x[30] = (ulong)((nint)at + toPc + 4);
-                target = (ulong)((nint)at + toPc + (nint)op->Imm);
-                goto taken;
+                by = (nint)op->Imm;
+                isTaken = -1;
+                goto jump;
             case Kind.Bcond:
-                if (((op->Mask >> (int)f) & 1) == 0) break;
-                target = (ulong)((nint)at + toPc + (nint)op->Imm);
-                goto taken;
-            case Kind.Cbz64:
-                if (x[op->A] != 0) break;
-                target = (ulong)((nint)at + toPc + (nint)op->Imm);
-                goto taken;
-            case Kind.Cbz32:
-                if ((uint)x[op->A] != 0) break;
-                target = (ulong)((nint)at + toPc + (nint)op->Imm);
-                goto taken;
-            case Kind.Cbnz64:
-                if (x[op->A] == 0) break;
-                target = (ulong)((nint)at + toPc + (nint)op->Imm);
-                goto taken;
-            case Kind.Cbnz32:
-                if ((uint)x[op->A] == 0) break;
-                target = (ulong)((nint)at + toPc + (nint)op->Imm);
-                goto taken;
-            case Kind.Tbz:
-                if (((x[op->A] >> op->C) & 1) != 0) break;
-                target = (ulong)((nint)at + toPc + (nint)op->Imm);
-                goto taken;
-            case Kind.Tbnz:
-                if (((x[op->A] >> op->C) & 1) == 0) break;
-                target = (ulong)((nint)at + toPc + (nint)op->Imm);
-                goto taken;
+                isTaken = -(nint)((uint)(op->Mask >> (int)f) & 1);
+                by = (nint)op->Imm;
+                goto jump;
+            case Kind.Cbz64: { ulong v = x[op->A]; isTaken = (nint)((v - 1) & ~v) >> 63; by = (nint)op->Imm; goto jump; }
+            case Kind.Cbz32: { ulong v = (uint)x[op->A]; isTaken = (nint)((v - 1) & ~v) >> 63; by = (nint)op->Imm; goto jump; }
+            case Kind.Cbnz64: { ulong v = x[op->A]; isTaken = ~((nint)((v - 1) & ~v) >> 63); by = (nint)op->Imm; goto jump; }
+            case Kind.Cbnz32: { ulong v = (uint)x[op->A]; isTaken = ~((nint)((v - 1) & ~v) >> 63); by = (nint)op->Imm; goto jump; }
+            case Kind.Tbz: isTaken = (nint)((x[op->A] >> op->C) & 1) - 1; by = (nint)op->Imm; goto jump;
+            case Kind.Tbnz: isTaken = -(nint)((x[op->A] >> op->C) & 1); by = (nint)op->Imm; goto jump;
             case Kind.Br:
                 target = x[op->B];
                 goto taken;
@@ -1457,21 +1440,46 @@ public sealed unsafe partial class CpuEngine
                 why = Why.Slow;
                 goto back;
         }
+    next:
         at += 4;
-        if (at != end) goto top;
-        // The page's end, or the last of the instructions asked for
+        if (--left != 0) goto top;
+        // The last of the instructions asked for
+        lap->Target = (ulong)((nint)at + toPc);
+        goto back;
+
+    jump:
+        {
+            // A branch, taken or not: on at the instruction it leads to, where that is in this page and nothing
+            // of the page's code is counted. Which of the two it is decides nothing here but an address.
+            by = 4 + ((by - 4) & isTaken);
+            byte* to = at + by;
+            if (!lap->Plain || (((nint)to ^ (nint)at) & ~(nint)0xFFF) != 0)
+            {
+                if (isTaken == 0) goto next;
+                target = (ulong)((nint)at + toPc + by);
+                goto taken;
+            }
+            at = to;
+            lap->More -= (int)isTaken;
+            if (--left == 0 || **(uint**)(state + SIrq) != 0 || *(int*)(state + SPoll) != 0)
+            {
+                lap->Target = (ulong)((nint)at + toPc);
+                goto back;
+            }
+            goto top;
+        }
+
+    ended:
+        // The page's end: nothing has run here
         target = (ulong)((nint)at + toPc);
         lap->Target = target;
-        rest = lap->Rest;
-        if (rest <= 0) goto back;
         goto other;
 
     taken:
         // A branch was taken, and a stretch ends
-        rest = lap->Rest + (int)((end - at) >> 2) - 1;
-        lap->Rest = rest;
+        left--;
         lap->Target = target;
-        if (rest <= 0 || (target & 3) != 0) goto back;
+        if (left <= 0 || (target & 3) != 0) goto back;
         if (((target ^ (ulong)((nint)lap->Source + toPc)) & ~0xFFFUL) != 0) goto other;
         {
             // On with the next where that is in this page, has no block and is not to have one now, and nothing
@@ -1509,18 +1517,15 @@ public sealed unsafe partial class CpuEngine
 
     on:
         {
-            // The next stretch: to the page's end at most
+            // The next stretch
             lap->More++;
-            int most = Math.Min(rest, (int)(0x1000 - (target & 0xFFF)) >> 2);
             at = lap->Source + (target & 0xFFF);
-            lap->Rest = rest - most;
-            end = at + ((nint)most << 2);
             goto top;
         }
 
     back:
         lap->At = at;
-        lap->End = end;
+        lap->Left = left;
         lap->ToPc = toPc;
         lap->ToOp = toOp;
         lap->F = f;

@@ -1880,6 +1880,14 @@ not an ORR of the zero register); what a form does not cover stays undecoded.
   itself stores is still the one that runs next. One that the kernel or another CPU stores is seen where the
   blocks see it, and where hardware has to: at the kernel's flush of the mapping, at IC IVAU. The shell's short
   workload took 4.9 to 5.7 s of `kw_run` after it and 6.1 to 7.1 s before (one host, four runs each).
+- **A branch decides nothing but an address.** The interpreter's own conditional branch is one branch of the
+  host's for all of the guest's, which the host predicts badly, and what follows it, the jump by the next op's
+  form, depends on the same thing. So where a branch stays in its page (and the engine makes no blocks and
+  counts no code), the loop works out how far it goes, the branch's offset or one instruction, by arithmetic
+  on the condition and goes on there (`jump`): the host has one thing to predict, where it had two. For that the
+  loop counts the instructions it may still run, and no longer where the stretch ends, and a page's ops have one
+  more op after the last, which says that the page has ended (`Kind.End`). The shell's short workload took 4.6
+  to 4.8 s of `kw_run` after it (4.9 to 5.7 s before), and Node.js's script 83.1 s in all (88.9 s).
 - **How many pages.** A page's ops are 16 KiB from when its code is first interpreted, of
   `CpuEngineOptions.DecodedPages` pages at most (`NUNKERNEL_CPU_DECODED_PAGES`): 2,048 where the interpreter is
   the whole engine (32 MiB) and 512 behind blocks. One page more takes the ops of the next page in turn that the

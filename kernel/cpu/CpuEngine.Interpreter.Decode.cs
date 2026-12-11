@@ -112,6 +112,8 @@ public sealed unsafe partial class CpuEngine
         LdRV32, LdRV64, LdRV128, StRV32, StRV64, StRV128,
         // LDAR and STLR, at X[B]: of a CPU that is the only one (Lap.Shared), at an address that is aligned
         LdAr64, LdAr32, LdAr16, LdAr8, StLr64, StLr32, StLr16, StLr8,
+        /// <summary>No instruction: the op after a page's last, where the loop finds that the page has ended.</summary>
+        End,
     }
 
     /// <summary>A register that is read, 31 the zero register.</summary>
@@ -151,8 +153,9 @@ public sealed unsafe partial class CpuEngine
             _opsOf = new SourcePage?[pages];
             if (_fromWords)
             {
-                _slowOps = (Op*)NativeMemory.AllocZeroed(1024, (nuint)sizeof(Op));
+                _slowOps = (Op*)NativeMemory.AllocZeroed(1025, (nuint)sizeof(Op));
                 for (int i = 0; i < 1024; i++) _slowOps[i].Kind = (byte)Kind.Slow;
+                _slowOps[1024].Kind = (byte)Kind.End;
             }
         }
         if (_fromWords) return _slowOps;
@@ -171,7 +174,9 @@ public sealed unsafe partial class CpuEngine
             }
             if (_ops[at] == 0)
             {
-                _ops[at] = (nint)NativeMemory.AllocZeroed(1024, (nuint)sizeof(Op));
+                // (with one more op than the page has instructions: the page's end)
+                _ops[at] = (nint)NativeMemory.AllocZeroed(1025, (nuint)sizeof(Op));
+                ((Op*)_ops[at])[1024].Kind = (byte)Kind.End;
                 _decodedPages++;
             }
             else
