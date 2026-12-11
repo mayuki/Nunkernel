@@ -3,7 +3,7 @@ using System.Text.Json.Nodes;
 
 namespace Rulidot.Containers.Cli;
 
-/// <summary><c>nunc network ...</c>: networks, on which containers find each other by name and alias.</summary>
+/// <summary><c>rulic network ...</c>: networks, on which containers find each other by name and alias.</summary>
 internal static class NetworkCommands
 {
     public static Command Network() => new("network", "Manage networks (names and aliases that containers reach each other by)")

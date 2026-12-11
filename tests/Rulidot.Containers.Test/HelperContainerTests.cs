@@ -4,7 +4,7 @@ using System.Text;
 namespace Rulidot.Containers.Test;
 
 /// <summary>
-/// Containers whose machines run in helper processes (nunc, built next to the tests), reached by other engines on
+/// Containers whose machines run in helper processes (rulic, built next to the tests), reached by other engines on
 /// the store as other processes reach them (skipped without the kernel).
 /// </summary>
 public sealed class HelperContainerTests : IAsyncLifetime

@@ -72,7 +72,7 @@ internal static class DaemonCommands
                 : "unix://" + Path.Combine(engine.StoreDirectory, "run", "docker.sock");
             Console.WriteLine($"DOCKER_HOST={host}");
             Console.WriteLine();
-            Console.WriteLine("Start the daemon (nunc daemon), then either set DOCKER_HOST as above, or make a docker context:");
+            Console.WriteLine("Start the daemon (rulic daemon), then either set DOCKER_HOST as above, or make a docker context:");
             Console.WriteLine($"  docker context create rulidot --docker host={host}");
             Console.WriteLine("  docker context use rulidot");
             Console.WriteLine("Testcontainers reads DOCKER_HOST too; the daemon serves its Ryuk (resource reaper) itself.");
@@ -102,7 +102,7 @@ internal static class DaemonCommands
             Console.WriteLine($"Host: {RuntimeInformation.OSDescription}, {Environment.ProcessorCount} CPUs, .NET {Environment.Version}");
             string socket = Path.Combine(engine.StoreDirectory, "run", "docker.sock");
             Console.WriteLine(OperatingSystem.IsWindows() || !File.Exists(socket)
-                ? "Daemon: not running for this store (nunc daemon)"
+                ? "Daemon: not running for this store (rulic daemon)"
                 : $"Daemon socket: unix://{socket}");
             return Task.FromResult(0);
         }, cancellationToken));

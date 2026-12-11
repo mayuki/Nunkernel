@@ -4,7 +4,7 @@ using System.Runtime.InteropServices;
 using Rulidot.Containers;
 using Rulidot.Containers.Cli;
 
-// nunc: Rulidot's containers from the command line, with Docker's command names and flags. The commands are laid
+// rulic: Rulidot's containers from the command line, with Docker's command names and flags. The commands are laid
 // out here; what each does is built milestone by milestone (docs/containers.md, Milestones), and a command that is
 // not built yet says so and exits with 1.
 // A container's helper process (ContainerSandboxHelper), which the engine starts with these first arguments
@@ -111,10 +111,10 @@ namespace Rulidot.Containers.Cli
             command.SetAction(_ =>
             {
                 var version = typeof(Commands).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "unknown";
-                Console.WriteLine($"nunc {version}");
+                Console.WriteLine($"rulic {version}");
                 Console.WriteLine($" .NET {Environment.Version} on {RuntimeInformation.RuntimeIdentifier}");
                 Console.WriteLine(" containers: linux/arm64 (each in a Linux machine of its own)");
-                Console.WriteLine($" Docker Engine API: {Rulidot.Containers.DockerApi.DockerApiServer.ApiVersion} (nunc daemon), reported as Docker {Rulidot.Containers.DockerApi.DockerApiServer.DefaultVersion}");
+                Console.WriteLine($" Docker Engine API: {Rulidot.Containers.DockerApi.DockerApiServer.ApiVersion} (rulic daemon), reported as Docker {Rulidot.Containers.DockerApi.DockerApiServer.DefaultVersion}");
                 return 0;
             });
             return command;
@@ -124,7 +124,7 @@ namespace Rulidot.Containers.Cli
     internal static class DockerArgs
     {
         // Commands whose arguments after the image (or container) belong to the container's command, as in Docker:
-        // `nunc run alpine echo -e hi` runs `echo -e hi`, it does not set an environment variable
+        // `rulic run alpine echo -e hi` runs `echo -e hi`, it does not set an environment variable
         private static readonly string[] s_commandTaking = ["run", "create", "exec"];
 
         /// <summary>
@@ -133,7 +133,7 @@ namespace Rulidot.Containers.Cli
         /// </summary>
         public static string[] SeparateContainerCommand(RootCommand root, string[] args)
         {
-            // nunc container run ...: the same, one level down
+            // rulic container run ...: the same, one level down
             if (args.Length > 1 && args[0] == "container" && s_commandTaking.Contains(args[1]))
                 return [args[0], .. SeparateContainerCommand(root.Subcommands.First(c => c.Name == "container"), args[1..])];
             return SeparateContainerCommand((Command)root, args);
@@ -170,7 +170,7 @@ namespace Rulidot.Containers.Cli
             {
                 command.SetAction(parseResult =>
                 {
-                    Console.Error.WriteLine($"nunc {GetPath(parseResult.CommandResult.Command)}: not built yet (docs/containers.md, milestone {milestone})");
+                    Console.Error.WriteLine($"rulic {GetPath(parseResult.CommandResult.Command)}: not built yet (docs/containers.md, milestone {milestone})");
                     return 1;
                 });
                 return command;

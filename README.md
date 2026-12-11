@@ -339,7 +339,7 @@ can (`machine.Gpu`: the display's picture and its frames, a resource's picture r
 ## Containers (in progress)
 
 Pulling OCI (Docker) images and running them, each container in a Linux machine of its own, with a .NET API, a
-Docker Engine API daemon (for the docker CLI, Testcontainers and Aspire) and a Docker-like CLI, `nunc`: the design,
+Docker Engine API daemon (for the docker CLI, Testcontainers and Aspire) and a Docker-like CLI, `rulic`: the design,
 what was checked on the guest kernel and the milestones are in [docs/containers.md](docs/containers.md). So far
 images are pulled (their linux/arm64 variants, from Docker Hub, ghcr.io, mcr.microsoft.com and other registries,
 with the credentials of `docker login`) and kept in a store (`RULIDOT_CONTAINERS_DIR`, default
@@ -350,31 +350,31 @@ containers reach each other by name, alias and address (TCP and UDP), terminals 
 to Testcontainers and to Aspire:
 
 ```bash
-alias nunc='dotnet run --project src/Rulidot.Containers.Cli -c Release --'
-nunc pull redis:7-alpine
-nunc images
-nunc run --rm alpine sh -c 'cat /etc/os-release; id'
-nunc run --rm -it alpine                    # a shell on a terminal; Ctrl+P Ctrl+Q detaches (nunc attach to return)
-nunc run --rm -e POSTGRES_PASSWORD=pw -p 5432:5432 postgres:17-alpine    # Ctrl+C stops it
-nunc run -d --name cache -p 6379:6379 --restart unless-stopped --health-cmd 'redis-cli ping' redis:7-alpine
-nunc exec cache redis-cli ping
-nunc exec -it cache redis-cli
-nunc ps; nunc logs cache; nunc stop cache; nunc rm cache          # ps shows "Up 10 seconds (healthy)"
-nunc run -d --name db -e POSTGRES_PASSWORD=pw -v pgdata:/var/lib/postgresql/data postgres:17-alpine
-nunc run --rm -v "$PWD":/src:ro alpine ls /src
-nunc cp ./init.sql db:/tmp/; nunc cp db:/var/lib/postgresql/data/postgresql.conf .
-nunc volume ls
-nunc network create app
-nunc run -d --name api --network app --network-alias backend nginx:alpine
-nunc run --rm --network app alpine wget -qO- http://backend/ | head -4    # by alias, name or address
-nunc run --rm alpine wget -qO- http://host.docker.internal:8000/            # a server on the host's loopback
+alias rulic='dotnet run --project src/Rulidot.Containers.Cli -c Release --'
+rulic pull redis:7-alpine
+rulic images
+rulic run --rm alpine sh -c 'cat /etc/os-release; id'
+rulic run --rm -it alpine                    # a shell on a terminal; Ctrl+P Ctrl+Q detaches (rulic attach to return)
+rulic run --rm -e POSTGRES_PASSWORD=pw -p 5432:5432 postgres:17-alpine    # Ctrl+C stops it
+rulic run -d --name cache -p 6379:6379 --restart unless-stopped --health-cmd 'redis-cli ping' redis:7-alpine
+rulic exec cache redis-cli ping
+rulic exec -it cache redis-cli
+rulic ps; rulic logs cache; rulic stop cache; rulic rm cache          # ps shows "Up 10 seconds (healthy)"
+rulic run -d --name db -e POSTGRES_PASSWORD=pw -v pgdata:/var/lib/postgresql/data postgres:17-alpine
+rulic run --rm -v "$PWD":/src:ro alpine ls /src
+rulic cp ./init.sql db:/tmp/; rulic cp db:/var/lib/postgresql/data/postgresql.conf .
+rulic volume ls
+rulic network create app
+rulic run -d --name api --network app --network-alias backend nginx:alpine
+rulic run --rm --network app alpine wget -qO- http://backend/ | head -4    # by alias, name or address
+rulic run --rm alpine wget -qO- http://host.docker.internal:8000/            # a server on the host's loopback
 ```
 
 The Docker Engine API (1.48, as Docker 28), for the `docker` CLI and Testcontainers (Testcontainers' Ryuk is served
 by the daemon itself):
 
 ```bash
-nunc daemon &                  # prints DOCKER_HOST, keeps a helper with the kernel loaded ready; containers go on after it ends
+rulic daemon &                  # prints DOCKER_HOST, keeps a helper with the kernel loaded ready; containers go on after it ends
 export DOCKER_HOST=unix://$HOME/.local/share/rulidot/containers/run/docker.sock
 docker run --rm -p 8080:80 -d --name web nginx:alpine && curl -s localhost:8080 | head -4
 docker exec web nginx -v; docker logs web; docker rm -f web
@@ -414,7 +414,7 @@ var ping = await redis.ExecAsync(["redis-cli", "ping"]);
 | `src/Rulidot` | The public API: `LinuxMachine`, guest programs, port forwarding, mounts, distro images, the kernel precompiler |
 | `src/Rulidot.Cli` | The console CLI |
 | `src/Rulidot.Containers` | Containers (docs/containers.md): image references, the registry client, the image store, sandboxes (a machine per container) and its guest agent, volumes, networks |
-| `src/Rulidot.Containers.Cli` | `nunc`, the Docker-like CLI for containers (images, containers, volumes, networks, `cp`, `daemon`) |
+| `src/Rulidot.Containers.Cli` | `rulic`, the Docker-like CLI for containers (images, containers, volumes, networks, `cp`, `daemon`) |
 | `src/Rulidot.Containers.DockerApi` | The Docker Engine API daemon (an HTTP/1.1 server of its own on a Unix socket, a named pipe or TCP), with Testcontainers' Ryuk emulated |
 | `src/Rulidot.Wayland` | A Wayland compositor for the apps behind the guest's relay: the relay's link protocol, the Wayland protocols, buffers, input; platform-independent, no UI |
 | `src/Rulidot.Desktop.Windows` | The desktop app for Windows (WPF): boots the guest, serves its Wayland relay, a window per app window |
@@ -423,7 +423,7 @@ var ping = await redis.ExecAsync(["redis-cli", "ping"]);
 | `tests/Rulidot.Host.Test` | Task switcher, block device, vsock, 9p backend, network stack, virtio transport, graphics card and snapshot format unit tests |
 | `tests/Rulidot.Test` | Integration tests that boot the kernel (skipped without the kernel), and the host commands' sessions against a scripted kwcmd |
 | `tests/Rulidot.Containers.Test` | Containers tests: references, credentials, pulls against a registry in memory, containers in real machines, networks, the Docker Engine API with raw requests and Testcontainers (skipped without the kernel) |
-| `samples/Rulidot.Containers.AspireCheck` | An Aspire AppHost that checks itself against `nunc daemon` (not in the solution: it needs the Aspire CLI and the `docker` CLI) |
+| `samples/Rulidot.Containers.AspireCheck` | An Aspire AppHost that checks itself against `rulic daemon` (not in the solution: it needs the Aspire CLI and the `docker` CLI) |
 | `tests/Rulidot.Wayland.Test` | Compositor unit tests against a scripted relay (no guest) |
 | `tests/guest` | .NET programs for the guest (runtime checks, an ASP.NET Core app), built into `artifacts/guest` |
 | `kernel/` | The kernel (`unkernel.wasm`: upstream's, built with the patches in `patches/`) and its CIL (`unkernel.cil.dll`, and `unkernel.smp.cil.dll` for several CPUs), GPL-2.0, with where their source is (`SOURCE.md`) |

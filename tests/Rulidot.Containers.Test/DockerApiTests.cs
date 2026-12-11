@@ -25,7 +25,7 @@ public sealed class DockerApiFixture : IAsyncLifetime
     public ContainerEngine Engine { get; private set; } = null!;
     public DockerApiServer Server { get; private set; } = null!;
 
-    /// <summary>Why the tests cannot run here (no kernel, nunc not built), or null.</summary>
+    /// <summary>Why the tests cannot run here (no kernel, rulic not built), or null.</summary>
     public string? SkipReason { get; private set; }
 
     /// <summary>The <c>DOCKER_HOST</c> of the server.</summary>
@@ -43,7 +43,7 @@ public sealed class DockerApiFixture : IAsyncLifetime
             HttpClient = _registry.CreateClient(),
             Credentials = new NoCredentials(),
             SandboxHelper = TestImage.Helper,
-            // As nunc daemon: the containers in helpers kept ready, one after another
+            // As rulic daemon: the containers in helpers kept ready, one after another
             WarmSandboxHelpers = 1,
         });
         if (OperatingSystem.IsWindows()) _pipeName = "rulidot-test-" + Guid.NewGuid().ToString("N");

@@ -14,8 +14,8 @@ internal static class TestImage
     /// <summary>The image (the guest's BusyBox is read once, from a machine booted for it).</summary>
     public static Task<FakeImage> BuildAsync() => Image.Value;
 
-    /// <summary>The program that runs a container's machine in a helper process: nunc, built next to the tests.</summary>
-    public static SandboxHelperCommand Helper { get; } = new(Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "nunc.exe" : "nunc"), ["__sandbox"]);
+    /// <summary>The program that runs a container's machine in a helper process: rulic, built next to the tests.</summary>
+    public static SandboxHelperCommand Helper { get; } = new(Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "rulic.exe" : "rulic"), ["__sandbox"]);
 
     private static readonly Lazy<Task<FakeImage>> Image = new(async () =>
     {

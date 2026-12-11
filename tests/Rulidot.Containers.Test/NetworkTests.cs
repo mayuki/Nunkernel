@@ -96,7 +96,7 @@ public sealed class NetworkServiceTests : IAsyncLifetime
 /// <summary>Containers on networks, their machines in this process (skipped without the kernel).</summary>
 public sealed class InProcessNetworkTests() : NetworkTests(helper: false);
 
-/// <summary>Containers on networks, their machines in helper processes (skipped without the kernel or nunc).</summary>
+/// <summary>Containers on networks, their machines in helper processes (skipped without the kernel or rulic).</summary>
 public sealed class HelperNetworkTests() : NetworkTests(helper: true);
 
 /// <summary>Containers of <see cref="TestImage"/> reaching each other on networks.</summary>

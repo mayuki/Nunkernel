@@ -33,7 +33,7 @@ guest, with the commands in [Reproducing](#reproducing).
   into those namespaces. Both run over kwtty, so stdio, exit status and signals use what `LinuxMachine` already has.
 - **Three layers of API.** A library (`Rulidot.Containers`: images, containers, networks, volumes), a Docker
   Engine API daemon on top of it (an HTTP/1.1 server of its own on a Unix socket, a named pipe or TCP), and a CLI
-  (`nunc`) that a human uses like `docker`.
+  (`rulic`) that a human uses like `docker`.
 - **Testcontainers: feasible**, as a client of the Engine API: it pins API version 1.44 and uses some 30 endpoints.
   Its resource reaper (Ryuk) can be emulated by the daemon. What it cannot run is an image without a linux/arm64
   variant: SQL Server (`mcr.microsoft.com/mssql/server`, 2022 and 2025) and the classic Cosmos DB emulator among
@@ -132,7 +132,7 @@ Goals, in order:
 
 1. An embedded API: a .NET program pulls an image and runs, inspects, execs into, stops and removes containers,
    with ports, environment, volumes, bind mounts and networks, without Docker installed and without native code.
-2. A CLI, `nunc`, that a human uses like `docker` (`pull`, `run`, `ps`, `exec`, `logs`, ...).
+2. A CLI, `rulic`, that a human uses like `docker` (`pull`, `run`, `ps`, `exec`, `logs`, ...).
 3. A Docker Engine API daemon complete enough for Testcontainers for .NET and, through the real `docker` CLI, for
    Aspire's run mode (`aspire run`, `dotnet run` of an AppHost).
 
@@ -145,7 +145,7 @@ isolation against a hostile guest beyond what the machine already gives.
 ```text
  Aspire (DCP) ── docker CLI ──┐
  Testcontainers (Docker.DotNet)┼─► Docker Engine API daemon     Rulidot.Containers.DockerApi (HTTP/1.1:
- nunc (CLI) ───────────────────┘   (unix socket / npipe / tcp)   versioned routes, hijacked streams, events, Ryuk)
+ rulic (CLI) ───────────────────┘   (unix socket / npipe / tcp)   versioned routes, hijacked streams, events, Ryuk)
  a .NET program ─────────────────────────┐        │
                                          ▼        ▼
                               ContainerEngine                    Rulidot.Containers
@@ -529,7 +529,7 @@ exec on its interval and sets `State.Health`.
   restarting container counts as running for `ps`, `rm` (refused without force), `start` (304) and `prune`, and
   `kill` and `exec` answer `is restarting, wait until the container is running`.
   `ContainerService.StartByRestartPolicyAsync` starts what Docker's daemon starts when it comes up (`always`;
-  `unless-stopped` not stopped by hand; `on-failure` after a failure with retries left), and `nunc daemon` calls it
+  `unless-stopped` not stopped by hand; `on-failure` after a failure with retries left), and `rulic daemon` calls it
   as it starts (`DockerApiOptions.StartContainersByRestartPolicy`), which brings such containers back after their
   helpers ended with the host. A helper that ends on its own (a crash) is not restarted until then.
 
@@ -540,12 +540,12 @@ measurements above show that a process keeps about 85 MiB for every machine it h
 
 - The library runs sandboxes **in its own process** by default, which suits a program, a test run or the CLI's
   one-shot `run`.
-- The daemon runs each sandbox in **a helper process** of its own (`nunc sandbox`, the role of a containerd shim):
+- The daemon runs each sandbox in **a helper process** of its own (`rulic sandbox`, the role of a containerd shim):
   one `LinuxMachine`, the agent's host side, the port forwards, and a small RPC over a Unix socket or named pipe.
   A crash or a leak then stays with one container, the memory of a removed container goes back to the system,
   and sandboxes can outlive a restart of the daemon. It costs a .NET process start (about 0.1 s) per container.
 
-  **As built (milestone 2b).** `ContainerEngineOptions.SandboxHelper` names the program (`nunc __sandbox`; any
+  **As built (milestone 2b).** `ContainerEngineOptions.SandboxHelper` names the program (`rulic __sandbox`; any
   program that calls `ContainerSandboxHelper.RunAsync`). Starting a container launches it with
   `--store DIR --id ID`; it takes `containers/ID/helper.lock`, listens on a Unix socket (`run/ID12.sock` in the
   store, or under the temporary directory when that path is too long; Windows has `AF_UNIX` too), prints `ready`,
@@ -594,7 +594,7 @@ measurements above show that a process keeps about 85 MiB for every machine it h
   with it (a `free` that cannot be written, or the end of the input). A helper's other output goes to standard
   error, which is no longer read once it is ready.
 
-  `docker run --rm alpine:3.21 true` against `nunc daemon`, one after another (4 CPUs, Debug build, precompiled
+  `docker run --rm alpine:3.21 true` against `rulic daemon`, one after another (4 CPUs, Debug build, precompiled
   kernel):
 
   | | 1st | 2nd to 6th |
@@ -609,8 +609,8 @@ measurements above show that a process keeps about 85 MiB for every machine it h
 ### The Docker Engine API daemon
 
 `Rulidot.Containers.DockerApi`, listening on a Unix socket (`run/docker.sock` in the store), a named pipe on
-Windows (`\\.\pipe\rulidot_engine`) and optionally `tcp://127.0.0.1:PORT`, without TLS. `nunc daemon` runs it in
-the foreground; `nunc context` prints the `DOCKER_HOST` line and the `docker context create` command.
+Windows (`\\.\pipe\rulidot_engine`) and optionally `tcp://127.0.0.1:PORT`, without TLS. `rulic daemon` runs it in
+the foreground; `rulic context` prints the `DOCKER_HOST` line and the `docker context create` command.
 
 - **Versions.** Routes are accepted with and without `/v1.NN`, from 1.44 (what Testcontainers pins) up to the
   version reported; `_ping` (GET and HEAD) answers `API-Version` with the highest
@@ -688,7 +688,7 @@ the foreground; `nunc context` prints the `DOCKER_HOST` line and the `docker con
 - **Ryuk** as designed above; its image needs no pull either: image inspect answers for a Ryuk image the store does
   not have, and a pull of it is a no-op.
 - **State.** Containers, images and volumes are the store's, and containers run in helper processes, so they
-  outlive the daemon (and any `nunc` sees them); execs, events and reapers live in the daemon.
+  outlive the daemon (and any `rulic` sees them); execs, events and reapers live in the daemon.
 - **Tested** with the `docker` CLI 29 (`version`, `info`, `run` with and without `--rm`, `-d`, `-i`, exit codes,
   `ps`, `logs -f`, `exec` with `-i`, `-e`, `-w`, `-u`, `top`, `cp` both ways, `inspect`, `port`, `stop`, `restart`,
   `kill`, `wait`, `stats`, `volume`, `network ls`, `images`, `tag`, `history`, `rmi`, `events`), the tests of
@@ -728,7 +728,7 @@ the foreground; `nunc context` prints the `DOCKER_HOST` line and the `docker con
 - **Tested** with the `docker` CLI 29 on a pseudo-terminal: `run -it` (the size, `TERM`, a resize of the window,
   Ctrl-C), `attach` and its detach keys, `exec -it` with a resize, and `DockerApiTests` (raw attach, resize, detach
   keys, an exec's `ConsoleSize` and resize).
-- **Helpers kept ready** (see Processes, Helpers kept ready): `nunc daemon --warm-helpers N` (1 by default),
+- **Helpers kept ready** (see Processes, Helpers kept ready): `rulic daemon --warm-helpers N` (1 by default),
   `DockerApiTests` and Testcontainers' tests run their containers that way.
 - **Health checks and restart policies** (see Logs, events, health, As built). Create's `Healthcheck` (durations in
   nanoseconds) and `HostConfig.RestartPolicy`; inspect's `Config.Healthcheck`, `State.Health` (`Status`,
@@ -744,25 +744,25 @@ the foreground; `nunc context` prints the `DOCKER_HOST` line and the `docker con
 
 ### The CLI
 
-`nunc` (`Rulidot.Containers.Cli`) has Docker's command names and the flags that matter, so that a human types
+`rulic` (`Rulidot.Containers.Cli`) has Docker's command names and the flags that matter, so that a human types
 what they would type for `docker`:
 
 ```text
-nunc pull IMAGE                      nunc images | rmi | image inspect | image prune
-nunc run [-d] [-it] [--rm] [--name N] [-e K=V] [-p [IP:]HOST:PORT[/udp]] [-v SRC:DST[:ro]] [--network N]
+rulic pull IMAGE                      rulic images | rmi | image inspect | image prune
+rulic run [-d] [-it] [--rm] [--name N] [-e K=V] [-p [IP:]HOST:PORT[/udp]] [-v SRC:DST[:ro]] [--network N]
          [--network-alias A] [--ip IP] [--entrypoint E] [-w DIR] [-u USER] [--memory M] [--cpus N]
          [--detach-keys K] [--restart P] [--health-cmd C] [--health-interval D] [--health-timeout D]
          [--health-retries N] [--health-start-period D] [--health-start-interval D] [--no-healthcheck] IMAGE [CMD...]
-nunc create | start [-ai] | stop | kill | restart | rm | ps | logs [-f] | exec [-it] | attach | inspect | port | cp | top | wait
-nunc update --restart P
-nunc network create | ls | inspect | connect | disconnect | rm | prune
-nunc volume create | ls | inspect | rm | prune
-nunc system info | df | prune         nunc daemon [--socket PATH] [--tcp [ADDR:]PORT] [--warm-helpers N] [-D]    nunc context
+rulic create | start [-ai] | stop | kill | restart | rm | ps | logs [-f] | exec [-it] | attach | inspect | port | cp | top | wait
+rulic update --restart P
+rulic network create | ls | inspect | connect | disconnect | rm | prune
+rulic volume create | ls | inspect | rm | prune
+rulic system info | df | prune         rulic daemon [--socket PATH] [--tcp [ADDR:]PORT] [--warm-helpers N] [-D]    rulic context
 ```
 
 It talks to the daemon over the Engine API when one is running (so the CLI is also a client test of the daemon), and
 otherwise runs the engine in its own process: images and inspection work on the store directly, and containers run
-in sandbox helper processes, so `run -d` and `start` leave them running and any `nunc` reaches them
+in sandbox helper processes, so `run -d` and `start` leave them running and any `rulic` reaches them
 (`RULIDOT_CONTAINERS_IN_PROCESS=1` keeps a container in the command's own process instead). Options for the machines (`--precompile`,
 `--kernel`) are the main CLI's.
 
@@ -826,8 +826,8 @@ page through DCP's proxies, and reads the two containers' logs through the `dock
 Set-up:
 
 ```bash
-nunc daemon &                                   # or a service
-export DOCKER_HOST=unix://$HOME/.local/share/rulidot/containers/run/docker.sock   # or `docker context use` (nunc context)
+rulic daemon &                                   # or a service
+export DOCKER_HOST=unix://$HOME/.local/share/rulidot/containers/run/docker.sock   # or `docker context use` (rulic context)
 export ASPIRE_CONTAINER_RUNTIME=docker ASPIRE_ENABLE_CONTAINER_TUNNEL=false
 aspire run
 ```
@@ -924,7 +924,7 @@ Docker shapes (inspect JSON, filters) in `Rulidot.Containers.DockerApi` rather t
 | Project | Contents | State |
 |---|---|---|
 | `src/Rulidot.Containers` | The engine: image references, registry client, store, layer conversion, sandboxes, networks, volumes | health checks and restart policies (7): `ContainerHealthCheck`, `ContainerHealth`, `ContainerRestartPolicy`, `ContainerStatus.Restarting`, `Container.WaitUntilHealthyAsync`/`UpdateRestartPolicyAsync`, `ContainerService.StartByRestartPolicyAsync`, `HealthMonitor`; images (milestone 1): `ContainerEngine`, `ImageService`, `RegistryClient`, `DockerConfigCredentials`; containers (milestone 2): `ContainerService`, `Container`, `ContainerSpec`, `ContainerProcess`, `Sandbox` and the shell agent; helper processes (2b): `ContainerSandboxHelper`, `SandboxHelperCommand`, and kept ready (7): `ContainerEngineOptions.WarmSandboxHelpers`, `HelperPool`, the helper's `--pool`; storage (3): `VolumeService`, `ContainerMount`, `Container.CopyToAsync`/`CopyFromAsync`/`StatPathAsync`, `DataDisk`; networks (5): `NetworkService`, `ContainerNetworkBackend`, `ContainerSpec.NetworkMode`/`Networks`, the helper's `connect`; terminals (7): `ContainerSpec.Tty`/`ConsoleSize`, `TerminalSize`, `ContainerExecOptions.Tty`/`ConsoleSize`, `Container.ResizeAsync`, `ContainerProcess.IsTerminal`/`ResizeAsync`, the helper's `resize` |
-| `src/Rulidot.Containers.Cli` | `nunc`, the Docker-like CLI (System.CommandLine) | images: `pull`, `images`, `rmi`, `tag`, `image ...`; containers: `run [-d]`, `create`, `start [-a]`, `stop`, `kill`, `restart`, `rm`, `ps`, `logs`, `exec`, `attach`, `port`, `wait`, `inspect`, `container ...`, with each container in a helper process (`nunc __sandbox`); storage: `-v`, `--mount`, `--tmpfs`, `volume create`/`ls`/`inspect`/`rm`/`prune`, `cp`; `daemon` (`--warm-helpers`, 7), `context`, `system info`/`df`/`prune`; networks: `network create`/`ls`/`inspect`/`connect`/`disconnect`/`rm`/`prune`, `--network`, `--network-alias`, `--ip`; terminals (7): `-t`, `--detach-keys`, raw mode and window sizes (`ConsoleTerminal`, `TerminalAttachment`); `--restart`, `--health-*`, `--no-healthcheck`, `update --restart`, health in `ps` |
+| `src/Rulidot.Containers.Cli` | `rulic`, the Docker-like CLI (System.CommandLine) | images: `pull`, `images`, `rmi`, `tag`, `image ...`; containers: `run [-d]`, `create`, `start [-a]`, `stop`, `kill`, `restart`, `rm`, `ps`, `logs`, `exec`, `attach`, `port`, `wait`, `inspect`, `container ...`, with each container in a helper process (`rulic __sandbox`); storage: `-v`, `--mount`, `--tmpfs`, `volume create`/`ls`/`inspect`/`rm`/`prune`, `cp`; `daemon` (`--warm-helpers`, 7), `context`, `system info`/`df`/`prune`; networks: `network create`/`ls`/`inspect`/`connect`/`disconnect`/`rm`/`prune`, `--network`, `--network-alias`, `--ip`; terminals (7): `-t`, `--detach-keys`, raw mode and window sizes (`ConsoleTerminal`, `TerminalAttachment`); `--restart`, `--health-*`, `--no-healthcheck`, `update --restart`, health in `ps` |
 | `src/Rulidot.Containers.DockerApi` | The Engine API daemon (its own HTTP/1.1 server, no ASP.NET Core) | milestone 4: `DockerApiServer`, `DockerApiOptions`, `DockerShapes` (Docker's JSON for images, containers, volumes; the CLI's `inspect` uses it), `DockerSpecs` (create bodies and `-v` binds to specs), the endpoints, the Ryuk emulation; milestone 5: the network endpoints and events, API 1.48; milestone 7: terminals, the resize endpoints, `DetachKeys`; health and restart policies in create, inspect, `ps` and events, `update`, the start by restart policy (`DockerApiOptions.StartContainersByRestartPolicy`) |
 | `tests/Rulidot.Containers.Test` | Unit tests, and tests that boot sandboxes (skipped without the kernel) | references, credentials, pulls against a registry in memory; containers of an image made from the guest's own BusyBox (layers, whiteouts, users, environment, ports, exec, stop, restart, tmpfs, bind mounts, volumes, copying files), in process and in helper processes reached by other engines, and helpers kept ready (taken, given back, ended with the pool); networks (names, aliases, addresses, the bridge, the gateway, `none`) in process and in helper processes; terminals (sizes, `TERM`, resizes, input, Ctrl-C) in process, in helper processes and over the Engine API; health checks and restart policies (Docker's rules without a machine, then in process, in helper processes, over the Engine API and with Testcontainers); the Engine API with raw requests and with Testcontainers |
 | `samples/Rulidot.Containers.AspireCheck` | An Aspire AppHost that checks itself against the daemon (not in the solution: it needs the Aspire CLI and the `docker` CLI) | milestone 5 |
@@ -932,24 +932,24 @@ Docker shapes (inspect JSON, filters) in `Rulidot.Containers.DockerApi` rather t
 ## Milestones
 
 1. **Images** (done). The registry client (bearer and basic auth, credential helpers, indexes resolved to linux/arm64,
-   digests checked), the store, `nunc pull`, `images`, `rmi`, `image inspect`. Test: pull the images of the table
+   digests checked), the store, `rulic pull`, `images`, `rmi`, `image inspect`. Test: pull the images of the table
    above; refuse SQL Server with a clear message.
 2. **Run** (done). The sandbox (the shell agent, the writable ext4 disk, layers unpacked in the guest for now; see
-   The sandbox, As built), `ContainerEngine.Containers` in process, `nunc run` in the foreground with `--rm`, `-e`,
+   The sandbox, As built), `ContainerEngine.Containers` in process, `rulic run` in the foreground with `--rm`, `-e`,
    `--env-file`, `-w`, `-u`, `-h`, `--add-host`, `--entrypoint`, `-p`, `-P`, `-i`, `-m`, `--cpus`, exit codes,
    Docker's signal proxying (Ctrl+C sends SIGINT, a second one SIGKILL; SIGTERM stops), logs in json-file format;
    exec, stop, kill. Tested with alpine, redis (published port, `redis-cli` over it), postgres (initdb, a
    connection, a second start that keeps the database).
    - **2b. The sandbox helper process** (done; brought forward from milestone 6): a container's machine in a
      helper process of its own, reached over a Unix socket by any engine on the store (see Processes, As built):
-     `nunc run -d`, `start`, `restart`, `attach`, and `stop`, `kill`, `exec`, `rm -f` from any process. The
+     `rulic run -d`, `start`, `restart`, `attach`, and `stop`, `kill`, `exec`, `rm -f` from any process. The
      daemon will use the same helper.
 3. **Volumes, bind mounts, tmpfs, archives** (done; see Volumes, bind mounts, files, As built): named and
    anonymous volumes as disks with copy-up, host directories and files over 9p (read-only too), tmpfs, `docker cp`
-   both ways for created, running and stopped containers, `nunc volume`. The erofs layers planned here moved to
+   both ways for created, running and stopped containers, `rulic volume`. The erofs layers planned here moved to
    Later.
 4. **The daemon and Testcontainers** (done; see The Docker Engine API daemon, As built): an HTTP/1.1 server of its
-   own on a socket, pipe and TCP; the endpoints above but networks; events; Ryuk; `nunc daemon`. Tested with the
+   own on a socket, pipe and TCP; the endpoints above but networks; events; Ryuk; `rulic daemon`. Tested with the
    `docker` CLI, Testcontainers' generic container and its PostgreSQL and Redis modules. RabbitMQ and other modules
    are still to be run.
 5. **Networks and Aspire** (done; see Networking, As built, and Aspire, Verified). Networks with names, aliases
@@ -963,9 +963,9 @@ Docker shapes (inspect JSON, filters) in `Rulidot.Containers.DockerApi` rather t
    next machine. Tested with machines in a row and at once, on one CPU and two, and the containers' suites.
 7. **Terminals, health, restarts, warm helpers** (done).
    - **7a. Terminals** (done; see The guest agent, Terminals, the daemon's Added in milestone 7, and The CLI):
-     kwtty's pseudo-terminals for containers and execs, sizes and resizes, `TERM`, detach keys, `nunc run -it`,
+     kwtty's pseudo-terminals for containers and execs, sizes and resizes, `TERM`, detach keys, `rulic run -it`,
      `start -ai`, `attach` and `exec -it` in raw mode. Tested in process, through helpers, over the Engine API, and by
-     hand with `nunc` and the `docker` CLI on a pseudo-terminal.
+     hand with `rulic` and the `docker` CLI on a pseudo-terminal.
    - **7b. Health checks and restart policies** (done; see Logs, events, health, As built, and the daemon's Added in
      milestone 7): `HEALTHCHECK` (image or request) as execs in the process that runs the container,
      `State.Health`, `health_status` events, `ps`'s health; `RestartPolicy` `always`, `on-failure[:N]`,
@@ -981,7 +981,7 @@ Docker shapes (inspect JSON, filters) in `Rulidot.Containers.DockerApi` rather t
 9. **UDP** (done; see Networking, As built in milestone 9): inbound flows in `NetStack`, `UdpPortForward` and
    `--forward .../udp`, published UDP ports (`-p .../udp`, the Engine API, `PublishAllPorts`), UDP between
    containers on a network, in process and through helpers. Tested in process, through helpers, over the Engine
-   API, and by hand with `nunc` and the `docker` CLI (the receiver sees the sender's network address and port).
+   API, and by hand with `rulic` and the `docker` CLI (the receiver sees the sender's network address and port).
 10. **Later.** Stats, `NetStack` subnets, anonymous volumes for an image's `VOLUME`s, crun or a
    Native AOT agent, several containers in one machine, `docker build` (BuildKit in a sandbox, or a builder of our own for simple Dockerfiles), image save and
    load, push.

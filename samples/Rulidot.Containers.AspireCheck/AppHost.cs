@@ -1,8 +1,8 @@
 // An AppHost that checks itself: it starts Redis, PostgreSQL, nginx, a process on the host and two containers that
-// reach the others by name, on the container runtime DCP finds (the docker CLI, pointed at `nunc daemon`), checks
+// reach the others by name, on the container runtime DCP finds (the docker CLI, pointed at `rulic daemon`), checks
 // each one, prints [check] lines and stops. It exits non-zero when a check fails.
 //
-//   nunc daemon &
+//   rulic daemon &
 //   export DOCKER_HOST=unix://$HOME/.local/share/rulidot/containers/run/docker.sock
 //   export ASPIRE_CONTAINER_RUNTIME=docker ASPIRE_ENABLE_CONTAINER_TUNNEL=false
 //   aspire run          # or: dotnet run -- --DcpPublisher:CliPath=<the Aspire CLI's dcp>

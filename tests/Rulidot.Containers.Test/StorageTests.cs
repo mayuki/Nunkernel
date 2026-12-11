@@ -6,7 +6,7 @@ namespace Rulidot.Containers.Test;
 /// <summary>Mounts, volumes and archives of containers in machines in this process (skipped without the kernel).</summary>
 public sealed class InProcessStorageTests() : StorageTests(helper: false);
 
-/// <summary>Mounts, volumes and archives of containers in helper processes (skipped without the kernel or nunc).</summary>
+/// <summary>Mounts, volumes and archives of containers in helper processes (skipped without the kernel or rulic).</summary>
 public sealed class HelperStorageTests() : StorageTests(helper: true);
 
 /// <summary>Tmpfs, bind mounts, volumes, and copying files into and out of containers, of <see cref="TestImage"/>.</summary>

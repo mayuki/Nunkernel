@@ -2,7 +2,7 @@
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <AssemblyName>nunc</AssemblyName>
+    <AssemblyName>rulic</AssemblyName>
     <RootNamespace>Rulidot.Containers.Cli</RootNamespace>
     <ServerGarbageCollection>false</ServerGarbageCollection>
     <!-- As the main CLI: no dynamic PGO for the kernel's interpreter (docs/architecture.md, Huge functions) -->

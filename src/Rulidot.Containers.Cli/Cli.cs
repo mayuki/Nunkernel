@@ -17,7 +17,7 @@ internal static class Cli
             await using var engine = await ContainerEngine.OpenAsync(new ContainerEngineOptions
             {
                 PrecompileProgress = PrecompileProgress(),
-                // Each container's machine in a helper process (nunc __sandbox), so that it outlives the command;
+                // Each container's machine in a helper process (rulic __sandbox), so that it outlives the command;
                 // RULIDOT_CONTAINERS_IN_PROCESS=1 keeps them in this process (no -d then)
                 SandboxHelper = Environment.GetEnvironmentVariable("RULIDOT_CONTAINERS_IN_PROCESS") is "1" or "true"
                     ? null

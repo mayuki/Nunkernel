@@ -1,4 +1,4 @@
-<!-- An Aspire AppHost that checks itself against `nunc daemon` (see docs/containers.md, Aspire). Not in the solution:
+<!-- An Aspire AppHost that checks itself against `rulic daemon` (see docs/containers.md, Aspire). Not in the solution:
      it needs the Aspire CLI's DCP and the docker CLI. It pins its own package versions. -->
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>

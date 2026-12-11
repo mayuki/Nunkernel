@@ -215,7 +215,7 @@ internal static class ImageCommands
         return command;
     }
 
-    /// <summary>A line of <c>nunc images</c>: an image under one of its tags (or <c>&lt;none&gt;</c>).</summary>
+    /// <summary>A line of <c>rulic images</c>: an image under one of its tags (or <c>&lt;none&gt;</c>).</summary>
     private sealed record ImageRow(string Repository, string Tag, string Digest, string Id, string CreatedSince, string Size, string CreatedAt)
     {
         public static IEnumerable<ImageRow> For(ContainerImage image, bool full)
@@ -238,7 +238,7 @@ internal static class ImageCommands
             }
         }
 
-        // nunc images redis, nunc images redis:7
+        // rulic images redis, rulic images redis:7
         public bool Matches(string repository)
         {
             if (!ImageReference.TryParse(repository, out var reference)) return false;

@@ -583,7 +583,7 @@ The containers' engine (docs/containers.md) can give a container host commands o
 `ContainerSpec.Commands` (in-process engines only: a delegate cannot cross into a helper process), with the agent
 copying kwbox into the container as above. In the daemon's mode the machine runs in a helper process, so serving
 commands of a client process would need the helper to relay sessions over its socket (its `exec` frames are close
-to what is needed); the Docker Engine API has no notion of host commands, so nothing of it reaches `nunc` or the
+to what is needed); the Docker Engine API has no notion of host commands, so nothing of it reaches `rulic` or the
 daemon's clients. Not before there is a use for it.
 
 ## Alternatives considered
