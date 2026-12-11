@@ -1818,9 +1818,17 @@ GuestCpuIsOfTheKernelsAssembly`).
   makes atomic) is made of the runtime's own types and handed from the first CPU's engine to the others'
   (`KernelCpu.Shared`), since one load's types are not another's. Each CPU counts and reports for itself: the
   host adds the counters up, and `-v` has the lines of the CPUs after the first as `cpu 1:`, `cpu 2:`.
-- **What the host still does** for a kernel of this kind: it finds `KernelCpu` in the assembly it loaded, makes
-  one for each CPU with the engine that was asked for, hands it the instance's memory, and prints what it
-  reports. It binds nothing of `kw_emu`, and nothing of the engine's is called through it.
+- **What the host knows of it.** No name of the engine's is in the host. It has a notion of a part of a kernel
+  that the kernel's side brings and that answers one of the kernel's import modules (`KernelPart`), and finds
+  one by what the kernel's files say: a saved assembly names the type its imports of a module are calls of, and
+  that type is the part; else an assembly beside the application (`Nunkernel.Kernel.*.dll`) names the module and
+  the type in its metadata (`Nunkernel.ImportProvider`). What it asks of a part's type is the same of any, by
+  name and with the runtime's own types: whether the process can have it, a hash of its sources, and `Open` for
+  each instance of the kernel with the machine's options as strings ("instances", and "engine" from
+  `--cpu-engine`) and what the machine's first instance shares; of what that gives, `Attach` with the
+  instance's memory, the imports' functions where the kernel's code does not call them itself, a description,
+  counters and a report. `KwEmu` is that type here. An import module of the kernel that neither the host nor a
+  part answers stops the machine before it starts, with the module's name.
 
 Checked: the shell's workload with one CPU and two on each engine, by calls inside the assembly; an assembly
 saved for it and not put together is refused, and the kernel compiled; the compiler's tests with one for imports

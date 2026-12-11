@@ -11,7 +11,7 @@ namespace Nunkernel.Host;
 /// this side serves only what any CPU needs: its tasks (a task's stack is a thread that runs this instance's code,
 /// so a task the kernel moves starts afresh on its new CPU, and the old CPU is told to drop the stack), the clocks,
 /// randomness, console output, and the kernel's CPU for guest code, of which this CPU has an engine of its own
-/// (<see cref="KernelSideCpu"/>). Its
+/// (<see cref="KernelPart"/>). Its
 /// idle blocks in the kernel itself (memory.atomic.wait32 on its word of pending interrupts). Any other import is a
 /// kernel bug on this CPU and ends the session.
 /// </summary>
@@ -24,11 +24,10 @@ internal sealed class SecondaryCpu
     private readonly KernelOptions _options;
     private readonly long _idle;
     private TaskSwitcher? _tasks;
-    private KernelSideCpu.Seat? _cpuSeat;
-    private KernelSideCpu? _ownCpu;
+    private List<KernelPart> _parts = [];
 
-    /// <summary>The kernel side's CPU of this CPU's kernel, where each CPU's kernel has its own (<see cref="KernelHost.SeatFor"/>).</summary>
-    public KernelSideCpu? OwnCpu => Volatile.Read(ref _ownCpu);
+    /// <summary>The parts of the kernel's side for this CPU's instance (<see cref="KernelHost.PartsFor"/>).</summary>
+    public IReadOnlyList<KernelPart> Parts => Volatile.Read(ref _parts);
     private readonly KernelThreads _threads;
 
     public SecondaryCpu(KernelHost host, WasiHost wasi, KernelOptions options, int number, long idle, KernelThreads threads)
@@ -89,8 +88,7 @@ internal sealed class SecondaryCpu
                 _host.Fatal($"CPU {Number}: the data-segment flag at 0x{initFlag:x} is not 2: a new instance would initialise the memory again");
                 return;
             }
-            _cpuSeat = _host.SeatFor(compiled, out KernelSideCpu? own);
-            Volatile.Write(ref _ownCpu, own);
+            Volatile.Write(ref _parts, _host.PartsFor(compiled));
             var imports = new WasmImports { Memory = _host.Memory };
             _wasi.RegisterSecondary(imports);
             RegisterUnkernelImports(imports, initFlag);
@@ -103,7 +101,7 @@ internal sealed class SecondaryCpu
             }
 
             var instance = WasmInstance.Instantiate(compiled, imports);
-            _cpuSeat?.Attach(instance);
+            foreach (KernelPart part in _parts) part.Attach(instance);
             Volatile.Write(ref _tasks, new TaskSwitcher(instance.GetFunction<Action<long, long>>("ret_from_fork"), _host.OnTrap, _host.Fatal,
                 _options.TaskStackSize, _options.PlaceTasks, threads: _threads));
             if (_host.Result is not null) return;
@@ -139,7 +137,7 @@ internal sealed class SecondaryCpu
         // A task started on a fresh stack on another CPU: its old one here never runs again
         imports.AddFunction(M, "wasm_stack_drop", new Action<long>(task => _tasks!.DropStack(task)));
         imports.AddFunction(M, "wasm_dump_stacktrace", new Action<long, long>(_host.DumpStackTrace));
-        _cpuSeat?.AddImports(imports);
+        foreach (KernelPart part in _parts) part.AddImports(imports);
     }
 
     public void Stop()

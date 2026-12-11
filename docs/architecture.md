@@ -599,10 +599,12 @@ on Direct3D 12), and whether virglrenderer is content with it, is not known.
 ## The guest's CPU
 
 The kernel calls its CPU for guest code through the nine imports of the module `kw_emu` (`kernel/cpu/kw_emu.c`,
-linked into the kernel: the functions of upstream's `include/kw_emu.h`). The host binds them to what the kernel's
-side gives for them (`KernelSideCpu`: the type `Nunkernel.GuestCpu.KernelCpu` of `Nunkernel.Kernel.Cpu.dll`, found
-by name beside the application) and knows nothing of what is behind them: [guest-cpu-engine.md](guest-cpu-engine.md)
-is the engine's document. `LinuxMachineOptions.CpuEngine` (`--cpu-engine interpreter`, `il` or `jit`) says how it runs the guest's code:
+linked into the kernel: the functions of upstream's `include/kw_emu.h`). What answers them is a part of the
+kernel that its side brings, and the host has no name of it: in the kernel's saved assemblies the part is in the
+same file and the kernel's code calls it there, and the host only opens it for each instance, hands it the
+instance's memory and prints what it reports (`KernelPart`: found by what the assembly says of its own imports, or,
+for a kernel compiled when the machine starts, in an assembly beside the application that names the module it
+answers, whose functions the host then binds). [guest-cpu-engine.md](guest-cpu-engine.md) is the engine's document. `LinuxMachineOptions.CpuEngine` (`--cpu-engine interpreter`, `il` or `jit`) says how it runs the guest's code:
 by its interpreter alone, with hot code as CIL, or with machine code of its own; by default the best the process
 can have.
 

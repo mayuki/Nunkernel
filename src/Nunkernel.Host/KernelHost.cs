@@ -93,7 +93,7 @@ public sealed record KernelOptions
     public INetworkDevice? Network { get; init; }
     /// <summary>
     /// What the kernel's CPU engine makes of the guest's code (docs/guest-cpu-engine.md; the kernel's side brings
-    /// the engine: <see cref="KernelSideCpu"/>). With an SMP kernel every CPU has an engine of its own.
+    /// the engine: <see cref="KernelPart"/>). With an SMP kernel every CPU has an engine of its own.
     /// </summary>
     public GuestCpuEngine CpuEngine { get; init; }
     /// <summary>
@@ -168,10 +168,10 @@ public sealed class KernelHost : IDisposable
     private readonly NetDevice _net;
     private readonly ShmDevice _shm;
     private readonly VirtioHost _virtio;
-    private KernelSideCpu? _cpu;
-    private KernelSideCpu.Seat? _cpuSeat; // CPU 0's instance; every other CPU has its own (SecondaryCpu)
-    private readonly bool _cpuOutside;    // the kernel calls its CPU by imports
-    private readonly string? _cpuEngine;
+    // The parts of the kernel that its side brings (KernelPart): CPU 0's instance's; every other CPU has its own
+    // (SecondaryCpu)
+    private readonly List<KernelPart> _parts = [];
+    private readonly Dictionary<string, string> _partOptions = [];
     // An SMP kernel (it imports wasm_cpu_start, and its memory is shared): the CPUs it is offered, the other CPUs it
     // has started, and their copies of the compiled kernel
     private readonly bool _smp;
@@ -212,30 +212,24 @@ public sealed class KernelHost : IDisposable
             Gpu = VirtioGpu.TryCreate(gpu, () => Memory, Log);
             if (Gpu is not null) _virtio.Add(Gpu);
         }
-        // The kernel's CPU for guest code is not in its file: the kernel calls it by imports, and its side brings it
-        if (KernelSideCpu.IsOutside(module))
+        // What the kernel's side brings of the kernel (KernelPart; the repository's kernel has its CPU for guest code
+        // so): opened with what the machine was asked for. Those of assemblies beside the application are opened
+        // here, for what is asked of them before the kernel starts; the kernel's own assembly may hold a part, and
+        // then that is the one (TakePartsOf)
+        _partOptions["instances"] = Cpus.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        if (options.CpuEngine != GuestCpuEngine.Default)
+            _partOptions["engine"] = options.CpuEngine switch { GuestCpuEngine.Interpreter => "interpreter", GuestCpuEngine.IL => "il", _ => "jit" };
+        foreach (var (name, provider) in KernelPart.Beside)
         {
-            _cpuOutside = true;
-            _cpuEngine = options.CpuEngine switch
-            {
-                GuestCpuEngine.Interpreter => "interpreter",
-                GuestCpuEngine.IL => "il",
-                GuestCpuEngine.Jit => "jit",
-                _ => null,
-            };
-            // (The one of the assembly beside the application, for what is asked of it before the kernel starts.
-            // The kernel's own assembly may hold it, and then that is the one: TakeCpuOf)
-            if (KernelSideCpu.IsSupported)
-            {
-                _cpu = new KernelSideCpu(severalCpus: Cpus > 1, _cpuEngine);
-                _cpuSeat = _cpu.NewSeat();
-                foreach (string note in _cpu.Notes) Log($"[host] {note}");
-            }
+            if (!module.FunctionImports.Any(f => f.Module == name) || !KernelPart.IsSupported(provider)) continue;
+            var part = new KernelPart(name, provider, _partOptions, shared: null, inKernel: false);
+            _parts.Add(part);
+            foreach (string note in part.Notes) Log($"[host] {note}");
         }
-        else if (module.FunctionImports.Any(f => f.Module == "unkernel" && f.Name.StartsWith("kw_host_jit_", StringComparison.Ordinal)))
+        if (module.FunctionImports.Any(f => f.Module == "unkernel" && f.Name.StartsWith("kw_host_jit_", StringComparison.Ordinal)))
         {
             throw new InvalidOperationException("this kernel has kwemu in it, upstream's emulator of the guest's CPU, with its JIT, which this host does not serve: "
-                + $"it runs kernels whose CPU is outside their file (the repository's kernel/unkernel.wasm, built by eng/build-kernel.sh; the imports of \"{KernelSideCpu.ImportModule}\")");
+                + "it runs kernels whose CPU is outside their file, a part that the kernel's side brings (the repository's kernel/unkernel.wasm, built by eng/build-kernel.sh)");
         }
         if (options.EnableVsock)
         {
@@ -260,35 +254,32 @@ public sealed class KernelHost : IDisposable
     }
 
     /// <summary>What runs the guest's code, in a few words: the kernel's CPU engine and the instruction set of its code. Known once the kernel is loaded.</summary>
-    public string GuestCodeRunner => _cpu is not null ? _cpu.Description : "nothing (the kernel has no CPU for guest code)";
+    public string GuestCodeRunner => _parts.Count > 0 ? string.Join("; ", _parts.Select(p => p.Description)) : "nothing (the kernel has no CPU for guest code)";
 
     /// <summary>Whether the kernel's CPU for guest code is the one in the kernel's own assembly, and not of an assembly beside it (once the kernel has started).</summary>
-    public bool GuestCpuIsOfTheKernelsAssembly => _cpu?.OfTheKernelsAssembly ?? false;
+    public bool GuestCpuIsOfTheKernelsAssembly => _parts.Count > 0 && _parts.All(p => p.InTheKernelsAssembly);
 
     /// <summary>
-    /// The kernel's CPU for guest code where it is one with the kernel: in the assembly CPU 0's kernel is loaded
-    /// from. It takes the place of the one beside the application, which nothing has run yet; without either the
-    /// kernel cannot run guest code, and does not start.
+    /// The parts that the kernel's own assembly holds: its code calls them there (CompiledModule.StaticImports), and
+    /// each takes the place of the one an assembly beside the application brought for the same imports, which
+    /// nothing has run yet.
     /// </summary>
-    private void TakeCpuOf(CompiledModule kernel)
+    private void TakePartsOf(CompiledModule kernel)
     {
-        if (!_cpuOutside) return;
-        string? stale = null;
-        // (a kernel whose code calls its CPU in its own assembly runs by that one, whatever lies beside the application)
-        Type? home = kernel.StaticImports.TryGetValue(KernelSideCpu.ImportModule, out Type? called)
-            ? called.Assembly.GetType(KernelSideCpu.TypeName)
-            : KernelSideCpu.In(kernel.StateType.Assembly, out stale);
-        if (stale is not null) Log($"[host] {stale}");
-        if (home is not null)
+        foreach (var (name, provider) in kernel.StaticImports)
         {
-            string[] said = _cpu?.Notes ?? [];
-            _cpu?.Dispose();
-            _cpu = new KernelSideCpu(severalCpus: Cpus > 1, _cpuEngine, home);
-            _cpuSeat = _cpu.NewSeat();
-            foreach (string note in _cpu.Notes.Except(said)) Log($"[host] {note}");
+            if (!KernelPart.IsSupported(provider)) throw new InvalidOperationException($"the kernel's part for its imports of \"{name}\" cannot run in this process: {KernelPart.Unsupported(provider)}");
+            string[] said = [];
+            if (_parts.Find(p => p.Module == name) is { } beside)
+            {
+                said = beside.Notes;
+                beside.Dispose();
+                _parts.Remove(beside);
+            }
+            var part = new KernelPart(name, provider, _partOptions, shared: null, inKernel: true);
+            _parts.Add(part);
+            foreach (string note in part.Notes.Except(said)) Log($"[host] {note}");
         }
-        if (_cpu is null)
-            throw new InvalidOperationException($"the kernel's CPU for guest code is not in its file (it imports the functions of \"{KernelSideCpu.ImportModule}\"), and {KernelSideCpu.Unsupported}");
     }
 
     /// <summary>
@@ -299,63 +290,56 @@ public sealed class KernelHost : IDisposable
     {
         get
         {
-            if (_cpu is null) return null;
-            // (each CPU of a kernel that calls its CPU in its own assembly has one of its own: added up)
-            var all = new Dictionary<string, long>(_cpu.Counters);
-            foreach (KernelSideCpu other in OtherCpus)
-                foreach (var (name, count) in other.Counters) all[name] = all.GetValueOrDefault(name) + count;
+            if (_parts.Count == 0) return null;
+            // (each instance of the kernel has its parts for itself: added up)
+            var all = new Dictionary<string, long>();
+            foreach (KernelPart part in _parts.Concat(Secondaries.SelectMany(s => s.Parts)))
+                foreach (var (name, count) in part.Counters) all[name] = all.GetValueOrDefault(name) + count;
             return all;
         }
     }
 
-    /// <summary>The kernel side's CPUs of the CPUs after the first, where each has its own.</summary>
-    private KernelSideCpu[] OtherCpus => [.. Secondaries.Select(s => s.OwnCpu).OfType<KernelSideCpu>()];
-
     /// <summary>
-    /// The kernel side's CPU for one more CPU's kernel, and its seat there. A kernel whose code calls its CPU in its
-    /// own assembly has it in every load of the assembly, and this CPU's is made with what the first shares; else
-    /// the machine's one CPU object seats them all.
+    /// The parts for one more CPU's kernel: each of the kind that CPU 0's instance has (of the kernel's own
+    /// assembly, which this CPU has loaded for itself, or of the assembly beside the application), opened with what
+    /// CPU 0's shares.
     /// </summary>
-    internal KernelSideCpu.Seat? SeatFor(CompiledModule kernel, out KernelSideCpu? own)
+    internal List<KernelPart> PartsFor(CompiledModule kernel)
     {
-        own = null;
-        if (_cpu is null) return null;
-        if (kernel.StaticImports.TryGetValue(KernelSideCpu.ImportModule, out Type? called) && called.Assembly.GetType(KernelSideCpu.TypeName) is { } home)
+        List<KernelPart> own = [];
+        foreach (KernelPart first in _parts)
         {
-            own = new KernelSideCpu(severalCpus: true, _cpuEngine, home, _cpu.Shared);
-            return own.NewSeat();
+            bool inKernel = kernel.StaticImports.TryGetValue(first.Module, out Type? provider);
+            if (!inKernel && !KernelPart.Beside.TryGetValue(first.Module, out provider)) continue;
+            own.Add(new KernelPart(first.Module, provider!, _partOptions, first.Shared, inKernel));
         }
-        return _cpu.NewSeat();
+        return own;
     }
 
     /// <summary>
-    /// The type whose static methods are the kernel's imports of its CPU for guest code, as the assembly beside the
-    /// application has it, by the imports' module: what a kernel's assembly is saved with when the CPU's assembly is
-    /// put into it afterwards (WasmCompilerOptions.StaticImports, eng/update-kernel). Null: no such assembly.
+    /// The types whose static methods are a kernel's imports of the parts that assemblies beside the application
+    /// bring, by the imports' modules: what a kernel's assembly is saved with when those assemblies are put into it
+    /// afterwards (WasmCompilerOptions.StaticImports, eng/update-kernel). Null: no such assembly.
     /// </summary>
-    public static IReadOnlyDictionary<string, Type>? GuestCpuStaticImports
-        => KernelSideCpu.ImportsType is { } type ? new Dictionary<string, Type> { [KernelSideCpu.ImportModule] = type } : null;
+    public static IReadOnlyDictionary<string, Type>? GuestCpuStaticImports => KernelPart.Beside.Count > 0 ? KernelPart.Beside : null;
 
     /// <summary>What the kernel's CPU engine did, as its side words it for a log.</summary>
     public IReadOnlyList<string>? GuestCpuReport
     {
         get
         {
-            if (_cpu is null) return null;
-            List<string> lines = [.. _cpu.Report()];
-            // (each further CPU of a kernel that calls its CPU in its own assembly reports for itself)
+            if (_parts.Count == 0) return null;
+            List<string> lines = [.. _parts.SelectMany(p => p.Report())];
+            // (each further CPU's parts report for themselves)
             int number = 0;
-            foreach (KernelSideCpu other in OtherCpus)
+            foreach (SecondaryCpu secondary in Secondaries)
             {
                 number++;
-                lines.AddRange(other.Report().Select(line => line.Replace("[host] cpu:", $"[host] cpu {number}:")));
+                lines.AddRange(secondary.Parts.SelectMany(p => p.Report()).Select(line => line.Replace("[host] cpu:", $"[host] cpu {number}:")));
             }
             return lines;
         }
     }
-
-    /// <summary>The kernel's CPU engine, for another CPU's instance to take its seat at.</summary>
-    internal KernelSideCpu? GuestCpu => _cpu;
 
     /// <summary>The host's end of vsock, or null when the device is disabled.</summary>
     public VsockHost? Vsock { get; }
@@ -461,12 +445,12 @@ public sealed class KernelHost : IDisposable
             try
             {
                 compiled = KernelLoadContext.Load(_module, precompiledKernelPath);
-                if (compiled.StaticImports.TryGetValue(KernelSideCpu.ImportModule, out Type? called) && KernelSideCpu.IsOlder(called))
+                if (compiled.StaticImports.FirstOrDefault(p => KernelPart.IsOlder(p.Key, p.Value)) is { Key: not null } older)
                 {
-                    // (its code calls the CPU that is in it, which is not the one somebody has built since)
+                    // (its code calls the part that is in it, which is not the one somebody has built since)
                     KernelLoadContext.Return(compiled, precompiledKernelPath);
                     compiled = null;
-                    Log($"[host] {precompiledKernelPath} holds the kernel's CPU as of other sources than {KernelSideCpu.AssemblyFile} beside the application (eng/update-kernel puts the two together again); compiling the kernel instead");
+                    Log($"[host] {precompiledKernelPath} holds the kernel's part for \"{older.Key}\" as of other sources than the assembly beside the application has it (eng/update-kernel puts the two together again); compiling the kernel instead");
                 }
                 else if (compiled.GuardedMemory && !_memory.IsGuarded)
                 {
@@ -497,7 +481,7 @@ public sealed class KernelHost : IDisposable
         }
         _kernelCopies = [.. Enumerable.Range(1, Cpus - 1).Select(_ => Task.Run(another))];
         _compiled = compiled ??= another();
-        TakeCpuOf(compiled);
+        TakePartsOf(compiled);
         var compile = sw.Elapsed - parse;
 
         var args = string.IsNullOrEmpty(cmdline) ? new[] { "vmlinux" } : ["vmlinux", cmdline];
@@ -511,7 +495,7 @@ public sealed class KernelHost : IDisposable
         StubMissingImports(imports);
 
         _instance = WasmInstance.Instantiate(compiled, imports);
-        _cpuSeat?.Attach(_instance);
+        foreach (KernelPart part in _parts) part.Attach(_instance);
         _irqAddr = (ulong)Convert.ToInt64(_instance.GetGlobal("wasm_host_irqs"));
         DeliverPendingIrqs();
         if (_instance.HasExport("linux_banner"))
@@ -1039,8 +1023,8 @@ public sealed class KernelHost : IDisposable
         imports.AddFunction(M, "wasm_stack_drop", new Action<long>(task => _tasks!.DropStack(task)));
         imports.AddFunction(M, "wasm_driver_console_size", new Func<int>(() => Volatile.Read(ref _consoleSize)));
 
-        // The kernel's CPU for guest code: the kernel calls it by imports of its own (KernelSideCpu.ImportModule)
-        _cpuSeat?.AddImports(imports);
+        // The kernel's CPU for guest code: the kernel calls it by imports of its own (KernelPart)
+        foreach (KernelPart part in _parts) part.AddImports(imports);
 
         // kwblk
         imports.AddFunction(M, "wasm_driver_block_info", new Func<int, long, int>(_block.Info));
@@ -1113,6 +1097,15 @@ public sealed class KernelHost : IDisposable
     private void StubMissingImports(WasmImports imports)
     {
         var stubbed = new List<string>();
+        // (an import module of which the host serves nothing at all is no device's: a part of the kernel's side
+        // answers it, and without the part the kernel cannot run)
+        foreach (string module in _module.FunctionImports.Select(f => f.Module).Distinct())
+        {
+            if (_compiled!.StaticImports.ContainsKey(module) || _module.FunctionImports.Any(f => f.Module == module && imports.TryGetFunction(f.Module, f.Name, out _))) continue;
+            throw new InvalidOperationException($"the kernel imports the functions of \"{module}\", which are no device's of the host's: a part of the kernel's side answers them, "
+                + $"and none is in the kernel's assembly or beside the application ({KernelPart.BesidePattern})"
+                + (KernelPart.Beside.TryGetValue(module, out Type? there) ? $": {KernelPart.Unsupported(there)}" : ""));
+        }
         foreach (var imp in _module.FunctionImports)
         {
             if (imports.TryGetFunction(imp.Module, imp.Name, out _)) continue;
@@ -1192,8 +1185,7 @@ public sealed class KernelHost : IDisposable
             ReleaseState(kernel);
             if (_kernelAssemblyPath is { } path) KernelLoadContext.Return(kernel, path);
         }
-        foreach (KernelSideCpu other in OtherCpus) other.Dispose();
-        _cpu?.Dispose();
+        foreach (KernelPart part in Secondaries.SelectMany(s => s.Parts).Concat(_parts)) part.Dispose();
         if (Gpu is null && !_shm.Enabled)
         {
             Volatile.Write(ref _irqAddr, 0); // a late interrupt from the host (console input) no longer writes the word

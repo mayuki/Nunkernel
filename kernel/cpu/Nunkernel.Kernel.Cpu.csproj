@@ -15,6 +15,15 @@
     <PackageLicenseExpression>GPL-2.0-or-later</PackageLicenseExpression>
   </PropertyGroup>
 
+  <!-- What a host finds this assembly's part of the kernel by, where it lies beside an application: the import
+       module it answers, and the type that answers it (KwEmu.cs) -->
+  <ItemGroup>
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+      <_Parameter1>Nunkernel.ImportProvider</_Parameter1>
+      <_Parameter2>kw_emu=Nunkernel.GuestCpu.KwEmu</_Parameter2>
+    </AssemblyAttribute>
+  </ItemGroup>
+
   <ItemGroup>
     <InternalsVisibleTo Include="a64x" />
     <InternalsVisibleTo Include="Nunkernel.GuestCpu.Test" />
