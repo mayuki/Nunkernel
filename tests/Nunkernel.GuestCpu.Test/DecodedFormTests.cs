@@ -156,4 +156,34 @@ public unsafe class DecodedFormTests
             Assert.Equal(round == 1 ? 7UL : 5UL, m.X(0));
         }
     }
+
+    /// <summary>
+    /// A page of memory that held code and holds other code now, which the kernel put there (a page it gave to
+    /// another file's code), mapped at another address than the first was: the code that runs there is what the
+    /// page holds. Nothing was stored into the page by the guest, and no mapping of the new address was flushed,
+    /// since there was none.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Tables))]
+    public void APageThatTheKernelGaveOtherCodeRunsThatCodeAtAnotherAddress(int decodedPages)
+    {
+        using var m = NewMachine(CpuBackend.None, decodedPages);
+        const ulong Other = At + 0x40_0000;
+        Put(m, TestMachine.SparePage, 0, MovZ(0, 5), Udf);
+        m.Map(At, TestMachine.SparePage, execute: true);
+        m.Pc = At;
+        Assert.Equal(CpuExit.Illegal, m.Run(out _));
+        Assert.Equal(5UL, m.X(0));
+
+        // (the first mapping goes, as the kernel says it; the page gets its new code; the new mapping comes)
+        m.Unmap(At);
+        m.Engine.FlushRange(At, At + 0x1000);
+        Put(m, TestMachine.SparePage, 0, MovZ(0, 7), MovZ(1, 9), Udf);
+        m.Map(Other, TestMachine.SparePage, execute: true);
+        m.Pc = Other;
+        Assert.Equal(CpuExit.Illegal, m.Run(out long used));
+        Assert.Equal(2, used);
+        Assert.Equal(7UL, m.X(0));
+        Assert.Equal(9UL, m.X(1));
+    }
 }

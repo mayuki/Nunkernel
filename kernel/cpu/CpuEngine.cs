@@ -1415,6 +1415,10 @@ public sealed unsafe partial class CpuEngine : IDisposable
         if ((page is null || page.Vpage != vpage || page.Source != source || page.Map != Map) && !_pageCodes.TryGetValue((vpage, (nint)source, Map.Id), out page))
         {
             if (!_bySource.TryGetValue((nint)source, out SourcePage? of)) _bySource[(nint)source] = of = new SourcePage();
+            // (the page is known, from another address or another map: its blocks are those addresses' and none
+            // of this one's, but the interpreter's ops are the page's. The kernel may have given the page other
+            // code since, with no flush of this address, which had no mapping: they are compared with it now)
+            else if (of.Ops != 0) CheckOps(of, source);
             page = new PageCode { Id = _nextPageId++, Vpage = vpage, Source = source, Of = of, Map = Map };
             _pageCodes.Add((vpage, (nint)source, Map.Id), page);
             of.Codes.Add(page);

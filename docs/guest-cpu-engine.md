@@ -1917,6 +1917,13 @@ not an ORR of the zero register); what a form does not cover stays undecoded.
   the last of these): the shell's four workloads 25.7 s and 20.4 s (106.2 s and 82.8 s of `kw_run` for all four
   rounds), Node.js's script 80.7 s and 71.1 s, the .NET SDK's 265.8 s and 222.3 s, the browser's 336.0 s and
   301.2 s. Node.js's script ran 24 times in a row after that, 71.2 to 79.5 s, every step as it should be.
+- **A page that is known at another address.** A page's blocks are those of an address it is mapped at, and a
+  new address has none; its ops are the page's, at every address. So where the engine meets a page it has ops
+  of at an address (or with a register map) it has not had it at, it compares the ops with the page: the kernel
+  may have given the page to other code since (a page of its cache), and no flush says so of an address that
+  had no mapping. This was missing when the loop stopped comparing words, and found by reading, for a fault that
+  Node.js's script had once in 36 runs (its crypto step ended with 139) and that is not known to be this: in a
+  run that counted, no page was met so with other code in it.
 - **How many pages.** A page's ops are 16 KiB from when its code is first interpreted, of
   `CpuEngineOptions.DecodedPages` pages at most (`NUNKERNEL_CPU_DECODED_PAGES`): 2,048 where the interpreter is
   the whole engine (32 MiB) and 512 behind blocks. One page more takes the ops of the next page in turn that the
