@@ -167,7 +167,7 @@ internal sealed unsafe partial class IlTranslator
     private static readonly MethodInfo s_compare = typeof(IlTranslator).GetMethod(nameof(Compare), BindingFlags.NonPublic | BindingFlags.Static, [typeof(ulong), typeof(ulong), typeof(int), typeof(byte*)])!;
 
     /// <summary>SCVTF, UCVTF: the integer (how bit 1: unsigned) to a double (bit 0) or a single, IXC where inexact.</summary>
-    private static ulong IntToFp(ulong value, int how, byte* regs)
+    internal static ulong IntToFp(ulong value, int how, byte* regs)
     {
         ulong bits = IntToFpBits(value, (how & 2) != 0, (how & 1) != 0, out bool inexact);
         if (inexact) *(uint*)(regs + RFpsr) |= FpsrIxc;
@@ -195,7 +195,7 @@ internal sealed unsafe partial class IlTranslator
     }
 
     /// <summary>FCVT*S and FCVT*U; how: bit 0 the source a double, bit 1 unsigned, bit 2 to 64 bits, bits 3 to 5 the rounding.</summary>
-    private static ulong ToInteger(ulong bits, int how, byte* regs)
+    internal static ulong ToInteger(ulong bits, int how, byte* regs)
     {
         double d = (how & 1) != 0 ? BitConverter.UInt64BitsToDouble(bits) : BitConverter.UInt32BitsToSingle((uint)bits);
         bool unsigned = (how & 2) != 0, wide = (how & 4) != 0;
@@ -216,7 +216,7 @@ internal sealed unsafe partial class IlTranslator
     }
 
     /// <summary>FCMP and FCMPE: NZCV (four bits); IOC for a signaling NaN, or for any NaN with how's bit 1 (FCMPE). Bit 0 of how: doubles.</summary>
-    private static int Compare(ulong a, ulong b, int how, byte* regs)
+    internal static int Compare(ulong a, ulong b, int how, byte* regs)
     {
         bool dbl = (how & 1) != 0;
         double x = dbl ? BitConverter.UInt64BitsToDouble(a) : BitConverter.UInt32BitsToSingle((uint)a);
@@ -262,7 +262,7 @@ internal sealed unsafe partial class IlTranslator
     // error of the operation, which an error-free transformation gives. Anything else is the interpreter's, as
     // is any FPCR but the default.
 
-    private const ulong NotMade = ulong.MaxValue; // (a NaN: no result of the cases made)
+    internal const ulong NotMade = ulong.MaxValue; // (a NaN: no result of the cases made)
     private const double DoubleMinNormal = 2.2250738585072014e-308;
     private const float SingleMinNormal = 1.1754943508222875e-38f;
     // (a product or a quotient this far above tiny has an error, a remainder, that is not tiny itself: exact as a
@@ -288,7 +288,7 @@ internal sealed unsafe partial class IlTranslator
     }
 
     /// <summary>FMUL, FDIV, FADD, FSUB (op 0 to 3) of doubles (how bit 2) or singles: the result's bits, IXC raised if inexact; or <see cref="NotMade"/>.</summary>
-    private static ulong Arith(ulong a, ulong b, int how, byte* regs)
+    internal static ulong Arith(ulong a, ulong b, int how, byte* regs)
     {
         int op = how & 3;
         bool inexact;
@@ -348,7 +348,7 @@ internal sealed unsafe partial class IlTranslator
     /// the sum of the result and two more numbers) while no product is near tiny; else, or for what
     /// <see cref="Arith"/> leaves, <see cref="NotMade"/>.
     /// </summary>
-    private static ulong Fused(ulong n, ulong m, ulong a, int how, byte* regs)
+    internal static ulong Fused(ulong n, ulong m, ulong a, int how, byte* regs)
     {
         bool negProduct = ((how & 1) != 0) != ((how & 2) != 0), negAddend = (how & 2) != 0;
         bool inexact;

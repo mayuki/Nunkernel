@@ -1896,6 +1896,32 @@ the same digest in all six, and every step of the SDK's script ends with 0.
 
 One run each: a few percent are not a difference. Speedometer was not among them.
 
+**More forms, and the host's arithmetic for scalar FP.** Beside kwemu's interpreter (Beside kwemu, every way)
+this one was behind in Node.js's crypto and zlib and in the browser's canvas and js pages. There 5.5% of the
+instructions were run from their words (786 M of 14.6 G in Node.js's script, 2.0 G of 36.0 G in the browser's),
+and a profile of the two pages had a tenth of the time in the soft-float, a tenth in SIMD an element at a time,
+and 7% in `One`. Two things were done. The forms that were missing among those words are forms now, 207 in all:
+MOV of the zero register and MVN, CSEL and its kin with the zero register or an inversion, loads with a sign,
+loads of a literal, stores of the zero register by every addressing mode, ADD, SUB and CMP of a register
+shifted right, CMN and CCMN, the 32-bit extended forms, MSUB, UMADDL, SMADDL, the high halves of a product,
+division, ASRV, RBIT and REV, pairs of W registers, V registers at an offset that is not scaled or is a
+register's, and LDAR and STLR of a CPU that is the only one. And scalar FADD, FSUB, FMUL, FDIV, the fused
+ones, FCMP and FCCMP, SCVTF, UCVTF and FCVT to an integer go by the host's arithmetic where blocks made as CIL
+take it (`IlTranslator.Arith` and its kin: FPCR the default, and the result and FPSR's flags exact, else the
+soft-float as before). In the browser's script half of the instructions that were run from their words are
+left (1.03 G).
+
+Once each, as above: Node.js's script 102.3 s to 90.4 (zlib 38.9 to 30.3, crypto 7.7 to 6.9), the browser's 343.9
+to 337.0 (js 28.0 to 24.5, canvas 24.6 to 21.9; its dom page and the screenshot, three quarters of it, took what
+they took: 115 and 142 s), the shell's four 26.9 to 25.2, the SDK's 246.5 and 250.6. So Node.js is a tenth under
+kwemu's interpreter now, and the browser still a tenth over it, for a reason that is not in these words: the
+dom page and the screenshot were not profiled. What is left of the words is SIMD (MOVI, DUP, INS, the lanes'
+arithmetic), the exclusives, system registers, and scalar FP's way out of the loop and back.
+
+The engine's tests and the kernel's pass as before; the fuzz beside Unicorn has no difference in 1,350,000
+more tests (the interpreter on templates, random words and the SIMD class, with FPCR's modes at random and
+without, and as a CPU among several).
+
 ## What is left
 
 Candidates for later work. By what the profiles above say, in the order of what each could give (for a browser

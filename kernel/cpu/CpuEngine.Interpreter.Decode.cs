@@ -84,7 +84,32 @@ public sealed unsafe partial class CpuEngine
         MrsTpidr, MsrTpidr, MrsFpcr,
         // FMOV: X[A] = the low half of V[B], and its low 32 bits; V[A] = X[B], and its low 32 bits
         FmovXD, FmovWS, FmovDX, FmovSW,
+        // X[A] = X[C] as Operand has it (MOV of a shifted register, MVN)
+        MovOp64, MovOp32,
+        // X[A] = X[B] op X[C] as Operand has it (ADD and SUB of a register shifted right); CMP of one shifted; CMN
+        AddOp64, AddOp32, SubOp64, SubOp32, CmpOp64, CmpOp32, Cmn64, Cmn32,
+        // of 32 bits: X[A] = X[B] op X[C] extended
+        AddExt32, SubExt32, CmpExt32,
+        // CSEL, CSINC, CSINV, CSNEG with the zero register read as it is: Imm is the condition's 16 bits, and from bit 16 what is done to X[C]
+        CselG64, CselG32,
+        CcmnImm64, CcmnImm32, CcmnReg64, CcmnReg32,
+        Msub64, Msub32, Umaddl, Smaddl, Umulh, Smulh, Asrv64, Asrv32, Udiv64, Udiv32, Sdiv64, Sdiv32,
+        Rbit64, Rbit32, Rev64, Rev32,
+        // Loads at pc + Imm
+        LdLit64, LdLit32, LdLitS32,
+        // Loads with a sign, to 64 bits and (W) to 32: at X[B] + Imm, and at X[B] + X[C]
+        LdS16, LdS8, LdS16W, LdS8W, LdRS32, LdRS16, LdRS8, LdRS16W, LdRS8W,
+        // pairs of W registers at X[B] + Imm
+        Ldp32, Stp32,
+        // V[A] at X[B] + X[C]
+        LdRV32, LdRV64, LdRV128, StRV32, StRV64, StRV128,
+        // LDAR and STLR, at X[B]: of a CPU that is the only one (Lap.Shared), at an address that is aligned
+        LdAr64, LdAr32, LdAr16, LdAr8, StLr64, StLr32, StLr16, StLr8,
     }
+
+    /// <summary>A register that is read, 31 the zero register.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong Zr(ulong* x, int r) => r == 31 ? 0 : x[r];
 
     private Op** _decoded;       // by page of code (its host address) the ops of its instructions, or null: none yet
     private nuint _decodedMask;
@@ -345,7 +370,23 @@ public sealed unsafe partial class CpuEngine
                     uint cls = (w >> 28) & 3;
                     bool vec = (w & 1 << 26) != 0;
                     int size = (int)(w >> 30);
-                    if (cls < 2) return Kind.Slow; // exclusives and the like; literals
+                    if (cls == 0)
+                    {
+                        // LDAR, STLR; the exclusives and the like are One's
+                        if (vec) return Kind.Slow;
+                        if ((w & 0x3FFFFC00) == 0x08DFFC00 && rd != 31) return (Kind)((int)Kind.LdAr64 + 3 - size);
+                        if ((w & 0x3FFFFC00) == 0x089FFC00) return (Kind)((int)Kind.StLr64 + 3 - size);
+                        return Kind.Slow;
+                    }
+                    if (cls == 1)
+                    {
+                        // LDR and LDRSW of a literal; PRFM
+                        if ((w & 1 << 24) != 0 || vec) return Kind.Slow;
+                        if (size == 3) return Kind.Nop;
+                        if (rd == 31) return Kind.Slow;
+                        op->Imm = (long)((int)(w << 8) >> 13) << 2;
+                        return size == 0 ? Kind.LdLit32 : size == 1 ? Kind.LdLit64 : Kind.LdLitS32;
+                    }
                     if (cls == 2)
                     {
                         // LDP, STP and the pairs of V registers; the no-allocate forms as the others
@@ -362,11 +403,13 @@ public sealed unsafe partial class CpuEngine
                             if (mode is 1 or 3 || scale < 3) return Kind.Slow;
                             return scale == 3 ? load ? Kind.LdpV64 : Kind.StpV64 : load ? Kind.LdpV128 : Kind.StpV128;
                         }
+                        // (a store's registers are read with 31 as the zero register; a load into it is One's)
+                        if (load && (rd == 31 || rt2 == 31)) return Kind.Slow;
+                        if (size == 0) return mode is 0 or 2 ? load ? Kind.Ldp32 : Kind.Stp32 : Kind.Slow;
                         if (size != 2) return Kind.Slow;
                         if (!load && rd == 31 && rt2 == 31 && mode is 0 or 2) return Kind.StpZ64;
-                        if (rd == 31 || rt2 == 31) return Kind.Slow;
                         if (mode is 0 or 2) return load ? Kind.Ldp64 : Kind.Stp64;
-                        if (rn == rd || rn == rt2) return Kind.Slow;
+                        if ((rn == rd && rd != 31) || (rn == rt2 && rt2 != 31)) return Kind.Slow;
                         if (mode == 1) return load ? Kind.LdpPost64 : Kind.StpPost64;
                         return load ? Kind.LdpPre64 : Kind.StpPre64;
                     }
@@ -380,25 +423,35 @@ public sealed unsafe partial class CpuEngine
                         {
                             int scale = size;
                             if ((opc & 2) != 0) { if (size != 0) return Kind.Slow; scale = 4; }
-                            // (at an unsigned offset; of 32 bits and more)
-                            if ((w & 1 << 24) == 0 || scale < 2) return Kind.Slow;
-                            op->Imm = (long)((w >> 10) & 0xFFF) << scale;
+                            // (of 32 bits and more; at an offset, an immediate's or a register's, without write-back)
+                            if (scale < 2) return Kind.Slow;
                             bool loads = (opc & 1) != 0;
+                            if ((w & 1 << 24) != 0) op->Imm = (long)((w >> 10) & 0xFFF) << scale;
+                            else if (!indexed)
+                            {
+                                if (rm == 31) return Kind.Slow;
+                                uint how = (w >> 13) & 7;
+                                op->Imm = ((w & 1 << 12) != 0 ? scale : 0) | (how == 2 ? 0x100 : how == 6 ? 0x200 : 0);
+                                return scale == 2 ? loads ? Kind.LdRV32 : Kind.StRV32 : scale == 3 ? loads ? Kind.LdRV64 : Kind.StRV64 : loads ? Kind.LdRV128 : Kind.StRV128;
+                            }
+                            else if (mode == 0) op->Imm = (int)(w << 11) >> 23;
+                            else return Kind.Slow;
                             return scale == 2 ? loads ? Kind.LdV32 : Kind.StV32 : scale == 3 ? loads ? Kind.LdV64 : Kind.StV64 : loads ? Kind.LdV128 : Kind.StV128;
                         }
                         if (opc == 2 && size == 3) return indexed && mode != 0 ? Kind.Slow : Kind.Nop; // PRFM
-                        // (of the loads with a sign LDRSW alone, at an immediate's offset; and no load that is not kept)
-                        bool signed = opc == 2 && size == 2;
-                        if (opc >= 2 && !signed) return Kind.Slow;
+                        // (no load that is not kept; the loads with a sign without write-back)
+                        if (opc == 3 && size >= 2) return Kind.Slow;
+                        bool signed = opc >= 2;
                         bool load = opc != 0;
                         if (load && rd == 31) return Kind.Slow;
                         if ((w & 1 << 24) != 0) op->Imm = (long)((w >> 10) & 0xFFF) << size;
                         else if (!indexed)
                         {
                             // UXTW, LSL, SXTW, SXTX, scaled by the access or not
-                            if (rm == 31 || signed || (!load && rd == 31)) return Kind.Slow;
+                            if (rm == 31) return Kind.Slow;
                             uint option = (w >> 13) & 7;
                             op->Imm = ((w & 1 << 12) != 0 ? size : 0) | (option == 2 ? 0x100 : option == 6 ? 0x200 : 0);
+                            if (signed) return opc == 2 ? (Kind)((int)Kind.LdRS32 + 2 - size) : size == 1 ? Kind.LdRS16W : Kind.LdRS8W;
                             return (Kind)((int)(load ? Kind.LdR64 : Kind.StR64) + 3 - size);
                         }
                         else
@@ -407,12 +460,12 @@ public sealed unsafe partial class CpuEngine
                             if (mode is 1 or 3)
                             {
                                 // (a base that is loaded or stored as it is written back: as One has it)
-                                if (rn == rd || signed || (!load && rd == 31)) return Kind.Slow;
+                                if ((rn == rd && rd != 31) || signed) return Kind.Slow;
                                 op->C = (byte)(mode == 3 ? 1 : 0);
                                 return (Kind)((int)(load ? Kind.LdWb64 : Kind.StWb64) + 3 - size);
                             }
                         }
-                        if (signed) return Kind.LdS32;
+                        if (signed) return opc == 3 ? size == 1 ? Kind.LdS16W : Kind.LdS8W : size == 2 ? Kind.LdS32 : size == 1 ? Kind.LdS16 : Kind.LdS8;
                         return (Kind)((int)(load ? Kind.Ld64 : rd == 31 ? Kind.StZ64 : Kind.St64) + 3 - size);
                     }
                 }
@@ -429,13 +482,25 @@ public sealed unsafe partial class CpuEngine
                         if (!sf && imm6 >= 32) return Kind.Slow;
                         bool inverts = (w & 1 << 21) != 0;
                         uint opc = (w >> 29) & 3;
-                        if (rm == 31) return Kind.Slow;
+                        if (rm == 31)
+                        {
+                            // (of the zero register: MOV of zero or of all ones, as MOV Xd, XZR is)
+                            if (rn != 31 || opc != 1 || rd == 31) return Kind.Slow;
+                            op->Imm = !inverts ? 0 : sf ? -1 : 0xFFFFFFFF;
+                            return Kind.MovImm;
+                        }
                         if (rn == 31)
                         {
-                            // MOV of a register
-                            if (opc != 1 || inverts || imm6 != 0 || rd == 31) return Kind.Slow;
-                            op->B = (byte)rm;
-                            return sf ? Kind.Mov64 : Kind.Mov32;
+                            // MOV of a register, of one shifted, MVN
+                            if (opc != 1 || rd == 31) return Kind.Slow;
+                            if (!inverts && imm6 == 0)
+                            {
+                                op->B = (byte)rm;
+                                return sf ? Kind.Mov64 : Kind.Mov32;
+                            }
+                            if (type >= 2) return Kind.Slow;
+                            op->Imm = (type == 0 ? imm6 : (long)imm6 << 8) | (inverts ? long.MinValue : 0);
+                            return sf ? Kind.MovOp64 : Kind.MovOp32;
                         }
                         if (type >= 2) return Kind.Slow; // ASR, ROR
                         op->Imm = (type == 0 ? imm6 : (long)imm6 << 8) | (inverts ? long.MinValue : 0);
@@ -447,7 +512,16 @@ public sealed unsafe partial class CpuEngine
                     {
                         // ADD, ADDS, SUB, SUBS of a shifted register: LSL, and with flags no shift
                         if (type == 3 || (!sf && imm6 >= 32)) return Kind.Slow;
-                        if (type != 0 || rm == 31) return Kind.Slow;
+                        if (rm == 31) return Kind.Slow;
+                        if (type == 1 || (sets && imm6 != 0 && type == 0))
+                        {
+                            // (shifted right; and CMP of a shifted register)
+                            if (rn == 31) return Kind.Slow;
+                            op->Imm = type == 0 ? imm6 : (long)imm6 << 8;
+                            if (!sets) return rd == 31 ? Kind.Slow : sub ? sf ? Kind.SubOp64 : Kind.SubOp32 : sf ? Kind.AddOp64 : Kind.AddOp32;
+                            return sub && rd == 31 ? sf ? Kind.CmpOp64 : Kind.CmpOp32 : Kind.Slow;
+                        }
+                        if (type != 0) return Kind.Slow;
                         op->Imm = imm6;
                         if (!sets)
                         {
@@ -456,19 +530,19 @@ public sealed unsafe partial class CpuEngine
                             return sub ? sf ? Kind.Sub64 : Kind.Sub32 : sf ? Kind.Add64 : Kind.Add32;
                         }
                         if (rn == 31 || imm6 != 0) return Kind.Slow;
-                        if (rd == 31) return !sub ? Kind.Slow : sf ? Kind.Cmp64 : Kind.Cmp32;
+                        if (rd == 31) return !sub ? sf ? Kind.Cmn64 : Kind.Cmn32 : sf ? Kind.Cmp64 : Kind.Cmp32;
                         return sub ? sf ? Kind.Subs64 : Kind.Subs32 : sf ? Kind.Adds64 : Kind.Adds32;
                     }
                     {
                         // and of an extended one (Xn and, without flags, Xd: 31 is SP), of 64 bits
                         int by = (int)(w >> 10) & 7;
                         if (type != 0 || by > 4) return Kind.Slow;
-                        if (!sf || rm == 31) return Kind.Slow;
+                        if (rm == 31) return Kind.Slow;
                         uint option = (w >> 13) & 7;
                         int cut = (option & 3) switch { 0 => 56, 1 => 48, 2 => 32, _ => 0 };
                         op->Imm = cut | (option >= 4 ? 0x100 : 0) | by << 16;
-                        if (!sets) return sub ? Kind.SubExt64 : Kind.AddExt64;
-                        return sub && rd == 31 ? Kind.CmpExt64 : Kind.Slow;
+                        if (!sets) return sub ? sf ? Kind.SubExt64 : Kind.SubExt32 : sf ? Kind.AddExt64 : Kind.AddExt32;
+                        return sub && rd == 31 ? sf ? Kind.CmpExt64 : Kind.CmpExt32 : Kind.Slow;
                     }
                 }
                 switch ((w >> 21) & 15)
@@ -478,9 +552,10 @@ public sealed unsafe partial class CpuEngine
                             // CCMP of a register or an immediate
                             if ((w & 0x20000410) != 0x20000000) return Kind.Slow;
                             bool immediate = (w & 1 << 11) != 0;
-                            if ((w & 1 << 30) == 0 || rn == 31 || (!immediate && rm == 31)) return Kind.Slow;
+                            if (rn == 31 || (!immediate && rm == 31)) return Kind.Slow;
                             op->A = (byte)(w & 15);
                             op->Imm = CondMask((w >> 12) & 15);
+                            if ((w & 1 << 30) == 0) return immediate ? sf ? Kind.CcmnImm64 : Kind.CcmnImm32 : sf ? Kind.CcmnReg64 : Kind.CcmnReg32;
                             return immediate ? sf ? Kind.CcmpImm64 : Kind.CcmpImm32 : sf ? Kind.CcmpReg64 : Kind.CcmpReg32;
                         }
                     case 4:
@@ -488,9 +563,14 @@ public sealed unsafe partial class CpuEngine
                             // CSEL, CSINC, and CSET
                             if ((w & 0x20000800) != 0) return Kind.Slow;
                             bool inverts = (w & 1 << 30) != 0, more = (w & 1 << 10) != 0;
-                            if (rd == 31 || inverts) return Kind.Slow;
+                            if (rd == 31) return Kind.Slow;
                             uint mask = CondMask((w >> 12) & 15);
                             op->Imm = mask;
+                            if (inverts || ((rn == 31) != (rm == 31)))
+                            {
+                                op->Imm = mask | (inverts ? 0x20000u : 0) | (more ? 0x10000u : 0);
+                                return sf ? Kind.CselG64 : Kind.CselG32;
+                            }
                             if (rn == 31 && rm == 31 && more)
                             {
                                 op->Imm = ~mask & 0xFFFF;
@@ -506,13 +586,28 @@ public sealed unsafe partial class CpuEngine
                             if (rd == 31 || rn == 31) return Kind.Slow;
                             if ((w & 1 << 30) != 0)
                             {
-                                // CLZ
-                                if (rm != 0 || opcode != 4) return Kind.Slow;
-                                return sf ? Kind.Clz64 : Kind.Clz32;
+                                // CLZ, RBIT, REV
+                                if (rm != 0) return Kind.Slow;
+                                return opcode switch
+                                {
+                                    4 => sf ? Kind.Clz64 : Kind.Clz32,
+                                    0 => sf ? Kind.Rbit64 : Kind.Rbit32,
+                                    2 => sf ? Kind.Slow : Kind.Rev32,
+                                    3 => sf ? Kind.Rev64 : Kind.Slow,
+                                    _ => Kind.Slow,
+                                };
                             }
-                            // LSLV, LSRV
+                            // UDIV, SDIV, LSLV, LSRV, ASRV
                             if (rm == 31) return Kind.Slow;
-                            return opcode == 8 ? sf ? Kind.Lslv64 : Kind.Lslv32 : opcode == 9 ? sf ? Kind.Lsrv64 : Kind.Lsrv32 : Kind.Slow;
+                            return opcode switch
+                            {
+                                2 => sf ? Kind.Udiv64 : Kind.Udiv32,
+                                3 => sf ? Kind.Sdiv64 : Kind.Sdiv32,
+                                8 => sf ? Kind.Lslv64 : Kind.Lslv32,
+                                9 => sf ? Kind.Lsrv64 : Kind.Lsrv32,
+                                10 => sf ? Kind.Asrv64 : Kind.Asrv32,
+                                _ => Kind.Slow,
+                            };
                         }
                     case >= 8:
                         {
@@ -520,15 +615,19 @@ public sealed unsafe partial class CpuEngine
                             if ((w & 0x60000000) != 0) return Kind.Slow;
                             uint kind = (w >> 21) & 7;
                             int ra = (int)(w >> 10) & 31;
-                            if ((w & 1 << 15) != 0 || rd == 31 || rn == 31 || rm == 31) return Kind.Slow;
+                            bool minus = (w & 1 << 15) != 0;
+                            if (rd == 31 || rn == 31 || rm == 31) return Kind.Slow;
+                            op->Imm = ra;
                             if (kind == 0)
                             {
+                                if (minus) return ra == 31 ? Kind.Slow : sf ? Kind.Msub64 : Kind.Msub32;
                                 if (ra == 31) return sf ? Kind.Mul64 : Kind.Mul32;
-                                op->Imm = ra;
                                 return sf ? Kind.Madd64 : Kind.Madd32;
                             }
-                            if (!sf || ra != 31) return Kind.Slow;
-                            return kind == 5 ? Kind.Umull : kind == 1 ? Kind.Smull : Kind.Slow;
+                            if (!sf || minus) return Kind.Slow;
+                            if (kind is 2 or 6) return kind == 6 ? Kind.Umulh : Kind.Smulh;
+                            if (ra == 31) return kind == 5 ? Kind.Umull : kind == 1 ? Kind.Smull : Kind.Slow;
+                            return kind == 5 ? Kind.Umaddl : kind == 1 ? Kind.Smaddl : Kind.Slow;
                         }
                     default:
                         return Kind.Slow;

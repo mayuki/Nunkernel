@@ -60,6 +60,7 @@ public sealed unsafe partial class CpuEngine
                     // FCCMP, FCCMPE: the flags of the comparison where the condition holds, or the four given
                     if (sf || type > 1) return Left.Illegal;
                     if (!Holds((w >> 12) & 15, f)) f = w & 15;
+                    else if (fpcr == 0) f = (uint)IlTranslator.Compare(V(x, rn)[0] & mask, V(x, rm)[0] & mask, type | ((w & 1 << 4) != 0 ? 2 : 0), regs);
                     else f = SoftFloat.Compare(V(x, rn)[0] & mask, V(x, rm)[0] & mask, (w & 1 << 4) != 0, n, fpcr, ref fpsr);
                     return Left.Done;
                 }
@@ -68,6 +69,16 @@ public sealed unsafe partial class CpuEngine
                     // FMUL, FDIV, FADD, FSUB, FMAX, FMIN, FMAXNM, FMINNM, FNMUL
                     int opcode = (int)(w >> 12) & 15;
                     if (sf || type > 1 || opcode > 8) return Left.Illegal;
+                    if (opcode < 4 && fpcr == 0)
+                    {
+                        // (by the host's arithmetic where that is exact in the result and in FPSR: Host, below)
+                        ulong made = IlTranslator.Arith(V(x, rn)[0] & mask, V(x, rm)[0] & mask, opcode | type << 2, regs);
+                        if (made != IlTranslator.NotMade)
+                        {
+                            SetScalar(x, rd, made);
+                            return Left.Done;
+                        }
+                    }
                     SetScalar(x, rd, FpTwo(opcode, V(x, rn)[0] & mask, V(x, rm)[0] & mask, n, fpcr, ref fpsr));
                     return Left.Done;
                 }
@@ -88,7 +99,8 @@ public sealed unsafe partial class CpuEngine
         {
             // FCMP, FCMPE, with a register or with zero
             if (sf || type > 1 || (w & 0xC007) != 0) return Left.Illegal;
-            f = SoftFloat.Compare(V(x, rn)[0] & mask, (w & 1 << 3) != 0 ? 0 : V(x, rm)[0] & mask, (w & 1 << 4) != 0, n, fpcr, ref fpsr);
+            if (fpcr == 0) f = (uint)IlTranslator.Compare(V(x, rn)[0] & mask, (w & 1 << 3) != 0 ? 0 : V(x, rm)[0] & mask, type | ((w & 1 << 4) != 0 ? 2 : 0), regs);
+            else f = SoftFloat.Compare(V(x, rn)[0] & mask, (w & 1 << 3) != 0 ? 0 : V(x, rm)[0] & mask, (w & 1 << 4) != 0, n, fpcr, ref fpsr);
             return Left.Done;
         }
         if ((w & 1 << 14) != 0)
@@ -150,6 +162,14 @@ public sealed unsafe partial class CpuEngine
             if ((how & 7) is 2 or 3)
             {
                 if (how >> 3 != 0) return Left.Illegal;
+                if (fpcr == 0)
+                {
+                    ulong from = rn == 31 ? 0 : x[rn];
+                    bool unsigned = (how & 1) != 0;
+                    if (!sf) from = unsigned ? (uint)from : (ulong)(long)(int)from;
+                    SetScalar(x, rd, IlTranslator.IntToFp(from, type | (unsigned ? 2 : 0), regs));
+                    return Left.Done;
+                }
                 SetScalar(x, rd, SoftFloat.FromFixed(rn == 31 ? 0 : x[rn], bits, 0, (how & 1) != 0, n, fpcr, ref fpsr));
                 return Left.Done;
             }
@@ -163,7 +183,9 @@ public sealed unsafe partial class CpuEngine
                 case 0b11000 or 0b11001: rounding = SoftFloat.Zero; break;
                 default: return Left.Illegal;
             }
-            ulong r = SoftFloat.ToFixed(V(x, rn)[0] & mask, n, bits, 0, (how & 1) != 0, rounding, fpcr, ref fpsr);
+            ulong r = fpcr == 0
+                ? IlTranslator.ToInteger(V(x, rn)[0] & mask, type | ((how & 1) != 0 ? 2 : 0) | (sf ? 4 : 0) | (rounding == SoftFloat.Nearest ? 0 : rounding == SoftFloat.Up ? 1 : rounding == SoftFloat.Down ? 2 : rounding == SoftFloat.Zero ? 3 : 4) << 3, regs)
+                : SoftFloat.ToFixed(V(x, rn)[0] & mask, n, bits, 0, (how & 1) != 0, rounding, fpcr, ref fpsr);
             if (rd != 31) x[rd] = r;
             return Left.Done;
         }
@@ -195,6 +217,15 @@ public sealed unsafe partial class CpuEngine
         ulong addend = V(x, ra)[0] & mask, a = V(x, rn)[0] & mask, b = V(x, rm)[0] & mask;
         if (o1) addend ^= sign;
         if (o1 != o0) a ^= sign;
+        if (*(uint*)(regs + KFpcr) == 0)
+        {
+            ulong made = IlTranslator.Fused(a, b, addend, type << 2, regs);
+            if (made != IlTranslator.NotMade)
+            {
+                SetScalar(x, rd, made);
+                return Left.Done;
+            }
+        }
         SetScalar(x, rd, SoftFloat.MulAdd(addend, a, b, n, *(uint*)(regs + KFpcr), ref *(uint*)(regs + KFpsr)));
         return Left.Done;
     }
