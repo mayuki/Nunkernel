@@ -57,7 +57,7 @@ public class SmpTests
     [InlineData(true), InlineData(false)]
     public async Task ProgramsRunOnEveryCpuAtTheSameTime(bool jit)
     {
-        await using var m = BootedMachine.CreateOrSkip(o => o with { Cpus = 2, EnableJit = jit });
+        await using var m = BootedMachine.CreateOrSkip(o => o with { Cpus = 2, CpuEngine = jit ? GuestCpuEngine.Default : GuestCpuEngine.Interpreter });
         Assert.SkipWhen(KernelPatch.SmpKernelFromBundle(File.ReadAllBytes(m.KernelPath)) is null, "this kernel file carries no SMP kernel");
         await m.StartAsync(Token);
         var options = new GuestProcessOptions { Timeout = TimeSpan.FromMinutes(5) };

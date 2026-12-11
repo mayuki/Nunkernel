@@ -51,7 +51,7 @@ public class KernelAssemblyTests
                 Assert.Contains(md.MethodDefinitions, h => md.GetString(md.GetMethodDefinition(h).Name).StartsWith("ZSTD_decompressBlock_internal$region", StringComparison.Ordinal));
             }
 
-            await using var m = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = kernelPath, MemoryMiB = 128, EnableJit = false });
+            await using var m = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = kernelPath, MemoryMiB = 128, CpuEngine = GuestCpuEngine.Interpreter });
             await m.StartAsync(Token);
             Assert.True(m.Timings!.Precompiled);
             var r = await m.ExecuteAsync("sh", ["-c", Workload], new GuestProcessOptions { Timeout = TimeSpan.FromMinutes(3) }, Token);
@@ -59,7 +59,7 @@ public class KernelAssemblyTests
             Assert.Equal("9004500500\naarch64\n", r.StandardOutput);
 
             // A kernel with its functions whole is not what the assembly holds: it is compiled
-            await using (var whole = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = kernelPath, MemoryMiB = 128, EnableJit = false, SplitKernelFunctions = false }))
+            await using (var whole = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = kernelPath, MemoryMiB = 128, CpuEngine = GuestCpuEngine.Interpreter, SplitKernelFunctions = false }))
             {
                 await whole.StartAsync(Token);
                 Assert.False(whole.Timings!.Precompiled);
@@ -74,7 +74,7 @@ public class KernelAssemblyTests
             await KernelAssembly.SaveAsync(kernel, wholeAssembly, splitFunctions: false, cancellationToken: Token);
             Assert.Equal(KernelAssemblyStatus.Current, KernelAssembly.Check(kernel, wholeAssembly));
             Assert.False(KernelAssembly.IsSplit(wholeAssembly));
-            await using (var whole = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = wholeKernelPath, MemoryMiB = 128, EnableJit = false, SplitKernelFunctions = false }))
+            await using (var whole = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = wholeKernelPath, MemoryMiB = 128, CpuEngine = GuestCpuEngine.Interpreter, SplitKernelFunctions = false }))
             {
                 await whole.StartAsync(Token);
                 Assert.True(whole.Timings!.Precompiled);
@@ -139,7 +139,7 @@ public class KernelAssemblyTests
             Assert.Equal(KernelAssemblyStatus.Stale, KernelAssembly.Check(WasmModule.Parse(bundle), assembly));
 
             // Several CPUs: every CPU's copy of the kernel is a load of the assembly, nothing is compiled
-            await using (var m = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = kernelPath, MemoryMiB = 128, Cpus = 2, EnableJit = false }))
+            await using (var m = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = kernelPath, MemoryMiB = 128, Cpus = 2, CpuEngine = GuestCpuEngine.Interpreter }))
             {
                 await m.StartAsync(Token);
                 Assert.True(m.Timings!.Precompiled);
@@ -153,7 +153,7 @@ public class KernelAssemblyTests
             Assert.Equal(["unkernel.smp.cil.dll", "unkernel.wasm"], Directory.GetFiles(dir).Select(Path.GetFileName).Order());
 
             // One CPU runs the UP kernel, which has no assembly here: it is compiled, the SMP kernel's is not its
-            await using (var up = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = kernelPath, MemoryMiB = 128, EnableJit = false }))
+            await using (var up = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = kernelPath, MemoryMiB = 128, CpuEngine = GuestCpuEngine.Interpreter }))
             {
                 await up.StartAsync(Token);
                 Assert.False(up.Timings!.Precompiled);
@@ -165,7 +165,7 @@ public class KernelAssemblyTests
             string upKernelPath = Path.Combine(Directory.CreateDirectory(Path.Combine(dir, "up")).FullName, "unkernel.wasm");
             File.Copy(kernelPath, upKernelPath);
             await KernelAssembly.SaveAsync(WasmModule.Parse(bundle), KernelAssembly.GetPath(upKernelPath), cancellationToken: Token);
-            await using (var m = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = upKernelPath, MemoryMiB = 128, Cpus = 2, EnableJit = false }))
+            await using (var m = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = upKernelPath, MemoryMiB = 128, Cpus = 2, CpuEngine = GuestCpuEngine.Interpreter }))
             {
                 await m.StartAsync(Token);
                 Assert.False(m.Timings!.Precompiled);

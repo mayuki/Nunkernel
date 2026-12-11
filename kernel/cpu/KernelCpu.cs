@@ -71,13 +71,33 @@ public sealed unsafe class KernelCpu : IDisposable
     private volatile Core[] _cores = [];
 
     /// <param name="severalCpus">The kernel may start more CPUs than one: their engines are peers.</param>
-    /// <param name="interpret">Make no code for the guest's code: the engine's interpreter runs all of it (as NUNKERNEL_CPU_BACKEND=none).</param>
-    public KernelCpu(bool severalCpus = false, bool interpret = false)
+    /// <param name="engine">
+    /// What the engine makes of the guest's code, by name (<see cref="Engines"/>): "interpreter", nothing, its
+    /// interpreter runs all of it; "il", blocks of hot code as CIL for the runtime's JIT, with the interpreter for
+    /// the rest; "jit", blocks as machine code of the engine's own (x64 or arm64), with the interpreter for what has
+    /// no translation. Null: the best this process can have, or what NUNKERNEL_CPU_BACKEND says (il, none). One
+    /// that this process cannot have gives way to the next (jit, il, interpreter), and <see cref="Notes"/> says so.
+    /// </param>
+    public KernelCpu(bool severalCpus = false, string? engine = null)
     {
         // (NUNKERNEL_CPU_CACHE_MB: the size of a CPU's code cache; NUNKERNEL_CPU_MAP, _TLB, _GROUPS: the guest
         // registers held in host registers, as 31,8,9,...; the TLB's entries; 0 for no access groups: to try others)
         static string? Env(string name) => Environment.GetEnvironmentVariable(name) is { Length: > 0 } v ? v : null;
         var defaults = new CpuEngineOptions();
+        CpuBackend asked = engine switch
+        {
+            null => defaults.Backend,
+            "interpreter" => CpuBackend.None,
+            "il" => CpuBackend.Il,
+            "jit" => CpuBackend.Native,
+            _ => throw new ArgumentException($"no such engine for guest code: {engine} ({string.Join(", ", Engines)})", nameof(engine)),
+        };
+        CpuBackend backend = asked == CpuBackend.Native && !CpuEngine.IsSupported ? CpuBackend.Il : asked;
+        if (backend == CpuBackend.Il && !CpuEngine.IlSupported) backend = CpuBackend.None;
+        // (asked for by name and not to be had: said in the log. Without a name the best is taken, silently)
+        if (engine is not null && backend != asked)
+            _gaveWay = $"the guest CPU engine cannot be \"{engine}\" in this process ({(asked == CpuBackend.Native ? "it makes x64 code, with AVX2, and arm64 code, for Linux and Windows" : "the runtime compiles no dynamic methods here")}): it is \"{NameOf(backend)}\"";
+
         _options = new CpuEngineOptions
         {
             SvcExits = true,
@@ -93,8 +113,7 @@ public sealed unsafe class KernelCpu : IDisposable
             PollInterrupts = severalCpus,
             // Where the engine makes no machine code of its own, its blocks are CIL for the runtime's JIT; where the
             // runtime compiles no dynamic methods either, it makes no blocks and interprets (NUNKERNEL_CPU_BACKEND=none too)
-            Backend = interpret ? CpuBackend.None
-                : CpuEngine.IsSupported || defaults.Backend == CpuBackend.None ? defaults.Backend : CpuEngine.IlSupported ? CpuBackend.Il : CpuBackend.None,
+            Backend = backend,
             // (blocks made as CIL: code is interpreted by the engine until
             // it has been reached so often, NUNKERNEL_CPU_IL_HOT; then its block is compiled in the background.
             // 0: at once, before it runs)
@@ -132,6 +151,7 @@ public sealed unsafe class KernelCpu : IDisposable
         get
         {
             List<string> notes = [];
+            if (_gaveWay is not null) notes.Add(_gaveWay);
             if (MakesCil) notes.Add("the guest CPU engine makes its blocks as CIL for the runtime's JIT");
             if (Interprets) notes.Add("the guest CPU engine makes no blocks: it interprets the guest's code");
             if (ReturnsAreChecked) notes.Add("this process has a shadow stack: the guest CPU engine makes the guest's calls and returns jumps");
@@ -143,13 +163,27 @@ public sealed unsafe class KernelCpu : IDisposable
     public static string Unsupported
         => $"the guest CPU engine needs a 64-bit process, and this one is {RuntimeInformation.ProcessArchitecture} on {RuntimeInformation.OSDescription}";
 
+    /// <summary>The names a host can ask for an engine by (the constructor's engine).</summary>
+    public static string[] Engines => ["interpreter", "il", "jit"];
+
+    private readonly string? _gaveWay;
+
+    private static string NameOf(CpuBackend backend) => backend switch { CpuBackend.None => "interpreter", CpuBackend.Il => "il", _ => "jit" };
+
+    /// <summary>Which engine this is, by the name a host asks for one (<see cref="Engines"/>).</summary>
+    public string Engine => NameOf(_options.Backend);
+
     /// <summary>
-    /// The engine in a few words, for a log: the instruction set of the code it makes, and whether an emulated CPU
-    /// runs that code (NUNKERNEL_CPU_HOST, for testing).
+    /// The engine in a few words, for a log: what it makes of the guest's code (the instruction set of its machine
+    /// code, CIL, or nothing), and whether an emulated CPU runs its code (NUNKERNEL_CPU_HOST, for testing).
     /// </summary>
-    public static string Description
-        => $"the guest CPU engine, {(CpuEngine.DefaultHost == System.Runtime.InteropServices.Architecture.Arm64 ? "arm64" : "x64")} code"
-            + (CpuEngine.DefaultHostIsEmulated ? " on an emulated CPU (NUNKERNEL_CPU_HOST)" : "");
+    public string Description => _options.Backend switch
+    {
+        CpuBackend.None => "the guest CPU engine, its interpreter alone",
+        CpuBackend.Il => "the guest CPU engine, blocks as CIL for the runtime's JIT",
+        _ => $"the guest CPU engine, {(CpuEngine.DefaultHost == System.Runtime.InteropServices.Architecture.Arm64 ? "arm64" : "x64")} code"
+            + (CpuEngine.DefaultHostIsEmulated ? " on an emulated CPU (NUNKERNEL_CPU_HOST)" : ""),
+    };
 
     /// <summary>
     /// Whether the host checks returns against a shadow stack (Windows, on CPUs that have one): the engine then
@@ -212,7 +246,7 @@ public sealed unsafe class KernelCpu : IDisposable
         GuestCpuStatistics c = Statistics;
         CpuEngineStatistics e = c.Engine;
         List<string> lines = [];
-        lines.Add($"[host] cpu: {c.NativeInstructions:N0} instructions as machine code, {e.OwnInstructions:N0} interpreted ({100.0 * e.OwnInstructions / Math.Max(1, c.NativeInstructions + e.OwnInstructions):F2}%) in {e.OwnStretches:N0} stretches; {c.Runs:N0} runs, {e.NativeExits:N0} exits from machine code ({e.LinkExits:N0} to link, {e.IndirectMisses:N0} indirect, {e.TlbFills:N0} TLB fills, {e.Faults:N0} faults, {e.HandBacks:N0} handed back, {e.TwoPageAccesses:N0} accesses in two pages)");
+        lines.Add($"[host] cpu: {c.NativeInstructions:N0} instructions in blocks, {e.OwnInstructions:N0} interpreted ({100.0 * e.OwnInstructions / Math.Max(1, c.NativeInstructions + e.OwnInstructions):F2}%) in {e.OwnStretches:N0} stretches; {c.Runs:N0} runs, {e.NativeExits:N0} exits from blocks ({e.LinkExits:N0} to link, {e.IndirectMisses:N0} indirect, {e.TlbFills:N0} TLB fills, {e.Faults:N0} faults, {e.HandBacks:N0} handed back, {e.TwoPageAccesses:N0} accesses in two pages)");
         if (c.InRun > TimeSpan.Zero)
             lines.Add($"[host] cpu: {c.InRun.TotalMilliseconds:F0} ms in kw_run, of which {c.InEngine.TotalMilliseconds:F0} ms in the engine ({e.InBlocks.TotalMilliseconds:F0} in blocks made as CIL)");
         if (e.IlBytes > 0)

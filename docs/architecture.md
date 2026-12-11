@@ -602,7 +602,9 @@ The kernel calls its CPU for guest code through the nine imports of the module `
 linked into the kernel: the functions of upstream's `include/kw_emu.h`). The host binds them to what the kernel's
 side gives for them (`KernelSideCpu`: the type `Nunkernel.GuestCpu.KernelCpu` of `Nunkernel.Kernel.Cpu.dll`, found
 by name beside the application) and knows nothing of what is behind them: [guest-cpu-engine.md](guest-cpu-engine.md)
-is the engine's document. `LinuxMachineOptions.EnableJit` false (`--no-jit`) has the engine interpret only.
+is the engine's document. `LinuxMachineOptions.CpuEngine` (`--cpu-engine interpreter`, `il` or `jit`) says how it runs the guest's code:
+by its interpreter alone, with hot code as CIL, or with machine code of its own; by default the best the process
+can have.
 
 Until the kernel was built without kwemu, the host served kwemu's JIT here (M6: `JitHost`, which compiled the Wasm
 modules that kwemu made of hot guest code to CIL and installed them in the kernel's function table, with chaining
@@ -965,7 +967,7 @@ another day): the emulated CPU is what all of Chromium's threads wait for.
   not cached; completes once the kernel runs) → `Completion` (the exit result).
 - `Precompile` (default false) and `PrecompilerOptions`; `KernelPrecompiler` for building images ahead (`PrecompileAsync`, `FindCached`).
 - `GuardedMemory` (default true; the `GuardedMemory` property tells what the started machine got): see Guarded memory.
-- `EnableJit` (default true; false: the kernel's CPU engine interprets only); `GuestCodeRunner`, `GuestCpuCounters`, `GuestCpuReport`.
+- `CpuEngine` (`GuestCpuEngine.Default`, `Interpreter`, `IL` or `Jit`: how the kernel's CPU engine runs guest code); `GuestCodeRunner`, `GuestCpuCounters`, `GuestCpuReport`.
 - `PlaceTasks` (default true): see Task switching. `Statistics`: task switches, tasks started and the threads they ran on, idles.
 - Console: `SendConsoleInput`, `ConsoleText`, `WaitForConsoleOutputAsync(text, timeout)`, `SkipConsoleOutput`, `ResizeConsole`.
 - Devices: `DistroImage`, `Disks`, `DataDiskPath`, `EnableVsock`, `Network` options; `EnableShm` and `Shm` (kwshm);

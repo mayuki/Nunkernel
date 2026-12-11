@@ -10,6 +10,25 @@ using Nunkernel.Runtime.Wasm;
 namespace Nunkernel.Host;
 
 /// <summary>Kernel start-up options.</summary>
+/// <summary>
+/// How the kernel's CPU engine runs the guest's AArch64 code. The engine has an interpreter of every instruction,
+/// and by default makes code for what runs often, of the best kind the process can have.
+/// </summary>
+public enum GuestCpuEngine
+{
+    /// <summary>The best the process can have: <see cref="Jit"/>, else <see cref="IL"/>, else <see cref="Interpreter"/>.</summary>
+    Default,
+    /// <summary>The interpreter alone: no code is made.</summary>
+    Interpreter,
+    /// <summary>The interpreter, and blocks of hot code as CIL, which the runtime's JIT compiles: for any 64-bit process whose runtime compiles dynamic methods.</summary>
+    IL,
+    /// <summary>
+    /// Blocks as machine code that the engine writes itself, the first time code is reached, and the interpreter
+    /// for what has no translation: x64 (with AVX2) and arm64, on Linux and Windows. The fastest.
+    /// </summary>
+    Jit,
+}
+
 public sealed record KernelOptions
 {
     /// <summary>Guest memory in MiB: the size of the whole Wasm memory, from which the kernel sizes its RAM.</summary>
@@ -73,11 +92,10 @@ public sealed record KernelOptions
     /// <summary>The guest's Ethernet device (kwnet), e.g. a <see cref="NetStack"/>; null for no network.</summary>
     public INetworkDevice? Network { get; init; }
     /// <summary>
-    /// Make code for the guest's code: the kernel's CPU engine (docs/guest-cpu-engine.md, which the kernel's side
-    /// brings: <see cref="KernelSideCpu"/>) translates AArch64 to machine code or to CIL the first time it is
-    /// reached. False: it makes no code and interprets. With an SMP kernel every CPU has an engine of its own.
+    /// What the kernel's CPU engine makes of the guest's code (docs/guest-cpu-engine.md; the kernel's side brings
+    /// the engine: <see cref="KernelSideCpu"/>). With an SMP kernel every CPU has an engine of its own.
     /// </summary>
-    public bool EnableJit { get; init; } = true;
+    public GuestCpuEngine CpuEngine { get; init; }
     /// <summary>
     /// Give the guest a guarded memory (<see cref="LinearMemory.TryAllocateGuarded"/>): the kernel's code then
     /// accesses it without bounds checks, which is markedly faster. An access out of bounds (a bug in the
@@ -197,7 +215,13 @@ public sealed class KernelHost : IDisposable
         {
             if (!KernelSideCpu.IsSupported)
                 throw new InvalidOperationException($"the kernel's CPU for guest code is not in its file (it imports the functions of \"{KernelSideCpu.ImportModule}\"), and {KernelSideCpu.Unsupported}");
-            _cpu = new KernelSideCpu(severalCpus: Cpus > 1, interpret: !options.EnableJit);
+            _cpu = new KernelSideCpu(severalCpus: Cpus > 1, options.CpuEngine switch
+            {
+                GuestCpuEngine.Interpreter => "interpreter",
+                GuestCpuEngine.IL => "il",
+                GuestCpuEngine.Jit => "jit",
+                _ => null,
+            });
             _cpuSeat = _cpu.NewSeat();
             foreach (string note in _cpu.Notes) Log($"[host] {note}");
         }
@@ -229,7 +253,7 @@ public sealed class KernelHost : IDisposable
     }
 
     /// <summary>What runs the guest's code, in a few words: the kernel's CPU engine and the instruction set of its code. Known once the kernel is loaded.</summary>
-    public string GuestCodeRunner => _cpu is not null ? KernelSideCpu.Description : "nothing (the kernel has no CPU for guest code)";
+    public string GuestCodeRunner => _cpu is not null ? _cpu.Description : "nothing (the kernel has no CPU for guest code)";
 
     /// <summary>
     /// What the kernel's CPU engine counts, of all CPUs together, by the names its side gives them (kernel/cpu:

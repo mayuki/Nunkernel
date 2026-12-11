@@ -19,6 +19,8 @@ internal sealed record SessionOptions
     /// compute at the same time do so on as many of the host's processors.
     /// </summary>
     public int Cpus { get; init; } = 1;
+    /// <summary>How the kernel's CPU engine runs the guest's code (<see cref="LinuxMachineOptions.CpuEngine"/>): by default the best this process can have.</summary>
+    public Nunkernel.Host.GuestCpuEngine CpuEngine { get; init; }
     /// <summary>
     /// GL apps render on this machine's GPU: the guest gets a virtio-gpu card with 3D, when the native renderer is
     /// there (virglrenderer; without it, or without this, there is no card and GL apps render in software).
@@ -65,6 +67,7 @@ internal sealed class GuestSession(CompositorHost host) : IAsyncDisposable
         {
             MemoryMiB = options.MemoryMiB,
             Cpus = options.Cpus,
+            CpuEngine = options.CpuEngine,
             DistroImage = distro,
             DataDiskPath = dataDisk,
             ExtraCommandLine = "kw.wayland=1",

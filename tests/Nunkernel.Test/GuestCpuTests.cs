@@ -1,3 +1,4 @@
+using Nunkernel.Host;
 using Nunkernel.Networking;
 
 namespace Nunkernel.Test;
@@ -36,11 +37,52 @@ public class GuestCpuTests
 
     private static async Task<(string Output, IReadOnlyDictionary<string, long>? Cpu)> RunAsync(bool engine)
     {
-        await using var m = BootedMachine.CreateOrSkip(o => o with { EnableJit = engine });
+        var (output, cpu, _) = await RunAsync(engine ? GuestCpuEngine.Default : GuestCpuEngine.Interpreter);
+        return (output, cpu);
+    }
+
+    private static async Task<(string Output, IReadOnlyDictionary<string, long>? Cpu, string Runner)> RunAsync(GuestCpuEngine engine)
+    {
+        await using var m = BootedMachine.CreateOrSkip(o => o with { CpuEngine = engine });
         await m.StartAsync(Token);
         var r = await m.ExecuteAsync("sh", ["-c", Workload], new GuestProcessOptions { Timeout = Minutes(3) }, Token);
         Assert.Equal(0, r.ExitCode);
-        return (r.StandardOutput, m.GuestCpuCounters);
+        return (r.StandardOutput, m.GuestCpuCounters, m.GuestCodeRunner);
+    }
+
+    /// <summary>
+    /// The engine as it is asked for (LinuxMachineOptions.CpuEngine, the CLI's --cpu-engine): each kind runs the
+    /// guest's code its own way, and all compute the same.
+    /// </summary>
+    [Theory]
+    [InlineData(GuestCpuEngine.Interpreter)]
+    [InlineData(GuestCpuEngine.IL)]
+    [InlineData(GuestCpuEngine.Jit)]
+    public async Task TheEngineAskedForRunsTheGuestsCode(GuestCpuEngine engine)
+    {
+        var (output, counters, runner) = await RunAsync(engine);
+        var cpu = counters!;
+        Assert.StartsWith("421.208834342082 1.782438e+05\n", output);
+        switch (engine)
+        {
+            case GuestCpuEngine.Interpreter:
+                Assert.Contains("interpreter alone", runner);
+                Assert.Equal(0, cpu["blocks"]);
+                Assert.Equal(0, cpu["instructionsInBlocks"]);
+                break;
+            case GuestCpuEngine.IL:
+                // (a process whose runtime compiles no dynamic methods has the interpreter in its place)
+                Assert.SkipUnless(runner.Contains("CIL"), $"this process has no engine that makes CIL: {runner}");
+                Assert.True(cpu["blocks"] > 0, "no block was made");
+                // The first tier is the interpreter: code runs there until it is hot
+                Assert.True(cpu["instructionsInterpreted"] > cpu["instructionsNotInBlocks"], "nothing was interpreted before its block was made");
+                break;
+            default:
+                Assert.SkipUnless(runner.Contains("x64 code") || runner.Contains("arm64 code"), $"this process has no engine that makes machine code: {runner}");
+                Assert.True(cpu["blocks"] > 0, "no block was made");
+                Assert.True(cpu["instructionsInBlocks"] > 100_000_000, $"only {cpu["instructionsInBlocks"]:N0} instructions ran as machine code");
+                break;
+        }
     }
 
     [Fact]

@@ -1734,9 +1734,20 @@ functions call the imports themselves.
   those parts, which it reads back from the block: the engine of a restored machine is another process's.
 
 **The host** binds the imports of `kw_emu` to what the kernel's side gives for them, by name, and knows no more
-of them than that. `--no-jit` has the engine make no code and interpret. Nothing is rewritten when the kernel is
+of them than that. `--cpu-engine` chooses how the engine runs the guest's code (below). Nothing is rewritten when the kernel is
 loaded, so its saved assembly (`kernel/unkernel.cil.dll`) is what runs: with `--cpu-native` the rewritten kernel
 was compiled at every start, a second or two. Without the kernel side's assembly the machine does not start.
+
+**The engine as it is asked for.** `--cpu-engine NAME` (`LinuxMachineOptions.CpuEngine`; the desktop app takes it
+too) names what the engine makes of the guest's code: `interpreter`, nothing (its interpreter alone, The engine
+alone above); `il`, blocks of hot code as CIL for the runtime's JIT, with the interpreter as the first tier
+(Blocks made as CIL); `jit`, blocks as machine code of its own, x64 or arm64, with the interpreter for what has no
+translation. Without it the engine is the best the process can have, `jit` on x64 and arm64 under Linux and
+Windows, or what `NUNKERNEL_CPU_BACKEND` says (`il`, `none`: the option goes before it). A kind that the process
+cannot have gives way to the next, `jit` to `il` and `il` to `interpreter`, and the log says so; `-v` says what runs
+(`guest code: the guest CPU engine, x64 code`, `blocks as CIL for the runtime's JIT`, `its interpreter alone`). The
+short script of the checks runs the same 773 M instructions each way: all but 42,000 in blocks as x64 code, 4.5 M
+in the interpreter before their blocks were made as CIL, and all of them in the interpreter.
 
 **kwemu's code is gone from the repository** with it: the host's `JitHost` (which compiled kwemu's Wasm modules
 to CIL) and `Nunkernel.Runtime.Native` (the spike that compiled them to x64), their options and tests; on the
@@ -1751,7 +1762,7 @@ with kwemu, it gave the kernel the repository had before but for 172 bytes: the 
 the banner, which is another in every build of that linker, and what follows from it.) The kernel without
 kwemu boots and says of itself what the other said (`/proc/cpuinfo`, the features of its banner line).
 The shell's workloads take what they took, on x64 code and on CIL, with one CPU and with two (awk 0.56 to 0.63 s
-and 1.27 to 1.38; the same instructions, 16.45 G); `--no-jit` runs them in the interpreter with no block made.
+and 1.27 to 1.38; the same instructions, 16.45 G); `--cpu-engine interpreter` runs them in the interpreter with no block made.
 Node.js's script prints the eleven hashes it printed on the kernel with kwemu, in 9.2 s on x64 code and 30.0 s on
 CIL, and the SDK's script ends every step with 0 in 37 to 41 s (28.8 G instructions). The kernel's tests pass (58
 of 60, two skipped for what is not built here), snapshots among them: a machine restored from a snapshot goes on,

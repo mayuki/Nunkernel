@@ -51,9 +51,6 @@ internal sealed class KernelSideCpu : IDisposable
     /// <summary>Why not, for the log.</summary>
     public static string Unsupported => IsThere ? Static<string>("Unsupported") : $"the kernel's side has brought no CPU of its own ({AssemblyFile} is not beside the application)";
 
-    /// <summary>It in a few words, for the log.</summary>
-    public static string Description => Static<string>("Description");
-
     /// <summary>
     /// The module of the imports by which the kernel calls its CPU, which is not in the kernel's file
     /// (kernel/cpu/kw_emu.c): each is bound to the function of its name in <see cref="Seat.Imports"/>.
@@ -69,16 +66,31 @@ internal sealed class KernelSideCpu : IDisposable
     private readonly Func<string[]> _report;
 
     /// <param name="severalCpus">The kernel may start more CPUs than one.</param>
-    /// <param name="interpret">It makes no code for the guest's code and interprets all of it.</param>
-    public KernelSideCpu(bool severalCpus, bool interpret = false)
+    /// <param name="engine">What it makes of the guest's code, by the kernel side's names ("interpreter", "il", "jit"); null: the best it can here.</param>
+    public KernelSideCpu(bool severalCpus, string? engine = null)
     {
         Type type = s_type.Value!;
-        _cpu = Activator.CreateInstance(type, [(object)severalCpus, (object)interpret])!; // (its constructor's arguments, not Activator's own flag)
+        try
+        {
+            _cpu = Activator.CreateInstance(type, [(object)severalCpus, engine])!; // (its constructor's arguments, not Activator's own flag)
+        }
+        catch (TargetInvocationException ex) when (ex.InnerException is ArgumentException inner)
+        {
+            throw new ArgumentException(inner.Message, nameof(engine), inner);
+        }
         _newSeat = type.GetMethod("NewSeat")!.CreateDelegate<Func<object>>(_cpu);
         _counters = type.GetProperty("Counters")!.GetMethod!.CreateDelegate<Func<IReadOnlyDictionary<string, long>>>(_cpu);
         _report = type.GetMethod("Report")!.CreateDelegate<Func<string[]>>(_cpu);
         Notes = (string[])type.GetProperty("Notes")!.GetValue(_cpu)!;
+        Description = (string)type.GetProperty("Description")!.GetValue(_cpu)!;
+        Engine = (string)type.GetProperty("Engine")!.GetValue(_cpu)!;
     }
+
+    /// <summary>It in a few words, for the log.</summary>
+    public string Description { get; }
+
+    /// <summary>Which engine it is, by the kernel side's name: "interpreter", "il" or "jit".</summary>
+    public string Engine { get; }
 
     /// <summary>What the log should say of it when it starts.</summary>
     public string[] Notes { get; }

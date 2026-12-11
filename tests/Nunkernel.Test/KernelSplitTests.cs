@@ -1,3 +1,4 @@
+using Nunkernel.Host;
 using System.Reflection;
 using Nunkernel.Runtime.Compilation;
 using Nunkernel.Runtime.Wasm;
@@ -44,7 +45,7 @@ public class KernelSplitTests
 
     private static async Task<string> RunAsync(bool split)
     {
-        await using var m = BootedMachine.CreateOrSkip(o => o with { SplitKernelFunctions = split, UseKernelAssembly = false, EnableJit = false });
+        await using var m = BootedMachine.CreateOrSkip(o => o with { SplitKernelFunctions = split, UseKernelAssembly = false, CpuEngine = GuestCpuEngine.Interpreter });
         await m.StartAsync(Token);
         Assert.False(m.Timings!.Precompiled);
         var r = await m.ExecuteAsync("sh", ["-c", Workload], new GuestProcessOptions { Timeout = TimeSpan.FromMinutes(3) }, Token);

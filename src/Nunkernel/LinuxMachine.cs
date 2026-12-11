@@ -85,11 +85,12 @@ public sealed record LinuxMachineOptions
     /// </summary>
     public INetworkDevice? Network { get; init; }
     /// <summary>
-    /// Make code for the guest's code; false interprets only. The guest's code runs on the kernel's CPU engine
-    /// (kernel/cpu, docs/guest-cpu-engine.md), which translates it to machine code or to CIL the first time it is
-    /// reached.
+    /// How the kernel's CPU engine (kernel/cpu, docs/guest-cpu-engine.md) runs the guest's code: by its interpreter
+    /// alone, with blocks of hot code as CIL, or with blocks as machine code of its own. Default: the best this
+    /// process can have. One that it cannot have gives way to the next, and the log says so
+    /// (<see cref="LinuxMachine.GuestCodeRunner"/> tells what runs).
     /// </summary>
-    public bool EnableJit { get; init; } = true;
+    public GuestCpuEngine CpuEngine { get; init; }
     /// <summary>
     /// The kernel's functions that are too large for CoreCLR's JIT to optimize are compiled in several methods:
     /// see <see cref="KernelOptions.SplitKernelFunctions"/>. On by default. False
@@ -249,7 +250,7 @@ public sealed class LinuxMachine : IAsyncDisposable
             EnableShm = options.EnableShm,
             Gpu = options.Gpu,
             Network = options.Network,
-            EnableJit = options.EnableJit,
+            CpuEngine = options.CpuEngine,
             SplitKernelFunctions = options.SplitKernelFunctions,
             PlaceTasks = options.PlaceTasks,
             GuardedMemory = options.GuardedMemory,

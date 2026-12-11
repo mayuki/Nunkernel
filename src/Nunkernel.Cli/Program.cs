@@ -196,7 +196,7 @@ await using var machine = LinuxMachine.Create(new LinuxMachineOptions
     EnableVsock = !opts.NoVsock,
     EnableShm = opts.Shm,
     Gpu = opts.Gl ? new VirtioGpuOptions { Virgl = VirglMode.Preferred } : opts.Gpu ? new VirtioGpuOptions() : null,
-    EnableJit = !opts.NoJit,
+    CpuEngine = opts.CpuEngine,
     Cpus = opts.Cpus,
     SplitKernelFunctions = !opts.NoKernelSplit,
     Precompile = opts.Precompile,
@@ -419,7 +419,7 @@ internal sealed record CliOptions
     public bool Gpu { get; init; }
     public bool Gl { get; init; }
     public bool NoNet { get; init; }
-    public bool NoJit { get; init; }
+    public GuestCpuEngine CpuEngine { get; init; }
     public int Cpus { get; init; } = 1;
     public bool NoKernelSplit { get; init; }
     public bool Precompile { get; init; }
@@ -453,8 +453,10 @@ internal sealed record CliOptions
           --gl               that device with 3D: the guest's Mesa (its virtio_gpu driver) renders on the host's
                              OpenGL through virglrenderer (Windows; eng/fetch-virglrenderer gets the native library).
                              Without it, or without OpenGL, the device is as with --gpu
-          --no-jit           interpret guest code only (by default the kernel's CPU engine translates it to machine
-                             code, or to CIL where it makes none)
+          --cpu-engine NAME  how the kernel's CPU engine runs guest code: interpreter (its interpreter alone), il
+                             (the interpreter, and hot code as CIL for the runtime's JIT) or jit (machine code that
+                             the engine writes itself, x64 or arm64, and the interpreter for the rest). Default: the
+                             best this process can have, which is jit on x64 and arm64, Linux and Windows
           --cpus N           the guest's CPUs (default 1; at most 16). More than one run the bundle's SMP kernel, a
                              CPU on threads of its own each: guest programs run at the same time
           --no-kernel-split  compile every function of the kernel in one method: the JIT then leaves the largest
@@ -527,7 +529,16 @@ internal sealed record CliOptions
                     "--gpu" => o with { Gpu = true },
                     "--gl" => o with { Gl = true },
                     "--no-net" => o with { NoNet = true },
-                    "--no-jit" => o with { NoJit = true },
+                    "--cpu-engine" => o with
+                    {
+                        CpuEngine = Next() switch
+                        {
+                            "interpreter" => GuestCpuEngine.Interpreter,
+                            "il" => GuestCpuEngine.IL,
+                            "jit" => GuestCpuEngine.Jit,
+                            var other => throw new ArgumentException($"--cpu-engine {other}: interpreter, il or jit"),
+                        },
+                    },
                     "--cpus" => o with { Cpus = int.Parse(Next()), CpusGiven = true },
                     "--no-kernel-split" => o with { NoKernelSplit = true },
                     "--precompile" => o with { Precompile = true },
