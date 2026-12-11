@@ -28,16 +28,23 @@ internal sealed unsafe partial class Fuzz : IDisposable
     // (FUZZ_ALONE=1: the engine runs the tests and nothing is compared: whether it gets through them at all)
     private readonly bool _alone = Environment.GetEnvironmentVariable("FUZZ_ALONE") is not null;
     private readonly Dictionary<uint, (long Count, string First)> _mismatches = [];
-    private readonly Dictionary<uint, long> _notNative = [];
-    private long _tests, _native, _skipped, _handedBack, _bad, _instructions;
+    private readonly Dictionary<uint, long> _notNative = [], _ranThere = [], _notOwn = [];
+    private long _tests, _native, _skipped, _handedBack, _bad, _instructions, _illegal;
 
     private readonly bool _shared;
+    // (FUZZ_OWN=1: the tests' instructions by the engine's own interpreter, for blocks made as CIL)
+    private readonly bool _own = Environment.GetEnvironmentVariable("FUZZ_OWN") == "1";
 
     public Fuzz(int seed, uint[]? words, bool lazyFlags, bool fpsr, int[]? mapped, bool shared = false, Architecture? host = null)
     {
         _shared = shared;
         _cases = new FuzzCases(seed, words, single: Environment.GetEnvironmentVariable("FUZZ_SINGLE") is not null,
-            vectorsOnly: Environment.GetEnvironmentVariable("FUZZ_SIMD") is not null, host: host);
+            vectorsOnly: Environment.GetEnvironmentVariable("FUZZ_SIMD") is not null, host: host)
+        {
+            // (FUZZ_ANY=1 with FUZZ_OWN=1: every word, for the interpreter; FUZZ_FPCR=1: FPCR's modes at random)
+            AnyWord = Environment.GetEnvironmentVariable("FUZZ_ANY") == "1",
+            RandomFpcr = Environment.GetEnvironmentVariable("FUZZ_FPCR") == "1",
+        };
         _words = words is not null; _lazyFlags = lazyFlags; _fpsr = fpsr; _mapped = mapped;
         // Unicorn's registers, each read and written at its place in an image of struct kw_regs
         int n = 0;
@@ -77,14 +84,32 @@ internal sealed unsafe partial class Fuzz : IDisposable
         ulong* x = (ulong*)ours;
         // (FUZZ_TRACE=1: each test's words before it runs, for a test that takes the process down)
         if (_trace) Console.Error.WriteLine($"[fuzz] {_tests}: " + string.Join(" ", Enumerable.Range(0, n).Select(i => $"{code[i]:x8}")));
-        if (_cases.Run(e, pc0) is not var (exit, ran))
+        if (_cases.Run(e, pc0, _own ? n : 0) is not var (exit, ran))
         {
             _skipped++;
             NotNative(code[0]);
             return;
         }
         if (exit == CpuExit.HandBack) { _handedBack++; if (ran < n) NotNative(code[ran]); }
-        if (ran == 0) { if (exit != CpuExit.HandBack) _skipped++; return; }
+        if (_own && exit == CpuExit.HandBack && ran < n && _cases.OwnWay == CpuExit.Unsupported)
+        {
+            ref long times = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(_notOwn, code[ran], out _);
+            times++;
+        }
+        // The interpreter says the word is no instruction (or one EL0 may not run): Unicorn must not run it either.
+        // (Its CPU has extensions that the guest's has not: their instructions are listed, and looked at by hand.)
+        bool refused = _own && exit == CpuExit.HandBack && ran < n && _cases.OwnWay is CpuExit.Illegal or CpuExit.Breakpoint;
+        if (ran == 0)
+        {
+            if (refused)
+            {
+                Buffer.MemoryCopy(start, _theirs, FuzzCases.RegsSize, FuzzCases.RegsSize);
+                Check(uc_reg_write_batch(uc, _ids, _vals, _regCount - 1));
+                Refused(uc, pc0, code[0], data);
+            }
+            if (exit != CpuExit.HandBack) _skipped++;
+            return;
+        }
         _native++;
         _instructions += ran;
         if (_alone) return;
@@ -98,7 +123,7 @@ internal sealed unsafe partial class Fuzz : IDisposable
         // A store-exclusive through a base of all ones: Unicorn's closed monitor is that address, and it makes the access
         if (err == 6)
             for (int i = 0; i < n; i++)
-                if ((code[i] & 0x3FE07C00) == 0x08007C00 && ((ulong*)start)[(code[i] >> 5) & 31] == ulong.MaxValue) { Check(uc_mem_write(uc, DataBase, data, DataSize)); return; }
+                if ((code[i] & 0x3FE00000) == 0x08000000 && ((ulong*)start)[(code[i] >> 5) & 31] == ulong.MaxValue) { Check(uc_mem_write(uc, DataBase, data, DataSize)); return; }
         string? diff = err != 0 ? $"  Unicorn stopped with error {err} at {*(ulong*)(_theirs + FuzzCases.OffPc):x}\n" : null;
         if (err == 0)
         {
@@ -144,6 +169,8 @@ internal sealed unsafe partial class Fuzz : IDisposable
                 Check(uc_mem_write(uc, DataBase, data, DataSize));
             }
         }
+        // (Unicorn is where the engine stopped, if they agreed so far: the next word is the one refused)
+        if (refused && err == 0) Refused(uc, x[32], code[ran], data);
         // Unicorn's monitor is closed like the engine's before the next test
         if (exclusive) Check(uc_emu_start(uc, FuzzCases.ClrexAt, ulong.MaxValue, 0, 1));
         if (diff is null) return;
@@ -164,6 +191,21 @@ internal sealed unsafe partial class Fuzz : IDisposable
         c++;
     }
 
+    /// <summary>Has Unicorn run the one instruction at pc, which the interpreter has for none: it should stop there too.</summary>
+    private void Refused(nint uc, ulong pc, uint word, byte* data)
+    {
+        int stopped = uc_emu_start(uc, pc, ulong.MaxValue, 0, 1);
+        ulong their = 0;
+        Check(uc_reg_read(uc, 260, &their)); // (the pc)
+        if (stopped == 0 && their != pc)
+        {
+            ref long times = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(_ranThere, word, out _);
+            times++;
+        }
+        Check(uc_mem_write(uc, DataBase, data, DataSize));
+        _illegal++;
+    }
+
     private void Report()
     {
         Console.Error.WriteLine($"[fuzz] {_tests:N0} tests: {_native:N0} ran as machine code ({_instructions:N0} instructions), {_skipped:N0} not translated, " +
@@ -172,8 +214,15 @@ internal sealed unsafe partial class Fuzz : IDisposable
         foreach (var (key, (n, first)) in _mismatches.OrderByDescending(p => p.Value.Count).Take(brief ? 2000 : 40))
             Console.Error.WriteLine(brief ? $"{key:x8} {n} {first.Replace("\n", " |")[..Math.Min(first.Length, 150)]}" : $"[fuzz] {n:N0} like {key:x8}, the first: {first}");
         if (_mismatches.Count > 40 && !brief) Console.Error.WriteLine($"[fuzz] and {_mismatches.Count - 40} more kinds");
+        if (_own)
+        {
+            int most = int.TryParse(Environment.GetEnvironmentVariable("FUZZ_TOP"), out int m) ? m : 30;
+            Console.Error.WriteLine($"[fuzz] the interpreter: {_notOwn.Values.Sum():N0} tests left at an instruction that is not its own, {_illegal:N0} at one it has for no instruction, {_ranThere.Values.Sum():N0} of which Unicorn ran");
+            if (_notOwn.Count > 0) Console.Error.WriteLine("[fuzz] not its own: " + string.Join(", ", _notOwn.OrderByDescending(p => p.Value).Take(most).Select(p => $"{p.Key:x8} {p.Value:N0}")));
+            if (_ranThere.Count > 0) Console.Error.WriteLine("[fuzz] no instruction, but Unicorn's: " + string.Join(", ", _ranThere.OrderByDescending(p => p.Value).Take(most).Select(p => $"{p.Key:x8} {p.Value:N0}")));
+        }
         if (_words && _notNative.Count > 0)
-            Console.Error.WriteLine("[fuzz] not machine code: " + string.Join(", ", _notNative.OrderByDescending(p => p.Value).Take(30).Select(p => $"{p.Key:x8} {p.Value:N0}")));
+            Console.Error.WriteLine("[fuzz] not machine code: " + string.Join(", ", _notNative.OrderByDescending(p => p.Value).Take(int.TryParse(Environment.GetEnvironmentVariable("FUZZ_TOP"), out int top) ? top : 30).Select(p => $"{p.Key:x8} {p.Value:N0}")));
     }
 
     /// <summary>
@@ -183,11 +232,15 @@ internal sealed unsafe partial class Fuzz : IDisposable
     public static void Record(string path, int seed, long count, bool vectorsOnly, Architecture host)
     {
         const int Chunk = 1024;
-        using var cases = new FuzzCases(seed, vectorsOnly: vectorsOnly, host: host);
-        var digests = cases.Digests(count, Chunk, lazyFlags: false);
-        // (what the digests depend on beside the tests: the back end, and on x64 whether the host has FMA)
-        string made = host == Architecture.Arm64 ? "arm64=1" : $"fma={(System.Runtime.Intrinsics.X86.Fma.IsSupported ? 1 : 0)}";
-        File.WriteAllLines(path, [$"seed={seed} tests={count} chunk={Chunk} vectors={(vectorsOnly ? 1 : 0)} {made}", .. digests]);
+        // (FUZZ_OWN=1: of the engine's interpreter, with FUZZ_ANY=1 on any word and with FUZZ_FPCR=1 in every mode of FPCR)
+        bool own = Environment.GetEnvironmentVariable("FUZZ_OWN") == "1", any = Environment.GetEnvironmentVariable("FUZZ_ANY") == "1", fpcr = Environment.GetEnvironmentVariable("FUZZ_FPCR") == "1";
+        using var cases = new FuzzCases(seed, vectorsOnly: vectorsOnly, host: host) { AnyWord = any, RandomFpcr = fpcr };
+        var digests = cases.Digests(count, Chunk, lazyFlags: false, own: own);
+        // (what the digests depend on beside the tests: the back end, and on x64 whether the host has FMA; blocks
+        // made as CIL are the same on every host)
+        bool il = cases.Backend == CpuBackend.Il;
+        string made = host == Architecture.Arm64 && !il ? "arm64=1" : $"fma={(System.Runtime.Intrinsics.X86.Fma.IsSupported ? 1 : 0)}";
+        File.WriteAllLines(path, [$"seed={seed} tests={count} chunk={Chunk} vectors={(vectorsOnly ? 1 : 0)} {made}{(il ? " il=1" : "")}{(own ? " own=1" : "")}{(any ? " any=1" : "")}{(fpcr ? " fpcr=1" : "")}", .. digests]);
         Console.Error.WriteLine($"[fuzz] {digests.Count} digests in {path}");
     }
 

@@ -1,3 +1,4 @@
+using Nunkernel.Host;
 using System.Reflection;
 using Nunkernel.Runtime.Compilation;
 using Nunkernel.Runtime.Wasm;
@@ -12,8 +13,7 @@ public class KernelSplitTests
 {
     private static CancellationToken Token => TestContext.Current.CancellationToken;
 
-    // Interpreted by kwemu (the guest JIT is off): its decoder is among the functions split (and in upstream's own
-    // build its instruction loop, which the repository's kernel keeps small enough: kernel/patches/0003)
+    // The kernel's own code is what a split changes (process creation and ioctls among the functions split)
     private const string Workload = "seq 1 3000 | awk '{ s += $1 * $1 } END { print s }'; uname -m; echo $(( 123456789 * 987 % 1000003 ))";
 
     [Fact]
@@ -36,16 +36,16 @@ public class KernelSplitTests
         // Past a limit the JIT compiles a method without optimizing it: none is, the region methods included
         var past = methods.Select(m => (m.Name, ILCost.Measure(m).Load)).Where(m => m.Load > 1).Select(m => $"{m.Name} ({m.Load:F2})");
         Assert.Empty(past);
-        // kwemu's decoder is one of the functions that needed it; its parts are optimized at their first call
-        const string decoder = ".La64.decode.exec";
-        var parts = methods.Where(m => m.Name == decoder || m.Name.StartsWith(decoder + "$region", StringComparison.Ordinal)).ToArray();
-        Assert.True(parts.Length >= 2, $"{decoder} was not split");
+        // Zstandard's block decoder is one of the functions that needed it; its parts are optimized at their first call
+        const string large = "ZSTD_decompressBlock_internal";
+        var parts = methods.Where(m => m.Name == large || m.Name.StartsWith(large + "$region", StringComparison.Ordinal)).ToArray();
+        Assert.True(parts.Length >= 2, $"{large} was not split");
         Assert.All(parts, m => Assert.True(m.MethodImplementationFlags.HasFlag(MethodImplAttributes.AggressiveOptimization), m.Name));
     }
 
     private static async Task<string> RunAsync(bool split)
     {
-        await using var m = BootedMachine.CreateOrSkip(o => o with { SplitKernelFunctions = split, UseKernelAssembly = false, EnableJit = false });
+        await using var m = BootedMachine.CreateOrSkip(o => o with { SplitKernelFunctions = split, UseKernelAssembly = false, CpuEngine = GuestCpuEngine.Interpreter });
         await m.StartAsync(Token);
         Assert.False(m.Timings!.Precompiled);
         var r = await m.ExecuteAsync("sh", ["-c", Workload], new GuestProcessOptions { Timeout = TimeSpan.FromMinutes(3) }, Token);

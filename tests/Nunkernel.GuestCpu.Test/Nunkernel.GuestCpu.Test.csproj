@@ -15,7 +15,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\src\Nunkernel.GuestCpu\Nunkernel.GuestCpu.csproj" />
+    <ProjectReference Include="..\..\kernel\cpu\Nunkernel.Kernel.Cpu.csproj" />
   </ItemGroup>
 
   <!-- Digests of runs of FuzzCases that Unicorn agreed with: see GoldenTests -->

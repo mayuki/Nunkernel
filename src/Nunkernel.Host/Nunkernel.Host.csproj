@@ -2,8 +2,17 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Nunkernel.Runtime\Nunkernel.Runtime.csproj" />
-    <ProjectReference Include="..\Nunkernel.Runtime.Native\Nunkernel.Runtime.Native.csproj" />
-    <ProjectReference Include="..\Nunkernel.GuestCpu\Nunkernel.GuestCpu.csproj" />
+  </ItemGroup>
+
+  <!-- The kernel's own CPU for guest code (kernel/cpu, GPL-2.0-or-later) is a part of the kernel and no reference
+       of the host's. The kernel's saved assemblies hold it (eng/update-kernel), and a machine on one of them, or
+       on an image precompiled from one, runs by the CPU in it. A kernel that is compiled when the machine starts
+       has none in it: for that the CPU's assembly is built with the host and laid beside the application, where
+       the host finds it by name (KernelSideCpu). An application that only runs kernels from their saved
+       assemblies leaves it out with NunkernelKernelCpuBeside=false, and then carries nothing of the kernel's side
+       but the kernel's own files. -->
+  <ItemGroup Condition="'$(NunkernelKernelCpuBeside)' != 'false'">
+    <ProjectReference Include="..\..\kernel\cpu\Nunkernel.Kernel.Cpu.csproj" ReferenceOutputAssembly="false" OutputItemType="Content" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <!-- Guest GL's native libraries, once fetched (eng/fetch-virglrenderer.*): beside the application, where the

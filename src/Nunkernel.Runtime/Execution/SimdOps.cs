@@ -14,7 +14,7 @@ namespace Nunkernel.Runtime.Execution;
 /// inlined. Loads and stores take the effective address.
 /// <para>
 /// The relaxed instructions take one of the results their specification allows, always the same one: the result
-/// of their strict counterpart where they have one, and fused multiply-adds (what kwemu's FMA capability asks for).
+/// of their strict counterpart where they have one, and fused multiply-adds.
 /// </para>
 /// Public because generated code references it; not meant to be called directly.
 /// </summary>

@@ -24,15 +24,18 @@ internal sealed unsafe class FuzzCases : IGuestPages, IDisposable
     private readonly Random _rng;
     private readonly uint[]? _words;
     private readonly bool _single, _vectorsOnly;
+    private readonly CpuBackend _backend;
     private readonly Architecture _host;
 
     /// <param name="words">Instruction words to draw from; null: random ones.</param>
     /// <param name="single">One instruction a test.</param>
     /// <param name="vectorsOnly">Random words of the FP and SIMD class only.</param>
+    /// <param name="backend">What the engines make blocks as; null: the default (NUNKERNEL_CPU_BACKEND).</param>
     /// <param name="host">The instruction set of the code the engines make (<see cref="CpuEngineOptions.HostArchitecture"/>); null: the default.</param>
-    public FuzzCases(int seed, uint[]? words = null, bool single = false, bool vectorsOnly = false, Architecture? host = null)
+    public FuzzCases(int seed, uint[]? words = null, bool single = false, bool vectorsOnly = false, CpuBackend? backend = null, Architecture? host = null)
     {
         _rng = new Random(seed); _words = words; _single = single; _vectorsOnly = vectorsOnly; _host = host ?? CpuEngine.DefaultHost;
+        _backend = backend ?? new CpuEngineOptions().Backend;
         new Span<byte>(Memory, (int)MemorySize).Clear();
         _rng.NextBytes(new Span<byte>(Memory + DataBase, (int)DataSize));
     }
@@ -51,8 +54,11 @@ internal sealed unsafe class FuzzCases : IGuestPages, IDisposable
     public CpuEngine NewEngine(bool lazyFlags, int[]? mapped = null, bool shared = false) => new(new CpuEngineOptions
     {
         NoChain = true, AlwaysSaveFlags = !lazyFlags, Mapped = mapped, HostArchitecture = _host,
-        Peers = shared ? new CpuEnginePeers() : null,
+        Peers = shared ? new CpuEnginePeers() : null, Backend = _backend, DecodedPages = DecodedPages ?? new CpuEngineOptions().DecodedPages,
     }, this);
+
+    /// <summary>The engines' <see cref="CpuEngineOptions.DecodedPages"/>; null: the default.</summary>
+    public int? DecodedPages { get; init; }
 
     // ---- what to run ----
 
@@ -130,6 +136,7 @@ internal sealed unsafe class FuzzCases : IGuestPages, IDisposable
         x[31] = Pointer() & ~15UL;
         *(uint*)(Regs + OffNzcv) = (uint)_rng.Next(16) << 28;
         *(ulong*)(Regs + OffTpidr) = (ulong)_rng.NextInt64();
+        if (RandomFpcr && (_apart ??= new Random(977)).Next(4) != 0) *(uint*)(Regs + OffFpcr) = (uint)_apart.Next(32) << 22;
         int vstyle = _rng.Next(4);
         for (int i = 0; i < 32; i++)
         {
@@ -189,7 +196,7 @@ internal sealed unsafe class FuzzCases : IGuestPages, IDisposable
             // Hints other than NOP are instructions to Unicorn's CPU (pointer authentication)
             if ((w & 0xFFFFF01F) == 0xD503201F && w != 0xD503201F) continue;
             if (Unpredictable(w)) continue;
-            if (e.CanTranslate(w) || (_words is not null && tries > 4)) return w;
+            if (AnyWord || e.CanTranslate(w) || (_words is not null && tries > 4)) return w;
         }
     }
 
@@ -200,6 +207,8 @@ internal sealed unsafe class FuzzCases : IGuestPages, IDisposable
         if ((w & 0xFFFFFFE0) is 0xD51B4420 or 0xD51B4400) return true; // MSR of FPSR and FPCR: which bits stay is each CPU's own (EngineTests has kwemu's)
         // Half-precision forms of two registers: Unicorn 2.1 stops the process at those it does not know
         if ((w & 0x9F7E0C00) == 0x0E780800 || (w & 0xDF7E0C00) == 0x5E780800) return true;
+        // (and of three: it stops at the ones it has no arithmetic for)
+        if ((w & 0x9F60C400) == 0x0E400400 || (w & 0xDF60C400) == 0x5E400400) return true;
         if (((w >> 25) & 5) != 4) return false;
         uint cls = (w >> 28) & 3, rn = (w >> 5) & 31, rt = w & 31, rt2 = (w >> 10) & 31;
         bool vec = ((w >> 26) & 1) != 0, load = ((w >> 22) & 1) != 0;
@@ -373,15 +382,32 @@ internal sealed unsafe class FuzzCases : IGuestPages, IDisposable
     /// instructions ran as machine code (the rest is the interpreter's: nothing of it has happened); null when the
     /// first instruction has no translation. NZCV is in <see cref="Regs"/> afterwards.
     /// </summary>
-    public (CpuExit Exit, int Ran)? Run(CpuEngine e, ulong pc)
+    /// <param name="own">Not 0: so many instructions by the engine's own interpreter (CpuEngine.Interpreter.cs), not as a block.</param>
+    /// <param name="again">On the registers of the test before (<see cref="Start"/>), not on new ones.</param>
+    public (CpuExit Exit, int Ran)? Run(CpuEngine e, ulong pc, int own = 0, bool again = false)
     {
-        RandomRegisters();
-        ((ulong*)Regs)[32] = pc;
-        Buffer.MemoryCopy(Regs, Start, RegsSize, RegsSize);
+        if (again) Buffer.MemoryCopy(Start, Regs, RegsSize, RegsSize);
+        else
+        {
+            RandomRegisters();
+            ((ulong*)Regs)[32] = pc;
+            Buffer.MemoryCopy(Regs, Start, RegsSize, RegsSize);
+        }
         e.Flags = CpuEngine.FlagsFromNzcv(*(uint*)(Regs + OffNzcv));
         e.Monitor = null;
-        if (e.Translate(pc) != TranslateResult.Native) return null;
         const long Budget = 1000;
+        if (own > 0)
+        {
+            long left = Budget;
+            CpuExit way = e.InterpretAlone(Regs, ref left, own);
+            OwnWay = way;
+            // (for a test all of these are: this instruction has not run)
+            if (way is CpuExit.Fault or CpuExit.Unsupported or CpuExit.NoBlock or CpuExit.Illegal or CpuExit.Breakpoint or CpuExit.Misaligned) way = CpuExit.HandBack;
+            if (way is not (CpuExit.Block or CpuExit.HandBack)) throw new InvalidOperationException($"the engine's interpreter came back with {way} at {((ulong*)Regs)[32]:x}");
+            *(uint*)(Regs + OffNzcv) = CpuEngine.NzcvFromFlags(e.Flags);
+            return (way, (int)(Budget - left));
+        }
+        if (e.Translate(pc) != TranslateResult.Native) return null;
         long budget = Budget;
         CpuExit exit = e.Run(Regs, ref budget);
         if (exit == CpuExit.Fault) exit = CpuExit.HandBack; // (for a test both are: this instruction has not run)
@@ -394,7 +420,27 @@ internal sealed unsafe class FuzzCases : IGuestPages, IDisposable
     /// Runs count tests and gives a digest of every <paramref name="chunk"/> of them: of how each came back, of its
     /// registers afterwards, and of the data at the chunk's end.
     /// </summary>
-    public List<string> Digests(long count, int chunk, bool lazyFlags, bool shared = false)
+    public CpuBackend Backend => _backend;
+
+    /// <summary>
+    /// For the engine's interpreter, which has every instruction: any random word is a test's instruction, not only
+    /// one that the engine makes code for.
+    /// </summary>
+    public bool AnyWord { get; init; }
+
+    /// <summary>
+    /// Tests begin with FPCR's rounding mode, FZ, DN and AHP set at random, not all clear. (Drawn apart from
+    /// everything else, so that the tests are otherwise the ones they are without.)
+    /// </summary>
+    public bool RandomFpcr { get; init; }
+
+    private Random? _apart;
+
+    /// <summary>How the engine's interpreter left the last test it ran, as it said it (<see cref="CpuEngine.InterpretAlone"/>).</summary>
+    public CpuExit OwnWay { get; private set; }
+
+    /// <param name="own">Each test by the engine's interpreter, not as a block; how it left is digested as it said it.</param>
+    public List<string> Digests(long count, int chunk, bool lazyFlags, bool shared = false, bool own = false)
     {
         var digests = new List<string>();
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -403,10 +449,10 @@ internal sealed unsafe class FuzzCases : IGuestPages, IDisposable
         while (done < count)
         {
             using CpuEngine e = NewEngine(lazyFlags, shared: shared);
-            foreach (var (pc, _) in NewRound(e, count - done))
+            foreach (var (pc, n) in NewRound(e, count - done))
             {
-                var result = Run(e, pc);
-                how[0] = result is null ? -1 : (int)result.Value.Exit;
+                var result = Run(e, pc, own ? n : 0);
+                how[0] = result is null ? -1 : own ? (int)OwnWay : (int)result.Value.Exit;
                 how[1] = result?.Ran ?? 0;
                 hash.AppendData(MemoryMarshal.AsBytes(how));
                 if (how[1] > 0) hash.AppendData(new ReadOnlySpan<byte>(Regs, RegsSize));
@@ -418,6 +464,62 @@ internal sealed unsafe class FuzzCases : IGuestPages, IDisposable
             }
         }
         return digests;
+    }
+
+    /// <summary>
+    /// Runs count tests twice from the same registers and data: as a block, and by the engine's own interpreter
+    /// (CpuEngine.Interpreter.cs). Gives how many tests the interpreter ran as far as the block (in the others the
+    /// block handed an instruction back that the interpreter runs, or the interpreter stopped at one that does not
+    /// run), and the first of these that it left with other registers or other data than the block; null when
+    /// there is none.
+    /// </summary>
+    public (long Compared, string? Differs) OwnAgainstBlocks(long count)
+    {
+        byte* data = Memory + DataBase;
+        byte* before = (byte*)NativeMemory.Alloc((nuint)DataSize), after = (byte*)NativeMemory.Alloc((nuint)DataSize), regs = (byte*)NativeMemory.Alloc(RegsSize);
+        try
+        {
+            long done = 0, compared = 0;
+            while (done < count)
+            {
+                using CpuEngine e = NewEngine(lazyFlags: false);
+                foreach (var (pc, n) in NewRound(e, count - done))
+                {
+                    done++;
+                    Buffer.MemoryCopy(data, before, DataSize, DataSize);
+                    if (Run(e, pc) is not var (exit, ran)) continue;
+                    Buffer.MemoryCopy(Regs, regs, RegsSize, RegsSize);
+                    Buffer.MemoryCopy(data, after, DataSize, DataSize);
+                    Buffer.MemoryCopy(before, data, DataSize, DataSize);
+                    var (ownExit, ownRan) = Run(e, pc, own: n, again: true)!.Value;
+                    if (ownRan == ran)
+                    {
+                        compared++;
+                        // (a block's FP instruction that goes to the interpreter after all may have left a flag in
+                        // FPSR, which is nothing the engine's interpreter writes)
+                        *(uint*)(Regs + OffFpsr) = *(uint*)(regs + OffFpsr);
+                        // (how each came back is its own: a block ends where an access lies in two pages, and the
+                        // interpreter goes on to the next instruction, which may be one that does not run)
+                        _ = ownExit;
+                        string? what = new ReadOnlySpan<byte>(Regs, RegsSize).CommonPrefixLength(new ReadOnlySpan<byte>(regs, RegsSize)) is var at and < RegsSize
+                                ? $"left other registers than the block (at byte {at} of the register file: {*(ulong*)(Regs + (at & ~7)):x} for {*(ulong*)(regs + (at & ~7)):x})"
+                            : !new ReadOnlySpan<byte>(data, (int)DataSize).SequenceEqual(new ReadOnlySpan<byte>(after, (int)DataSize)) ? "left other data than the block"
+                            : null;
+                        if (what is not null)
+                        {
+                            string words = string.Join(' ', Enumerable.Range(0, n).Select(i => (*(uint*)(Memory + pc + (ulong)i * 4)).ToString("x8")));
+                            return (compared, $"test {done - 1} at {pc:x} ({words}): after {ran} instructions the engine's interpreter {what}");
+                        }
+                    }
+                    Buffer.MemoryCopy(after, data, DataSize, DataSize);
+                }
+            }
+            return (compared, null);
+        }
+        finally
+        {
+            NativeMemory.Free(before); NativeMemory.Free(after); NativeMemory.Free(regs);
+        }
     }
 
     public void Dispose()

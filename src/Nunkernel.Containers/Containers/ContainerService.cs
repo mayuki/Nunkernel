@@ -183,7 +183,6 @@ public sealed partial class ContainerService
                 ExtraHosts = [.. spec.ExtraHosts],
                 MemoryMiB = spec.MemoryMiB ?? SandboxDefaults.MemoryMiB,
                 Cpus = spec.Cpus ?? 1,
-                GuestCpu = spec.GuestCpu ?? _options.GuestCpu,
                 AutoRemove = spec.AutoRemove,
                 Mounts = mounts,
                 NetworkMode = networkMode,
@@ -498,7 +497,6 @@ public sealed partial class ContainerService
                 KernelPath = _options.KernelPath,
                 MemoryMiB = 256,
                 Precompile = _options.Precompile,
-                GuestCpu = _options.GuestCpu,
                 PrecompileProgress = progress,
                 Log = _options.Log,
             }, cancellationToken);
@@ -576,7 +574,6 @@ public sealed partial class ContainerService
                 MemoryMiB = record.Host.MemoryMiB,
                 Cpus = record.Host.Cpus,
                 Precompile = _options.Precompile,
-                GuestCpu = record.Host.GuestCpu,
                 PrecompileProgress = _options.PrecompileProgress,
                 Log = _options.Log,
                 NetworkBackend = new ContainerNetworkBackend(this, _networks, id, noNetwork: record.Host.NetworkMode == "none"),
@@ -815,7 +812,6 @@ public sealed partial class ContainerService
                 KernelPath = _options.KernelPath,
                 MemoryMiB = 256,
                 Precompile = _options.Precompile,
-                GuestCpu = record.Host.GuestCpu,
                 PrecompileProgress = _options.PrecompileProgress,
                 Log = _options.Log,
             }, cancellationToken);

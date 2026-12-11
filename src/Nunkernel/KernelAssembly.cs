@@ -39,7 +39,7 @@ public enum KernelAssemblyStatus
 /// (the default, <see cref="LinuxMachineOptions.GuardedMemory"/>); with checked memory the kernel is compiled.
 /// </para>
 /// <para>
-/// The assembly is a translation of the kernel (Linux, kwemu, the base initramfs): it is under the kernel's license,
+/// The assembly is a translation of the kernel (Linux, the base initramfs): it is under the kernel's license,
 /// GPL-2.0. See THIRD-PARTY.md.
 /// </para>
 /// </remarks>
@@ -75,6 +75,39 @@ public static class KernelAssembly
     /// </summary>
     public static bool IsSplit(string assemblyPath) => WasmCompiler.ReadSavedAssemblyInfo(assemblyPath)?.SplitFunctions ?? false;
 
+    /// <summary>
+    /// The kernel's CPU for guest code in a saved assembly, where the two are one file (eng/update-kernel puts the
+    /// CPU's assembly, kernel/cpu, into the kernel's): the hash of the sources it was built from (the constant
+    /// <c>SourceHash</c> that a part of a kernel's side has in its types, and nothing of the kernel's code or of
+    /// the runtime's), read without loading the file. Null: the assembly holds none.
+    /// </summary>
+    public static string? CpuSources(string assemblyPath)
+    {
+        try
+        {
+            using var file = File.OpenRead(assemblyPath);
+            using var pe = new System.Reflection.PortableExecutable.PEReader(file);
+            if (!pe.HasMetadata) return null;
+            var md = System.Reflection.Metadata.PEReaderExtensions.GetMetadataReader(pe);
+            foreach (var handle in md.TypeDefinitions)
+            {
+                var type = md.GetTypeDefinition(handle);
+                foreach (var fieldHandle in type.GetFields())
+                {
+                    var field = md.GetFieldDefinition(fieldHandle);
+                    if (!md.StringComparer.Equals(field.Name, "SourceHash") || field.GetDefaultValue().IsNil) continue;
+                    var blob = md.GetBlobReader(md.GetConstant(field.GetDefaultValue()).Value);
+                    return blob.ReadUTF16(blob.Length);
+                }
+            }
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or BadImageFormatException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
     /// <summary>The assembly next to <paramref name="kernelPath"/> (<see cref="GetPath"/>) when it is current, else null.</summary>
     public static string? Find(WasmModule kernel, string kernelPath, bool guardedMemory = true)
     {
@@ -93,9 +126,17 @@ public static class KernelAssembly
     /// assembly's methods. False keeps every function whole, which is what <see cref="KernelPrecompiler"/> hands to
     /// crossgen2: that has no such limits, and whole functions are faster then.
     /// </param>
+    /// <param name="cpuInAssembly">
+    /// The kernel's code calls its CPU for guest code (the imports of "kw_emu") as methods of the kernel side's type
+    /// with nothing in between. The saved assembly then is of use only once that type's assembly has been put into
+    /// it (eng/update-kernel does both); until then it does not load, and the kernel is compiled instead.
+    /// </param>
     public static async Task SaveAsync(WasmModule kernel, string assemblyPath, bool guardedMemory = true, bool splitFunctions = true,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, bool cpuInAssembly = false)
     {
+        var staticImports = cpuInAssembly
+            ? Host.KernelHost.GuestCpuStaticImports ?? throw new InvalidOperationException("the kernel's CPU for guest code is not beside the application: there is nothing for the kernel's code to call")
+            : null;
         string full = Path.GetFullPath(assemblyPath);
         Directory.CreateDirectory(Path.GetDirectoryName(full)!);
         string temp = $"{full}.{Guid.NewGuid():N}.tmp";
@@ -109,6 +150,7 @@ public static class KernelAssembly
                     AssemblyName = AssemblyName,
                     GuardedMemory = guardedMemory,
                     SplitFunctions = splitFunctions ? FunctionSplitOptions.OutsideLoops : null,
+                    StaticImports = staticImports,
                 });
             }, cancellationToken).ConfigureAwait(false);
             File.Move(temp, full, overwrite: true);

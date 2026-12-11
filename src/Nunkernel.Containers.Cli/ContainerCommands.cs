@@ -45,7 +45,6 @@ internal sealed class ContainerFlags
     public readonly Option<int?> StopTimeout = new("--stop-timeout") { Description = "Seconds between the stop signal and SIGKILL" };
     public readonly Option<string?> Platform = new("--platform") { Description = "Only linux/arm64 runs (the guest is aarch64)" };
     public readonly Option<string?> Pull = new("--pull") { Description = "missing (default), always, never" };
-    public readonly Option<bool> CpuNative = new("--cpu-native") { Description = "Run the guest's code on the host's own engine (experimental; see docs/guest-cpu-engine.md)" };
 
     public readonly Argument<string> Image = ImageCommands.ImageArgument();
     public readonly Argument<string[]> Command = new("COMMAND") { Arity = ArgumentArity.ZeroOrMore, Description = "The command and its arguments (everything after IMAGE)" };
@@ -60,7 +59,7 @@ internal sealed class ContainerFlags
         }
         foreach (Option option in (Option[])[Name, Interactive, Tty, Env, EnvFile, Publish, PublishAll, Volume, Mount, Tmpfs, Network,
             NetworkAlias, Ip, Hostname, AddHost, Entrypoint, Workdir, User, Label, Memory, Cpus, Restart, HealthCmd, HealthInterval,
-            HealthTimeout, HealthRetries, HealthStartPeriod, HealthStartInterval, NoHealthcheck, StopSignal, StopTimeout, Platform, Pull, CpuNative])
+            HealthTimeout, HealthRetries, HealthStartPeriod, HealthStartInterval, NoHealthcheck, StopSignal, StopTimeout, Platform, Pull])
             command.Options.Add(option);
         command.Arguments.Add(Image);
         command.Arguments.Add(Command);
@@ -188,7 +187,6 @@ internal sealed class ContainerFlags
             StopTimeout = parse.GetValue(StopTimeout) is { } seconds ? TimeSpan.FromSeconds(seconds) : null,
             MemoryMiB = parse.GetValue(Memory) is { } memory ? ParseMemory(memory) : null,
             Cpus = parse.GetValue(Cpus) is { } cpus ? (int)Math.Ceiling(cpus) : null,
-            GuestCpu = parse.GetValue(CpuNative) ? true : null,
             AutoRemove = parse.GetValue(Remove),
             RestartPolicy = restartPolicy,
             HealthCheck = HealthCheckOf(parse),

@@ -1,0 +1,90 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    The kernel's CPU for guest code (docs/guest-cpu-engine.md): the kernel's contract with its CPU answered by an
+    engine that translates the guest's AArch64 code to the host's machine code or to CIL, and interprets what is
+    left. A part of the kernel, under its license (GPL-2.0-or-later: ../COPYING, ../../THIRD-PARTY.md), and not of
+    the host: nothing of the host is referenced here, and the host has no reference to this assembly.
+    eng/update-kernel puts it into the kernel's saved assemblies, where the host finds its type; it is also laid
+    beside the application, for a kernel that is compiled when the machine starts.
+  -->
+  <PropertyGroup>
+    <AssemblyName>Nunkernel.Kernel.Cpu</AssemblyName>
+    <RootNamespace>Nunkernel.GuestCpu</RootNamespace>
+    <Copyright>Mayuki Sawatari. GPL-2.0-or-later</Copyright>
+    <PackageLicenseExpression>GPL-2.0-or-later</PackageLicenseExpression>
+  </PropertyGroup>
+
+  <!-- What a host finds this assembly's part of the kernel by, where it lies beside an application: the import
+       module it answers, and the type that answers it (KwEmu.cs) -->
+  <ItemGroup>
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+      <_Parameter1>Nunkernel.ImportProvider</_Parameter1>
+      <_Parameter2>kw_emu=Nunkernel.GuestCpu.KwEmu</_Parameter2>
+    </AssemblyAttribute>
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="a64x" />
+    <InternalsVisibleTo Include="Nunkernel.GuestCpu.Test" />
+  </ItemGroup>
+
+  <!--
+    KernelCpu.SourceHash: a SHA-256 of this project's C# sources (outside bin/ and obj/) and of this file, as a
+    constant of the type, which stays with it where this assembly is put into the kernel's own (eng/update-kernel):
+    the host and the tests tell by it whether the CPU in a kernel's assembly is the one of these sources.
+  -->
+  <UsingTask TaskName="ComputeNunkernelSourceHash" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <Root ParameterType="System.String" Required="true" />
+      <Files ParameterType="Microsoft.Build.Framework.ITaskItem[]" Required="true" />
+      <Hash ParameterType="System.String" Output="true" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System.Security.Cryptography" />
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        string root = Path.GetFullPath(Root);
+        var entries = new List<KeyValuePair<string, string>>();
+        foreach (var item in Files)
+        {
+            string full = Path.GetFullPath(item.ItemSpec);
+            string relative = full.Substring(root.Length).TrimStart('\\', '/').Replace('\\', '/');
+            entries.Add(new KeyValuePair<string, string>(relative, full));
+        }
+        entries.Sort((a, b) => string.CompareOrdinal(a.Key, b.Key));
+        using (var sha = SHA256.Create())
+        using (var all = new MemoryStream())
+        {
+            foreach (var entry in entries)
+            {
+                string text = File.ReadAllText(entry.Value).Replace("\r\n", "\n");
+                byte[] name = Encoding.UTF8.GetBytes(entry.Key + "\n");
+                byte[] content = Encoding.UTF8.GetBytes(text);
+                byte[] length = Encoding.UTF8.GetBytes(content.Length + "\n");
+                all.Write(name, 0, name.Length);
+                all.Write(length, 0, length.Length);
+                all.Write(content, 0, content.Length);
+            }
+            Hash = BitConverter.ToString(sha.ComputeHash(all.ToArray())).Replace("-", "").ToLowerInvariant();
+        }
+      ]]></Code>
+    </Task>
+  </UsingTask>
+
+  <Target Name="AddKernelCpuSourceHash" BeforeTargets="CoreCompile">
+    <ItemGroup>
+      <_KernelCpuHashedSource Include="**/*.cs" Exclude="$(DefaultItemExcludes);$(DefaultExcludesInProjectFolder)" />
+      <_KernelCpuHashedSource Include="$(MSBuildProjectFullPath)" />
+    </ItemGroup>
+    <ComputeNunkernelSourceHash Root="$(MSBuildProjectDirectory)" Files="@(_KernelCpuHashedSource)">
+      <Output TaskParameter="Hash" PropertyName="KernelCpuSourceHash" />
+    </ComputeNunkernelSourceHash>
+    <WriteLinesToFile File="$(IntermediateOutputPath)KernelCpu.SourceHash.g.cs" Overwrite="true" WriteOnlyWhenDifferent="true"
+                      Lines="namespace Nunkernel.GuestCpu%3B;public sealed unsafe partial class KernelCpu { public const string SourceHash = &quot;$(KernelCpuSourceHash)&quot;%3B }" />
+    <ItemGroup>
+      <Compile Include="$(IntermediateOutputPath)KernelCpu.SourceHash.g.cs" />
+      <FileWrites Include="$(IntermediateOutputPath)KernelCpu.SourceHash.g.cs" />
+    </ItemGroup>
+  </Target>
+
+</Project>

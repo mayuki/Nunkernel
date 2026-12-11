@@ -39,7 +39,7 @@ public sealed unsafe class WasmInstance
 
     public WasmModule Module => _compiled.Module;
 
-    /// <summary>The compiled module (modules linked to this instance are compiled against it).</summary>
+    /// <summary>The compiled module.</summary>
     public CompiledModule Compiled => _compiled;
 
     /// <summary>The function table (call_indirect calls its entry points with calli); entries may be replaced.</summary>
@@ -88,6 +88,12 @@ public sealed unsafe class WasmInstance
         foreach (var imp in module.FunctionImports)
         {
             var expected = compiled.ImportDelegateTypes[fi];
+            // (bound when the module was compiled: the code calls a type's method itself)
+            if (compiled.StaticImports.ContainsKey(imp.Module))
+            {
+                fi++;
+                continue;
+            }
             if (!imports.TryGetFunction(imp.Module, imp.Name, out var d))
             {
                 missing.Add($"{imp.Module}.{imp.Name} {module.Types[imp.TypeIndex]}");

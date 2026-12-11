@@ -595,23 +595,4 @@ public class FunctionSplittingTests
         Assert.Equal(0, WasmCompiler.Compile(module, new WasmCompilerOptions { AssemblyName = "Nunkernel.Test.Small", Collectible = true, SplitFunctions = FunctionSplitOptions.Default }).SplitRegions);
         Assert.Equal(0, WasmCompiler.Compile(module, new WasmCompilerOptions { AssemblyName = "Nunkernel.Test.Never", Collectible = true, SplitFunctions = FunctionSplitOptions.Never }).SplitRegions);
     }
-
-    [Fact]
-    public void LinkedModulesAreSplit()
-    {
-        var host = new WasmModuleBuilder().Memory(1).Table(2);
-        var compiledHost = WasmInstance.Instantiate(WasmCompiler.Compile(WasmModule.Parse(host.Build()),
-            new WasmCompilerOptions { AssemblyName = "Nunkernel.Test.SplitHost", Collectible = true }), new WasmImports());
-
-        var b = new WasmModuleBuilder().ImportMemory("env", "memory", 0).ImportTable("env", "table", 0);
-        b.Export("f", b.Function(I32I32I32, I32, c => c
-            .Block(ValType.I32)
-                .Get(0).I32(8).Op(Op.I32Mul).Get(1).Store(Op.I32Store)
-                .Get(0).I32(8).Op(Op.I32Mul).Load(Op.I32Load).Get(2).Op(Op.I32Add)
-            .End()));
-        var linked = WasmCompiler.CompileLinked(WasmModule.Parse(b.Build()), compiledHost.Compiled, "f", split: Forced);
-        Assert.True(linked.SplitRegions > 0);
-        var f = (Func<int, int, int, int>)linked.Function.CreateDelegate(typeof(Func<int, int, int, int>));
-        Assert.Equal(55, f(3, 50, 5));
-    }
 }

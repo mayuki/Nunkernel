@@ -124,8 +124,8 @@ internal sealed class MainWindow : Window
     }
 
     /// <summary>
-    /// --distro NAME, --mem MIB, --cpus N, --data FILE, --no-precompile, --no-gl (GL apps render in software), --cpu-native
-    /// (the guest's code on the host's own engine, as the CLI's option); --run CMD and --run-root CMD run commands once the
+    /// --distro NAME, --mem MIB, --cpus N, --data FILE, --no-precompile, --no-gl (GL apps render in software), --cpu-engine interpreter|il|jit
+    /// (how the kernel's CPU engine runs guest code, as the CLI's option); --run CMD and --run-root CMD run commands once the
     /// guest is up (in order, each after the last one ended; a Wayland app's command ends when the app does, so put it last).
     /// </summary>
     private SessionOptions ParseOptions(string[] args)
@@ -140,8 +140,9 @@ internal sealed class MainWindow : Window
                 case "--cpus" when i + 1 < args.Length && int.TryParse(args[i + 1], out int cpus): o = o with { Cpus = Math.Clamp(cpus, 1, Nunkernel.Host.KernelHost.MaxCpus) }; i++; break;
                 case "--data" when i + 1 < args.Length: o = o with { DataDisk = args[++i] }; break;
                 case "--no-precompile": o = o with { Precompile = false }; break;
+                case "--cpu-engine" when i + 1 < args.Length && Enum.TryParse(args[i + 1], ignoreCase: true, out Nunkernel.Host.GuestCpuEngine engine) && engine != Nunkernel.Host.GuestCpuEngine.Default:
+                    o = o with { CpuEngine = engine }; i++; break;
                 case "--no-gl": o = o with { Gl = false }; break;
-                case "--cpu-native": o = o with { CpuNative = true }; break;
                 case "--run" when i + 1 < args.Length: _startup.Add((args[++i], false)); break;
                 case "--run-root" when i + 1 < args.Length: _startup.Add((args[++i], true)); break;
                 case "--verbose": _host.Compositor.Verbose = true; break;
@@ -222,11 +223,10 @@ internal sealed class MainWindow : Window
     {
         if (_session.Machine is not { } machine) return "";
         var s = machine.Statistics;
-        var j = machine.JitStatistics;
-        string line = FormattableString.Invariant($"cpus={machine.Cpus} taskSwitches={s.TaskSwitches} idles={s.Idles} jitCompiled={j.Compiled} jitCompileMs={j.CompileMilliseconds:F0} jitLive={j.Live} jitFreed={j.Freed}");
-        // (with --cpu-native: the engine's, and no JIT of kwemu's to count)
-        if (machine.GuestCpuStatistics is { } c)
-            line += FormattableString.Invariant($" cpuNative={c.NativeInstructions} cpuInterpreted={c.Interpreted} cpuBlocks={c.Engine.Blocks} cpuTranslateMs={c.Engine.TranslateTime.TotalMilliseconds:F0} cpuExits={c.Engine.NativeExits} cpuTlbFills={c.Engine.TlbFills} cpuSwitches={c.Engine.Switches}");
+        string line = FormattableString.Invariant($"cpus={machine.Cpus} taskSwitches={s.TaskSwitches} idles={s.Idles}");
+        // (the kernel's CPU engine's)
+        if (machine.GuestCpuCounters is { } c)
+            line += FormattableString.Invariant($" cpuNative={c["instructionsInBlocks"]} cpuInterpreted={c["instructionsInterpreted"]} cpuBlocks={c["blocks"]} cpuTranslateMs={c["translateMilliseconds"]} cpuExits={c["exits"]} cpuTlbFills={c["tlbFills"]} cpuSwitches={c["addressSpaceChanges"]}");
         if (machine.Gpu is not { } gpu) return line;
         var g = gpu.Statistics;
         return line + FormattableString.Invariant($" gpuCommands={g.Commands} gpuErrors={g.Errors} gpuSubmits={g.Submits} gpuSubmitBytes={g.SubmitBytes} gpuFences={g.Fences} gpuReadbacks={g.Readbacks}");

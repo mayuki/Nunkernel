@@ -3,7 +3,7 @@ using System.Runtime.InteropServices;
 using A64x;
 using Nunkernel.GuestCpu;
 
-// a64x: the guest CPU engine (src/Nunkernel.GuestCpu) on its own, to time it and to check it against another
+// a64x: the guest CPU engine (kernel/cpu) on its own, to time it and to check it against another
 // emulator (docs/guest-cpu-engine.md). It runs a static, freestanding AArch64 ELF whose only system calls are write,
 // clock_gettime and exit (bench/kb.c, bench/gen-cold.py), in a flat memory. Linux x64 only.
 //   a64x [options] program [arguments]
@@ -23,6 +23,8 @@ using Nunkernel.GuestCpu;
 //                         memory; --seed N, --words FILE (instruction words in hex, one a line, to draw from instead
 //                         of random ones), --lazy-flags (NZCV stored only where needed), --fpsr (compare FPSR too),
 //                         --record FILE (when nothing differs: the run's digests, a golden file of the unit tests)
+//     --il                blocks made as CIL that the runtime's JIT compiles (CpuBackend.Il), not as x64 code;
+//                         NUNKERNEL_CPU_BACKEND=il says the same, also to --fuzz
 //     --translate-all FILE [ROUNDS]
 //                         translate every instruction of an ELF's executable segments and report the time
 //     --host arm64|x64    the instruction set of the code the engine makes (default: the process's own). Arm64 on
@@ -30,6 +32,7 @@ using Nunkernel.GuestCpu;
 //                         end where there is no arm64 machine: every option above applies, at a fraction of the speed
 unsafe
 {
+    bool il = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_BACKEND") == "il";
     bool fixedOffset = false, lockstep = false, alwaysSave = false, abiFlags = false, callRet = true, lazyFlags = false, fpsr = false, shared = false;
     long fuzz = 0;
     int seed = 1;
@@ -44,6 +47,7 @@ unsafe
         switch (args[ai])
         {
             case "--fixed-offset": fixedOffset = true; break;
+            case "--il": il = true; break;
             case "--max-block": maxBlock = int.Parse(args[++ai]); break;
             case "--abi-flags": abiFlags = true; break;
             case "--always-save": alwaysSave = true; break;
@@ -57,7 +61,7 @@ unsafe
             case "--fpsr": fpsr = true; break;
             case "--shared": shared = true; break;
             case "--record": record = args[++ai]; break;
-            case "--translate-all": return TranslateAll(args[++ai], fixedOffset, args.Length > ai + 1 ? int.Parse(args[ai + 1]) : 3);
+            case "--translate-all": return TranslateAll(args[++ai], fixedOffset, args.Length > ai + 1 ? int.Parse(args[ai + 1]) : 3, il);
             case "--map":
                 autoMap = args[++ai] == "auto";
                 mapped = autoMap ? null : [.. args[ai].Split(',', StringSplitOptions.RemoveEmptyEntries).Select(int.Parse)];
@@ -88,6 +92,7 @@ unsafe
         FixedOffset = fixedOffset, FixedOffsetBase = (nint)memory.Base, NoChain = lockstep, AlwaysSaveFlags = alwaysSave, AbiFlags = abiFlags,
         CallRet = callRet, SvcExits = true, MaxBlock = maxBlock, HostArchitecture = host,
         Mapped = autoMap ? AutoMap(elf) : mapped ?? (host == Architecture.X64 ? [31, 0, 1, 8, 9, 19, 20, 2, 10] : null),
+        Backend = il ? CpuBackend.Il : CpuBackend.Native,
     }, memory);
     e.Emulated?.Map(memory.Base, (nuint)MemSize);
     ulong* x = (ulong*)NativeMemory.AlignedAlloc(800, 16); // struct kw_regs
@@ -147,6 +152,8 @@ unsafe
                     break;
                 case CpuExit.Unsupported:
                     throw new NotSupportedException($"instruction {e.ExitWord:x8} at {x[32]:x} is not translated");
+                case CpuExit.HandBack:
+                    throw new NotSupportedException($"the instruction at {x[32]:x} was handed back ({*(uint*)(memory.Base + x[32]):x8})");
                 default:
                     throw new InvalidOperationException($"the engine came back with {exit} at {x[32]:x}");
             }
@@ -177,12 +184,16 @@ unsafe
         $"({(double)st.CodeBytes / Math.Max(1, st.Instructions):F1} per instruction) and {st.StubBytes:N0} of stubs in {st.TranslateTime.TotalMilliseconds:F2} ms " +
         $"({st.TranslateTime.TotalMilliseconds * 1e6 / Math.Max(1, st.Instructions):F0} ns per instruction); {st.NativeExits:N0} exits from generated code, {st.TlbFills:N0} TLB fills" +
         (st.Veneers + st.CacheFlushes != 0 ? $"; {st.Veneers:N0} veneers, the cache emptied {st.CacheFlushes:N0} times" : ""));
+    if (il)
+        Console.Error.WriteLine($"[a64x] CIL: {st.IlBytes:N0} bytes ({(double)st.IlBytes / Math.Max(1, st.Instructions):F1} per instruction), " +
+            $"the JIT's part of the time {st.JitTime.TotalMilliseconds:F2} ms ({st.JitTime.TotalMilliseconds * 1e6 / Math.Max(1, st.Instructions):F0} ns per instruction); " +
+            $"{st.LinkExits:N0} link exits, {st.IndirectMisses:N0} jump cache misses; by reason {string.Join(",", e.ExitsByReason)}");
     return status;
 }
 
 // Translates every instruction of a file's executable segments, block after block, to time the translator itself
 // and to see how much of real code the translated subset covers.
-static unsafe int TranslateAll(string path, bool fixedOffset, int rounds)
+static unsafe int TranslateAll(string path, bool fixedOffset, int rounds, bool il)
 {
     byte[] elf = File.ReadAllBytes(path);
     var segments = new List<(ulong Start, ulong End)>();
@@ -199,7 +210,7 @@ static unsafe int TranslateAll(string path, bool fixedOffset, int rounds)
     for (int round = 0; round < rounds; round++)
     {
         var memory = new FlatMemory(1UL << 30);
-        var e = new CpuEngine(new CpuEngineOptions { FixedOffset = fixedOffset, FixedOffsetBase = (nint)memory.Base, SvcExits = true, CodeCacheBytes = 1 << 30 }, memory);
+        var e = new CpuEngine(new CpuEngineOptions { FixedOffset = fixedOffset, FixedOffsetBase = (nint)memory.Base, SvcExits = true, CodeCacheBytes = 1 << 30, Backend = il ? CpuBackend.Il : CpuBackend.Native }, memory);
         Load(elf, memory.Base);
         long blocks = 0, insns = 0, unknown = 0;
         var sw = Stopwatch.StartNew();

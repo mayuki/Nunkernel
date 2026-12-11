@@ -62,6 +62,59 @@ public class LinkingTests
         Assert.Equal(-5, m.GetFunction<Func<int, int>>("f")(5));
     }
 
+    /// <summary>What the imports of a module bound at compile time are: static methods of the imports' names and signatures.</summary>
+    public static class StaticHost
+    {
+        public static int Calls;
+#pragma warning disable IDE1006
+        public static int twice(int x) { Calls++; return x * 2; }
+        public static long wide(long a, int b) => a + b;
+        public static void note(int x) => Calls += x;
+#pragma warning restore IDE1006
+    }
+
+    [Fact]
+    public void AnImportModuleBoundWhenItIsCompiledIsCalledWithNothingBound()
+    {
+        var b = new WasmModuleBuilder();
+        int twice = b.ImportFunction("static", "twice", I32, I32);
+        int wide = b.ImportFunction("static", "wide", [ValType.I64, ValType.I32], [ValType.I64]);
+        int note = b.ImportFunction("static", "note", I32, None);
+        int neg = b.ImportFunction("host", "neg", I32, I32);
+        b.Export("run", b.Function(I32, [ValType.I64], c => c
+            .I32(3).Call(note)
+            .Get(0).Call(twice).Call(neg).Op(Op.I64ExtendI32S).I32(5).Call(wide)));
+        var module = WasmModule.Parse(b.Build());
+        var options = new Compilation.WasmCompilerOptions
+        {
+            AssemblyName = "Nunkernel.Test.StaticImports", Collectible = true,
+            StaticImports = new Dictionary<string, Type> { ["static"] = typeof(StaticHost) },
+        };
+        var compiled = Compilation.WasmCompiler.Compile(module, options);
+        Assert.Equal(typeof(StaticHost), compiled.StaticImports["static"]);
+
+        // (only the module that is not bound yet is asked for)
+        StaticHost.Calls = 0;
+        var instance = WasmInstance.Instantiate(compiled, new WasmImports().AddFunction("host", "neg", (Func<int, int>)(x => -x)));
+        Assert.Equal(-14L + 5, instance.GetFunction<Func<int, long>>("run")(7));
+        Assert.Equal(4, StaticHost.Calls);
+
+        // A type without a method of an import's name and signature is said when the module is compiled
+        var wrong = Assert.Throws<InvalidOperationException>(() => Compilation.WasmCompiler.Compile(module,
+            options with { AssemblyName = "Nunkernel.Test.StaticImports2", StaticImports = new Dictionary<string, Type> { ["static"] = typeof(LinkingTests) } }));
+        Assert.Contains("static.twice", wrong.Message);
+
+        // Saved, the assembly calls a type that it does not hold until somebody puts it there: it does not load
+        using var saved = new MemoryStream();
+        Compilation.WasmCompiler.Save(module, saved, options with { AssemblyName = "Nunkernel.Test.StaticImports3", Collectible = false });
+        var context = new System.Runtime.Loader.AssemblyLoadContext("static imports", isCollectible: true);
+        saved.Position = 0;
+        var assembly = context.LoadFromStream(saved);
+        var refused = Assert.Throws<InvalidDataException>(() => Compilation.WasmCompiler.Load(module, assembly));
+        Assert.Contains(typeof(StaticHost).FullName!, refused.Message);
+        context.Unload();
+    }
+
     [Fact]
     public void MissingImportsAreReported()
     {

@@ -31,7 +31,7 @@ if (opts.SaveAssembly is not null)
         Console.Error.WriteLine($"[host] {kernelPath} has no SMP kernel to save an assembly of");
         return 1;
     }
-    await KernelAssembly.SaveAsync(kernel, opts.SaveAssembly, guardedMemory: !opts.CheckedMemory, splitFunctions: !opts.NoKernelSplit);
+    await KernelAssembly.SaveAsync(kernel, opts.SaveAssembly, guardedMemory: !opts.CheckedMemory, splitFunctions: !opts.NoKernelSplit, cpuInAssembly: opts.CpuInAssembly);
     Console.Error.WriteLine($"[host] saved {opts.SaveAssembly} ({new FileInfo(opts.SaveAssembly).Length / 1048576.0:F1} MiB, {saveTime.Elapsed.TotalSeconds:F1} s)");
     return 0;
 }
@@ -214,14 +214,8 @@ await using var machine = LinuxMachine.Create(new LinuxMachineOptions
     EnableVsock = !opts.NoVsock,
     EnableShm = opts.Shm,
     Gpu = opts.Gl ? new VirtioGpuOptions { Virgl = VirglMode.Preferred } : opts.Gpu ? new VirtioGpuOptions() : null,
-    EnableJit = !opts.NoJit,
-    JitCompilerThreads = opts.JitThreads,
+    CpuEngine = opts.CpuEngine,
     Cpus = opts.Cpus,
-    EnableJitRegisterHomes = !opts.JitLocalRegisters,
-    EnableJitSimd = !opts.NoJitSimd,
-    EnableJitNative = opts.JitNative,
-    EnableJitTiered = opts.JitTiered,
-    EnableGuestCpu = opts.CpuNative,
     SplitKernelFunctions = !opts.NoKernelSplit,
     Precompile = opts.Precompile,
     PrecompilerOptions = new KernelPrecompilerOptions { Progress = PrecompileProgress() },
@@ -378,36 +372,10 @@ static void PrintStatistics(LinuxMachine machine, Stopwatch sw)
     var st = machine.Statistics;
     Console.Error.WriteLine($"[host] {sw.Elapsed.TotalSeconds:F2} s, {st.TaskSwitches} task switches, {st.TasksStarted} tasks on {st.TaskThreads} threads, {st.Idles} idles"
         + (machine.Cpus > 1 ? $", {machine.CpusStarted} of {machine.Cpus} CPUs" : ""));
-    var j = machine.JitStatistics;
-    // (a kernel whose kwemu never asked for the JIT it was offered ran on the interpreter alone)
-    Console.Error.WriteLine($"[host] guest code: {machine.GuestCodeRunner}"
-        + (j.Enabled && !j.Requested && machine.GuestCpuStatistics is null ? ", which the kernel never asked for: kwemu's interpreter ran it" : ""));
-    if (j.Requested)
-        Console.Error.WriteLine($"[host] jit: {j.Compiled} compiled ({j.Bytes / 1024} KiB of Wasm, {j.ILBytes / 1024} KiB of IL, {j.Split} split into {j.SplitRegions} regions, {j.Recompiled} recompiled, {j.Unoptimized} unoptimized, {j.Chained} chained, {j.Simd} with SIMD, {j.RegistersInMemory} registers in memory, {j.CompileMilliseconds:F0} ms in the background, max {j.MaxCompileMilliseconds:F1} ms), " +
-            $"{j.Live} live (max {j.MaxLive}), {j.Freed} freed, {j.Discarded} discarded, {j.Unloaded} unloaded, {j.Failed} failed");
-    if (j.NativeCompiled + j.NativeFallbacks > 0)
-        Console.Error.WriteLine($"[host] jit: {j.NativeCompiled} compiled to machine code ({j.NativeCodeBytes / 1024} KiB, {j.NativeMilliseconds:F0} ms, max {j.MaxNativeMilliseconds:F2} ms), {j.NativeFallbacks} to CIL, {j.Promoted} promoted to CIL");
-    if (machine.GuestCpuStatistics is { } c)
-    {
-        var e = c.Engine;
-        long all = c.NativeInstructions + c.Interpreted;
-        Console.Error.WriteLine($"[host] cpu: {c.NativeInstructions:N0} instructions as machine code, {c.Interpreted:N0} interpreted ({100.0 * c.Interpreted / Math.Max(1, all):F2}%) in {c.InterpreterCalls:N0} calls; {c.Runs:N0} runs, {e.NativeExits:N0} exits from machine code ({e.LinkExits:N0} to link, {e.IndirectMisses:N0} indirect, {e.TlbFills:N0} TLB fills, {e.Faults:N0} faults, {e.HandBacks:N0} handed back, {e.TwoPageAccesses:N0} accesses in two pages)");
-        Console.Error.WriteLine($"[host] cpu: {e.Blocks:N0} blocks of {e.Instructions:N0} instructions translated in {e.TranslateTime.TotalMilliseconds:F0} ms, {e.CodeBytes / 1024:N0} KiB of code and {e.StubBytes / 1024:N0} KiB of stubs; {e.Invalidated:N0} blocks invalidated, {e.StoresIntoCode:N0} pages of code stored into, {e.PageRefills:N0} page slots filled ({e.PagesChecked:N0} pages checked block by block), {e.Flushes:N0} flushes of the mappings, {e.CacheFlushes} of the code; {e.Switches:N0} changes of the address space ({e.BroughtBack:N0} entries brought back in {e.SwitchTime.TotalMilliseconds:F0} ms){(e.Announced > 0 ? $"; {e.Announced:N0} pages checked for other CPUs' new code" : "")}");
-        if (e.MapChanges != 0)
-            Console.Error.WriteLine($"[host] cpu: {e.RegisterMaps} register maps, changed {e.MapChanges:N0} times for an address space");
-        if (e.Veneers != 0)
-            Console.Error.WriteLine($"[host] cpu: {e.Veneers:N0} veneers, for jumps to blocks that a branch does not reach");
-        if (e.HostInstructions != 0)
-            Console.Error.WriteLine($"[host] cpu: {e.HostInstructions:N0} host instructions in the blocks' own code, {(double)e.HostInstructions / Math.Max(1, c.NativeInstructions):F4} a guest instruction (NUNKERNEL_CPU_COUNT)");
-        if (e.HostInstructionsOf is { } of)
-            Console.Error.WriteLine("[host] cpu: of them, a guest instruction: " + string.Join(", ", of.Select((n, k) => $"{Nunkernel.GuestCpu.CpuEngineStatistics.KindNames[k]} {(double)n / Math.Max(1, c.NativeInstructions):F3}")));
-        if (e.UnalignedLooks != 0)
-            Console.Error.WriteLine($"[host] cpu: {e.UnalignedLooks:N0} accesses that were not at a multiple of their size, each six instructions that are not counted above");
-        if (e.CodeFlushes != 0)
-            Console.Error.WriteLine($"[host] cpu: the instruction cache told of new code {e.CodeFlushes:N0} times, in {e.CodeFlushTime.TotalMilliseconds:F0} ms");
-        if (c.Untranslated.Count > 0)
-            Console.Error.WriteLine("[host] cpu: untranslated instructions (word with its register fields cleared, times): " + string.Join(", ", c.Untranslated.Select(u => $"{u.Word:x8} {u.Count:N0}")));
-    }
+    Console.Error.WriteLine($"[host] guest code: {machine.GuestCodeRunner}");
+    // (what the kernel's CPU reports of itself, as its side words it)
+    if (machine.GuestCpuReport is { } cpuLines)
+        foreach (string line in cpuLines) Console.Error.WriteLine(line);
 }
 
 static Action<KernelPrecompileProgress> PrecompileProgress()
@@ -470,14 +438,8 @@ internal sealed record CliOptions
     public bool Gpu { get; init; }
     public bool Gl { get; init; }
     public bool NoNet { get; init; }
-    public bool NoJit { get; init; }
-    public int JitThreads { get; init; }
+    public GuestCpuEngine CpuEngine { get; init; }
     public int Cpus { get; init; } = 1;
-    public bool JitLocalRegisters { get; init; }
-    public bool NoJitSimd { get; init; }
-    public bool JitNative { get; init; }
-    public bool JitTiered { get; init; }
-    public bool CpuNative { get; init; }
     public bool NoKernelSplit { get; init; }
     public bool Precompile { get; init; }
     public bool CheckedMemory { get; init; }
@@ -486,6 +448,7 @@ internal sealed record CliOptions
     public IReadOnlyList<string> Mounts { get; init; } = [];
     public IReadOnlyList<string> Commands { get; init; } = [];
     public string? SaveAssembly { get; init; }
+    public bool CpuInAssembly { get; init; }
     public string? Restore { get; init; }
     public bool CpusGiven { get; init; }
 
@@ -511,27 +474,14 @@ internal sealed record CliOptions
           --gl               that device with 3D: the guest's Mesa (its virtio_gpu driver) renders on the host's
                              OpenGL through virglrenderer (Windows; eng/fetch-virglrenderer gets the native library).
                              Without it, or without OpenGL, the device is as with --gpu
-          --no-jit           interpret guest code only (by default kwemu's JIT tier compiles hot code)
+          --cpu-engine NAME  how the kernel's CPU engine runs guest code: interpreter (its interpreter alone), il
+                             (the interpreter, and hot code as CIL for the runtime's JIT) or jit (machine code that
+                             the engine writes itself, x64 or arm64, and the interpreter for the rest). Default: the
+                             best this process can have, which is jit on x64 and arm64, Linux and Windows
           --cpus N           the guest's CPUs (default 1; at most 16). More than one run the bundle's SMP kernel, a
                              CPU on threads of its own each: guest programs run at the same time
-          --jit-threads N    background threads compiling the guest JIT's code (default: the processors less one,
-                             four at most)
-          --jit-local-registers
-                             compiled guest code copies the guest's registers into locals when it is entered and
-                             back when it is left, as kwemu emits it (slower; by default it works on kwemu's
-                             register file directly)
-          --no-jit-simd      the guest's vector and crypto instructions (AdvSIMD, AES, SHA) run through kwemu's
-                             interpreter, as without SIMD in the host (by default they are compiled too)
-          --jit-native       compile the guest JIT's code straight to x64 machine code, on a thread of its own
-                             (a spike; x64 Linux only; by default it is compiled to CIL in the background)
-          --jit-tiered       the guest JIT's code runs as machine code first, and its hot modules are compiled to
-                             CIL in the background (a spike; x64 Linux only)
-          --cpu-native       run the guest's code on the host's own engine instead of kwemu's JIT: AArch64
-                             translated straight to machine code, kwemu's interpreter for what has no translation
-                             (experimental; x64 and arm64, Linux and Windows; with --cpus every CPU has an engine
-                             of its own)
           --no-kernel-split  compile every function of the kernel in one method: the JIT then leaves the largest
-                             unoptimized, kwemu's interpreter among them (by default they are split; a precompiled
+                             unoptimized, process creation among them (by default they are split; a precompiled
                              kernel has them whole either way, crossgen2 optimizes them whatever their size)
           --precompile       run the kernel precompiled to native code by crossgen2 (faster guest code and boot;
                              the first run builds the image, about 10 s, and downloads crossgen2 once; the image
@@ -568,7 +518,9 @@ internal sealed record CliOptions
                              compile the kernel to CIL, save it as an assembly and exit (kernel/unkernel.cil.dll:
                              eng/update-kernel does it); with --checked-memory, for checked memory; with
                              --no-kernel-split, with every function whole; with --cpus above 1, the SMP kernel
-                             (kernel/unkernel.smp.cil.dll)
+                             (kernel/unkernel.smp.cil.dll); with --cpu-in-assembly, with the kernel's code
+                             calling its CPU for guest code as methods of its own assembly, which the CPU's
+                             assembly is put into afterwards (the saved file does not load before that)
         Interactive when stdin is a terminal; Ctrl-] quits.
         Snapshots: a writable --disk or --data image gets an IMAGE.kwsnap with its write generation when a snapshot
         first includes it; a restore refuses an image written after the snapshot, and the first write after a restore
@@ -606,14 +558,17 @@ internal sealed record CliOptions
                     "--gpu" => o with { Gpu = true },
                     "--gl" => o with { Gl = true },
                     "--no-net" => o with { NoNet = true },
-                    "--no-jit" => o with { NoJit = true },
-                    "--jit-threads" => o with { JitThreads = int.Parse(Next()) },
+                    "--cpu-engine" => o with
+                    {
+                        CpuEngine = Next() switch
+                        {
+                            "interpreter" => GuestCpuEngine.Interpreter,
+                            "il" => GuestCpuEngine.IL,
+                            "jit" => GuestCpuEngine.Jit,
+                            var other => throw new ArgumentException($"--cpu-engine {other}: interpreter, il or jit"),
+                        },
+                    },
                     "--cpus" => o with { Cpus = int.Parse(Next()), CpusGiven = true },
-                    "--jit-local-registers" => o with { JitLocalRegisters = true },
-                    "--no-jit-simd" => o with { NoJitSimd = true },
-                    "--jit-native" => o with { JitNative = true },
-                    "--jit-tiered" => o with { JitTiered = true },
-                    "--cpu-native" => o with { CpuNative = true },
                     "--no-kernel-split" => o with { NoKernelSplit = true },
                     "--precompile" => o with { Precompile = true },
                     "--checked-memory" => o with { CheckedMemory = true },
@@ -622,6 +577,7 @@ internal sealed record CliOptions
                     "--mount" => o with { Mounts = [.. o.Mounts, Next()] },
                     "--command" => o with { Commands = [.. o.Commands, Next()] },
                     "--save-assembly" => o with { SaveAssembly = Next() },
+                    "--cpu-in-assembly" => o with { CpuInAssembly = true },
                     "--restore" => o with { Restore = Next() },
                     "-h" or "--help" => throw new OperationCanceledException(),
                     var a => throw new ArgumentException($"unknown option {a}"),

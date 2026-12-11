@@ -71,9 +71,6 @@ public sealed record ContainerSpec
     /// <summary>The machine's CPUs (at most 16); default 1.</summary>
     public int? Cpus { get; init; }
 
-    /// <summary>Run the guest's code on the host's own engine (<see cref="LinuxMachineOptions.EnableGuestCpu"/>); default: the engine's.</summary>
-    public bool? GuestCpu { get; init; }
-
     /// <summary>Remove the container when its main process ends (<c>--rm</c>; not with a <see cref="RestartPolicy"/>).</summary>
     public bool AutoRemove { get; init; }
 

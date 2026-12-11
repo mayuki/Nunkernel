@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "isRoot": true,
+  "tools": {
+    "dotnet-ilrepack": {
+      "version": "2.0.48",
+      "commands": [
+        "ilrepack"
+      ],
+      "rollForward": true
+    }
+  }
+}

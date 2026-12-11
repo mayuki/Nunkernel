@@ -18,7 +18,6 @@ internal sealed record SandboxOptions
     public int MemoryMiB { get; init; } = SandboxDefaults.MemoryMiB;
     public int Cpus { get; init; } = 1;
     public bool Precompile { get; init; } = true;
-    public bool GuestCpu { get; init; }
     public Action<KernelPrecompileProgress>? PrecompileProgress { get; init; }
     public Action<string>? Log { get; init; }
 
@@ -127,7 +126,6 @@ internal sealed class Sandbox : IAsyncDisposable
                 Network = network,
                 Precompile = options.Precompile,
                 PrecompilerOptions = new KernelPrecompilerOptions { Progress = options.PrecompileProgress },
-                EnableGuestCpu = options.GuestCpu,
                 ConsoleCaptureLimit = 64 * 1024,
                 Log = options.Log,
             });

@@ -3,8 +3,8 @@ using Nunkernel.Runtime.Wasm;
 namespace Nunkernel.Runtime.Compilation;
 
 /// <summary>
-/// Canonical function type IDs: structurally equal function types share an ID. A module and the modules linked to it
-/// (<see cref="WasmCompiler.CompileLinked"/>) share one registry, so that call_indirect type checks agree across them.
+/// Canonical function type IDs: structurally equal function types share an ID, which call_indirect's type check
+/// compares.
 /// </summary>
 public sealed class WasmTypeRegistry
 {

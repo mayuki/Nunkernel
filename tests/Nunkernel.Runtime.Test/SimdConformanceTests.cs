@@ -43,7 +43,7 @@ public class SimdConformanceTests
     {
         Assert.SkipWhen(guarded && !LinearMemory.IsGuardSupported, "no guarded memory here");
         var fixture = ReadFixture();
-        // With more locals than the JIT tracks, as kwemu's large modules have: it inlines nothing into such a method
+        // With more locals than the JIT tracks, as large functions can have: it inlines nothing into such a method
         var module = WasmModule.Parse(manyLocals ? WithExtraLocals(fixture.Module, 1100) : fixture.Module);
         var compiled = WasmCompiler.Compile(module, new WasmCompilerOptions
         {

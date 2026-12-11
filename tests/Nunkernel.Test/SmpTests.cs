@@ -44,7 +44,7 @@ public class SmpTests
         Assert.Equal(KernelHost.MaxCpus, smpHost.Cpus);
     }
 
-    // Floating point, integer arithmetic and string processing, long enough for kwemu to compile its hot blocks
+    // Floating point, integer arithmetic and string processing, long enough for hot code to be compiled
     private static readonly string Prepare = BootedMachine.Script("""
         cat > /tmp/w.awk <<'EOF'
         { s += sqrt($1) * 1.5 / ($1 + 0.25); p = p * 1.0000001 + log($1) } END { printf "%.12f %.6e\n", s, p }
@@ -57,7 +57,7 @@ public class SmpTests
     [InlineData(true), InlineData(false)]
     public async Task ProgramsRunOnEveryCpuAtTheSameTime(bool jit)
     {
-        await using var m = BootedMachine.CreateOrSkip(o => o with { Cpus = 2, EnableJit = jit });
+        await using var m = BootedMachine.CreateOrSkip(o => o with { Cpus = 2, CpuEngine = jit ? GuestCpuEngine.Default : GuestCpuEngine.Interpreter });
         Assert.SkipWhen(KernelPatch.SmpKernelFromBundle(File.ReadAllBytes(m.KernelPath)) is null, "this kernel file carries no SMP kernel");
         await m.StartAsync(Token);
         var options = new GuestProcessOptions { Timeout = TimeSpan.FromMinutes(5) };
@@ -79,8 +79,8 @@ public class SmpTests
         Assert.True(r.ExitCode == 0, r.StandardError);
         Assert.StartsWith("5000\n", r.StandardOutput);
 
-        if (jit) Assert.True(m.JitStatistics.Compiled > 0, "no block was compiled");
-        Assert.Equal(0, m.JitStatistics.Failed);
+        // Code was made for the guest's code, or none: the kernel's CPU engine's blocks
+        Assert.Equal(jit, m.GuestCpuCounters!["blocks"] > 0);
     }
 
     [Fact]

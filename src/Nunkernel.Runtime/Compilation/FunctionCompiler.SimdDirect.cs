@@ -9,7 +9,7 @@ namespace Nunkernel.Runtime.Compilation;
 /// The SIMD instructions that are calls of <see cref="Vector128"/>'s own APIs in the IL rather than of their
 /// <see cref="Execution.SimdOps"/> helper. The JIT expands those APIs as intrinsics wherever they are called, while it
 /// inlines nothing into a method that has come close to the locals it tracks (JitMaxLocalsToTrack, 1,024: 90% of
-/// them, its own temporaries counted), as kwemu's large modules do: there each helper stayed a call, and a lane access
+/// them, its own temporaries counted), as large functions with many vector values do: there each helper stays a call, and a lane access
 /// in it, its lane no longer a constant, took the slow path. For the same reason the APIs that only call an operator
 /// of <see cref="Vector128{T}"/> (Add, Xor, ShiftLeft, ...) are that operator (<see cref="OperatorOf"/>).
 /// A v128 stays a vector of bytes between instructions; an instruction on other lanes reinterprets its operands with
@@ -152,8 +152,8 @@ internal sealed partial class FunctionCompiler
     /// A <c>Vector128.<paramref name="name"/></c> of exactly these parameters, or else its generic form; for the APIs
     /// that only call an operator of <see cref="Vector128{T}"/>, that operator. The JIT knows the operators as
     /// intrinsics but expands such an API only by inlining it, and it inlines nothing more into a method that has
-    /// come close to the locals it tracks (JitMaxLocalsToTrack, 1,024), as kwemu's large modules do: there an Add
-    /// stayed a call.
+    /// come close to the locals it tracks (JitMaxLocalsToTrack, 1,024): there an Add
+    /// stays a call.
     /// </summary>
     private static MethodInfo? VectorApi(string name, Type lane, int arity)
     {

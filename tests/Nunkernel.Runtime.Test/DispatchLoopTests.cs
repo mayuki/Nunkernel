@@ -9,7 +9,7 @@ using static Nunkernel.Runtime.Test.TestModule;
 namespace Nunkernel.Runtime.Test;
 
 /// <summary>
-/// State machines as kwemu's regions are: a loop whose body starts with a br_table on a local (one target per
+/// State machines: a loop whose body starts with a br_table on a local (one target per
 /// state), and states that end by assigning the local and branching to the loop. Where the next state is a constant
 /// the branch goes straight to its code, without the table (an indirect jump that is hard to predict).
 /// </summary>

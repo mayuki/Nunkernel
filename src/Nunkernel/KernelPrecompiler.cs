@@ -56,7 +56,7 @@ public sealed record KernelPrecompilerOptions
 /// <para>
 /// A kernel compiled at start-up is a dynamic assembly, which the runtime JIT-compiles function by function. CoreCLR's
 /// JIT does not optimize huge methods at run time (it falls back to MinOpts past about 60 KB of IL), and the functions
-/// that matter most are huge: kwemu's interpreter loop (kw_run) and its decoder. For the JIT they are split into
+/// largest of the kernel are huge (process creation, the device ioctls). For the JIT they are split into
 /// several methods (<see cref="KernelOptions.SplitKernelFunctions"/>); precompiled code is optimized whatever the
 /// size, so here they stay whole, which is a little faster still, and the kernel needs neither compilation at
 /// start-up nor the JIT while the first programs run.
@@ -73,7 +73,7 @@ public static class KernelPrecompiler
 {
     // Codegen options for crossgen2. The JIT tracks (keeps in registers, analyses) at most 1024 locals of a method by
     // default; once the JIT has added its temporaries the kernel's biggest functions have more, and the untracked ones
-    // live on the stack: kwemu's interpreter runs about twice as fast with a higher limit.
+    // live on the stack. (Measured with kwemu's interpreter, when the kernel had it: about twice as fast with a higher limit.)
     private static readonly string[] s_codegenOptions = ["JitMaxLocalsToTrack=16384"];
     // Bump when the way images are built changes
     // 2: the helpers of Nunkernel.Runtime are inlined (--opt-cross-module)
@@ -105,9 +105,23 @@ public static class KernelPrecompiler
             .Append("runtime=").Append(RuntimeVersion).Append('\n')
             .Append("rid=").Append(RuntimeIdentifier).Append('\n')
             .Append("codegen=").AppendJoin(' ', s_codegenOptions).Append('\n')
-            .Append("memory=").Append(Guarded(options) ? "guarded" : "checked").Append('\n');
+            .Append("memory=").Append(Guarded(options) ? "guarded" : "checked").Append('\n')
+            // (made of the saved assembly that holds the kernel's CPU for guest code, and of which sources' CPU: FromSaved)
+            .Append("cpu=").Append(FromSaved(kernel, options) is { } saved ? KernelAssembly.CpuSources(saved) : null).Append('\n');
         string id = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(key.ToString())))[..32];
         return Path.Combine(CacheRoot(options), "kernels", $"kernel-{id}.dll");
+    }
+
+    /// <summary>
+    /// The saved assembly the image is made of, where it is not compiled from the kernel's module again: one that
+    /// is current and has the kernel's functions whole, which crossgen2 compiles best; or one that holds the
+    /// kernel's CPU for guest code (eng/update-kernel), although its functions are split: the image then has the
+    /// CPU in it as the saved assembly has, and the kernel's code calls it there. Null: compiled from the module.
+    /// </summary>
+    private static string? FromSaved(WasmModule kernel, KernelPrecompilerOptions? options)
+    {
+        if (options?.KernelAssemblyPath is not { } saved || KernelAssembly.Check(kernel, saved, Guarded(options)) != KernelAssemblyStatus.Current) return null;
+        return !KernelAssembly.IsSplit(saved) || KernelAssembly.CpuSources(saved) is not null ? saved : null;
     }
 
     /// <summary>The cached precompiled image of <paramref name="kernel"/>, or null when it has not been built.</summary>
@@ -143,10 +157,9 @@ public static class KernelPrecompiler
             string il = temp + ".il.dll", output = temp + ".tmp";
             try
             {
-                if (options?.KernelAssemblyPath is { } saved && KernelAssembly.Check(kernel, saved, Guarded(options)) == KernelAssemblyStatus.Current
-                    && !KernelAssembly.IsSplit(saved))
+                if (FromSaved(kernel, options) is { } saved)
                 {
-                    // The kernel is already compiled to CIL, its functions whole
+                    // The kernel is already compiled to CIL: its functions whole, or its CPU for guest code in it
                     File.Copy(saved, il);
                 }
                 else
@@ -168,8 +181,8 @@ public static class KernelPrecompiler
                     "--parallelism", Math.Max(1, options?.Parallelism ?? Environment.ProcessorCount).ToString(),
                     // Let the compiler inline Nunkernel.Runtime's code (WasmOps: select, bit counts, rotations...),
                     // which is outside the image's version bubble. Otherwise each use is a call through an import
-                    // cell and the runtime's stub for the method, in code that is rarely recompiled: kwemu's
-                    // interpreter stays in the image's code for good. The runtime checks the helpers' IL against
+                    // cell and the runtime's stub for the method, in code that is rarely recompiled: the kernel's
+                    // hot loops stay in the image's code for good. The runtime checks the helpers' IL against
                     // what was inlined when it loads a method; the image is built for this build of Nunkernel.Runtime
                     // anyway (runtimeBuild in GetImagePath), which is loaded before it, as the option requires.
                     $"--opt-cross-module:{Path.GetFileNameWithoutExtension(runtimeAssembly)}",

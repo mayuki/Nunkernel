@@ -10,6 +10,25 @@ using Nunkernel.Runtime.Wasm;
 namespace Nunkernel.Host;
 
 /// <summary>Kernel start-up options.</summary>
+/// <summary>
+/// How the kernel's CPU engine runs the guest's AArch64 code. The engine has an interpreter of every instruction,
+/// and by default makes code for what runs often, of the best kind the process can have.
+/// </summary>
+public enum GuestCpuEngine
+{
+    /// <summary>The best the process can have: <see cref="Jit"/>, else <see cref="IL"/>, else <see cref="Interpreter"/>.</summary>
+    Default,
+    /// <summary>The interpreter alone: no code is made.</summary>
+    Interpreter,
+    /// <summary>The interpreter, and blocks of hot code as CIL, which the runtime's JIT compiles: for any 64-bit process whose runtime compiles dynamic methods.</summary>
+    IL,
+    /// <summary>
+    /// Blocks as machine code that the engine writes itself, the first time code is reached, and the interpreter
+    /// for what has no translation: x64 (with AVX2) and arm64, on Linux and Windows. The fastest.
+    /// </summary>
+    Jit,
+}
+
 public sealed record KernelOptions
 {
     /// <summary>Guest memory in MiB: the size of the whole Wasm memory, from which the kernel sizes its RAM.</summary>
@@ -49,9 +68,8 @@ public sealed record KernelOptions
     public WasmCompilerOptions? CompilerOptions { get; init; }
     /// <summary>
     /// When the kernel is compiled at start-up: split its functions that are past the limits of CoreCLR's JIT, which
-    /// run unoptimized whole. kwemu's interpreter loop and its decoder are among them, so guest code that is not
-    /// (or not yet) compiled by the guest JIT runs about twice as fast split (<see cref="FunctionSplitOptions"/>; the
-    /// parts outside loops move out first). <see cref="CompilerOptions"/> with
+    /// run unoptimized whole: process creation and the device ioctls are among them (<see cref="FunctionSplitOptions"/>;
+    /// the parts outside loops move out first). <see cref="CompilerOptions"/> with
     /// <see cref="WasmCompilerOptions.SplitFunctions"/> set goes before this. A saved or precompiled kernel runs as it
     /// was saved. On by default.
     /// </summary>
@@ -79,53 +97,14 @@ public sealed record KernelOptions
     public ManagedDevicesOptions? ManagedDevices { get; init; }
     /// <summary>The guest's Ethernet device (kwnet), e.g. a <see cref="NetStack"/>; null for no network.</summary>
     public INetworkDevice? Network { get; init; }
-    /// <summary>Offer kwemu's JIT tier: hot guest code is translated to Wasm and compiled to CIL. False: interpret only.</summary>
-    public bool EnableJit { get; init; } = true;
     /// <summary>
-    /// With the JIT: let compiled blocks enter one another by tail calls instead of returning to kwemu's run loop for
-    /// every transfer (upstream's chaining). False keeps every transfer in the run loop.
+    /// What the kernel's CPU engine makes of the guest's code (docs/guest-cpu-engine.md; the kernel's side brings
+    /// the engine: <see cref="KernelPart"/>). With an SMP kernel every CPU has an engine of its own.
     /// </summary>
-    public bool EnableJitChaining { get; init; } = true;
+    public GuestCpuEngine CpuEngine { get; init; }
     /// <summary>
-    /// With the JIT: a compiled module reads and writes the guest's registers in kwemu's register file instead of
-    /// loading them into locals when it is entered and storing them when it is left, as kwemu emits it (registerHomes
-    /// of <see cref="Nunkernel.Runtime.Compilation.WasmCompiler.CompileLinked"/>; a register that one block uses very
-    /// often keeps its local). It relies on kwemu's modules being the only code that accesses the register file
-    /// while one of them runs, the helpers they call aside.
-    /// </summary>
-    public bool EnableJitRegisterHomes { get; init; } = true;
-    /// <summary>
-    /// With the JIT: offer SIMD (and fused multiply-adds), so that kwemu translates the guest's AdvSIMD and crypto
-    /// instructions (AES, SHA, PMULL) to Wasm SIMD too. False: those run through kwemu's interpreter.
-    /// </summary>
-    public bool EnableJitSimd { get; init; } = true;
-    /// <summary>
-    /// Run the guest's code on the host's own engine (experimental, off by default; docs/guest-cpu-engine.md):
-    /// AArch64 translated straight to machine code the first time it is reached, with kwemu's interpreter for what
-    /// has no translation and kwemu's JIT off. The kernel must have been prepared for it
-    /// (<see cref="KernelCpuHooks.Rewrite"/>, which LinuxMachine does); x64 (with AVX2) and arm64, on Linux and
-    /// Windows, and ignored elsewhere. With an SMP kernel every CPU has an engine of its own.
-    /// </summary>
-    public bool EnableGuestCpu { get; init; }
-    /// <summary>
-    /// With the JIT (a spike, off by default): compile the guest JIT's modules straight to x64 machine code where the
-    /// native compiler can (<see cref="Nunkernel.Runtime.Native.NativeJit"/>), on the kernel's thread when kwemu asks,
-    /// instead of to CIL for CoreCLR's JIT in the background. x64 Linux with a guarded memory only.
-    /// </summary>
-    public bool EnableJitNative { get; init; }
-    /// <summary>
-    /// With the JIT (a spike, off by default): the guest JIT's modules run as native code first (<see cref="EnableJitNative"/>),
-    /// and those that turn out hot are compiled to CIL in the background and replace it.
-    /// </summary>
-    public bool EnableJitTiered { get; init; }
-    /// <summary>
-    /// The threads that compile the guest JIT's modules in the background (code runs interpreted until its module is
-    /// compiled). 0: the machine's processors less one for the kernel, four at most.
-    /// </summary>
-    public int JitCompilerThreads { get; init; }
-    /// <summary>
-    /// Give the guest a guarded memory (<see cref="LinearMemory.TryAllocateGuarded"/>): the kernel and the guest JIT's
-    /// code then access it without bounds checks, which is markedly faster. An access out of bounds (a bug in the
+    /// Give the guest a guarded memory (<see cref="LinearMemory.TryAllocateGuarded"/>): the kernel's code then
+    /// accesses it without bounds checks, which is markedly faster. An access out of bounds (a bug in the
     /// kernel or in generated code) then stops the process with an access violation instead of a trap this host
     /// reports. False, or where the address space cannot be reserved: every access is checked.
     /// </summary>
@@ -196,13 +175,13 @@ public sealed class KernelHost : IDisposable
     private readonly NetDevice _net;
     private readonly ShmDevice _shm;
     private readonly VirtioHost _virtio;
-    private readonly JitHost _jit;
-    private readonly GuestCpuHost? _cpu;
-    private readonly GuestCpuHost.Seat? _cpuSeat; // CPU 0's instance; every other CPU has its own (SecondaryCpu)
+    // The parts of the kernel that its side brings (KernelPart): CPU 0's instance's; every other CPU has its own
+    // (SecondaryCpu)
+    private readonly List<KernelPart> _parts = [];
+    private readonly Dictionary<string, string> _partOptions = [];
     // An SMP kernel (it imports wasm_cpu_start, and its memory is shared): the CPUs it is offered, the other CPUs it
     // has started, and their copies of the compiled kernel
     private readonly bool _smp;
-    private readonly JitHost.CompilerPool _jitCompilers;
     private readonly List<SecondaryCpu> _secondaries = [];
     private readonly Lock _consoleLock = new();
     private Task<CompiledModule>[] _kernelCopies = [];
@@ -229,8 +208,6 @@ public sealed class KernelHost : IDisposable
         _options = options;
         _smp = module.Imports.Any(i => i.Module == "unkernel" && i.Name == "wasm_cpu_start");
         Cpus = _smp ? Math.Clamp(options.Cpus, 1, MaxCpus) : 1;
-        // Every CPU's kwemu has a JIT of its own; they share the threads that compile
-        _jitCompilers = new JitHost.CompilerPool(JitHost.CompilerThreads(options.JitCompilerThreads, Environment.ProcessorCount));
         if (options.ConsoleSize is { } cs) _consoleSize = (cs.Rows << 16) | (cs.Columns & 0xFFFF);
         _block = new BlockHost(options.Disks, () => Memory, RaiseIrq, Log);
         _vsockDevice = new VsockDevice(options.EnableVsock, () => Memory, RaiseIrq);
@@ -247,18 +224,23 @@ public sealed class KernelHost : IDisposable
             ManagedDevices = new ManagedDeviceCollection(devices, Log);
             _virtio.Add(ManagedDevices.Transport);
         }
-        if (options.EnableGuestCpu)
+        // What the kernel's side brings of the kernel (KernelPart; the repository's kernel has its CPU for guest code
+        // so). Those of assemblies beside the application are found here, for the kernel's imports; the kernel's
+        // own assembly may hold a part, and then that is the one (TakePartsOf). What the machine was asked for is
+        // said to a part through the kernel, when the kernel is instantiated (StartParts)
+        _partOptions["instances"] = Cpus.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        if (options.CpuEngine != GuestCpuEngine.Default)
+            _partOptions["engine"] = options.CpuEngine switch { GuestCpuEngine.Interpreter => "interpreter", GuestCpuEngine.IL => "il", _ => "jit" };
+        foreach (var (name, provider) in KernelPart.Beside)
         {
-            if (!GuestCpuHost.IsSupported) Log($"[host] the guest CPU engine makes x64 code (with AVX2, LZCNT, BMI1) and arm64 code, for Linux and Windows, and this process is {System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture} on {System.Runtime.InteropServices.RuntimeInformation.OSDescription}: kwemu runs the guest's code");
-            else if (!module.Exports.Any(e => e.Name == KernelCpuHooks.RunExport)) Log("[host] the kernel is not prepared for the guest CPU engine (KernelCpuHooks.Rewrite): kwemu runs the guest's code");
-            else
-            {
-                _cpu = new GuestCpuHost(severalCpus: Cpus > 1);
-                _cpuSeat = _cpu.NewSeat();
-                if (GuestCpuHost.ReturnsAreChecked) Log("[host] this process has a shadow stack: the guest CPU engine makes the guest's calls and returns jumps (docs/guest-cpu-engine.md, The engine on Windows)");
-            }
+            if (!module.FunctionImports.Any(f => f.Module == name) || !KernelPart.IsSupported(provider)) continue;
+            _parts.Add(new KernelPart(name, provider, inKernel: false));
         }
-        _jit = NewJitHost();
+        if (module.FunctionImports.Any(f => f.Module == "unkernel" && f.Name.StartsWith("kw_host_jit_", StringComparison.Ordinal)))
+        {
+            throw new InvalidOperationException("this kernel has kwemu in it, upstream's emulator of the guest's CPU, with its JIT, which this host does not serve: "
+                + "it runs kernels whose CPU is outside their file, a part that the kernel's side brings (the repository's kernel/unkernel.wasm, built by eng/build-kernel.sh)");
+        }
         if (options.EnableVsock)
         {
             Vsock = new VsockHost(_vsockDevice.Deliver, Log);
@@ -266,9 +248,6 @@ public sealed class KernelHost : IDisposable
             _vsockDevice.Ready = Vsock.DeviceReady;
         }
     }
-
-    private JitHost NewJitHost()
-        => new(_options.EnableJit && _cpu is null, _options.EnableJitChaining, _options.EnableJitRegisterHomes, _options.JitCompilerThreads, Log, _options.EnableJitSimd, _jitCompilers, _options.EnableJitNative, _options.EnableJitTiered);
 
     /// <summary>The CPUs the kernel is offered: one unless it is an SMP kernel (<see cref="KernelOptions.Cpus"/>).</summary>
     public int Cpus { get; }
@@ -284,21 +263,96 @@ public sealed class KernelHost : IDisposable
         get { lock (_secondaries) return [.. _secondaries]; }
     }
 
+    /// <summary>What runs the guest's code, in a few words: the kernel's CPU engine and the instruction set of its code. Known once the kernel is loaded.</summary>
+    public string GuestCodeRunner => _parts.Count > 0 ? string.Join("; ", _parts.Select(p => p.Description)) : "nothing (the kernel has no CPU for guest code)";
+
+    /// <summary>Whether the kernel's CPU for guest code is the one in the kernel's own assembly, and not of an assembly beside it (once the kernel has started).</summary>
+    public bool GuestCpuIsOfTheKernelsAssembly => _parts.Count > 0 && _parts.All(p => p.InTheKernelsAssembly);
+
     /// <summary>
-    /// What runs the guest's code, in a few words: the guest CPU engine and the instruction set of its code
-    /// (<see cref="KernelOptions.EnableGuestCpu"/>; what it has no translation for is kwemu's interpreter's), kwemu's
-    /// JIT and what its modules are compiled to, or kwemu's interpreter alone. Known once the kernel is loaded.
+    /// The parts that the kernel's own assembly holds: its code calls them there (CompiledModule.StaticImports), and
+    /// each takes the place of the one an assembly beside the application brought for the same imports, which
+    /// nothing has run yet.
     /// </summary>
-    public string GuestCodeRunner => _cpu is not null ? GuestCpuHost.Description : _jit.Description;
+    private void TakePartsOf(CompiledModule kernel)
+    {
+        foreach (var (name, provider) in kernel.StaticImports)
+        {
+            if (!KernelPart.IsSupported(provider)) throw new InvalidOperationException($"the kernel's part for its imports of \"{name}\" cannot run in this process: {KernelPart.Unsupported(provider)}");
+            _parts.RemoveAll(p => p.Module == name);
+            _parts.Add(new KernelPart(name, provider, inKernel: true));
+        }
+    }
 
-    /// <summary>Counters of the guest CPU engine, of all CPUs together, or null when kwemu runs the guest's code (<see cref="KernelOptions.EnableGuestCpu"/>).</summary>
-    public GuestCpuStatistics? GuestCpuStatistics => _cpu?.Statistics;
+    /// <summary>
+    /// What the kernel's CPU engine counts, of all CPUs together, by the names its side gives them (kernel/cpu:
+    /// "instructions", "blocks", ...); null for a module that has no CPU for guest code.
+    /// </summary>
+    public IReadOnlyDictionary<string, long>? GuestCpuCounters
+    {
+        get
+        {
+            if (_parts.Count == 0) return null;
+            // (each instance of the kernel has its parts for itself: added up)
+            var all = new Dictionary<string, long>();
+            foreach (KernelPart part in _parts.Concat(Secondaries.SelectMany(s => s.Parts)))
+                foreach (var (name, count) in part.Counters) all[name] = all.GetValueOrDefault(name) + count;
+            return all;
+        }
+    }
 
-    /// <summary>The host's engine for guest code, for another CPU's instance to take its seat at; null when kwemu runs the guest's code.</summary>
-    internal GuestCpuHost? GuestCpu => _cpu;
+    /// <summary>
+    /// The parts for one more CPU's kernel: each of the kind that CPU 0's instance has (of the kernel's own
+    /// assembly, which this CPU has loaded for itself, or of the assembly beside the application), opened with what
+    /// CPU 0's shares.
+    /// </summary>
+    internal List<KernelPart> PartsFor(CompiledModule kernel)
+    {
+        List<KernelPart> own = [];
+        foreach (KernelPart first in _parts)
+        {
+            bool inKernel = kernel.StaticImports.TryGetValue(first.Module, out Type? provider);
+            if (!inKernel && !KernelPart.Beside.TryGetValue(first.Module, out provider)) continue;
+            own.Add(new KernelPart(first.Module, provider!, inKernel));
+        }
+        return own;
+    }
 
-    /// <summary>Counters of the guest JIT, of all CPUs together.</summary>
-    public JitStatistics JitStatistics => Secondaries.Aggregate(_jit.Statistics, (sum, cpu) => sum + cpu.Jit.Statistics);
+    /// <summary>The parts of an instance of the kernel that is there and has not run: each is told what the machine was asked for.</summary>
+    internal void StartParts(IEnumerable<KernelPart> parts, WasmInstance instance, bool log)
+    {
+        foreach (KernelPart part in parts)
+        {
+            part.Start(instance, _partOptions);
+            if (!log) continue;
+            foreach (string note in part.Notes) Log($"[host] {note}");
+        }
+    }
+
+    /// <summary>
+    /// The types whose static methods are a kernel's imports of the parts that assemblies beside the application
+    /// bring, by the imports' modules: what a kernel's assembly is saved with when those assemblies are put into it
+    /// afterwards (WasmCompilerOptions.StaticImports, eng/update-kernel). Null: no such assembly.
+    /// </summary>
+    public static IReadOnlyDictionary<string, Type>? GuestCpuStaticImports => KernelPart.Beside.Count > 0 ? KernelPart.Beside : null;
+
+    /// <summary>What the kernel's CPU engine did, as its side words it for a log.</summary>
+    public IReadOnlyList<string>? GuestCpuReport
+    {
+        get
+        {
+            if (_parts.Count == 0) return null;
+            List<string> lines = [.. _parts.SelectMany(p => p.Report())];
+            // (each further CPU's parts report for themselves)
+            int number = 0;
+            foreach (SecondaryCpu secondary in Secondaries)
+            {
+                number++;
+                lines.AddRange(secondary.Parts.SelectMany(p => p.Report()).Select(line => line.Replace("[host] cpu:", $"[host] cpu {number}:")));
+            }
+            return lines;
+        }
+    }
 
     /// <summary>The host's end of vsock, or null when the device is disabled.</summary>
     public VsockHost? Vsock { get; }
@@ -410,7 +464,14 @@ public sealed class KernelHost : IDisposable
             try
             {
                 compiled = KernelLoadContext.Load(_module, precompiledKernelPath);
-                if (compiled.GuardedMemory && !_memory.IsGuarded)
+                if (compiled.StaticImports.FirstOrDefault(p => KernelPart.IsOlder(p.Key, p.Value)) is { Key: not null } older)
+                {
+                    // (its code calls the part that is in it, which is not the one somebody has built since)
+                    KernelLoadContext.Return(compiled, precompiledKernelPath);
+                    compiled = null;
+                    Log($"[host] {precompiledKernelPath} holds the kernel's part for \"{older.Key}\" as of other sources than the assembly beside the application has it (eng/update-kernel puts the two together again); compiling the kernel instead");
+                }
+                else if (compiled.GuardedMemory && !_memory.IsGuarded)
                 {
                     KernelLoadContext.Return(compiled, precompiledKernelPath); // never instantiated: as good as new for the next machine
                     compiled = null;
@@ -439,6 +500,7 @@ public sealed class KernelHost : IDisposable
         }
         _kernelCopies = [.. Enumerable.Range(1, Cpus - 1).Select(_ => Task.Run(another))];
         _compiled = compiled ??= another();
+        TakePartsOf(compiled);
         var compile = sw.Elapsed - parse;
 
         var args = string.IsNullOrEmpty(cmdline) ? new[] { "vmlinux" } : ["vmlinux", cmdline];
@@ -452,8 +514,7 @@ public sealed class KernelHost : IDisposable
         StubMissingImports(imports);
 
         _instance = WasmInstance.Instantiate(compiled, imports);
-        _jit.Attach(_instance);
-        _cpuSeat?.Attach(_instance);
+        StartParts(_parts, _instance, log: true);
         _irqAddr = (ulong)Convert.ToInt64(_instance.GetGlobal("wasm_host_irqs"));
         DeliverPendingIrqs();
         if (_instance.HasExport("linux_banner"))
@@ -521,10 +582,8 @@ public sealed class KernelHost : IDisposable
         if (Interlocked.Exchange(ref _snapshotWaiter, null) is { } waiter)
             FailSnapshot(waiter, new SnapshotException($"snapshot: the kernel ended before its consistent point ({result.Reason})"));
         _tasks?.Stop();
-        _jit.Stop();
         foreach (var cpu in Secondaries) cpu.Stop();
         _threads.Close(); // (after the task switchers stop: they start no thread any more)
-        _jitCompilers.Stop();
         WakeCpu0();
         _vsockDevice.Close();
         Vsock?.Shutdown();
@@ -532,9 +591,6 @@ public sealed class KernelHost : IDisposable
         _net.Close();
         _shm.Close();
         _wake.Set();
-        if (_instance is not null && _memory is not null) HostProfile.KwemuStats(_instance, _memory, [_jit.EmitBuffer, .. Secondaries.Select(cpu => cpu.Jit.EmitBuffer)]);
-        if (_cpu is not null && Environment.GetEnvironmentVariable("NUNKERNEL_CPU_UNTRANSLATED") is { Length: > 0 } untranslated) _cpu.WriteUntranslated(untranslated);
-        if (_memory is not null) KwCacheProfile.Report(_memory);
         HostProfile.Report();
         _exited.TrySetResult(result);
     }
@@ -567,7 +623,6 @@ public sealed class KernelHost : IDisposable
 
     internal void ConsoleWrite(ReadOnlySpan<byte> data)
     {
-        if (KwCacheProfile.Enabled) KwCacheProfile.ConsoleOutput(data, _memory);
         if (!_smp)
         {
             _options.ConsoleOutput?.Invoke(data);
@@ -993,12 +1048,8 @@ public sealed class KernelHost : IDisposable
         imports.AddFunction(M, "wasm_stack_drop", new Action<long>(task => _tasks!.DropStack(task)));
         imports.AddFunction(M, "wasm_driver_console_size", new Func<int>(() => Volatile.Read(ref _consoleSize)));
 
-        // kwemu's JIT tier (kw_host_jit_*)
-        imports.AddFunction(M, "kw_host_jit_caps", new Func<int>(() => { HostProfile.TuneKwemu(Memory); return _jit.Caps(); }));
-        // With the host's own engine for guest code, the rewritten kernel calls the host through this import
-        if (_cpuSeat is { } cpu) imports.AddFunction(M, "kw_host_jit_compile", new Func<long, long, int, int, int>((a, b, slot, flags) => cpu.Hook(a, b, slot)));
-        else imports.AddFunction(M, "kw_host_jit_compile", new Func<long, long, int, int, int>((ptr, len, slot, flags) => _jit.Compile(ptr, len, slot, flags, Memory)));
-        imports.AddFunction(M, "kw_host_jit_free", new Action<int>(_jit.Free));
+        // The kernel's CPU for guest code: the kernel calls it by imports of its own (KernelPart)
+        foreach (KernelPart part in _parts) part.AddImports(imports);
 
         // kwblk
         imports.AddFunction(M, "wasm_driver_block_info", new Func<int, long, int>(_block.Info));
@@ -1057,7 +1108,7 @@ public sealed class KernelHost : IDisposable
     {
         if (!_smp || cpu < 1 || cpu >= Cpus || Result is not null) return -ENOSYS;
         if (!_threads.TryEnter()) return -ENOSYS; // the kernel has exited
-        var secondary = new SecondaryCpu(this, _wasi!, _options, cpu, idle, NewJitHost(), _threads);
+        var secondary = new SecondaryCpu(this, _wasi!, _options, cpu, idle, _threads);
         lock (_secondaries) _secondaries.Add(secondary);
         // A restored kernel starts its CPUs only to resume them (__kw_resume)
         secondary.Start(_kernelCopies[cpu - 1], InitFlag(), resume: _restored);
@@ -1071,6 +1122,15 @@ public sealed class KernelHost : IDisposable
     private void StubMissingImports(WasmImports imports)
     {
         var stubbed = new List<string>();
+        // (an import module of which the host serves nothing at all is no device's: a part of the kernel's side
+        // answers it, and without the part the kernel cannot run)
+        foreach (string module in _module.FunctionImports.Select(f => f.Module).Distinct())
+        {
+            if (_compiled!.StaticImports.ContainsKey(module) || _module.FunctionImports.Any(f => f.Module == module && imports.TryGetFunction(f.Module, f.Name, out _))) continue;
+            throw new InvalidOperationException($"the kernel imports the functions of \"{module}\", which are no device's of the host's: a part of the kernel's side answers them, "
+                + $"and none is in the kernel's assembly or beside the application ({KernelPart.BesidePattern})"
+                + (KernelPart.Beside.TryGetValue(module, out Type? there) ? $": {KernelPart.Unsupported(there)}" : ""));
+        }
         foreach (var imp in _module.FunctionImports)
         {
             if (imports.TryGetFunction(imp.Module, imp.Name, out _)) continue;
@@ -1100,7 +1160,7 @@ public sealed class KernelHost : IDisposable
     /// <summary>
     /// Takes the machine apart, stopping it first if it runs: waits until no thread runs the kernel's code (a task's
     /// thread unwinds at its next call into the host, which the clock makes every few milliseconds), no block request
-    /// is in flight and kwemu's JIT has stopped compiling; then releases the kernel's instances (the static fields of
+    /// is in flight; then releases the kernel's instances (the static fields of
     /// their generated code, so that this host and all it reaches can be collected), hands a kernel loaded from an
     /// assembly back for the next machine of the process, and frees the guest CPU engine's code and the guest's
     /// memory. A process then keeps nothing of a machine that has ended, and the next machine skips loading the kernel.
@@ -1140,10 +1200,10 @@ public sealed class KernelHost : IDisposable
         }
         foreach (var copy in _kernelCopies)
             if (await Task.WhenAny(copy, Task.Delay(Left())).ConfigureAwait(false) != copy) return Gave("a copy of the kernel is still being loaded");
-        if (!_jitCompilers.Join(Left()) || !_jit.Join(Left()) || Secondaries.Any(cpu => !cpu.Jit.Join(Left())))
-            return Gave("kwemu's JIT still compiles");
 
-        // Nothing runs the kernel's code any more, on any CPU
+        // Nothing runs the kernel's code any more, on any CPU. The parts of the kernel's side let go while the
+        // kernel is still there to say it to them
+        foreach (KernelPart part in Secondaries.SelectMany(s => s.Parts).Concat(_parts)) part.Close();
         var kernels = new List<CompiledModule>();
         if (_compiled is not null) kernels.Add(_compiled);
         kernels.AddRange(_kernelCopies.Where(copy => copy.IsCompletedSuccessfully).Select(copy => copy.Result));
@@ -1152,7 +1212,6 @@ public sealed class KernelHost : IDisposable
             ReleaseState(kernel);
             if (_kernelAssemblyPath is { } path) KernelLoadContext.Return(kernel, path);
         }
-        _cpu?.Dispose();
         if (Gpu is null && !_shm.Enabled)
         {
             Volatile.Write(ref _irqAddr, 0); // a late interrupt from the host (console input) no longer writes the word

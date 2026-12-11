@@ -47,10 +47,11 @@ public class KernelAssemblyTests
             using (var pe = new PEReader(File.OpenRead(assembly)))
             {
                 var md = pe.GetMetadataReader();
-                Assert.Contains(md.MethodDefinitions, h => md.GetString(md.GetMethodDefinition(h).Name).StartsWith(".La64.decode.exec$region", StringComparison.Ordinal));
+                // (a function of Linux that is too large as one method)
+                Assert.Contains(md.MethodDefinitions, h => md.GetString(md.GetMethodDefinition(h).Name).StartsWith("ZSTD_decompressBlock_internal$region", StringComparison.Ordinal));
             }
 
-            await using var m = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = kernelPath, MemoryMiB = 128, EnableJit = false });
+            await using var m = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = kernelPath, MemoryMiB = 128, CpuEngine = GuestCpuEngine.Interpreter });
             await m.StartAsync(Token);
             Assert.True(m.Timings!.Precompiled);
             var r = await m.ExecuteAsync("sh", ["-c", Workload], new GuestProcessOptions { Timeout = TimeSpan.FromMinutes(3) }, Token);
@@ -58,7 +59,7 @@ public class KernelAssemblyTests
             Assert.Equal("9004500500\naarch64\n", r.StandardOutput);
 
             // A kernel with its functions whole is not what the assembly holds: it is compiled
-            await using (var whole = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = kernelPath, MemoryMiB = 128, EnableJit = false, SplitKernelFunctions = false }))
+            await using (var whole = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = kernelPath, MemoryMiB = 128, CpuEngine = GuestCpuEngine.Interpreter, SplitKernelFunctions = false }))
             {
                 await whole.StartAsync(Token);
                 Assert.False(whole.Timings!.Precompiled);
@@ -73,7 +74,7 @@ public class KernelAssemblyTests
             await KernelAssembly.SaveAsync(kernel, wholeAssembly, splitFunctions: false, cancellationToken: Token);
             Assert.Equal(KernelAssemblyStatus.Current, KernelAssembly.Check(kernel, wholeAssembly));
             Assert.False(KernelAssembly.IsSplit(wholeAssembly));
-            await using (var whole = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = wholeKernelPath, MemoryMiB = 128, EnableJit = false, SplitKernelFunctions = false }))
+            await using (var whole = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = wholeKernelPath, MemoryMiB = 128, CpuEngine = GuestCpuEngine.Interpreter, SplitKernelFunctions = false }))
             {
                 await whole.StartAsync(Token);
                 Assert.True(whole.Timings!.Precompiled);
@@ -138,7 +139,7 @@ public class KernelAssemblyTests
             Assert.Equal(KernelAssemblyStatus.Stale, KernelAssembly.Check(WasmModule.Parse(bundle), assembly));
 
             // Several CPUs: every CPU's copy of the kernel is a load of the assembly, nothing is compiled
-            await using (var m = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = kernelPath, MemoryMiB = 128, Cpus = 2, EnableJit = false }))
+            await using (var m = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = kernelPath, MemoryMiB = 128, Cpus = 2, CpuEngine = GuestCpuEngine.Interpreter }))
             {
                 await m.StartAsync(Token);
                 Assert.True(m.Timings!.Precompiled);
@@ -152,7 +153,7 @@ public class KernelAssemblyTests
             Assert.Equal(["unkernel.smp.cil.dll", "unkernel.wasm"], Directory.GetFiles(dir).Select(Path.GetFileName).Order());
 
             // One CPU runs the UP kernel, which has no assembly here: it is compiled, the SMP kernel's is not its
-            await using (var up = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = kernelPath, MemoryMiB = 128, EnableJit = false }))
+            await using (var up = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = kernelPath, MemoryMiB = 128, CpuEngine = GuestCpuEngine.Interpreter }))
             {
                 await up.StartAsync(Token);
                 Assert.False(up.Timings!.Precompiled);
@@ -164,7 +165,7 @@ public class KernelAssemblyTests
             string upKernelPath = Path.Combine(Directory.CreateDirectory(Path.Combine(dir, "up")).FullName, "unkernel.wasm");
             File.Copy(kernelPath, upKernelPath);
             await KernelAssembly.SaveAsync(WasmModule.Parse(bundle), KernelAssembly.GetPath(upKernelPath), cancellationToken: Token);
-            await using (var m = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = upKernelPath, MemoryMiB = 128, Cpus = 2, EnableJit = false }))
+            await using (var m = LinuxMachine.Create(new LinuxMachineOptions { KernelPath = upKernelPath, MemoryMiB = 128, Cpus = 2, CpuEngine = GuestCpuEngine.Interpreter }))
             {
                 await m.StartAsync(Token);
                 Assert.False(m.Timings!.Precompiled);
@@ -217,6 +218,35 @@ public class KernelAssemblyTests
         Assert.SkipWhen(status == KernelAssemblyStatus.Stale,
             $"kernel/unkernel.cil.dll is stale (Nunkernel.Runtime changed, compiler source {WasmCompiler.CompilerSourceHash[..12]}): run eng/update-kernel to save it again");
         Assert.Equal(KernelAssemblyStatus.Current, status);
+    }
+
+    /// <summary>
+    /// The kernel's CPU for guest code (kernel/cpu) is one with the kernel: the repository's saved assemblies hold
+    /// its type, built from the sources this checkout has (eng/update-kernel puts it there), and a machine on the
+    /// saved assembly runs guest code by that one.
+    /// </summary>
+    [Fact]
+    public async Task TheRepositorysKernelAssembliesHoldTheKernelsCpu()
+    {
+        string kernelPath = RepositoryKernelOrSkip();
+        string beside = Path.Combine(AppContext.BaseDirectory, "Nunkernel.Kernel.Cpu.dll");
+        string? sources = KernelAssembly.CpuSources(beside);
+        Assert.True(sources is not null, "the kernel's CPU as this checkout builds it is not beside the tests");
+        foreach (string assembly in new[] { KernelAssembly.GetPath(kernelPath), KernelAssembly.GetSmpPath(kernelPath) })
+        {
+            if (!File.Exists(assembly)) continue;
+            string? held = KernelAssembly.CpuSources(assembly);
+            Assert.True(held is not null, $"{Path.GetFileName(assembly)} does not hold the kernel's CPU: run eng/update-kernel");
+            Assert.SkipWhen(held != sources, $"{Path.GetFileName(assembly)} holds the kernel's CPU as of other sources (kernel/cpu changed): run eng/update-kernel to put the two together again");
+        }
+        var status = KernelAssembly.Check(WasmModule.Parse(File.ReadAllBytes(kernelPath)), KernelAssembly.GetPath(kernelPath));
+        Assert.SkipWhen(status != KernelAssemblyStatus.Current, "kernel/unkernel.cil.dll is not current: run eng/update-kernel");
+
+        await using var machine = BootedMachine.CreateOrSkip(o => o);
+        await machine.StartAsync(TestContext.Current.CancellationToken);
+        var result = await machine.ExecuteAsync("sh", ["-c", "echo $((6 * 7))"], new GuestProcessOptions { Timeout = TimeSpan.FromMinutes(2) }, TestContext.Current.CancellationToken);
+        Assert.Equal("42", result.StandardOutput.Trim());
+        Assert.True(machine.GuestCpuIsOfTheKernelsAssembly, $"guest code ran by {machine.GuestCodeRunner}, which is not the CPU in the kernel's assembly");
     }
 
     /// <summary>The same for kernel/unkernel.smp.cil.dll, the assembly of the SMP kernel that the kernel file carries.</summary>

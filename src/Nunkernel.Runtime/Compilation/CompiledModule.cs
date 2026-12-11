@@ -33,7 +33,7 @@ public sealed class CompiledModule
     public int[] CanonicalTypeIds { get; }
     public Type[] ImportDelegateTypes { get; }
     public FunctionNames Names { get; }
-    /// <summary>The canonical type IDs, shared with the modules linked to this one.</summary>
+    /// <summary>The canonical type IDs.</summary>
     public WasmTypeRegistry TypeRegistry { get; }
     public TimeSpan EmitTime { get; init; }
     public TimeSpan CreateTypeTime { get; init; }
@@ -41,9 +41,14 @@ public sealed class CompiledModule
     public int SplitRegions { get; init; }
     /// <summary>
     /// The code does not check its memory accesses (<see cref="WasmCompilerOptions.GuardedMemory"/>): it runs only on a
-    /// guarded memory, and so do the modules linked to it.
+    /// guarded memory.
     /// </summary>
     public bool GuardedMemory { get; init; }
+    /// <summary>
+    /// The import modules whose functions the code calls as static methods of a type, by the module's name
+    /// (<see cref="WasmCompilerOptions.StaticImports"/>): nothing is bound for them when the module is instantiated.
+    /// </summary>
+    public IReadOnlyDictionary<string, Type> StaticImports { get; init; } = new Dictionary<string, Type>();
 
     /// <summary>The length of the module's function table (it does not grow), 0 without one.</summary>
     public int TableSize => Module.Tables.Count > 0 ? checked((int)Module.Tables[0].Limits.Min) : 0;
