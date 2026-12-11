@@ -8,8 +8,8 @@ namespace Nunkernel.Host;
 /// <summary>
 /// A part of a kernel that is not in the kernel's module and not the host's either: the kernel's side brings it,
 /// and it answers one of the kernel's import modules. The host knows nothing of what such a part does, and no
-/// name of one: it finds a part by what the kernel's files say, gives it each instance's memory, binds the
-/// kernel's imports to it where the kernel's code does not call it itself, and shows what it reports. (The
+/// name of one: it finds a part by what the kernel's files say, shows what it reports, and, where the kernel's
+/// code does not call the part itself, binds the kernel's imports to it and gives it each instance's memory. (The
 /// repository's kernel has one, its CPU for guest code: kernel/cpu, docs/guest-cpu-engine.md.)
 /// </summary>
 /// <remarks>
@@ -24,7 +24,7 @@ namespace Nunkernel.Host;
 /// <c>bool IsSupported</c> and <c>string Unsupported</c>, the constant <c>string SourceHash</c>, and
 /// <c>static object Open(IReadOnlyDictionary&lt;string, string&gt; options, object? shared)</c>, called for each
 /// instance of the kernel before it is instantiated. What that returns has <c>void Attach(nint memory, ulong
-/// size)</c>, <c>IReadOnlyDictionary&lt;string, Delegate&gt; Imports</c>, <c>object? Shared</c> (for the machine's
+/// size)</c> (called for a part that is not in the kernel's assembly: one in it uses the memory of the kernel it is in), <c>IReadOnlyDictionary&lt;string, Delegate&gt; Imports</c>, <c>object? Shared</c> (for the machine's
 /// further instances), <c>string Description</c>, <c>string[] Notes</c>, <c>IReadOnlyDictionary&lt;string, long&gt;
 /// Counters</c>, <c>string[] Report()</c>, and is disposed with the machine.
 /// </para>
@@ -146,8 +146,14 @@ internal sealed class KernelPart : IDisposable
         foreach (var (name, function) in functions) imports.AddFunction(Module, name, function);
     }
 
-    /// <summary>The instantiated kernel: its memory.</summary>
-    public unsafe void Attach(WasmInstance instance) => _attach((nint)instance.Memory.Pointer, instance.Memory.Size);
+    /// <summary>
+    /// The instantiated kernel: its memory, for a part of an assembly beside the application. A part in the
+    /// kernel's own assembly has the kernel's state there, and is told nothing.
+    /// </summary>
+    public unsafe void Attach(WasmInstance instance)
+    {
+        if (!InTheKernelsAssembly) _attach((nint)instance.Memory.Pointer, instance.Memory.Size);
+    }
 
     public void Dispose() => ((IDisposable)_part).Dispose();
 }

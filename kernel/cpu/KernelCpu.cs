@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Mayuki Sawatari
 using System.Diagnostics;
+using System.Reflection;
 using System.Runtime.InteropServices;
 
 namespace Nunkernel.GuestCpu;
@@ -24,8 +25,9 @@ public sealed record GuestCpuStatistics(CpuEngineStatistics Engine, long Runs, l
 /// <para>
 /// This is a part of the kernel, not of its host: it reads the kernel's structures (<c>struct kw_cpu</c>,
 /// <c>struct kw_regs</c>, the page tables), and it is under the kernel's license. A host has no reference to this
-/// assembly. It finds <see cref="KernelCpu"/> by name beside the kernel, gives it each instance's memory
-/// (<see cref="Seat.Attach"/>) and binds the kernel's imports to it, and prints what it reports. Everything a host
+/// assembly. Where the kernel's assembly holds this, the kernel's code calls it and it uses that kernel's memory, and
+/// a host only prints what it reports; beside a kernel compiled when it starts, a host gives it each instance's
+/// memory (<see cref="Seat.Attach"/>) and binds the kernel's imports to it. Everything a host
 /// uses is public and of types of the runtime's own, so that it can be found and called without this assembly's
 /// types.
 /// </para>
@@ -343,16 +345,38 @@ public sealed unsafe partial class KernelCpu : IDisposable
         {
             if (abi != AbiVersion)
                 throw new InvalidOperationException($"the kernel was built with version {abi} of its contract with its CPU (include/kw_emu.h); this CPU answers version {AbiVersion}");
+            Memory();
             if (size < Core.BlockUsed || (ulong)cpu > MemSize || (ulong)size > MemSize - (ulong)cpu)
                 throw new InvalidOperationException($"kw_cpu_init: a CPU's block of {size} bytes at {cpu:x}");
             NativeMemory.Clear(Mem + cpu, (nuint)size);
             CoreOf(cpu, make: true)!.Reset();
         }
 
-        /// <summary>The instantiated kernel: its memory.</summary>
+        /// <summary>
+        /// The instantiated kernel's memory, from a host: for a kernel whose assembly is not this type's (one
+        /// compiled when it starts). In the kernel's own assembly nobody says it (<see cref="Memory"/>).
+        /// </summary>
         public void Attach(nint memory, ulong size)
         {
             Mem = (byte*)memory;
+            MemSize = size;
+        }
+
+        /// <summary>
+        /// The kernel's memory where nobody has said it: this type is then in the kernel's own assembly, whose
+        /// state has where the instance's memory is and how much of it there is (the static fields "Mem" and
+        /// "MemSize" of "Wasm.State", which the kernel's compiled code reads its memory by, set when the kernel
+        /// was instantiated). The CPU uses the memory of the kernel it is in, as the kernel's code does.
+        /// </summary>
+        private void Memory()
+        {
+            if (Mem is not null) return;
+            const BindingFlags field = BindingFlags.Public | BindingFlags.Static | BindingFlags.DeclaredOnly;
+            Type? state = typeof(KernelCpu).Assembly.GetType("Wasm.State");
+            if (state?.GetField("Mem", field)?.GetValue(null) is not Pointer mem || state.GetField("MemSize", field)?.GetValue(null) is not ulong size
+                || Pointer.Unbox(mem) is null)
+                throw new InvalidOperationException("the kernel's CPU for guest code was not given the kernel's memory, and is not in an instantiated kernel's assembly");
+            Mem = (byte*)Pointer.Unbox(mem);
             MemSize = size;
         }
 
@@ -364,6 +388,7 @@ public sealed unsafe partial class KernelCpu : IDisposable
             foreach (Core c in _cores)
                 if (c.Address == cpuAddress) return _last = c;
             if (!make) return null; // a CPU that has run no guest code yet has nothing to flush
+            Memory();
             core = new Core(_host, this, cpuAddress);
             _cores = [.. _cores, core];
             lock (_host._gate) _host._cores = [.. _host._cores, core];

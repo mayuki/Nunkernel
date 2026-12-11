@@ -19,8 +19,9 @@ namespace Nunkernel.GuestCpu;
 /// of the module are calls of; where it does not, this assembly says it (the assembly's metadata
 /// "Nunkernel.ImportProvider": the module, "=", this type). What a host then asks of the type is the same of any
 /// such part of a kernel's side: <see cref="IsSupported"/>, <see cref="Unsupported"/>, <see cref="SourceHash"/>,
-/// and <see cref="Open"/> for each instance of the kernel, which gives what the host hands the instance's memory
-/// to, asks for the imports where the kernel's code does not call them itself, and lets report (<see cref="Part"/>).
+/// and <see cref="Open"/> for each instance of the kernel, which gives what the host lets report, and, for a kernel
+/// whose assembly does not hold this type, hands the instance's memory to and asks for the imports
+/// (<see cref="Part"/>).
 /// </remarks>
 public static class KwEmu
 {
@@ -60,7 +61,7 @@ public static class KwEmu
             _seat = _cpu.NewSeat();
         }
 
-        /// <summary>The instantiated kernel: its memory.</summary>
+        /// <summary>The instantiated kernel's memory, for a kernel whose assembly does not hold this type (in the kernel's own assembly it has the kernel's, and this is not called).</summary>
         public void Attach(nint memory, ulong size) => _seat.Attach(memory, size);
 
         /// <summary>The functions of the imports, by their names, for a kernel whose code does not call them itself.</summary>
