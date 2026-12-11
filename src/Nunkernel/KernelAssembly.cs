@@ -78,7 +78,8 @@ public static class KernelAssembly
     /// <summary>
     /// The kernel's CPU for guest code in a saved assembly, where the two are one file (eng/update-kernel puts the
     /// CPU's assembly, kernel/cpu, into the kernel's): the hash of the sources it was built from (the constant
-    /// <c>Nunkernel.GuestCpu.KernelCpu.SourceHash</c>), read without loading the file. Null: the assembly holds none.
+    /// <c>SourceHash</c> that a part of a kernel's side has in its types, and nothing of the kernel's code or of
+    /// the runtime's), read without loading the file. Null: the assembly holds none.
     /// </summary>
     public static string? CpuSources(string assemblyPath)
     {
@@ -91,7 +92,6 @@ public static class KernelAssembly
             foreach (var handle in md.TypeDefinitions)
             {
                 var type = md.GetTypeDefinition(handle);
-                if (!md.StringComparer.Equals(type.Name, "KernelCpu") || !md.StringComparer.Equals(type.Namespace, "Nunkernel.GuestCpu")) continue;
                 foreach (var fieldHandle in type.GetFields())
                 {
                     var field = md.GetFieldDefinition(fieldHandle);

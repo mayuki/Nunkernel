@@ -24,7 +24,10 @@ interface, with none of kwemu's code, and is under GPL-2.0-or-later like kwemu.
 
 The kernel's Wasm and its CPU meet in `cpu/kw_emu.c`, which is linked into the kernel where upstream links kwemu
 (upstream's `KWEMU=`): each function of the contract is there a call of an import of the module `kw_emu`, and the
-imports are `cpu/`'s (`KernelCpu`). The kernel's own sources call the same ten functions as upstream's.
+imports are `cpu/`'s (`KernelCpu`). The kernel's own sources call the same ten functions as upstream's. It also
+has what the kernel's host and the kernel's CPU say to each other, as exports of the kernel (`kw_emu_option`,
+`kw_emu_text`, `kw_emu_close`, with a page of the kernel's memory for the words): a host knows the kernel by its
+imports and exports, and nothing of its CPU.
 
 The CPU is not in `unkernel.wasm`. It is built from `cpu/` as an assembly, `Nunkernel.Kernel.Cpu.dll`, and
 `eng/update-kernel` puts that assembly into the kernel's saved ones (`unkernel.cil.dll`, `unkernel.smp.cil.dll`):

@@ -10,18 +10,19 @@ namespace Nunkernel.GuestCpu;
 /// </summary>
 /// <remarks>
 /// The kernel's state is static fields of its assembly, one instance of the kernel to a load of the assembly, and
-/// so is this: the calls go to the seat that was made last in this load (<see cref="KernelCpu.NewSeat"/>), which
-/// whoever instantiates the kernel makes before the kernel runs.
+/// so is this: the calls go to the one seat of this load (<see cref="KernelCpu.Seat"/>), made at the first of them.
+/// Nobody outside the kernel makes or configures it. The kernel's host speaks with the kernel's CPU through the
+/// kernel, by the kernel's exports kw_emu_option, kw_emu_text and kw_emu_close (kernel/cpu/kw_emu.c), which are
+/// calls of the imports kw_option, kw_text and kw_close here.
 /// </remarks>
 /// <remarks>
-/// It is also what a host knows the kernel's CPU by, and all it knows: a host that runs kernels has no name of this
-/// assembly's in it. Where the kernel's assembly holds this type, the assembly itself says which type its imports
-/// of the module are calls of; where it does not, this assembly says it (the assembly's metadata
-/// "Nunkernel.ImportProvider": the module, "=", this type). What a host then asks of the type is the same of any
-/// such part of a kernel's side: <see cref="IsSupported"/>, <see cref="Unsupported"/>, <see cref="SourceHash"/>,
-/// and <see cref="Open"/> for each instance of the kernel, which gives what the host lets report, and, for a kernel
-/// whose assembly does not hold this type, hands the instance's memory to and asks for the imports
-/// (<see cref="Part"/>).
+/// A host that runs kernels has no name of this assembly's in it. Where the kernel's assembly holds this type, the
+/// assembly itself says which type its imports of the module are calls of, and a host asks the type only what it
+/// must know before it loads a kernel: <see cref="IsSupported"/>, <see cref="Unsupported"/> and
+/// <see cref="SourceHash"/>. Where the kernel is compiled when it starts and this is of an assembly beside the
+/// application, that assembly names the type (its metadata "Nunkernel.ImportProvider": the module, "=", this
+/// type), and a host also asks it for the imports' functions and gives it the instance's memory
+/// (<see cref="Open"/>), which the kernel's code and state do there in the kernel's own assembly.
 /// </remarks>
 public static class KwEmu
 {
@@ -37,55 +38,28 @@ public static class KwEmu
     public const string SourceHash = KernelCpu.SourceHash;
 
     /// <summary>
-    /// The CPU for one instance of the kernel, which is one CPU of a machine, made before the instance.
+    /// For one instance of a kernel whose assembly does not hold this type, made before the instance: the
+    /// functions of its imports of the module, and where its memory is said.
     /// </summary>
-    /// <param name="options">
-    /// By name: "instances", how many instances the machine may come to have (more than one: its CPUs' engines are
-    /// peers); "engine", what the engine makes of the guest's code (<see cref="KernelCpu.Engines"/>). Names that
-    /// are not known are another part's.
-    /// </param>
-    /// <param name="shared">For an instance after a machine's first: the first's <see cref="Part.Shared"/>.</param>
-    /// <exception cref="ArgumentException">An option's value is none of its values.</exception>
-    public static object Open(IReadOnlyDictionary<string, string> options, object? shared) => new Part(options, shared);
+    public static object Open() => new Part();
 
-    /// <summary>The CPU of one instance of the kernel, as a host has it.</summary>
-    public sealed class Part : IDisposable
+    /// <summary>The CPU of one instance of a kernel that is another assembly's, as a host binds it.</summary>
+    public sealed class Part
     {
-        private readonly KernelCpu _cpu;
-        private readonly KernelCpu.Seat _seat;
+        private readonly KernelCpu.Seat _seat = new();
 
-        internal Part(IReadOnlyDictionary<string, string> options, object? shared)
+        internal Part()
         {
-            bool several = shared is not null || (options.TryGetValue("instances", out string? count) && int.Parse(count) > 1);
-            _cpu = new KernelCpu(several, options.GetValueOrDefault("engine"), shared);
-            _seat = _cpu.NewSeat();
         }
 
-        /// <summary>The instantiated kernel's memory, for a kernel whose assembly does not hold this type (in the kernel's own assembly it has the kernel's, and this is not called).</summary>
+        /// <summary>The instantiated kernel's memory.</summary>
         public void Attach(nint memory, ulong size) => _seat.Attach(memory, size);
 
-        /// <summary>The functions of the imports, by their names, for a kernel whose code does not call them itself.</summary>
+        /// <summary>The functions of the imports, by their names.</summary>
         public IReadOnlyDictionary<string, Delegate> Imports => _seat.Imports;
-
-        /// <summary>What the machine's further instances are opened with; null: a machine of one.</summary>
-        public object? Shared => _cpu.Shared;
-
-        /// <summary>It in a few words.</summary>
-        public string Description => _cpu.Description;
-
-        /// <summary>What a log should say of it when it starts.</summary>
-        public string[] Notes => _cpu.Notes;
-
-        /// <summary>What it counts, by its own names.</summary>
-        public IReadOnlyDictionary<string, long> Counters => _cpu.Counters;
-
-        /// <summary>What it did, as lines for a log.</summary>
-        public string[] Report() => _cpu.Report();
-
-        public void Dispose() => _cpu.Dispose();
     }
 
-    private static KernelCpu.Seat Here => Seat ?? throw new InvalidOperationException("the kernel's CPU for guest code has no seat in this instance of the kernel (KernelCpu.NewSeat)");
+    private static KernelCpu.Seat Here => Seat ??= new();
 
 #pragma warning disable IDE1006 // (the names are the kernel's)
     public static void kw_cpu_init(long cpu, long size, int abi) => Here.CpuInit(cpu, size, abi);
@@ -97,5 +71,12 @@ public static class KwEmu
     public static long kw_isa_supported() => KernelCpu.Seat.IsaSupported();
     public static long kw_set_isa(long cpu, long isa) => Here.SetIsa(cpu, isa);
     public static void kw_host_reset(long cpu) => Here.Reset(cpu);
+    public static int kw_option(long words, long size) => Here.Option(words, size);
+    public static int kw_text(int kind, int index, long words, long size) => Here.Text(kind, index, words, size);
+    public static void kw_close()
+    {
+        Seat?.Close();
+        Seat = null;
+    }
 #pragma warning restore IDE1006
 }

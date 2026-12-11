@@ -1815,24 +1815,37 @@ GuestCpuIsOfTheKernelsAssembly`).
 - **A CPU's engine is its kernel's.** The kernel's state is static fields of its assembly, so each CPU of a
   machine is a load of the assembly, and now of the engine in it: `KwEmu`'s calls go to the seat of that load.
   What the CPUs of a machine share (new code announced to all, the lock of what no instruction of the host's
-  makes atomic) is made of the runtime's own types and handed from the first CPU's engine to the others'
-  (`KernelCpu.Shared`), since one load's types are not another's. Each CPU counts and reports for itself: the
-  host adds the counters up, and `-v` has the lines of the CPUs after the first as `cpu 1:`, `cpu 2:`.
+  makes atomic) is made of the runtime's own types, since one load's types are not another's, and the engines
+  find it themselves: the first engine of a machine keeps it for the process under the address of the kernel's
+  memory, which all of a machine's instances have and no other machine's, and the others take it from there.
+  Each CPU counts and reports for itself: the host adds the counters up, and `-v` has the lines of the CPUs
+  after the first as `cpu 1:`, `cpu 2:`.
 - **The engine uses the memory of the kernel it is in.** The kernel's compiled code has where its memory is in
   its assembly's state (`Wasm.State`: `Mem`, `MemSize`), and in that assembly the engine takes it from there at
   the kernel's first call (`KernelCpu.Seat.Memory`), as upstream's emulator uses the memory of the module it is
   in. The host tells it nothing. Only the engine beside a kernel compiled at start-up, which is another
   assembly's, is told by the host (`Attach`).
+- **The host speaks with it through the kernel.** A kernel's host knows the kernel by its imports and exports,
+  as upstream's does, and the engine is a part of the kernel: so what the two have to say goes by exports of
+  the kernel, which `kernel/cpu/kw_emu.c` has beside the contract's functions, as text in a page of the kernel's
+  memory (`kw_emu_words`). `kw_emu_option`: "name=value", something the machine was asked for ("engine" from
+  `--cpu-engine`; "instances", how many instances of the kernel there may come to be), before the kernel runs;
+  a value that is none of the name's is refused with why. `kw_emu_text(kind, index)`: a line of a kind, what
+  the engine is, what the log should say when it starts, what it did, what it counts ("name=number").
+  `kw_emu_close`: the instance runs no more, and the engine lets go of its code. Each is in the kernel a call of
+  an import of `kw_emu` (`kw_option`, `kw_text`, `kw_close`), which the engine answers like the contract's. The
+  engine is made at the first thing asked of it, by nobody outside the kernel, of what it was told until then.
 - **What the host knows of it.** No name of the engine's is in the host. It has a notion of a part of a kernel
   that the kernel's side brings and that answers one of the kernel's import modules (`KernelPart`), and finds
   one by what the kernel's files say: a saved assembly names the type its imports of a module are calls of, and
   that type is the part; else an assembly beside the application (`Nunkernel.Kernel.*.dll`) names the module and
-  the type in its metadata (`Nunkernel.ImportProvider`). What it asks of a part's type is the same of any, by
-  name and with the runtime's own types: whether the process can have it, a hash of its sources, and `Open` for
-  each instance of the kernel with the machine's options as strings ("instances", and "engine" from
-  `--cpu-engine`) and what the machine's first instance shares; of what that gives, a description, counters and a
-  report, and for a part beside the application `Attach` with the instance's memory and the imports' functions. `KwEmu` is that type here. An import module of the kernel that neither the host nor a
-  part answers stops the machine before it starts, with the module's name.
+  the type in its metadata (`Nunkernel.ImportProvider`). It speaks with a part by the kernel's exports named
+  after the import module (`M_words`, `M_option`, `M_text`, `M_close`), and a kernel that has a part and not
+  those exports does not start. What is left that it asks a part's type itself, by name, is what it must know
+  before it loads a kernel: whether the process can have the part, and a hash of its sources. For a part beside
+  the application it also does what it does for any import of a kernel compiled at start-up: it binds the
+  imports' functions and says where the instance's memory is (`Open`). An import module of the kernel that
+  neither the host nor a part answers stops the machine before it starts, with the module's name.
 
 Checked: the shell's workload with one CPU and two on each engine, by calls inside the assembly; an assembly
 saved for it and not put together is refused, and the kernel compiled; the compiler's tests with one for imports

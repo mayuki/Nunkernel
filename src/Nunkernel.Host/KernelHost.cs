@@ -213,18 +213,16 @@ public sealed class KernelHost : IDisposable
             if (Gpu is not null) _virtio.Add(Gpu);
         }
         // What the kernel's side brings of the kernel (KernelPart; the repository's kernel has its CPU for guest code
-        // so): opened with what the machine was asked for. Those of assemblies beside the application are opened
-        // here, for what is asked of them before the kernel starts; the kernel's own assembly may hold a part, and
-        // then that is the one (TakePartsOf)
+        // so). Those of assemblies beside the application are found here, for the kernel's imports; the kernel's
+        // own assembly may hold a part, and then that is the one (TakePartsOf). What the machine was asked for is
+        // said to a part through the kernel, when the kernel is instantiated (StartParts)
         _partOptions["instances"] = Cpus.ToString(System.Globalization.CultureInfo.InvariantCulture);
         if (options.CpuEngine != GuestCpuEngine.Default)
             _partOptions["engine"] = options.CpuEngine switch { GuestCpuEngine.Interpreter => "interpreter", GuestCpuEngine.IL => "il", _ => "jit" };
         foreach (var (name, provider) in KernelPart.Beside)
         {
             if (!module.FunctionImports.Any(f => f.Module == name) || !KernelPart.IsSupported(provider)) continue;
-            var part = new KernelPart(name, provider, _partOptions, shared: null, inKernel: false);
-            _parts.Add(part);
-            foreach (string note in part.Notes) Log($"[host] {note}");
+            _parts.Add(new KernelPart(name, provider, inKernel: false));
         }
         if (module.FunctionImports.Any(f => f.Module == "unkernel" && f.Name.StartsWith("kw_host_jit_", StringComparison.Ordinal)))
         {
@@ -269,16 +267,8 @@ public sealed class KernelHost : IDisposable
         foreach (var (name, provider) in kernel.StaticImports)
         {
             if (!KernelPart.IsSupported(provider)) throw new InvalidOperationException($"the kernel's part for its imports of \"{name}\" cannot run in this process: {KernelPart.Unsupported(provider)}");
-            string[] said = [];
-            if (_parts.Find(p => p.Module == name) is { } beside)
-            {
-                said = beside.Notes;
-                beside.Dispose();
-                _parts.Remove(beside);
-            }
-            var part = new KernelPart(name, provider, _partOptions, shared: null, inKernel: true);
-            _parts.Add(part);
-            foreach (string note in part.Notes.Except(said)) Log($"[host] {note}");
+            _parts.RemoveAll(p => p.Module == name);
+            _parts.Add(new KernelPart(name, provider, inKernel: true));
         }
     }
 
@@ -311,9 +301,20 @@ public sealed class KernelHost : IDisposable
         {
             bool inKernel = kernel.StaticImports.TryGetValue(first.Module, out Type? provider);
             if (!inKernel && !KernelPart.Beside.TryGetValue(first.Module, out provider)) continue;
-            own.Add(new KernelPart(first.Module, provider!, _partOptions, first.Shared, inKernel));
+            own.Add(new KernelPart(first.Module, provider!, inKernel));
         }
         return own;
+    }
+
+    /// <summary>The parts of an instance of the kernel that is there and has not run: each is told what the machine was asked for.</summary>
+    internal void StartParts(IEnumerable<KernelPart> parts, WasmInstance instance, bool log)
+    {
+        foreach (KernelPart part in parts)
+        {
+            part.Start(instance, _partOptions);
+            if (!log) continue;
+            foreach (string note in part.Notes) Log($"[host] {note}");
+        }
     }
 
     /// <summary>
@@ -495,7 +496,7 @@ public sealed class KernelHost : IDisposable
         StubMissingImports(imports);
 
         _instance = WasmInstance.Instantiate(compiled, imports);
-        foreach (KernelPart part in _parts) part.Attach(_instance);
+        StartParts(_parts, _instance, log: true);
         _irqAddr = (ulong)Convert.ToInt64(_instance.GetGlobal("wasm_host_irqs"));
         DeliverPendingIrqs();
         if (_instance.HasExport("linux_banner"))
@@ -1176,7 +1177,9 @@ public sealed class KernelHost : IDisposable
         foreach (var copy in _kernelCopies)
             if (await Task.WhenAny(copy, Task.Delay(Left())).ConfigureAwait(false) != copy) return Gave("a copy of the kernel is still being loaded");
 
-        // Nothing runs the kernel's code any more, on any CPU
+        // Nothing runs the kernel's code any more, on any CPU. The parts of the kernel's side let go while the
+        // kernel is still there to say it to them
+        foreach (KernelPart part in Secondaries.SelectMany(s => s.Parts).Concat(_parts)) part.Close();
         var kernels = new List<CompiledModule>();
         if (_compiled is not null) kernels.Add(_compiled);
         kernels.AddRange(_kernelCopies.Where(copy => copy.IsCompletedSuccessfully).Select(copy => copy.Result));
@@ -1185,7 +1188,6 @@ public sealed class KernelHost : IDisposable
             ReleaseState(kernel);
             if (_kernelAssemblyPath is { } path) KernelLoadContext.Return(kernel, path);
         }
-        foreach (KernelPart part in Secondaries.SelectMany(s => s.Parts).Concat(_parts)) part.Dispose();
         if (Gpu is null && !_shm.Enabled)
         {
             Volatile.Write(ref _irqAddr, 0); // a late interrupt from the host (console input) no longer writes the word

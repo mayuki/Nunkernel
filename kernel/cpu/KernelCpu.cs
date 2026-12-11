@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Mayuki Sawatari
 using System.Diagnostics;
+using System.Globalization;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace Nunkernel.GuestCpu;
 
@@ -25,11 +28,12 @@ public sealed record GuestCpuStatistics(CpuEngineStatistics Engine, long Runs, l
 /// <para>
 /// This is a part of the kernel, not of its host: it reads the kernel's structures (<c>struct kw_cpu</c>,
 /// <c>struct kw_regs</c>, the page tables), and it is under the kernel's license. A host has no reference to this
-/// assembly. Where the kernel's assembly holds this, the kernel's code calls it and it uses that kernel's memory, and
-/// a host only prints what it reports; beside a kernel compiled when it starts, a host gives it each instance's
-/// memory (<see cref="Seat.Attach"/>) and binds the kernel's imports to it. Everything a host
-/// uses is public and of types of the runtime's own, so that it can be found and called without this assembly's
-/// types.
+/// assembly, and says nothing to it but through the kernel: what a machine was asked for goes to it and what it
+/// reports comes from it as words in a page of the kernel's memory, by exports of the kernel
+/// (kernel/cpu/kw_emu.c; <see cref="Seat.Option"/>, <see cref="Seat.Text"/>, <see cref="Seat.Close"/>). Where the
+/// kernel's assembly holds this, the kernel's code calls it and it uses that kernel's memory. Beside a kernel
+/// compiled when it starts, a host binds the kernel's imports to it and gives it each instance's memory
+/// (<see cref="KwEmu.Open"/>).
 /// </para>
 /// <para>
 /// The kernel is built without kwemu (eng/build-kernel.sh): the functions of the contract are in it calls of
@@ -284,25 +288,135 @@ public sealed unsafe partial class KernelCpu : IDisposable
     public object? Shared => _options.Peers?.Shared;
 
     /// <summary>
-    /// A place for one instance of the kernel, which is one CPU of an SMP kernel: made before the instance, for its
-    /// imports. It is also the one the kernel's own code calls, where the kernel's assembly holds this type and its
-    /// imports of <see cref="ImportModule"/> are calls of <see cref="KwEmu"/>: an assembly's static state is one
-    /// instance's, and so is the seat.
+    /// One instance of the kernel, which is one CPU of an SMP kernel, and the CPU (<c>struct kw_cpu</c>) that its
+    /// threads run, one of them at a time. Nothing is given to it when it is made: what it is to be it is told by
+    /// the kernel's host through the kernel (<see cref="Option"/>), the kernel's memory it has from the kernel
+    /// (<see cref="Memory"/>), and the engines of the other CPUs of its machine it finds by that memory
+    /// (<see cref="Cpu"/>). Its CPU is made at the first thing that is asked of it.
     /// </summary>
-    public Seat NewSeat() => KwEmu.Seat = new(this);
-
-    /// <summary>One instance of the kernel, and the CPU (<c>struct kw_cpu</c>) that its threads run, one of them at a time.</summary>
     public sealed class Seat
     {
-        private readonly KernelCpu _host;
+        private KernelCpu? _host;
+        private readonly Dictionary<string, string> _asked = [];
+        private readonly string[]?[] _lines = new string[4][];
+        private string? _peersKey;
         private Core[] _cores = [];
         private Core? _last;
         internal byte* Mem;
         internal ulong MemSize;
 
-        internal Seat(KernelCpu host) => _host = host;
+        internal Seat()
+        {
+        }
 
-        internal bool Of(KernelCpu host) => _host == host;
+        /// <summary>
+        /// The CPU, made of what was asked for when something is first asked of it. With more instances of the
+        /// kernel than one, what the CPUs' engines share is kept for the process under the address of the kernel's
+        /// memory, which is the same for all of a machine's instances and no other machine's: of the runtime's own
+        /// types, since each instance has this type from its own load of the kernel's assembly.
+        /// </summary>
+        private KernelCpu Cpu()
+        {
+            if (_host is { } host) return host;
+            Memory();
+            string? engine = _asked.GetValueOrDefault("engine");
+            if (!_asked.TryGetValue("instances", out string? count) || int.Parse(count, CultureInfo.InvariantCulture) <= 1)
+                return _host = new KernelCpu(false, engine);
+            AppDomain all = AppDomain.CurrentDomain;
+            string key = $"Nunkernel.Kernel.Cpu.Peers@{(nint)Mem:x}";
+            lock (all)
+            {
+                // (what is shared, and how many CPUs have it)
+                object[]? known = all.GetData(key) as object[];
+                host = new KernelCpu(true, engine, known?[0]);
+                if (known is null) all.SetData(key, known = [host.Shared!, new StrongBox<int>()]);
+                ((StrongBox<int>)known[1]).Value++;
+                _peersKey = key;
+            }
+            return _host = host;
+        }
+
+        /// <summary>
+        /// kw_option: something the machine was asked for, "name=value" in the kernel's page for such words
+        /// (kernel/cpu/kw_emu.c), before the CPU is made. "engine": what the engine makes of the guest's code
+        /// (<see cref="Engines"/>); "instances": how many instances of the kernel the machine may come to have
+        /// (more than one: their CPUs' engines are peers). 0: taken, or a name of no use here; -1: no value of
+        /// that name, and the page has why.
+        /// </summary>
+        internal int Option(long words, long size)
+        {
+            Memory();
+            if (size <= 0 || (ulong)words > MemSize || (ulong)size > MemSize - (ulong)words) throw new InvalidOperationException($"kw_option: words of {size} bytes at {words:x}");
+            var page = new Span<byte>(Mem + words, (int)size);
+            int end = page.IndexOf((byte)0);
+            string text = Encoding.UTF8.GetString(page[..(end < 0 ? page.Length : end)]);
+            int eq = text.IndexOf('=');
+            string name = eq < 0 ? text : text[..eq], value = eq < 0 ? "" : text[(eq + 1)..];
+            string? wrong = name switch
+            {
+                "engine" when !Engines.Contains(value) => $"no such engine for guest code: {value} ({string.Join(", ", Engines)})",
+                "instances" when !int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out _) => $"not a number of instances: {value}",
+                "engine" or "instances" when _host is not null => $"the kernel's CPU is made, and its {name} is not to be changed",
+                _ => null,
+            };
+            if (wrong is not null)
+            {
+                Write(page, wrong);
+                return -1;
+            }
+            if (name is "engine" or "instances") _asked[name] = value;
+            return 0;
+        }
+
+        /// <summary>
+        /// kw_text: a line of a kind into the kernel's page for such words, and its length; -1: the kind has no
+        /// such line. The lines of a kind are made when its line 0 is asked for. Kinds: 0, what the CPU is
+        /// (<see cref="Description"/>); 1, what a log should say when it starts (<see cref="Notes"/>); 2, what it
+        /// did (<see cref="Report"/>); 3, what it counts, "name=number" (<see cref="Counters"/>).
+        /// </summary>
+        internal int Text(int kind, int index, long words, long size)
+        {
+            if ((uint)kind >= (uint)_lines.Length || index < 0) return -1;
+            KernelCpu cpu = Cpu();
+            if (size <= 0 || (ulong)words > MemSize || (ulong)size > MemSize - (ulong)words) throw new InvalidOperationException($"kw_text: words of {size} bytes at {words:x}");
+            if (index == 0)
+            {
+                _lines[kind] = kind switch
+                {
+                    0 => [cpu.Description],
+                    1 => cpu.Notes,
+                    2 => cpu.Report(),
+                    _ => [.. cpu.Counters.Select(c => string.Create(CultureInfo.InvariantCulture, $"{c.Key}={c.Value}"))],
+                };
+            }
+            if (_lines[kind] is not { } lines || index >= lines.Length) return -1;
+            return Write(new Span<byte>(Mem + words, (int)size), lines[index]);
+        }
+
+        // (as much of a text as the page holds, whole characters, and the zero byte after it)
+        private static int Write(Span<byte> page, string text)
+        {
+            Encoding.UTF8.GetEncoder().Convert(text, page[..^1], flush: true, out _, out int length, out _);
+            page[length] = 0;
+            return length;
+        }
+
+        /// <summary>kw_close: the instance runs no more, and the CPU lets go of what it holds outside the kernel's memory.</summary>
+        internal void Close()
+        {
+            if (_host is not { } host) return;
+            host.Dispose();
+            _host = null;
+            _cores = [];
+            _last = null;
+            if (_peersKey is not { } key) return;
+            AppDomain all = AppDomain.CurrentDomain;
+            lock (all)
+            {
+                if (all.GetData(key) is object[] known && --((StrongBox<int>)known[1]).Value == 0) all.SetData(key, null);
+            }
+            _peersKey = null;
+        }
 
         /// <summary>
         /// The functions of the contract, for the kernel's imports of <see cref="ImportModule"/>:
@@ -320,6 +434,9 @@ public sealed unsafe partial class KernelCpu : IDisposable
             ["kw_isa_supported"] = new Func<long>(IsaSupported),
             ["kw_set_isa"] = new Func<long, long, long>(SetIsa),
             ["kw_host_reset"] = new Action<long>(Reset),
+            ["kw_option"] = new Func<long, long, int>(Option),
+            ["kw_text"] = new Func<int, int, long, long, int>(Text),
+            ["kw_close"] = new Action(Close),
         };
 
         internal int Run(long cpu, long regs) => CoreOf(cpu, make: true)!.Run(regs);
@@ -388,10 +505,10 @@ public sealed unsafe partial class KernelCpu : IDisposable
             foreach (Core c in _cores)
                 if (c.Address == cpuAddress) return _last = c;
             if (!make) return null; // a CPU that has run no guest code yet has nothing to flush
-            Memory();
-            core = new Core(_host, this, cpuAddress);
+            KernelCpu host = Cpu();
+            core = new Core(host, this, cpuAddress);
             _cores = [.. _cores, core];
-            lock (_host._gate) _host._cores = [.. _host._cores, core];
+            lock (host._gate) host._cores = [.. host._cores, core];
             return _last = core;
         }
     }
@@ -401,7 +518,6 @@ public sealed unsafe partial class KernelCpu : IDisposable
         // (NUNKERNEL_CPU_DUMP=file: the first CPU's code, before the engines go)
         if (Environment.GetEnvironmentVariable("NUNKERNEL_CPU_DUMP") is { Length: > 0 } dump && _cores.Length > 0) _cores[0].Engine.DumpCode(dump);
         foreach (Core c in _cores) c.Engine.Dispose();
-        if (KwEmu.Seat is { } seat && seat.Of(this)) KwEmu.Seat = null;
     }
 
     /// <summary>One guest CPU: its engine, and what the engine knows of that CPU's address space.</summary>

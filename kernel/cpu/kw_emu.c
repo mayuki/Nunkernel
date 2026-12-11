@@ -78,6 +78,53 @@ void kw_host_reset(struct kw_cpu *cpu)
 }
 
 /*
+ * What the kernel's host and the kernel's CPU have to say to each other, as exports of the kernel: the host of a
+ * kernel knows the kernel by its imports and exports, and the CPU is a part of the kernel. The words go through
+ * one page of the kernel's memory, kw_emu_words, as text that ends with a zero byte (UTF-8); the host uses it for
+ * one instance of the kernel at a time (the CPUs of an SMP kernel are instances with the same memory, and so
+ * with the same page).
+ *
+ * kw_emu_option: the host has written "name=value", something the machine was asked for (which engine the CPU
+ * is, how many instances of the kernel there may come to be), before the kernel runs. 0: taken, or a name that
+ * this CPU has no use for; -1: not a value of that name, and the page has why.
+ *
+ * kw_emu_text: the CPU writes the index-th line of a kind into the page, and its length is returned; -1: the
+ * kind has no such line. The lines of a kind are made when its line 0 is asked for. Kinds: 0, what the CPU is,
+ * in a few words (one line); 1, what a log should say of it when it starts; 2, what it did so far, for a log;
+ * 3, what it counts, each line "name=number".
+ *
+ * kw_emu_close: the instance of the kernel runs no more, and its CPU lets go of what it holds outside the
+ * kernel's memory.
+ */
+#define KW_HOST(name) __attribute__((export_name(#name), used))
+
+static char words[4096];
+
+KW_EMU(kw_option) int32_t kw_emu_take_option(char *words, uint64_t size);
+KW_EMU(kw_text) int32_t kw_emu_give_text(uint32_t kind, uint32_t index, char *words, uint64_t size);
+KW_EMU(kw_close) void kw_emu_let_go(void);
+
+KW_HOST(kw_emu_words) char *kw_emu_words(void)
+{
+	return words;
+}
+
+KW_HOST(kw_emu_option) int32_t kw_emu_option(void)
+{
+	return kw_emu_take_option(words, sizeof(words));
+}
+
+KW_HOST(kw_emu_text) int32_t kw_emu_text(uint32_t kind, uint32_t index)
+{
+	return kw_emu_give_text(kind, index, words, sizeof(words));
+}
+
+KW_HOST(kw_emu_close) void kw_emu_close(void)
+{
+	kw_emu_let_go();
+}
+
+/*
  * For the kernel's profiler (kw_prof): which of kwemu's tiers saw the last stop, and the block that ran before
  * it. This CPU has no tiers of kwemu's to name.
  */

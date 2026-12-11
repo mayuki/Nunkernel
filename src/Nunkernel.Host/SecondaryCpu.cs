@@ -101,7 +101,7 @@ internal sealed class SecondaryCpu
             }
 
             var instance = WasmInstance.Instantiate(compiled, imports);
-            foreach (KernelPart part in _parts) part.Attach(instance);
+            _host.StartParts(_parts, instance, log: false);
             Volatile.Write(ref _tasks, new TaskSwitcher(instance.GetFunction<Action<long, long>>("ret_from_fork"), _host.OnTrap, _host.Fatal,
                 _options.TaskStackSize, _options.PlaceTasks, threads: _threads));
             if (_host.Result is not null) return;
