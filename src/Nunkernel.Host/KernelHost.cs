@@ -89,6 +89,12 @@ public sealed record KernelOptions
     /// nothing of virtio.
     /// </summary>
     public VirtioGpuOptions? Gpu { get; init; }
+    /// <summary>
+    /// Offer rlcdev over kwvirtio (<see cref="ManagedDeviceCollection"/>; docs/managed-devices.md): character devices of
+    /// the guest whose file operations <see cref="ManagedDevice"/>s answer. Null, the default, offers nothing. The
+    /// kernel needs the rlcdev driver.
+    /// </summary>
+    public ManagedDevicesOptions? ManagedDevices { get; init; }
     /// <summary>The guest's Ethernet device (kwnet), e.g. a <see cref="NetStack"/>; null for no network.</summary>
     public INetworkDevice? Network { get; init; }
     /// <summary>
@@ -106,8 +112,9 @@ public sealed record KernelOptions
     /// <summary>
     /// Resume this snapshot (<see cref="KernelHost.SnapshotAsync"/>) instead of booting: the same kernel build, the same
     /// disks unchanged (<see cref="DiskSnapshots.Mismatch"/>), the same devices configured (vsock, network with the same
-    /// MAC, shm; no graphics card) and the same number of CPUs. The memory size, command line and initramfs are the
-    /// snapshot's: <see cref="MemoryMiB"/>, <see cref="CommandLine"/> and <see cref="Initrd"/> do not apply.
+    /// MAC, shm; no graphics card, no managed devices) and the same number of CPUs. The memory size, command line and
+    /// initramfs are the snapshot's: <see cref="MemoryMiB"/>, <see cref="CommandLine"/> and <see cref="Initrd"/> do not
+    /// apply.
     /// </summary>
     public KernelSnapshot? Restore { get; init; }
 
@@ -211,6 +218,11 @@ public sealed class KernelHost : IDisposable
         {
             Gpu = VirtioGpu.TryCreate(gpu, () => Memory, Log);
             if (Gpu is not null) _virtio.Add(Gpu);
+        }
+        if (options.ManagedDevices is { } devices)
+        {
+            ManagedDevices = new ManagedDeviceCollection(devices, Log);
+            _virtio.Add(ManagedDevices.Transport);
         }
         // What the kernel's side brings of the kernel (KernelPart; the repository's kernel has its CPU for guest code
         // so). Those of assemblies beside the application are found here, for the kernel's imports; the kernel's
@@ -351,6 +363,9 @@ public sealed class KernelHost : IDisposable
     /// <summary>The virtio-gpu device, or null when the kernel is offered none (<see cref="KernelOptions.Gpu"/>).</summary>
     public VirtioGpu? Gpu { get; }
 
+    /// <summary>The nodes of rlcdev, or null when the kernel is offered none (<see cref="KernelOptions.ManagedDevices"/>).</summary>
+    public ManagedDeviceCollection? ManagedDevices { get; }
+
     /// <summary>The kernel has kwvirtio and asked for the host's virtio devices.</summary>
     internal bool VirtioProbed => _virtio.Probed;
 
@@ -386,6 +401,9 @@ public sealed class KernelHost : IDisposable
 
     /// <summary>The mounts a restore continued (<see cref="KernelOptions.RestoreMounts"/>), in the snapshot's order.</summary>
     internal IReadOnlyList<P9Export> RestoredMounts => _restoredMounts;
+
+    /// <summary>The host commands the guest has, for a snapshot (<see cref="VsockSnapshot.Commands"/>; set by Nunkernel's LinuxMachine). Called on a kernel thread at the snapshot point.</summary>
+    internal Func<IReadOnlyList<CommandSnapshot>>? CommandSnapshots { get; set; }
 
     internal void Trace(string message) => _options.Trace?.Invoke(message);
 
@@ -569,6 +587,7 @@ public sealed class KernelHost : IDisposable
         WakeCpu0();
         _vsockDevice.Close();
         Vsock?.Shutdown();
+        ManagedDevices?.Stop(result.Reason);
         _net.Close();
         _shm.Close();
         _wake.Set();
@@ -755,7 +774,7 @@ public sealed class KernelHost : IDisposable
     /// requests are in flight at that point, or if a disk cannot be in a snapshot; the kernel then runs on.
     /// </summary>
     /// <exception cref="InvalidOperationException">The kernel is not running, or a snapshot is in progress.</exception>
-    /// <exception cref="NotSupportedException">This kernel or machine cannot be in a snapshot (no <c>kw_resume</c>, or a graphics card).</exception>
+    /// <exception cref="NotSupportedException">This kernel or machine cannot be in a snapshot (no <c>kw_resume</c>, a graphics card, or managed devices).</exception>
     /// <exception cref="SnapshotException">A disk cannot be in a snapshot.</exception>
     public Task<KernelSnapshot> SnapshotAsync(SnapshotOptions? options = null, CancellationToken cancellationToken = default)
     {
@@ -764,6 +783,8 @@ public sealed class KernelHost : IDisposable
         if (!SupportsSnapshots) throw new NotSupportedException("snapshot: this kernel cannot resume one (no kw_resume)");
         // virtio-gpu keeps resources and 3D contexts on the host, which a snapshot does not save
         if (Gpu is not null) throw new NotSupportedException("snapshot: a machine with a graphics card cannot be in a snapshot");
+        // rlcdev's queues and the requests in flight are not in a snapshot yet (docs/managed-devices.md, Snapshots)
+        if (ManagedDevices is not null) throw new NotSupportedException("snapshot: a machine with managed devices cannot be in a snapshot");
         for (int i = 0; i < _options.Disks.Count; i++)
         {
             string? why = _options.Disks[i] is ISnapshotBlockDevice ? null : "it does not support snapshots";
@@ -873,7 +894,9 @@ public sealed class KernelHost : IDisposable
             Disks = disks,
             Devices = new DeviceSnapshots
             {
-                Vsock = _vsockDevice.SaveState() is { } vsock && mounts ? vsock with { Mounts = fileServer!.Save() } : _vsockDevice.SaveState(),
+                Vsock = _vsockDevice.SaveState() is { } vsock
+                    ? vsock with { Mounts = mounts ? fileServer!.Save() : vsock.Mounts, Commands = CommandSnapshots?.Invoke() ?? [] }
+                    : null,
                 Network = _net.SaveState(),
                 Shm = _shm.SaveState(),
             },
@@ -955,6 +978,7 @@ public sealed class KernelHost : IDisposable
         if (snapshot.Devices.Mismatch(_options.EnableVsock, network is not null, network is not null ? network.MacAddress : default, _options.EnableShm) is { } devices)
             throw new SnapshotException($"snapshot: {devices}");
         if (_options.Gpu is not null) throw new SnapshotException("snapshot: the snapshot has no graphics card, but this machine is given one");
+        if (_options.ManagedDevices is not null) throw new SnapshotException("snapshot: the snapshot has no managed devices, but this machine is given some");
         if (!SupportsSnapshots) throw new SnapshotException("snapshot: this kernel cannot resume one (no kw_resume)");
         var saved = snapshot.Devices.Vsock?.Mounts ?? [];
         foreach (var m in saved)

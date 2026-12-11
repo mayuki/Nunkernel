@@ -48,9 +48,11 @@ if ! git -C "$src" cat-file -e "$commit^{commit}" 2>/dev/null; then
 fi
 git -C "$src" -c advice.detachedHead=false checkout -q -f --detach "$commit"
 git -C "$src" clean -q -fd -e /vendor
+# (A patch that adds one of Linux's patches carries that patch's context lines, which git apply would call whitespace
+# errors.)
 for patch in "$root"/kernel/patches/*.patch; do
   echo "applying ${patch#"$root"/}"
-  git -C "$src" apply "$patch"
+  git -C "$src" apply --whitespace=nowarn "$patch"
 done
 
 # Upstream's build applies its series to Linux once and keeps the tree (the branch kw-arm64-user). After a bump

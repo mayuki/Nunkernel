@@ -84,6 +84,19 @@ internal sealed class VirtioDriver
         return head;
     }
 
+    /// <summary>Makes a chain of one writable buffer of <paramref name="size"/> bytes available (an empty buffer for the device to fill). Returns its head.</summary>
+    public ushort AddWritable(int queue, int size)
+    {
+        ushort head = _nextDescriptor[queue];
+        _nextDescriptor[queue] = (ushort)((head + 2) % QueueSize);
+        _memory.GetSpan(ResponseAt(head), size).Fill(0xEE);
+        Descriptor(queue, head, ResponseAt(head), size, DescWrite, 0);
+        ushort index = _memory.ReadU16(Avail(queue) + 2);
+        _memory.WriteU16(Avail(queue) + 4 + 2 * (ulong)(index % QueueSize), head);
+        _memory.WriteU16(Avail(queue) + 2, (ushort)(index + 1));
+        return head;
+    }
+
     public void Descriptor(int queue, int index, ulong address, int length, int flags, int next)
     {
         ulong d = Desc(queue) + 16 * (ulong)index;

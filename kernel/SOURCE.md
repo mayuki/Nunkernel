@@ -2,11 +2,11 @@
 
 | File | What | License |
 |---|---|---|
-| `unkernel.wasm` | The kernel Nunkernel runs: upstream unkernel's kernel, built from source without kwemu, upstream's emulator of the guest's CPU: the kernel's end of its contract with its CPU (`cpu/kw_emu.c`) is linked in kwemu's place. With the base initramfs, the command line and the data disk template of an upstream release, and the SMP kernel of the same build as a patch. The commits, the release and the SHA-256 are in [../upstream/manifest.json](../upstream/manifest.json) | GPL-2.0-only |
+| `unkernel.wasm` | The kernel Nunkernel runs: upstream unkernel's kernel, built from source without kwemu, upstream's emulator of the guest's CPU: the kernel's end of its contract with its CPU (`cpu/kw_emu.c`) is linked in kwemu's place; and with a driver of Nunkernel's own (`patches/`). With the base initramfs, the command line and the data disk template of an upstream release, and the SMP kernel of the same build as a patch. The commits, the release and the SHA-256 are in [../upstream/manifest.json](../upstream/manifest.json) | GPL-2.0-only |
 | `unkernel.cil.dll` | `unkernel.wasm` compiled to CIL by Nunkernel's compiler (`KernelAssembly.SaveAsync`, for a guarded memory, the functions too large for the JIT split), with the kernel's CPU of `cpu/` in the same assembly (`eng/update-kernel`) | GPL-2.0-only (the CPU's part GPL-2.0-or-later) |
 | `unkernel.smp.cil.dll` | The SMP kernel that `unkernel.wasm` carries as a patch (its custom section `unkernel.kernel.smp.kwpatch`, applied by `KernelPatch`), compiled to CIL the same way | GPL-2.0-only |
 | `cpu/` | The kernel's CPU for guest code, in source: Nunkernel's engine, which runs the guest's code where upstream's kernel has kwemu, built as `Nunkernel.Kernel.Cpu.dll`; and `cpu/kw_emu.c`, by which the kernel calls it | GPL-2.0-or-later |
-| `patches/` | Nunkernel's change to unkernel's sources, as a patch to the pinned commit: the size of a CPU's block | GPL-2.0-or-later, as the file of unkernel it changes |
+| `patches/` | Nunkernel's changes to unkernel's sources, as patches to the pinned commit: the size of a CPU's block, and a driver added to Linux (rlcdev) | GPL-2.0-or-later, as the file of unkernel it changes |
 | `COPYING` | The text of the GNU General Public License, version 2 | |
 
 The binaries are covered by the GNU General Public License, version 2 ([COPYING](COPYING)). See
@@ -38,12 +38,18 @@ assembly to be in.
 
 ## What is changed of upstream (`patches/`)
 
-One thing, in the contract's header: `0001` makes a CPU's block (`KW_CPU_SIZE`, which the kernel reserves in its
+Two things. In the contract's header, `0001` makes a CPU's block (`KW_CPU_SIZE`, which the kernel reserves in its
 memory for each CPU) one page where upstream has 9 MiB. kwemu keeps its TLBs, its decoded blocks and its JIT's
 tables there; this kernel's CPU keeps its own outside the kernel's memory and uses 144 bytes of the block (the
 public fields of `struct kw_cpu`, and the optional parts of the instruction set that the kernel left on, for a
-snapshot). The guest has the 9 MiB again, for each CPU. Linux, the base initramfs and everything else are as
-upstream has them.
+snapshot). The guest has the 9 MiB again, for each CPU.
+
+And `0007` adds a driver to Linux: rlcdev, the guest's side of managed devices
+([../docs/managed-devices.md](../docs/managed-devices.md)): character devices that the host names and whose file
+operations its C# code answers. It adds a patch to unkernel's Linux series (`kernel/patches/linux/`, after
+`kw_defconfig`) with the driver (`drivers/char/rlcdev.c`), its wire format (`include/uapi/linux/virtio_rlcdev.h`)
+and `CONFIG_RLCDEV=y`. The device is a virtio device of a private ID on kwvirtio; a host that does not offer it
+gets the kernel it had. Linux but that driver, the base initramfs and everything else are as upstream has them.
 
 Until the kernel was built without kwemu, `patches/` held six changes to kwemu itself (a larger nursery and block
 table, a later compile threshold, the interpreter's loop apart from its cold paths, a larger exec TLB, the next

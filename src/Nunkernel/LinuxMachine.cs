@@ -79,6 +79,13 @@ public sealed record LinuxMachineOptions
     /// </summary>
     public VirtioGpuOptions? Gpu { get; init; }
     /// <summary>
+    /// Offer rlcdev: character devices of the guest (<c>/dev/NAME</c>) whose open, read, write, ioctl, poll and close
+    /// <see cref="ManagedDevice"/>s answer (<see cref="LinuxMachine.ManagedDevices"/>; docs/managed-devices.md). The
+    /// nodes of <see cref="ManagedDevicesOptions.Devices"/> are there before the guest's init runs. Null, the default,
+    /// offers nothing. The kernel needs the rlcdev driver; a machine with managed devices cannot be in a snapshot yet.
+    /// </summary>
+    public ManagedDevicesOptions? ManagedDevices { get; init; }
+    /// <summary>
     /// The guest's Ethernet device, e.g. <c>new NetStack(new NetStackOptions { HostLoopback = true })</c> (a user-mode
     /// NAT: the guest is 10.0.2.15 and reaches what this process can reach). Null for no network. The caller keeps
     /// ownership and disposes it.
@@ -156,6 +163,17 @@ public sealed record LinuxMachineOptions
     /// mounts more).
     /// </summary>
     public IReadOnlyList<HostMount> RestoreMounts { get; init; } = [];
+
+    /// <summary>
+    /// Host commands: methods of the host that the guest runs as programs (<see cref="HostCommand"/>), served from the
+    /// start. Their names are in the guest's /run/kw/bin once its kwtty answers (<see cref="LinuxMachine.SpawnAsync"/>
+    /// and <see cref="LinuxMachine.ExecuteAsync"/> wait for that: <see cref="HostCommandTable.Ready"/>), and their paths
+    /// from the first process on where the initramfs can carry a link (in the base shell's root, or under a directory
+    /// that the kw layer above a distro's root has, such as /usr/bin or /usr/local/bin), else from the first sync.
+    /// With <see cref="Restore"/>, what the snapshot's guest had is replaced by these. Needs <see cref="EnableVsock"/>.
+    /// <see cref="LinuxMachine.Commands"/> adds and removes commands while the machine runs.
+    /// </summary>
+    public IReadOnlyList<HostCommand> Commands { get; init; } = [];
 }
 
 /// <summary>Statistics of the running kernel.</summary>
@@ -196,6 +214,10 @@ public sealed class LinuxMachine : IAsyncDisposable
     {
         _options = options;
         KernelPath = kernelPath;
+        if (options.Commands.Count > 0 && !options.EnableVsock)
+            throw new HostCommandException("ENODEV", "host commands need the vsock device (LinuxMachineOptions.EnableVsock)");
+        if (options.Commands.GroupBy(c => c.Name, StringComparer.Ordinal).FirstOrDefault(g => g.Count() > 1) is { } twice)
+            throw new ArgumentException($"two host commands are named {twice.Key}", nameof(options));
         // A restored machine runs on the snapshot's CPUs (each task is held on the CPU it ran on)
         int cpus = options.Restore?.Cpus ?? options.Cpus;
         var kernel = ParsedKernel.For(kernelPath, options);
@@ -240,7 +262,7 @@ public sealed class LinuxMachine : IAsyncDisposable
             Cpus = cpus,
             CommandLine = options.CommandLine,
             ExtraCommandLine = options.ExtraCommandLine,
-            Initrd = options.Initrd,
+            Initrd = WithBootLinks(module, options),
             ConsoleSize = options.ConsoleSize,
             ConsoleOutput = OnConsoleOutput,
             Log = options.Log ?? (_ => { }),
@@ -249,6 +271,7 @@ public sealed class LinuxMachine : IAsyncDisposable
             EnableVsock = options.EnableVsock,
             EnableShm = options.EnableShm,
             Gpu = options.Gpu,
+            ManagedDevices = options.ManagedDevices,
             Network = options.Network,
             CpuEngine = options.CpuEngine,
             SplitKernelFunctions = options.SplitKernelFunctions,
@@ -257,6 +280,36 @@ public sealed class LinuxMachine : IAsyncDisposable
             Restore = options.Restore,
             RestoreMounts = options.RestoreMounts,
         });
+        Commands = new HostCommandTable(this, _host.Vsock, options.Log);
+        try
+        {
+            Commands.Initialize(options.Commands, options.Restore?.Devices.Vsock);
+        }
+        catch
+        {
+            _host.Dispose();
+            foreach (var d in _ownedDisks) d.Dispose();
+            throw;
+        }
+        _host.CommandSnapshots = Commands.Save;
+    }
+
+    /// <summary>
+    /// The initramfs to boot: the given or bundled one, with the boot links of the commands' paths appended
+    /// (<see cref="HostCommandTable.BuildBootLinks"/>). A restore unpacks none.
+    /// </summary>
+    private static byte[]? WithBootLinks(WasmModule module, LinuxMachineOptions options)
+    {
+        if (options.Restore is not null || !options.Commands.Any(c => c.Paths.Count > 0) || options.Initrd is { Length: 0 }) return options.Initrd;
+        var bundled = KernelHost.GetBundledBoot(module);
+        if ((options.Initrd ?? bundled.Initrd) is not { Length: > 0 } initrd) return options.Initrd;
+        // The base shell's root is the initramfs; a distro's is an overlay with the initramfs's kw layer above it
+        string cmdline = $"{options.CommandLine ?? bundled.CommandLine} {options.ExtraCommandLine}";
+        bool baseRoot = options.DistroImage is null || cmdline.Split(' ', StringSplitOptions.RemoveEmptyEntries).Contains("kw.root=base");
+        if (HostCommandTable.BuildBootLinks(initrd, options.Commands, baseRoot, out var linked) is not { } links) return options.Initrd;
+        options.Trace?.Invoke($"[host] host commands: links at boot for {string.Join(", ", linked)}");
+        // The next archive starts on a 4-byte boundary (the kernel skips the zeros between archives)
+        return [.. initrd, .. new byte[(4 - initrd.Length % 4) % 4], .. links];
     }
 
     /// <summary>Loads the kernel (<see cref="StartAsync"/> compiles and starts it).</summary>
@@ -406,7 +459,9 @@ public sealed class LinuxMachine : IAsyncDisposable
         {
             if (_state == LinuxMachineState.Starting) _state = LinuxMachineState.Running;
         }
+        Commands.OnStarted();
         StateChanged?.Invoke(this, LinuxMachineState.Running);
+        if (_host.ManagedDevices is { } devices && _host.Vsock is { } vsock) _ = WatchManagedDevicesAsync(devices, vsock);
         _ = exited.ContinueWith(t => Complete(t.Result), CancellationToken.None,
             TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
@@ -420,7 +475,7 @@ public sealed class LinuxMachine : IAsyncDisposable
     /// <see cref="LinuxMachineOptions.Restore"/> resumes it in a new machine.
     /// </summary>
     /// <exception cref="InvalidOperationException">The machine is not running, or a snapshot is in progress.</exception>
-    /// <exception cref="NotSupportedException">The machine cannot be in a snapshot (a graphics card, or a kernel without kw_resume).</exception>
+    /// <exception cref="NotSupportedException">The machine cannot be in a snapshot (a graphics card, managed devices, or a kernel without kw_resume).</exception>
     /// <exception cref="SnapshotException">The snapshot failed (a disk that cannot be in one, a task that did not park, I/O in flight); the machine runs on.</exception>
     public Task<KernelSnapshot> SnapshotAsync(SnapshotOptions? options = null, CancellationToken cancellationToken = default)
     {
@@ -475,6 +530,8 @@ public sealed class LinuxMachine : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         if (!_completion.Task.IsCompleted) await StopAsync().ConfigureAwait(false);
+        // Handlers of host commands see Aborted; they hold nothing of the machine but their context
+        await Commands.DrainAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
         await _host.TearDownAsync().ConfigureAwait(false);
         _host.Dispose();
         // A request still running fails with EIO; the kernel is gone anyway
@@ -547,18 +604,79 @@ public sealed class LinuxMachine : IAsyncDisposable
     /// <summary>The virtio-gpu device, or null when the guest is offered none (<see cref="LinuxMachineOptions.Gpu"/>).</summary>
     public VirtioGpu? Gpu => _host.Gpu;
 
+    /// <summary>
+    /// The guest's nodes served by this machine (<see cref="ManagedDeviceCollection.AddAsync(ManagedDeviceDefinition, CancellationToken)"/>
+    /// adds one while it runs), or null without <see cref="LinuxMachineOptions.ManagedDevices"/>.
+    /// </summary>
+    public ManagedDeviceCollection? ManagedDevices => _host.ManagedDevices;
+
+    /// <summary>
+    /// Tells <see cref="ManagedDevices"/> when the guest's user space is up without its driver: the guest's kwtty
+    /// server taking a connection means init has run, and built-in drivers bind during the initcalls before it, so a
+    /// kernel whose rlcdev has not started by then has none. Nothing is tried once the driver has started.
+    /// </summary>
+    private async Task WatchManagedDevicesAsync(ManagedDeviceCollection devices, VsockHost vsock)
+    {
+        var ended = _completion.Task;
+        try
+        {
+            if (await Task.WhenAny(vsock.Ready, devices.Ready, ended).ConfigureAwait(false) != vsock.Ready || !vsock.Ready.IsCompletedSuccessfully) return;
+            while (!devices.Ready.IsCompleted && !ended.IsCompleted)
+            {
+                try
+                {
+                    var connection = await vsock.ConnectAsync(Kwtty.Port, TimeSpan.FromSeconds(30)).ConfigureAwait(false);
+                    connection.Close();
+                    devices.UserSpaceStarted();
+                    return;
+                }
+                catch (VsockException ex) when (ex.Code == "ECONNREFUSED")
+                {
+                    // Not listening yet: the guest boots
+                    await Task.WhenAny(Task.Delay(100), devices.Ready, ended).ConfigureAwait(false);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _options.Trace?.Invoke($"[host] managed devices: the guest's user space was not seen ({ex.Message})");
+        }
+    }
+
     private VsockHost RequireVsock()
         => _host.Vsock ?? throw new InvalidOperationException("guest programs need the vsock device (LinuxMachineOptions.EnableVsock)");
 
+    /// <summary>The machine's host commands (<see cref="LinuxMachineOptions.Commands"/>): add and remove them while it runs.</summary>
+    public HostCommandTable Commands { get; }
+
     /// <summary>
     /// Starts <paramref name="file"/> (looked up in PATH unless it contains '/') in the guest on pipes, through the
-    /// guest's kwtty server. Waits for the server while the guest boots (<see cref="GuestProcessOptions.ConnectTimeout"/>).
+    /// guest's kwtty server. Waits for the server while the guest boots (<see cref="GuestProcessOptions.ConnectTimeout"/>),
+    /// and for the host commands the machine started with (<see cref="HostCommandTable.Ready"/>).
     /// </summary>
     /// <exception cref="GuestProcessException">The program could not be started (EREMOTE carries the guest's message).</exception>
+    /// <exception cref="HostCommandException">The host commands the machine started with could not be put into the guest (thrown to the calls that waited for them).</exception>
     public Task<GuestProcess> SpawnAsync(string file, IEnumerable<string>? args = null, GuestProcessOptions? options = null, CancellationToken cancellationToken = default)
     {
         if (State is not (LinuxMachineState.Starting or LinuxMachineState.Running)) throw new InvalidOperationException($"the machine is {State}");
-        return GuestProcess.StartAsync(RequireVsock(), file, [.. args ?? []], options ?? new GuestProcessOptions(), cancellationToken);
+        var vsock = RequireVsock();
+        string[] argv = [.. args ?? []];
+        options ??= new GuestProcessOptions();
+        if (Commands.Ready.IsCompleted) return GuestProcess.StartAsync(vsock, file, argv, options, cancellationToken);
+        return WaitThenSpawnAsync();
+
+        async Task<GuestProcess> WaitThenSpawnAsync()
+        {
+            await Commands.WaitReadyAsync(cancellationToken).ConfigureAwait(false);
+            return await GuestProcess.StartAsync(vsock, file, argv, options, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary><see cref="SpawnAsync"/> without waiting for the host commands (for the machine's own work in the guest).</summary>
+    private Task<GuestProcess> SpawnCoreAsync(string file, IEnumerable<string>? args, GuestProcessOptions options, CancellationToken cancellationToken)
+    {
+        if (State is not (LinuxMachineState.Starting or LinuxMachineState.Running)) throw new InvalidOperationException($"the machine is {State}");
+        return GuestProcess.StartAsync(RequireVsock(), file, [.. args ?? []], options, cancellationToken);
     }
 
     /// <summary>
@@ -570,6 +688,7 @@ public sealed class LinuxMachine : IAsyncDisposable
     {
         if (State is not (LinuxMachineState.Starting or LinuxMachineState.Running)) throw new InvalidOperationException($"the machine is {State}");
         var vsock = RequireVsock();
+        await Commands.WaitReadyAsync(cancellationToken).ConfigureAwait(false);
         VsockConnection connection;
         Kwtty.FrameReader reader;
         Kwtty.OpenedInfo opened;
@@ -643,7 +762,7 @@ public sealed class LinuxMachine : IAsyncDisposable
         try
         {
             string[] args = readOnly ? ["9p", export.Name, guestPath, "ro"] : ["9p", export.Name, guestPath];
-            var r = await ExecuteAsync("/usr/bin/kwbox", args, new GuestProcessOptions { User = "root", Timeout = TimeSpan.FromSeconds(60) }, cancellationToken).ConfigureAwait(false);
+            var r = await ExecuteCoreAsync("/usr/bin/kwbox", args, new GuestProcessOptions { User = "root", Timeout = TimeSpan.FromSeconds(60) }, cancellationToken).ConfigureAwait(false);
             if (r.ExitCode != 0)
             {
                 // kw9p's last line is "kw9p: what: text (errno N)"
@@ -668,10 +787,14 @@ public sealed class LinuxMachine : IAsyncDisposable
 
     /// <summary>Runs a guest program to completion and collects its output and exit status.</summary>
     /// <exception cref="TimeoutException">It ran longer than <see cref="GuestProcessOptions.Timeout"/> (it was killed).</exception>
-    public async Task<GuestExecResult> ExecuteAsync(string file, IEnumerable<string>? args = null, GuestProcessOptions? options = null, CancellationToken cancellationToken = default)
+    public Task<GuestExecResult> ExecuteAsync(string file, IEnumerable<string>? args = null, GuestProcessOptions? options = null, CancellationToken cancellationToken = default)
+        => ExecuteCoreAsync(file, args, options, cancellationToken, waitForCommands: true);
+
+    /// <summary><see cref="ExecuteAsync"/>; the machine's own work in the guest does not wait for the host commands.</summary>
+    internal async Task<GuestExecResult> ExecuteCoreAsync(string file, IEnumerable<string>? args, GuestProcessOptions? options, CancellationToken cancellationToken, bool waitForCommands = false)
     {
         options ??= new GuestProcessOptions();
-        await using var process = await SpawnAsync(file, args, options, cancellationToken).ConfigureAwait(false);
+        await using var process = await (waitForCommands ? SpawnAsync(file, args, options, cancellationToken) : SpawnCoreAsync(file, args, options, cancellationToken)).ConfigureAwait(false);
         var stdout = new MemoryStream();
         var stderr = new MemoryStream();
         var copyOut = process.StandardOutput.CopyToAsync(stdout, cancellationToken);
@@ -803,6 +926,7 @@ public sealed class LinuxMachine : IAsyncDisposable
             changed = _consoleChanged;
             _consoleChanged = new(TaskCreationOptions.RunContinuationsAsynchronously);
         }
+        Commands.Shutdown();
         _completion.TrySetResult(result);
         changed.TrySetResult(); // wake console waiters so that they see the exit
         StateChanged?.Invoke(this, state);
