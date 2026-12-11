@@ -2125,6 +2125,75 @@ it):
    elsewhere leaves both stacks as they are. That is the tenth back, and needs a CPU with shadow stacks to be
    tried on, which the machine of these measurements does not show.
 
+### Where the machine code stands, and what to take up next
+
+A note for after the merge: what the engine's machine code (`--cpu-engine jit`) takes beside the host's own, on
+the Xeon of these measurements, and the candidates in the order they look worth taking up. Nothing below is
+built.
+
+**Beside the host.** The same programs as x64 binaries on the host itself, once each (a real arm64 machine was
+not at hand, so this is the host's own instruction set against the guest's translated):
+
+| | The host's own | The engine's machine code | Times |
+|---|---|---|---|
+| `kb`, no kernel (`eng/a64x`) | 0.84 s | 1.74 to 1.81 s (1.44 s at a fixed offset, no TLB) | 2.1 |
+| Node.js's script, all of it | 2.7 s | 14.1 s | 5.2 |
+| its JavaScript, second and third run | 0.17 s | 0.72 to 0.76 s | 4.3 |
+| zlib, crypto | 0.65 s, 0.14 s | 2.06 s, 0.45 s | 3.2, 3.3 |
+| `npm ls` | 0.81 s | 5.26 s | 6.5 |
+| `node --version` | 0.007 s | 0.28 s | 40 |
+| The SDK's script | 6.8 s (The same workload on QEMU: four cores) | 45.9 s | 6.7 |
+
+**Where the time is.** Node.js's script, the samples of the threads that run the guest (`perf record -e
+cpu-clock`, 51,551 of them): 67% in generated code, 11% the engine's own work (making blocks, looking them up,
+the ways in and out, with the dictionaries under it), 9% the guest's kernel (half in the precompiled image,
+half compiled by the runtime), 7% the host's kernel (threads handed to each other, pages cleared), 6% the rest.
+The runtime's JIT is another tenth of the process, on a thread of its own.
+
+A guest instruction's time grows with the program: 0.40 ns in the shell's workloads, 0.69 ns in Node.js's
+script, 0.83 ns in the browser's, 1.45 ns in the SDK's (`kw_run` by the instructions in blocks, so with the
+translating and the ways out in it). Generated code is eight times the guest's (the SDK's script: 378 MiB of
+code and 194 MiB of stubs for 11.3 M instructions), and what that costs in the host's caches is not measured:
+this host has no counters.
+
+**How often code is reached** (Node.js's script, blocks made as CIL with `NUNKERNEL_CPU_IL_HOT` at 0, 2, 4, 16
+and 64, which makes a block at so many arrivals): 2.50 M instructions have a block made at the first arrival,
+2.12 M at the second, 1.85 M at the fourth, 1.35 M at the sixteenth, 0.98 M at the sixty-fourth. So 46% of what
+the machine code translates is reached fewer than 16 times and 61% fewer than 64, and translating is 11 to 12%
+of the three large scripts (1.5 s of 14.1, 5.7 s of 45.9, 3.2 s of 29.8), 0.5 µs an instruction, where the
+interpreter now takes 5 ns to run one.
+
+**Candidates**, with what each might give on an x64 host:
+
+1. *Code that is cold run by the interpreter, and translated when it is hot*, as blocks made as CIL have it
+   (`IlHot`). 3 to 6% of the large scripts, and less memory for code. What it needs beside the count: the way
+   from generated code to the interpreter and back must not cost what a way out costs now (0.2 to 0.7 µs:
+   Leaving generated code), or a block reached sixteen times is dearer interpreted than translated.
+2. *A faster translator*: 0.5 µs an instruction is much for one pass. Twice as fast would be 5% or so. Not
+   profiled since the engine was first measured.
+3. *Fewer ways out of generated code* (What is left, 2 and 3): the browser's script still has 7.0 M, 3.8 M of
+   them TLB fills, and 13 M entries brought back at 14,600 changes of the address space. 5 to 10% there, a few
+   percent elsewhere.
+4. *Denser generated code*, if the caches are what the large programs wait for. To be measured first, on a
+   machine with counters (`perf stat -e instructions:u,cycles:u,branch-misses:u,L1-icache-load-misses:u,
+   iTLB-load-misses:u,L1-dcache-load-misses:u,dTLB-load-misses:u` around a run with `--cpu-engine jit`).
+5. *The guest's memory by the host's own page tables*, with no TLB in generated code (What is left, 1): a
+   fifth of the time of code that computes (`kb`: 1.74 s to 1.44 s). Another engine: mappings kept for every
+   address space, faults taken as the host's signals, and each host's own way of both.
+6. *An arm64 host* (An arm64 host, below): the one place where the guest's code can come near what a real
+   machine gives, by instructions copied and, above that, by the host's hypervisor.
+
+1 to 3 together are 20 to 30% at best, with the engine as it is designed; 5 is the only one that changes what
+a guest instruction costs in code that stays hot, and 6 the only one that takes away the cost of translating
+between instruction sets. Which to take first depends on what is to be faster: programs that start often
+(builds, short commands) gain by 1 and 2, programs that run long by 5.
+
+The interpreter (`--cpu-engine interpreter`) has its own list, shorter: a compare and the conditional branch
+after it as one op (3 to 4%, and an op that depends on two words), the check of an op's kind against the
+number of kinds (1 to 2%), the look into the TLB (1 to 2%). And one thing not explained: Node.js's script ended
+its crypto step with a fault once in some sixty runs (The interpreter on a decoded form); the guest's kernel
+logs where such a fault was (`dmesg`: the library and the offset), which is what to look at if it comes again.
+
 ## An arm64 host
 
 Built as the engine's second back end, to its first stage. The machine of this document's measurements is not
