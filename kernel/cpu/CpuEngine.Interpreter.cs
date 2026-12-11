@@ -506,6 +506,7 @@ public sealed unsafe partial class CpuEngine
     /// The interpreter's loop: the instructions from <see cref="Lap.At"/> on, by their decoded forms. It calls
     /// nothing, so that what it goes by stays in registers from one instruction to the next.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static Why Loop(ulong* x, byte* state, Lap* lap)
     {
         byte* at = lap->At;
@@ -514,6 +515,7 @@ public sealed unsafe partial class CpuEngine
         ulong target;
         int left = lap->Left;
         nint by, isTaken;
+        Op* op;
         Why why = Why.Done;
         if (lap->Jump)
         {
@@ -522,379 +524,989 @@ public sealed unsafe partial class CpuEngine
             goto taken;
         }
     top:
-        Op* op = (Op*)(toOp + ((nint)at << 2));
-        switch ((Kind)op->Kind)
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.None: goto None_; case Kind.End: goto End_; case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adr: goto Adr_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.AddsImm64: goto AddsImm64_; case Kind.AddsImm32: goto AddsImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmnImm64: goto CmnImm64_; case Kind.CmnImm32: goto CmnImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm64: goto OrrImm64_; case Kind.OrrImm32: goto OrrImm32_; case Kind.EorImm64: goto EorImm64_; case Kind.EorImm32: goto EorImm32_; case Kind.AndsImm64: goto AndsImm64_; case Kind.AndsImm32: goto AndsImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.TstImm32: goto TstImm32_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Sbfm32: goto Sbfm32_; case Kind.Bfm64: goto Bfm64_; case Kind.Bfm32: goto Bfm32_; case Kind.Extr64: goto Extr64_; case Kind.Extr32: goto Extr32_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Neg64: goto Neg64_; case Kind.Neg32: goto Neg32_; case Kind.Adds64: goto Adds64_; case Kind.Adds32: goto Adds32_; case Kind.Subs64: goto Subs64_; case Kind.Subs32: goto Subs32_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.AddExt64: goto AddExt64_; case Kind.SubExt64: goto SubExt64_; case Kind.CmpExt64: goto CmpExt64_; case Kind.And64: goto And64_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Eor64: goto Eor64_; case Kind.Eor32: goto Eor32_; case Kind.Ands64: goto Ands64_; case Kind.Ands32: goto Ands32_; case Kind.Tst64: goto Tst64_; case Kind.Tst32: goto Tst32_; case Kind.Csel64: goto Csel64_; case Kind.Csel32: goto Csel32_; case Kind.Csinc64: goto Csinc64_; case Kind.Csinc32: goto Csinc32_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.CcmpReg64: goto CcmpReg64_; case Kind.CcmpReg32: goto CcmpReg32_; case Kind.Mul64: goto Mul64_; case Kind.Mul32: goto Mul32_; case Kind.Madd64: goto Madd64_; case Kind.Madd32: goto Madd32_; case Kind.Umull: goto Umull_; case Kind.Smull: goto Smull_; case Kind.Lslv64: goto Lslv64_; case Kind.Lslv32: goto Lslv32_; case Kind.Lsrv64: goto Lsrv64_; case Kind.Lsrv32: goto Lsrv32_; case Kind.Clz64: goto Clz64_; case Kind.Clz32: goto Clz32_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.LdS32: goto LdS32_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.StR64: goto StR64_; case Kind.StR32: goto StR32_; case Kind.StR16: goto StR16_; case Kind.StR8: goto StR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.StpZ64: goto StpZ64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPost64: goto StpPost64_; case Kind.LdpPre64: goto LdpPre64_; case Kind.StpPre64: goto StpPre64_; case Kind.LdV32: goto LdV32_; case Kind.LdV64: goto LdV64_; case Kind.LdV128: goto LdV128_; case Kind.StV32: goto StV32_; case Kind.StV64: goto StV64_; case Kind.StV128: goto StV128_; case Kind.LdpV64: goto LdpV64_; case Kind.StpV64: goto StpV64_; case Kind.LdpV128: goto LdpV128_; case Kind.StpV128: goto StpV128_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; case Kind.Br: goto Br_; case Kind.Blr: goto Blr_; case Kind.MrsTpidr: goto MrsTpidr_; case Kind.MsrTpidr: goto MsrTpidr_; case Kind.MrsFpcr: goto MrsFpcr_; case Kind.FmovXD: goto FmovXD_; case Kind.FmovWS: goto FmovWS_; case Kind.FmovDX: goto FmovDX_; case Kind.FmovSW: goto FmovSW_; case Kind.LdLit64: goto LdLit64_; case Kind.LdLit32: goto LdLit32_; case Kind.LdLitS32: goto LdLitS32_; case Kind.LdS16: goto LdS16_; case Kind.LdS8: goto LdS8_; case Kind.LdS16W: goto LdS16W_; case Kind.LdS8W: goto LdS8W_; case Kind.LdRS32: goto LdRS32_; case Kind.LdRS16: goto LdRS16_; case Kind.LdRS8: goto LdRS8_; case Kind.LdRS16W: goto LdRS16W_; case Kind.LdRS8W: goto LdRS8W_; case Kind.Ldp32: goto Ldp32_; case Kind.Stp32: goto Stp32_; case Kind.LdRV32: goto LdRV32_; case Kind.LdRV64: goto LdRV64_; case Kind.LdRV128: goto LdRV128_; case Kind.StRV32: goto StRV32_; case Kind.StRV64: goto StRV64_; case Kind.StRV128: goto StRV128_; case Kind.MovOp64: goto MovOp64_; case Kind.MovOp32: goto MovOp32_; case Kind.AddOp64: goto AddOp64_; case Kind.AddOp32: goto AddOp32_; case Kind.SubOp64: goto SubOp64_; case Kind.SubOp32: goto SubOp32_; case Kind.CmpOp64: goto CmpOp64_; case Kind.CmpOp32: goto CmpOp32_; case Kind.Cmn64: goto Cmn64_; case Kind.Cmn32: goto Cmn32_; case Kind.AddExt32: goto AddExt32_; case Kind.SubExt32: goto SubExt32_; case Kind.CmpExt32: goto CmpExt32_; case Kind.CselG64: goto CselG64_; case Kind.CselG32: goto CselG32_; case Kind.CcmnImm64: goto CcmnImm64_; case Kind.CcmnImm32: goto CcmnImm32_; case Kind.CcmnReg64: goto CcmnReg64_; case Kind.CcmnReg32: goto CcmnReg32_; case Kind.Msub64: goto Msub64_; case Kind.Msub32: goto Msub32_; case Kind.Umaddl: goto Umaddl_; case Kind.Smaddl: goto Smaddl_; case Kind.Umulh: goto Umulh_; case Kind.Smulh: goto Smulh_; case Kind.Asrv64: goto Asrv64_; case Kind.Asrv32: goto Asrv32_; case Kind.Udiv64: goto Udiv64_; case Kind.Udiv32: goto Udiv32_; case Kind.Sdiv64: goto Sdiv64_; case Kind.Sdiv32: goto Sdiv32_; case Kind.Rbit64: goto Rbit64_; case Kind.Rbit32: goto Rbit32_; case Kind.Rev64: goto Rev64_; case Kind.Rev32: goto Rev32_; case Kind.LdAr64: goto LdAr64_; case Kind.LdAr32: goto LdAr32_; case Kind.LdAr16: goto LdAr16_; case Kind.LdAr8: goto LdAr8_; case Kind.StLr64: goto StLr64_; case Kind.StLr32: goto StLr32_; case Kind.StLr16: goto StLr16_; case Kind.StLr8: goto StLr8_; default: why = Why.Slow; goto back; }
+    None_:
         {
-            case Kind.None:
                 why = Why.Decode;
                 goto back;
-            case Kind.End:
+        }
+    End_:
+        {
                 goto ended;
-
-            case Kind.Nop:
-                break;
+        }
+    Nop_:
+        {
+                goto Nop_n;
 
             // ---- constants and moves ----
-            case Kind.MovImm: x[op->A] = (ulong)op->Imm; break;
-            case Kind.Mov64: x[op->A] = x[op->B]; break;
-            case Kind.Mov32: x[op->A] = (uint)x[op->B]; break;
-            case Kind.Movk64: x[op->A] = (x[op->A] & ~(0xFFFFUL << op->B)) | (ulong)op->Imm; break;
-            case Kind.Movk32: x[op->A] = (uint)((x[op->A] & ~(0xFFFFUL << op->B)) | (ulong)op->Imm); break;
-            case Kind.Adr: x[op->A] = (ulong)((nint)at + toPc + (nint)op->Imm); break;
-            case Kind.Adrp: x[op->A] = (ulong)((nint)lap->Source + toPc + (nint)op->Imm); break;
+        }
+    Nop_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    MovImm_:
+        { x[op->A] = (ulong)op->Imm; goto MovImm_n;
+        }
+    MovImm_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    Mov64_:
+        { x[op->A] = x[op->B]; goto Mov64_n;
+        }
+    Mov64_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    Mov32_:
+        { x[op->A] = (uint)x[op->B]; goto Mov32_n;
+        }
+    Mov32_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    Movk64_:
+        { x[op->A] = (x[op->A] & ~(0xFFFFUL << op->B)) | (ulong)op->Imm; goto Movk64_n;
+        }
+    Movk64_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    Movk32_:
+        { x[op->A] = (uint)((x[op->A] & ~(0xFFFFUL << op->B)) | (ulong)op->Imm); goto Movk32_n;
+        }
+    Movk32_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    Adr_:
+        { x[op->A] = (ulong)((nint)at + toPc + (nint)op->Imm); goto Adr_n;
+        }
+    Adr_n:
+        goto next;
+    Adrp_:
+        { x[op->A] = (ulong)((nint)lap->Source + toPc + (nint)op->Imm); goto Adrp_n;
 
             // ---- an immediate ----
-            case Kind.AddImm64: x[op->A] = x[op->B] + (ulong)op->Imm; break;
-            case Kind.AddImm32: x[op->A] = (uint)(x[op->B] + (ulong)op->Imm); break;
-            case Kind.AddsImm64: { ulong a = x[op->B], b = (ulong)op->Imm, r = a + b; f = AddFlags(a, b, r); x[op->A] = r; break; }
-            case Kind.AddsImm32: { uint a = (uint)x[op->B], b = (uint)op->Imm, r = a + b; f = AddFlags(a, b, r); x[op->A] = r; break; }
-            case Kind.SubsImm64: { ulong a = x[op->B], b = (ulong)op->Imm, r = a - b; f = SubFlags(a, b, r); x[op->A] = r; break; }
-            case Kind.SubsImm32: { uint a = (uint)x[op->B], b = (uint)op->Imm, r = a - b; f = SubFlags(a, b, r); x[op->A] = r; break; }
-            case Kind.CmnImm64: { ulong a = x[op->B], b = (ulong)op->Imm; f = AddFlags(a, b, a + b); break; }
-            case Kind.CmnImm32: { uint a = (uint)x[op->B], b = (uint)op->Imm; f = AddFlags(a, b, a + b); break; }
-            case Kind.CmpImm64: { ulong a = x[op->B], b = (ulong)op->Imm; f = SubFlags(a, b, a - b); break; }
-            case Kind.CmpImm32: { uint a = (uint)x[op->B], b = (uint)op->Imm; f = SubFlags(a, b, a - b); break; }
-            case Kind.AndImm: x[op->A] = x[op->B] & (ulong)op->Imm; break;
-            case Kind.OrrImm64: x[op->A] = x[op->B] | (ulong)op->Imm; break;
-            case Kind.OrrImm32: x[op->A] = (uint)x[op->B] | (ulong)op->Imm; break;
-            case Kind.EorImm64: x[op->A] = x[op->B] ^ (ulong)op->Imm; break;
-            case Kind.EorImm32: x[op->A] = (uint)x[op->B] ^ (ulong)op->Imm; break;
-            case Kind.AndsImm64: { ulong r = x[op->B] & (ulong)op->Imm; f = Nz(r); x[op->A] = r; break; }
-            case Kind.AndsImm32: { uint r = (uint)x[op->B] & (uint)op->Imm; f = Nz(r); x[op->A] = r; break; }
-            case Kind.TstImm64: f = Nz(x[op->B] & (ulong)op->Imm); break;
-            case Kind.TstImm32: f = Nz((uint)x[op->B] & (uint)op->Imm); break;
+        }
+    Adrp_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    AddImm64_:
+        { x[op->A] = x[op->B] + (ulong)op->Imm; goto AddImm64_n;
+        }
+    AddImm64_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    AddImm32_:
+        { x[op->A] = (uint)(x[op->B] + (ulong)op->Imm); goto AddImm32_n;
+        }
+    AddImm32_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    AddsImm64_:
+        { { ulong a = x[op->B], b = (ulong)op->Imm, r = a + b; f = AddFlags(a, b, r); x[op->A] = r; goto AddsImm64_n; }
+        }
+    AddsImm64_n:
+        goto next;
+    AddsImm32_:
+        { { uint a = (uint)x[op->B], b = (uint)op->Imm, r = a + b; f = AddFlags(a, b, r); x[op->A] = r; goto AddsImm32_n; }
+        }
+    AddsImm32_n:
+        goto next;
+    SubsImm64_:
+        { { ulong a = x[op->B], b = (ulong)op->Imm, r = a - b; f = SubFlags(a, b, r); x[op->A] = r; goto SubsImm64_n; }
+        }
+    SubsImm64_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    SubsImm32_:
+        { { uint a = (uint)x[op->B], b = (uint)op->Imm, r = a - b; f = SubFlags(a, b, r); x[op->A] = r; goto SubsImm32_n; }
+        }
+    SubsImm32_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    CmnImm64_:
+        { { ulong a = x[op->B], b = (ulong)op->Imm; f = AddFlags(a, b, a + b); goto CmnImm64_n; }
+        }
+    CmnImm64_n:
+        goto next;
+    CmnImm32_:
+        { { uint a = (uint)x[op->B], b = (uint)op->Imm; f = AddFlags(a, b, a + b); goto CmnImm32_n; }
+        }
+    CmnImm32_n:
+        goto next;
+    CmpImm64_:
+        { { ulong a = x[op->B], b = (ulong)op->Imm; f = SubFlags(a, b, a - b); goto CmpImm64_n; }
+        }
+    CmpImm64_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    CmpImm32_:
+        { { uint a = (uint)x[op->B], b = (uint)op->Imm; f = SubFlags(a, b, a - b); goto CmpImm32_n; }
+        }
+    CmpImm32_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    AndImm_:
+        { x[op->A] = x[op->B] & (ulong)op->Imm; goto AndImm_n;
+        }
+    AndImm_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    OrrImm64_:
+        { x[op->A] = x[op->B] | (ulong)op->Imm; goto OrrImm64_n;
+        }
+    OrrImm64_n:
+        goto next;
+    OrrImm32_:
+        { x[op->A] = (uint)x[op->B] | (ulong)op->Imm; goto OrrImm32_n;
+        }
+    OrrImm32_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    EorImm64_:
+        { x[op->A] = x[op->B] ^ (ulong)op->Imm; goto EorImm64_n;
+        }
+    EorImm64_n:
+        goto next;
+    EorImm32_:
+        { x[op->A] = (uint)x[op->B] ^ (ulong)op->Imm; goto EorImm32_n;
+        }
+    EorImm32_n:
+        goto next;
+    AndsImm64_:
+        { { ulong r = x[op->B] & (ulong)op->Imm; f = Nz(r); x[op->A] = r; goto AndsImm64_n; }
+        }
+    AndsImm64_n:
+        goto next;
+    AndsImm32_:
+        { { uint r = (uint)x[op->B] & (uint)op->Imm; f = Nz(r); x[op->A] = r; goto AndsImm32_n; }
+        }
+    AndsImm32_n:
+        goto next;
+    TstImm64_:
+        { f = Nz(x[op->B] & (ulong)op->Imm); goto TstImm64_n;
+        }
+    TstImm64_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    TstImm32_:
+        { f = Nz((uint)x[op->B] & (uint)op->Imm); goto TstImm32_n;
 
             // ---- fields ----
-            case Kind.Ubfm: x[op->A] = (x[op->B] << op->C) >> (int)op->Imm; break;
-            case Kind.Sbfm64: x[op->A] = (ulong)((long)(x[op->B] << op->C) >> (int)op->Imm); break;
-            case Kind.Sbfm32: x[op->A] = (uint)((long)(x[op->B] << op->C) >> (int)op->Imm); break;
-            case Kind.Bfm64: { ulong m = (ulong)op->Imm; x[op->A] = (x[op->A] & ~m) | (BitOperations.RotateRight(x[op->B], op->C) & m); break; }
-            case Kind.Bfm32: { uint m = (uint)op->Imm; x[op->A] = ((uint)x[op->A] & ~m) | (BitOperations.RotateRight((uint)x[op->B], op->C) & m); break; }
-            case Kind.Extr64: x[op->A] = x[op->C] >> (int)op->Imm | x[op->B] << (64 - (int)op->Imm); break;
-            case Kind.Extr32: x[op->A] = (uint)x[op->C] >> (int)op->Imm | (uint)x[op->B] << (32 - (int)op->Imm); break;
+        }
+    TstImm32_n:
+        goto next;
+    Ubfm_:
+        { x[op->A] = (x[op->B] << op->C) >> (int)op->Imm; goto Ubfm_n;
+        }
+    Ubfm_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    Sbfm64_:
+        { x[op->A] = (ulong)((long)(x[op->B] << op->C) >> (int)op->Imm); goto Sbfm64_n;
+        }
+    Sbfm64_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    Sbfm32_:
+        { x[op->A] = (uint)((long)(x[op->B] << op->C) >> (int)op->Imm); goto Sbfm32_n;
+        }
+    Sbfm32_n:
+        goto next;
+    Bfm64_:
+        { { ulong m = (ulong)op->Imm; x[op->A] = (x[op->A] & ~m) | (BitOperations.RotateRight(x[op->B], op->C) & m); goto Bfm64_n; }
+        }
+    Bfm64_n:
+        goto next;
+    Bfm32_:
+        { { uint m = (uint)op->Imm; x[op->A] = ((uint)x[op->A] & ~m) | (BitOperations.RotateRight((uint)x[op->B], op->C) & m); goto Bfm32_n; }
+        }
+    Bfm32_n:
+        goto next;
+    Extr64_:
+        { x[op->A] = x[op->C] >> (int)op->Imm | x[op->B] << (64 - (int)op->Imm); goto Extr64_n;
+        }
+    Extr64_n:
+        goto next;
+    Extr32_:
+        { x[op->A] = (uint)x[op->C] >> (int)op->Imm | (uint)x[op->B] << (32 - (int)op->Imm); goto Extr32_n;
 
             // ---- registers ----
-            case Kind.Add64: x[op->A] = x[op->B] + (x[op->C] << (int)op->Imm); break;
-            case Kind.Add32: x[op->A] = (uint)(x[op->B] + (x[op->C] << (int)op->Imm)); break;
-            case Kind.Sub64: x[op->A] = x[op->B] - (x[op->C] << (int)op->Imm); break;
-            case Kind.Sub32: x[op->A] = (uint)(x[op->B] - (x[op->C] << (int)op->Imm)); break;
-            case Kind.Neg64: x[op->A] = 0 - (x[op->C] << (int)op->Imm); break;
-            case Kind.Neg32: x[op->A] = (uint)(0 - (x[op->C] << (int)op->Imm)); break;
-            case Kind.Adds64: { ulong a = x[op->B], b = x[op->C], r = a + b; f = AddFlags(a, b, r); x[op->A] = r; break; }
-            case Kind.Adds32: { uint a = (uint)x[op->B], b = (uint)x[op->C], r = a + b; f = AddFlags(a, b, r); x[op->A] = r; break; }
-            case Kind.Subs64: { ulong a = x[op->B], b = x[op->C], r = a - b; f = SubFlags(a, b, r); x[op->A] = r; break; }
-            case Kind.Subs32: { uint a = (uint)x[op->B], b = (uint)x[op->C], r = a - b; f = SubFlags(a, b, r); x[op->A] = r; break; }
-            case Kind.Cmp64: { ulong a = x[op->B], b = x[op->C]; f = SubFlags(a, b, a - b); break; }
-            case Kind.Cmp32: { uint a = (uint)x[op->B], b = (uint)x[op->C]; f = SubFlags(a, b, a - b); break; }
-            case Kind.AddExt64: x[op->A] = x[op->B] + Extended(x[op->C], op->Imm); break;
-            case Kind.SubExt64: x[op->A] = x[op->B] - Extended(x[op->C], op->Imm); break;
-            case Kind.CmpExt64: { ulong a = x[op->B], b = Extended(x[op->C], op->Imm); f = SubFlags(a, b, a - b); break; }
-            case Kind.And64: x[op->A] = x[op->B] & Operand(x[op->C], op->Imm); break;
-            case Kind.And32: x[op->A] = (uint)(x[op->B] & Operand((uint)x[op->C], op->Imm)); break;
-            case Kind.Orr64: x[op->A] = x[op->B] | Operand(x[op->C], op->Imm); break;
-            case Kind.Orr32: x[op->A] = (uint)(x[op->B] | Operand((uint)x[op->C], op->Imm)); break;
-            case Kind.Eor64: x[op->A] = x[op->B] ^ Operand(x[op->C], op->Imm); break;
-            case Kind.Eor32: x[op->A] = (uint)(x[op->B] ^ Operand((uint)x[op->C], op->Imm)); break;
-            case Kind.Ands64: { ulong r = x[op->B] & Operand(x[op->C], op->Imm); f = Nz(r); x[op->A] = r; break; }
-            case Kind.Ands32: { uint r = (uint)(x[op->B] & Operand((uint)x[op->C], op->Imm)); f = Nz(r); x[op->A] = r; break; }
-            case Kind.Tst64: f = Nz(x[op->B] & Operand(x[op->C], op->Imm)); break;
-            case Kind.Tst32: f = Nz((uint)(x[op->B] & Operand((uint)x[op->C], op->Imm))); break;
+        }
+    Extr32_n:
+        goto next;
+    Add64_:
+        { x[op->A] = x[op->B] + (x[op->C] << (int)op->Imm); goto Add64_n;
+        }
+    Add64_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    Add32_:
+        { x[op->A] = (uint)(x[op->B] + (x[op->C] << (int)op->Imm)); goto Add32_n;
+        }
+    Add32_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    Sub64_:
+        { x[op->A] = x[op->B] - (x[op->C] << (int)op->Imm); goto Sub64_n;
+        }
+    Sub64_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    Sub32_:
+        { x[op->A] = (uint)(x[op->B] - (x[op->C] << (int)op->Imm)); goto Sub32_n;
+        }
+    Sub32_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    Neg64_:
+        { x[op->A] = 0 - (x[op->C] << (int)op->Imm); goto Neg64_n;
+        }
+    Neg64_n:
+        goto next;
+    Neg32_:
+        { x[op->A] = (uint)(0 - (x[op->C] << (int)op->Imm)); goto Neg32_n;
+        }
+    Neg32_n:
+        goto next;
+    Adds64_:
+        { { ulong a = x[op->B], b = x[op->C], r = a + b; f = AddFlags(a, b, r); x[op->A] = r; goto Adds64_n; }
+        }
+    Adds64_n:
+        goto next;
+    Adds32_:
+        { { uint a = (uint)x[op->B], b = (uint)x[op->C], r = a + b; f = AddFlags(a, b, r); x[op->A] = r; goto Adds32_n; }
+        }
+    Adds32_n:
+        goto next;
+    Subs64_:
+        { { ulong a = x[op->B], b = x[op->C], r = a - b; f = SubFlags(a, b, r); x[op->A] = r; goto Subs64_n; }
+        }
+    Subs64_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    Subs32_:
+        { { uint a = (uint)x[op->B], b = (uint)x[op->C], r = a - b; f = SubFlags(a, b, r); x[op->A] = r; goto Subs32_n; }
+        }
+    Subs32_n:
+        goto next;
+    Cmp64_:
+        { { ulong a = x[op->B], b = x[op->C]; f = SubFlags(a, b, a - b); goto Cmp64_n; }
+        }
+    Cmp64_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    Cmp32_:
+        { { uint a = (uint)x[op->B], b = (uint)x[op->C]; f = SubFlags(a, b, a - b); goto Cmp32_n; }
+        }
+    Cmp32_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    AddExt64_:
+        { x[op->A] = x[op->B] + Extended(x[op->C], op->Imm); goto AddExt64_n;
+        }
+    AddExt64_n:
+        goto next;
+    SubExt64_:
+        { x[op->A] = x[op->B] - Extended(x[op->C], op->Imm); goto SubExt64_n;
+        }
+    SubExt64_n:
+        goto next;
+    CmpExt64_:
+        { { ulong a = x[op->B], b = Extended(x[op->C], op->Imm); f = SubFlags(a, b, a - b); goto CmpExt64_n; }
+        }
+    CmpExt64_n:
+        goto next;
+    And64_:
+        { x[op->A] = x[op->B] & Operand(x[op->C], op->Imm); goto And64_n;
+        }
+    And64_n:
+        goto next;
+    And32_:
+        { x[op->A] = (uint)(x[op->B] & Operand((uint)x[op->C], op->Imm)); goto And32_n;
+        }
+    And32_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    Orr64_:
+        { x[op->A] = x[op->B] | Operand(x[op->C], op->Imm); goto Orr64_n;
+        }
+    Orr64_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    Orr32_:
+        { x[op->A] = (uint)(x[op->B] | Operand((uint)x[op->C], op->Imm)); goto Orr32_n;
+        }
+    Orr32_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    Eor64_:
+        { x[op->A] = x[op->B] ^ Operand(x[op->C], op->Imm); goto Eor64_n;
+        }
+    Eor64_n:
+        goto next;
+    Eor32_:
+        { x[op->A] = (uint)(x[op->B] ^ Operand((uint)x[op->C], op->Imm)); goto Eor32_n;
+        }
+    Eor32_n:
+        goto next;
+    Ands64_:
+        { { ulong r = x[op->B] & Operand(x[op->C], op->Imm); f = Nz(r); x[op->A] = r; goto Ands64_n; }
+        }
+    Ands64_n:
+        goto next;
+    Ands32_:
+        { { uint r = (uint)(x[op->B] & Operand((uint)x[op->C], op->Imm)); f = Nz(r); x[op->A] = r; goto Ands32_n; }
+        }
+    Ands32_n:
+        goto next;
+    Tst64_:
+        { f = Nz(x[op->B] & Operand(x[op->C], op->Imm)); goto Tst64_n;
+        }
+    Tst64_n:
+        goto next;
+    Tst32_:
+        { f = Nz((uint)(x[op->B] & Operand((uint)x[op->C], op->Imm))); goto Tst32_n;
 
             // ---- by a condition ----
-            case Kind.Csel64: x[op->A] = ((op->Imm >> (int)f) & 1) != 0 ? x[op->B] : x[op->C]; break;
-            case Kind.Csel32: x[op->A] = (uint)(((op->Imm >> (int)f) & 1) != 0 ? x[op->B] : x[op->C]); break;
-            case Kind.Csinc64: x[op->A] = ((op->Imm >> (int)f) & 1) != 0 ? x[op->B] : x[op->C] + 1; break;
-            case Kind.Csinc32: x[op->A] = (uint)(((op->Imm >> (int)f) & 1) != 0 ? x[op->B] : x[op->C] + 1); break;
-            case Kind.Cset: x[op->A] = (ulong)(op->Imm >> (int)f) & 1; break;
-            case Kind.CcmpImm64:
+        }
+    Tst32_n:
+        goto next;
+    Csel64_:
+        { x[op->A] = ((op->Imm >> (int)f) & 1) != 0 ? x[op->B] : x[op->C]; goto Csel64_n;
+        }
+    Csel64_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    Csel32_:
+        { x[op->A] = (uint)(((op->Imm >> (int)f) & 1) != 0 ? x[op->B] : x[op->C]); goto Csel32_n;
+        }
+    Csel32_n:
+        goto next;
+    Csinc64_:
+        { x[op->A] = ((op->Imm >> (int)f) & 1) != 0 ? x[op->B] : x[op->C] + 1; goto Csinc64_n;
+        }
+    Csinc64_n:
+        goto next;
+    Csinc32_:
+        { x[op->A] = (uint)(((op->Imm >> (int)f) & 1) != 0 ? x[op->B] : x[op->C] + 1); goto Csinc32_n;
+        }
+    Csinc32_n:
+        goto next;
+    Cset_:
+        { x[op->A] = (ulong)(op->Imm >> (int)f) & 1; goto Cset_n;
+        }
+    Cset_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    CcmpImm64_:
+        {
                 {
-                    if (((op->Imm >> (int)f) & 1) == 0) { f = op->A; break; }
+                    if (((op->Imm >> (int)f) & 1) == 0) { f = op->A; goto CcmpImm64_n; }
                     ulong a = x[op->B], b = op->C;
                     f = SubFlags(a, b, a - b);
-                    break;
+                    goto CcmpImm64_n;
                 }
-            case Kind.CcmpImm32:
+        }
+    CcmpImm64_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    CcmpImm32_:
+        {
                 {
-                    if (((op->Imm >> (int)f) & 1) == 0) { f = op->A; break; }
+                    if (((op->Imm >> (int)f) & 1) == 0) { f = op->A; goto CcmpImm32_n; }
                     uint a = (uint)x[op->B], b = op->C;
                     f = SubFlags(a, b, a - b);
-                    break;
+                    goto CcmpImm32_n;
                 }
-            case Kind.CcmpReg64:
+        }
+    CcmpImm32_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    CcmpReg64_:
+        {
                 {
-                    if (((op->Imm >> (int)f) & 1) == 0) { f = op->A; break; }
+                    if (((op->Imm >> (int)f) & 1) == 0) { f = op->A; goto CcmpReg64_n; }
                     ulong a = x[op->B], b = x[op->C];
                     f = SubFlags(a, b, a - b);
-                    break;
+                    goto CcmpReg64_n;
                 }
-            case Kind.CcmpReg32:
+        }
+    CcmpReg64_n:
+        goto next;
+    CcmpReg32_:
+        {
                 {
-                    if (((op->Imm >> (int)f) & 1) == 0) { f = op->A; break; }
+                    if (((op->Imm >> (int)f) & 1) == 0) { f = op->A; goto CcmpReg32_n; }
                     uint a = (uint)x[op->B], b = (uint)x[op->C];
                     f = SubFlags(a, b, a - b);
-                    break;
+                    goto CcmpReg32_n;
                 }
 
             // ---- products, shifts by a register ----
-            case Kind.Mul64: x[op->A] = x[op->B] * x[op->C]; break;
-            case Kind.Mul32: x[op->A] = (uint)(x[op->B] * x[op->C]); break;
-            case Kind.Madd64: x[op->A] = x[(int)op->Imm] + x[op->B] * x[op->C]; break;
-            case Kind.Madd32: x[op->A] = (uint)(x[(int)op->Imm] + x[op->B] * x[op->C]); break;
-            case Kind.Umull: x[op->A] = (ulong)(uint)x[op->B] * (uint)x[op->C]; break;
-            case Kind.Smull: x[op->A] = (ulong)((long)(int)x[op->B] * (int)x[op->C]); break;
-            case Kind.Lslv64: x[op->A] = x[op->B] << (int)x[op->C]; break;
-            case Kind.Lslv32: x[op->A] = (uint)x[op->B] << (int)x[op->C]; break;
-            case Kind.Lsrv64: x[op->A] = x[op->B] >> (int)x[op->C]; break;
-            case Kind.Lsrv32: x[op->A] = (uint)x[op->B] >> (int)x[op->C]; break;
-            case Kind.Clz64: x[op->A] = (ulong)BitOperations.LeadingZeroCount(x[op->B]); break;
-            case Kind.Clz32: x[op->A] = (ulong)BitOperations.LeadingZeroCount((uint)x[op->B]); break;
+        }
+    CcmpReg32_n:
+        goto next;
+    Mul64_:
+        { x[op->A] = x[op->B] * x[op->C]; goto Mul64_n;
+        }
+    Mul64_n:
+        goto next;
+    Mul32_:
+        { x[op->A] = (uint)(x[op->B] * x[op->C]); goto Mul32_n;
+        }
+    Mul32_n:
+        goto next;
+    Madd64_:
+        { x[op->A] = x[(int)op->Imm] + x[op->B] * x[op->C]; goto Madd64_n;
+        }
+    Madd64_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    Madd32_:
+        { x[op->A] = (uint)(x[(int)op->Imm] + x[op->B] * x[op->C]); goto Madd32_n;
+        }
+    Madd32_n:
+        goto next;
+    Umull_:
+        { x[op->A] = (ulong)(uint)x[op->B] * (uint)x[op->C]; goto Umull_n;
+        }
+    Umull_n:
+        goto next;
+    Smull_:
+        { x[op->A] = (ulong)((long)(int)x[op->B] * (int)x[op->C]); goto Smull_n;
+        }
+    Smull_n:
+        goto next;
+    Lslv64_:
+        { x[op->A] = x[op->B] << (int)x[op->C]; goto Lslv64_n;
+        }
+    Lslv64_n:
+        goto next;
+    Lslv32_:
+        { x[op->A] = (uint)x[op->B] << (int)x[op->C]; goto Lslv32_n;
+        }
+    Lslv32_n:
+        goto next;
+    Lsrv64_:
+        { x[op->A] = x[op->B] >> (int)x[op->C]; goto Lsrv64_n;
+        }
+    Lsrv64_n:
+        goto next;
+    Lsrv32_:
+        { x[op->A] = (uint)x[op->B] >> (int)x[op->C]; goto Lsrv32_n;
+        }
+    Lsrv32_n:
+        goto next;
+    Clz64_:
+        { x[op->A] = (ulong)BitOperations.LeadingZeroCount(x[op->B]); goto Clz64_n;
+        }
+    Clz64_n:
+        goto next;
+    Clz32_:
+        { x[op->A] = (ulong)BitOperations.LeadingZeroCount((uint)x[op->B]); goto Clz32_n;
 
             // ---- loads and stores: where the TLB has the bytes ----
-            case Kind.Ld64:
+        }
+    Clz32_n:
+        goto next;
+    Ld64_:
+        {
                 {
                     ulong ea = x[op->B] + (ulong)op->Imm;
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 7) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     x[op->A] = *(ulong*)(ea + *(ulong*)(e + 8));
-                    break;
+                    goto Ld64_n;
                 }
-            case Kind.Ld32:
+        }
+    Ld64_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    Ld32_:
+        {
                 {
                     ulong ea = x[op->B] + (ulong)op->Imm;
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 3) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     x[op->A] = *(uint*)(ea + *(ulong*)(e + 8));
-                    break;
+                    goto Ld32_n;
                 }
-            case Kind.Ld16:
+        }
+    Ld32_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    Ld16_:
+        {
                 {
                     ulong ea = x[op->B] + (ulong)op->Imm;
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 1) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     x[op->A] = *(ushort*)(ea + *(ulong*)(e + 8));
-                    break;
+                    goto Ld16_n;
                 }
-            case Kind.Ld8:
+        }
+    Ld16_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    Ld8_:
+        {
                 {
                     ulong ea = x[op->B] + (ulong)op->Imm;
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != (ea & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     x[op->A] = *(byte*)(ea + *(ulong*)(e + 8));
-                    break;
+                    goto Ld8_n;
                 }
-            case Kind.LdS32:
+        }
+    Ld8_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    LdS32_:
+        {
                 {
                     ulong ea = x[op->B] + (ulong)op->Imm;
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 3) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     x[op->A] = (ulong)(long)*(int*)(ea + *(ulong*)(e + 8));
-                    break;
+                    goto LdS32_n;
                 }
-            case Kind.St64:
+        }
+    LdS32_n:
+        goto next;
+    St64_:
+        {
                 {
                     ulong ea = x[op->B] + (ulong)op->Imm;
                     byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 7) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     *(ulong*)(ea + *(ulong*)(e + 8)) = x[op->A];
-                    break;
+                    goto St64_n;
                 }
-            case Kind.St32:
+        }
+    St64_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    St32_:
+        {
                 {
                     ulong ea = x[op->B] + (ulong)op->Imm;
                     byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 3) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     *(uint*)(ea + *(ulong*)(e + 8)) = (uint)x[op->A];
-                    break;
+                    goto St32_n;
                 }
-            case Kind.St16:
+        }
+    St32_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    St16_:
+        {
                 {
                     ulong ea = x[op->B] + (ulong)op->Imm;
                     byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 1) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     *(ushort*)(ea + *(ulong*)(e + 8)) = (ushort)x[op->A];
-                    break;
+                    goto St16_n;
                 }
-            case Kind.St8:
+        }
+    St16_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    St8_:
+        {
                 {
                     ulong ea = x[op->B] + (ulong)op->Imm;
                     byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != (ea & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     *(byte*)(ea + *(ulong*)(e + 8)) = (byte)x[op->A];
-                    break;
+                    goto St8_n;
                 }
-            case Kind.StZ64:
+        }
+    St8_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    StZ64_:
+        {
                 {
                     ulong ea = x[op->B] + (ulong)op->Imm;
                     byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 7) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     *(ulong*)(ea + *(ulong*)(e + 8)) = 0;
-                    break;
+                    goto StZ64_n;
                 }
-            case Kind.StZ32:
+        }
+    StZ64_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    StZ32_:
+        {
                 {
                     ulong ea = x[op->B] + (ulong)op->Imm;
                     byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 3) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     *(uint*)(ea + *(ulong*)(e + 8)) = 0;
-                    break;
+                    goto StZ32_n;
                 }
-            case Kind.StZ16:
+        }
+    StZ32_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    StZ16_:
+        {
                 {
                     ulong ea = x[op->B] + (ulong)op->Imm;
                     byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 1) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     *(ushort*)(ea + *(ulong*)(e + 8)) = 0;
-                    break;
+                    goto StZ16_n;
                 }
-            case Kind.StZ8:
+        }
+    StZ16_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    StZ8_:
+        {
                 {
                     ulong ea = x[op->B] + (ulong)op->Imm;
                     byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != (ea & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     *(byte*)(ea + *(ulong*)(e + 8)) = 0;
-                    break;
+                    goto StZ8_n;
                 }
-            case Kind.LdR64:
+        }
+    StZ8_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    LdR64_:
+        {
                 {
                     ulong ea = x[op->B] + Index(x[op->C], op->Imm);
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 7) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     x[op->A] = *(ulong*)(ea + *(ulong*)(e + 8));
-                    break;
+                    goto LdR64_n;
                 }
-            case Kind.LdR32:
+        }
+    LdR64_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    LdR32_:
+        {
                 {
                     ulong ea = x[op->B] + Index(x[op->C], op->Imm);
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 3) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     x[op->A] = *(uint*)(ea + *(ulong*)(e + 8));
-                    break;
+                    goto LdR32_n;
                 }
-            case Kind.LdR16:
+        }
+    LdR32_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    LdR16_:
+        {
                 {
                     ulong ea = x[op->B] + Index(x[op->C], op->Imm);
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 1) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     x[op->A] = *(ushort*)(ea + *(ulong*)(e + 8));
-                    break;
+                    goto LdR16_n;
                 }
-            case Kind.LdR8:
+        }
+    LdR16_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    LdR8_:
+        {
                 {
                     ulong ea = x[op->B] + Index(x[op->C], op->Imm);
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != (ea & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     x[op->A] = *(byte*)(ea + *(ulong*)(e + 8));
-                    break;
+                    goto LdR8_n;
                 }
-            case Kind.StR64:
+        }
+    LdR8_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    StR64_:
+        {
                 {
                     ulong ea = x[op->B] + Index(x[op->C], op->Imm);
                     byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 7) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     *(ulong*)(ea + *(ulong*)(e + 8)) = Zr(x, op->A);
-                    break;
+                    goto StR64_n;
                 }
-            case Kind.StR32:
+        }
+    StR64_n:
+        goto next;
+    StR32_:
+        {
                 {
                     ulong ea = x[op->B] + Index(x[op->C], op->Imm);
                     byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 3) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     *(uint*)(ea + *(ulong*)(e + 8)) = (uint)Zr(x, op->A);
-                    break;
+                    goto StR32_n;
                 }
-            case Kind.StR16:
+        }
+    StR32_n:
+        goto next;
+    StR16_:
+        {
                 {
                     ulong ea = x[op->B] + Index(x[op->C], op->Imm);
                     byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 1) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     *(ushort*)(ea + *(ulong*)(e + 8)) = (ushort)Zr(x, op->A);
-                    break;
+                    goto StR16_n;
                 }
-            case Kind.StR8:
+        }
+    StR16_n:
+        goto next;
+    StR8_:
+        {
                 {
                     ulong ea = x[op->B] + Index(x[op->C], op->Imm);
                     byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != (ea & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     *(byte*)(ea + *(ulong*)(e + 8)) = (byte)Zr(x, op->A);
-                    break;
+                    goto StR8_n;
                 }
 
             // (with write-back: C says whether the offset is the access's too)
-            case Kind.LdWb64:
+        }
+    StR8_n:
+        goto next;
+    LdWb64_:
+        {
                 {
                     ulong b = x[op->B], ea = b + (ulong)(op->Imm & -(long)op->C);
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 7) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     x[op->A] = *(ulong*)(ea + *(ulong*)(e + 8));
                     x[op->B] = b + (ulong)op->Imm;
-                    break;
+                    goto LdWb64_n;
                 }
-            case Kind.LdWb32:
+        }
+    LdWb64_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    LdWb32_:
+        {
                 {
                     ulong b = x[op->B], ea = b + (ulong)(op->Imm & -(long)op->C);
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 3) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     x[op->A] = *(uint*)(ea + *(ulong*)(e + 8));
                     x[op->B] = b + (ulong)op->Imm;
-                    break;
+                    goto LdWb32_n;
                 }
-            case Kind.LdWb16:
+        }
+    LdWb32_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    LdWb16_:
+        {
                 {
                     ulong b = x[op->B], ea = b + (ulong)(op->Imm & -(long)op->C);
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 1) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     x[op->A] = *(ushort*)(ea + *(ulong*)(e + 8));
                     x[op->B] = b + (ulong)op->Imm;
-                    break;
+                    goto LdWb16_n;
                 }
-            case Kind.LdWb8:
+        }
+    LdWb16_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    LdWb8_:
+        {
                 {
                     ulong b = x[op->B], ea = b + (ulong)(op->Imm & -(long)op->C);
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != (ea & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     x[op->A] = *(byte*)(ea + *(ulong*)(e + 8));
                     x[op->B] = b + (ulong)op->Imm;
-                    break;
+                    goto LdWb8_n;
                 }
-            case Kind.StWb64:
+        }
+    LdWb8_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    StWb64_:
+        {
                 {
                     ulong b = x[op->B], ea = b + (ulong)(op->Imm & -(long)op->C);
                     byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 7) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     *(ulong*)(ea + *(ulong*)(e + 8)) = Zr(x, op->A);
                     x[op->B] = b + (ulong)op->Imm;
-                    break;
+                    goto StWb64_n;
                 }
-            case Kind.StWb32:
+        }
+    StWb64_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    StWb32_:
+        {
                 {
                     ulong b = x[op->B], ea = b + (ulong)(op->Imm & -(long)op->C);
                     byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 3) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     *(uint*)(ea + *(ulong*)(e + 8)) = (uint)Zr(x, op->A);
                     x[op->B] = b + (ulong)op->Imm;
-                    break;
+                    goto StWb32_n;
                 }
-            case Kind.StWb16:
+        }
+    StWb32_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    StWb16_:
+        {
                 {
                     ulong b = x[op->B], ea = b + (ulong)(op->Imm & -(long)op->C);
                     byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 1) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     *(ushort*)(ea + *(ulong*)(e + 8)) = (ushort)Zr(x, op->A);
                     x[op->B] = b + (ulong)op->Imm;
-                    break;
+                    goto StWb16_n;
                 }
-            case Kind.StWb8:
+        }
+    StWb16_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    StWb8_:
+        {
                 {
                     ulong b = x[op->B], ea = b + (ulong)(op->Imm & -(long)op->C);
                     byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != (ea & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     *(byte*)(ea + *(ulong*)(e + 8)) = (byte)Zr(x, op->A);
                     x[op->B] = b + (ulong)op->Imm;
-                    break;
+                    goto StWb8_n;
                 }
 
             // (pairs: both halves in one page, or the slow way)
-            case Kind.Ldp64:
+        }
+    StWb8_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    Ldp64_:
+        {
                 {
                     ulong ea = x[op->B] + (ulong)op->Imm;
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
@@ -903,9 +1515,16 @@ public sealed unsafe partial class CpuEngine
                     ulong first = h[0], second = h[1];
                     x[op->C] = second;
                     x[op->A] = first;
-                    break;
+                    goto Ldp64_n;
                 }
-            case Kind.Stp64:
+        }
+    Ldp64_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    Stp64_:
+        {
                 {
                     ulong ea = x[op->B] + (ulong)op->Imm;
                     byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
@@ -913,9 +1532,16 @@ public sealed unsafe partial class CpuEngine
                     ulong* h = (ulong*)(ea + *(ulong*)(e + 8));
                     h[0] = Zr(x, op->A);
                     h[1] = Zr(x, op->C);
-                    break;
+                    goto Stp64_n;
                 }
-            case Kind.StpZ64:
+        }
+    Stp64_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    StpZ64_:
+        {
                 {
                     ulong ea = x[op->B] + (ulong)op->Imm;
                     byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
@@ -923,9 +1549,13 @@ public sealed unsafe partial class CpuEngine
                     ulong* h = (ulong*)(ea + *(ulong*)(e + 8));
                     h[0] = 0;
                     h[1] = 0;
-                    break;
+                    goto StpZ64_n;
                 }
-            case Kind.LdpPost64:
+        }
+    StpZ64_n:
+        goto next;
+    LdpPost64_:
+        {
                 {
                     ulong ea = x[op->B];
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
@@ -935,9 +1565,16 @@ public sealed unsafe partial class CpuEngine
                     x[op->C] = second;
                     x[op->A] = first;
                     x[op->B] = ea + (ulong)op->Imm;
-                    break;
+                    goto LdpPost64_n;
                 }
-            case Kind.StpPost64:
+        }
+    LdpPost64_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    StpPost64_:
+        {
                 {
                     ulong ea = x[op->B];
                     byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
@@ -946,9 +1583,13 @@ public sealed unsafe partial class CpuEngine
                     h[0] = Zr(x, op->A);
                     h[1] = Zr(x, op->C);
                     x[op->B] = ea + (ulong)op->Imm;
-                    break;
+                    goto StpPost64_n;
                 }
-            case Kind.LdpPre64:
+        }
+    StpPost64_n:
+        goto next;
+    LdpPre64_:
+        {
                 {
                     ulong ea = x[op->B] + (ulong)op->Imm;
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
@@ -958,9 +1599,13 @@ public sealed unsafe partial class CpuEngine
                     x[op->C] = second;
                     x[op->A] = first;
                     x[op->B] = ea;
-                    break;
+                    goto LdpPre64_n;
                 }
-            case Kind.StpPre64:
+        }
+    LdpPre64_n:
+        goto next;
+    StpPre64_:
+        {
                 {
                     ulong ea = x[op->B] + (ulong)op->Imm;
                     byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
@@ -969,11 +1614,18 @@ public sealed unsafe partial class CpuEngine
                     h[0] = Zr(x, op->A);
                     h[1] = Zr(x, op->C);
                     x[op->B] = ea;
-                    break;
+                    goto StpPre64_n;
                 }
 
             // (V registers: they are behind the others, 16 bytes each; a load of less clears the rest)
-            case Kind.LdV32:
+        }
+    StpPre64_n:
+        at += 4;
+        if (--left == 0) goto done;
+        op = (Op*)(toOp + ((nint)at << 2));
+        switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+    LdV32_:
+        {
                 {
                     ulong ea = x[op->B] + (ulong)op->Imm;
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
@@ -981,9 +1633,13 @@ public sealed unsafe partial class CpuEngine
                     ulong* v = x + KV / 8 + 2 * op->A;
                     v[0] = *(uint*)(ea + *(ulong*)(e + 8));
                     v[1] = 0;
-                    break;
+                    goto LdV32_n;
                 }
-            case Kind.LdV64:
+        }
+    LdV32_n:
+        goto next;
+    LdV64_:
+        {
                 {
                     ulong ea = x[op->B] + (ulong)op->Imm;
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
@@ -991,9 +1647,13 @@ public sealed unsafe partial class CpuEngine
                     ulong* v = x + KV / 8 + 2 * op->A;
                     v[0] = *(ulong*)(ea + *(ulong*)(e + 8));
                     v[1] = 0;
-                    break;
+                    goto LdV64_n;
                 }
-            case Kind.LdV128:
+        }
+    LdV64_n:
+        goto next;
+    LdV128_:
+        {
                 {
                     ulong ea = x[op->B] + (ulong)op->Imm;
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
@@ -1002,25 +1662,37 @@ public sealed unsafe partial class CpuEngine
                     ulong low = h[0], high = h[1];
                     v[0] = low;
                     v[1] = high;
-                    break;
+                    goto LdV128_n;
                 }
-            case Kind.StV32:
+        }
+    LdV128_n:
+        goto next;
+    StV32_:
+        {
                 {
                     ulong ea = x[op->B] + (ulong)op->Imm;
                     byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 3) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     *(uint*)(ea + *(ulong*)(e + 8)) = (uint)x[KV / 8 + 2 * op->A];
-                    break;
+                    goto StV32_n;
                 }
-            case Kind.StV64:
+        }
+    StV32_n:
+        goto next;
+    StV64_:
+        {
                 {
                     ulong ea = x[op->B] + (ulong)op->Imm;
                     byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 7) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     *(ulong*)(ea + *(ulong*)(e + 8)) = x[KV / 8 + 2 * op->A];
-                    break;
+                    goto StV64_n;
                 }
-            case Kind.StV128:
+        }
+    StV64_n:
+        goto next;
+    StV128_:
+        {
                 {
                     ulong ea = x[op->B] + (ulong)op->Imm;
                     byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
@@ -1028,9 +1700,13 @@ public sealed unsafe partial class CpuEngine
                     ulong* h = (ulong*)(ea + *(ulong*)(e + 8)), v = x + KV / 8 + 2 * op->A;
                     h[0] = v[0];
                     h[1] = v[1];
-                    break;
+                    goto StV128_n;
                 }
-            case Kind.LdpV64:
+        }
+    StV128_n:
+        goto next;
+    LdpV64_:
+        {
                 {
                     ulong ea = x[op->B] + (ulong)op->Imm;
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
@@ -1041,9 +1717,13 @@ public sealed unsafe partial class CpuEngine
                     v[1] = 0;
                     v2[0] = second;
                     v2[1] = 0;
-                    break;
+                    goto LdpV64_n;
                 }
-            case Kind.StpV64:
+        }
+    LdpV64_n:
+        goto next;
+    StpV64_:
+        {
                 {
                     ulong ea = x[op->B] + (ulong)op->Imm;
                     byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
@@ -1051,9 +1731,13 @@ public sealed unsafe partial class CpuEngine
                     ulong* h = (ulong*)(ea + *(ulong*)(e + 8));
                     h[0] = x[KV / 8 + 2 * op->A];
                     h[1] = x[KV / 8 + 2 * op->C];
-                    break;
+                    goto StpV64_n;
                 }
-            case Kind.LdpV128:
+        }
+    StpV64_n:
+        goto next;
+    LdpV128_:
+        {
                 {
                     ulong ea = x[op->B] + (ulong)op->Imm;
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
@@ -1064,9 +1748,13 @@ public sealed unsafe partial class CpuEngine
                     v[1] = b;
                     v2[0] = c;
                     v2[1] = d;
-                    break;
+                    goto LdpV128_n;
                 }
-            case Kind.StpV128:
+        }
+    LdpV128_n:
+        goto next;
+    StpV128_:
+        {
                 {
                     ulong ea = x[op->B] + (ulong)op->Imm;
                     byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
@@ -1076,244 +1764,574 @@ public sealed unsafe partial class CpuEngine
                     h[1] = v[1];
                     h[2] = v2[0];
                     h[3] = v2[1];
-                    break;
+                    goto StpV128_n;
                 }
 
             // ---- branches ----
             // (one that stays in the page goes on at the instruction it leads to, taken or not, with nothing
             // that is decided by which: `jump`. by: how far from this instruction; isTaken: all ones or none)
-            case Kind.B:
+        }
+    StpV128_n:
+        goto next;
+    B_:
+        {
                 by = (nint)op->Imm;
                 isTaken = -1;
-                goto jump;
-            case Kind.Bl:
+                goto B_j;
+        }
+    B_j:
+        {
+            by = 4 + ((by - 4) & isTaken);
+            byte* to = at + by;
+            if (!lap->Plain || (((nint)to ^ (nint)at) & ~(nint)0xFFF) != 0)
+            {
+                if (isTaken == 0) goto next;
+                target = (ulong)((nint)at + toPc + by);
+                goto taken;
+            }
+            at = to;
+            lap->More -= (int)isTaken;
+            if (--left == 0 || **(uint**)(state + SIrq) != 0 || *(int*)(state + SPoll) != 0) goto done;
+            op = (Op*)(toOp + ((nint)at << 2));
+            switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+        }
+    Bl_:
+        {
                 x[30] = (ulong)((nint)at + toPc + 4);
                 by = (nint)op->Imm;
                 isTaken = -1;
-                goto jump;
-            case Kind.Bcond:
+                goto Bl_j;
+        }
+    Bl_j:
+        {
+            by = 4 + ((by - 4) & isTaken);
+            byte* to = at + by;
+            if (!lap->Plain || (((nint)to ^ (nint)at) & ~(nint)0xFFF) != 0)
+            {
+                if (isTaken == 0) goto next;
+                target = (ulong)((nint)at + toPc + by);
+                goto taken;
+            }
+            at = to;
+            lap->More -= (int)isTaken;
+            if (--left == 0 || **(uint**)(state + SIrq) != 0 || *(int*)(state + SPoll) != 0) goto done;
+            op = (Op*)(toOp + ((nint)at << 2));
+            switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+        }
+    Bcond_:
+        {
                 isTaken = -(nint)((uint)(op->Mask >> (int)f) & 1);
                 by = (nint)op->Imm;
-                goto jump;
-            case Kind.Cbz64: { ulong v = x[op->A]; isTaken = (nint)((v - 1) & ~v) >> 63; by = (nint)op->Imm; goto jump; }
-            case Kind.Cbz32: { ulong v = (uint)x[op->A]; isTaken = (nint)((v - 1) & ~v) >> 63; by = (nint)op->Imm; goto jump; }
-            case Kind.Cbnz64: { ulong v = x[op->A]; isTaken = ~((nint)((v - 1) & ~v) >> 63); by = (nint)op->Imm; goto jump; }
-            case Kind.Cbnz32: { ulong v = (uint)x[op->A]; isTaken = ~((nint)((v - 1) & ~v) >> 63); by = (nint)op->Imm; goto jump; }
-            case Kind.Tbz: isTaken = (nint)((x[op->A] >> op->C) & 1) - 1; by = (nint)op->Imm; goto jump;
-            case Kind.Tbnz: isTaken = -(nint)((x[op->A] >> op->C) & 1); by = (nint)op->Imm; goto jump;
-            case Kind.Br:
+                goto Bcond_j;
+        }
+    Bcond_j:
+        {
+            by = 4 + ((by - 4) & isTaken);
+            byte* to = at + by;
+            if (!lap->Plain || (((nint)to ^ (nint)at) & ~(nint)0xFFF) != 0)
+            {
+                if (isTaken == 0) goto next;
+                target = (ulong)((nint)at + toPc + by);
+                goto taken;
+            }
+            at = to;
+            lap->More -= (int)isTaken;
+            if (--left == 0 || **(uint**)(state + SIrq) != 0 || *(int*)(state + SPoll) != 0) goto done;
+            op = (Op*)(toOp + ((nint)at << 2));
+            switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+        }
+    Cbz64_:
+        { { ulong v = x[op->A]; isTaken = (nint)((v - 1) & ~v) >> 63; by = (nint)op->Imm; goto Cbz64_j; }
+        }
+    Cbz64_j:
+        {
+            by = 4 + ((by - 4) & isTaken);
+            byte* to = at + by;
+            if (!lap->Plain || (((nint)to ^ (nint)at) & ~(nint)0xFFF) != 0)
+            {
+                if (isTaken == 0) goto next;
+                target = (ulong)((nint)at + toPc + by);
+                goto taken;
+            }
+            at = to;
+            lap->More -= (int)isTaken;
+            if (--left == 0 || **(uint**)(state + SIrq) != 0 || *(int*)(state + SPoll) != 0) goto done;
+            op = (Op*)(toOp + ((nint)at << 2));
+            switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+        }
+    Cbz32_:
+        { { ulong v = (uint)x[op->A]; isTaken = (nint)((v - 1) & ~v) >> 63; by = (nint)op->Imm; goto Cbz32_j; }
+        }
+    Cbz32_j:
+        {
+            by = 4 + ((by - 4) & isTaken);
+            byte* to = at + by;
+            if (!lap->Plain || (((nint)to ^ (nint)at) & ~(nint)0xFFF) != 0)
+            {
+                if (isTaken == 0) goto next;
+                target = (ulong)((nint)at + toPc + by);
+                goto taken;
+            }
+            at = to;
+            lap->More -= (int)isTaken;
+            if (--left == 0 || **(uint**)(state + SIrq) != 0 || *(int*)(state + SPoll) != 0) goto done;
+            op = (Op*)(toOp + ((nint)at << 2));
+            switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+        }
+    Cbnz64_:
+        { { ulong v = x[op->A]; isTaken = ~((nint)((v - 1) & ~v) >> 63); by = (nint)op->Imm; goto Cbnz64_j; }
+        }
+    Cbnz64_j:
+        {
+            by = 4 + ((by - 4) & isTaken);
+            byte* to = at + by;
+            if (!lap->Plain || (((nint)to ^ (nint)at) & ~(nint)0xFFF) != 0)
+            {
+                if (isTaken == 0) goto next;
+                target = (ulong)((nint)at + toPc + by);
+                goto taken;
+            }
+            at = to;
+            lap->More -= (int)isTaken;
+            if (--left == 0 || **(uint**)(state + SIrq) != 0 || *(int*)(state + SPoll) != 0) goto done;
+            op = (Op*)(toOp + ((nint)at << 2));
+            switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+        }
+    Cbnz32_:
+        { { ulong v = (uint)x[op->A]; isTaken = ~((nint)((v - 1) & ~v) >> 63); by = (nint)op->Imm; goto Cbnz32_j; }
+        }
+    Cbnz32_j:
+        {
+            by = 4 + ((by - 4) & isTaken);
+            byte* to = at + by;
+            if (!lap->Plain || (((nint)to ^ (nint)at) & ~(nint)0xFFF) != 0)
+            {
+                if (isTaken == 0) goto next;
+                target = (ulong)((nint)at + toPc + by);
+                goto taken;
+            }
+            at = to;
+            lap->More -= (int)isTaken;
+            if (--left == 0 || **(uint**)(state + SIrq) != 0 || *(int*)(state + SPoll) != 0) goto done;
+            op = (Op*)(toOp + ((nint)at << 2));
+            switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+        }
+    Tbz_:
+        { isTaken = (nint)((x[op->A] >> op->C) & 1) - 1; by = (nint)op->Imm; goto Tbz_j;
+        }
+    Tbz_j:
+        {
+            by = 4 + ((by - 4) & isTaken);
+            byte* to = at + by;
+            if (!lap->Plain || (((nint)to ^ (nint)at) & ~(nint)0xFFF) != 0)
+            {
+                if (isTaken == 0) goto next;
+                target = (ulong)((nint)at + toPc + by);
+                goto taken;
+            }
+            at = to;
+            lap->More -= (int)isTaken;
+            if (--left == 0 || **(uint**)(state + SIrq) != 0 || *(int*)(state + SPoll) != 0) goto done;
+            op = (Op*)(toOp + ((nint)at << 2));
+            switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+        }
+    Tbnz_:
+        { isTaken = -(nint)((x[op->A] >> op->C) & 1); by = (nint)op->Imm; goto Tbnz_j;
+        }
+    Tbnz_j:
+        {
+            by = 4 + ((by - 4) & isTaken);
+            byte* to = at + by;
+            if (!lap->Plain || (((nint)to ^ (nint)at) & ~(nint)0xFFF) != 0)
+            {
+                if (isTaken == 0) goto next;
+                target = (ulong)((nint)at + toPc + by);
+                goto taken;
+            }
+            at = to;
+            lap->More -= (int)isTaken;
+            if (--left == 0 || **(uint**)(state + SIrq) != 0 || *(int*)(state + SPoll) != 0) goto done;
+            op = (Op*)(toOp + ((nint)at << 2));
+            switch ((Kind)op->Kind) { case Kind.Nop: goto Nop_; case Kind.MovImm: goto MovImm_; case Kind.Mov64: goto Mov64_; case Kind.Mov32: goto Mov32_; case Kind.Movk64: goto Movk64_; case Kind.Movk32: goto Movk32_; case Kind.Adrp: goto Adrp_; case Kind.AddImm64: goto AddImm64_; case Kind.AddImm32: goto AddImm32_; case Kind.SubsImm64: goto SubsImm64_; case Kind.SubsImm32: goto SubsImm32_; case Kind.CmpImm64: goto CmpImm64_; case Kind.CmpImm32: goto CmpImm32_; case Kind.AndImm: goto AndImm_; case Kind.OrrImm32: goto OrrImm32_; case Kind.TstImm64: goto TstImm64_; case Kind.Ubfm: goto Ubfm_; case Kind.Sbfm64: goto Sbfm64_; case Kind.Add64: goto Add64_; case Kind.Add32: goto Add32_; case Kind.Sub64: goto Sub64_; case Kind.Sub32: goto Sub32_; case Kind.Subs64: goto Subs64_; case Kind.Cmp64: goto Cmp64_; case Kind.Cmp32: goto Cmp32_; case Kind.And32: goto And32_; case Kind.Orr64: goto Orr64_; case Kind.Orr32: goto Orr32_; case Kind.Csel64: goto Csel64_; case Kind.Cset: goto Cset_; case Kind.CcmpImm64: goto CcmpImm64_; case Kind.CcmpImm32: goto CcmpImm32_; case Kind.Madd64: goto Madd64_; case Kind.Ld64: goto Ld64_; case Kind.Ld32: goto Ld32_; case Kind.Ld16: goto Ld16_; case Kind.Ld8: goto Ld8_; case Kind.St64: goto St64_; case Kind.St32: goto St32_; case Kind.St16: goto St16_; case Kind.St8: goto St8_; case Kind.StZ64: goto StZ64_; case Kind.StZ32: goto StZ32_; case Kind.StZ16: goto StZ16_; case Kind.StZ8: goto StZ8_; case Kind.LdR64: goto LdR64_; case Kind.LdR32: goto LdR32_; case Kind.LdR16: goto LdR16_; case Kind.LdR8: goto LdR8_; case Kind.LdWb64: goto LdWb64_; case Kind.LdWb32: goto LdWb32_; case Kind.LdWb16: goto LdWb16_; case Kind.LdWb8: goto LdWb8_; case Kind.StWb64: goto StWb64_; case Kind.StWb32: goto StWb32_; case Kind.StWb16: goto StWb16_; case Kind.StWb8: goto StWb8_; case Kind.Ldp64: goto Ldp64_; case Kind.Stp64: goto Stp64_; case Kind.LdpPost64: goto LdpPost64_; case Kind.StpPre64: goto StpPre64_; case Kind.B: goto B_; case Kind.Bl: goto Bl_; case Kind.Bcond: goto Bcond_; case Kind.Cbz64: goto Cbz64_; case Kind.Cbz32: goto Cbz32_; case Kind.Cbnz64: goto Cbnz64_; case Kind.Cbnz32: goto Cbnz32_; case Kind.Tbz: goto Tbz_; case Kind.Tbnz: goto Tbnz_; default: goto top; }
+        }
+    Br_:
+        {
                 target = x[op->B];
                 goto taken;
-            case Kind.Blr:
+        }
+    Blr_:
+        {
                 target = x[op->B];
                 x[30] = (ulong)((nint)at + toPc + 4);
                 goto taken;
-
-            case Kind.MrsTpidr: x[op->A] = *(ulong*)((byte*)x + OffTpidr + RegsBias); break;
-            case Kind.MsrTpidr: *(ulong*)((byte*)x + OffTpidr + RegsBias) = x[op->A]; break;
-            case Kind.MrsFpcr: x[op->A] = *(uint*)((byte*)x + KFpcr); break;
+        }
+    MrsTpidr_:
+        { x[op->A] = *(ulong*)((byte*)x + OffTpidr + RegsBias); goto MrsTpidr_n;
+        }
+    MrsTpidr_n:
+        goto next;
+    MsrTpidr_:
+        { *(ulong*)((byte*)x + OffTpidr + RegsBias) = x[op->A]; goto MsrTpidr_n;
+        }
+    MsrTpidr_n:
+        goto next;
+    MrsFpcr_:
+        { x[op->A] = *(uint*)((byte*)x + KFpcr); goto MrsFpcr_n;
 
             // ---- the bits of a V register's low half, to and from a general register ----
-            case Kind.FmovXD: x[op->A] = x[KV / 8 + 2 * op->B]; break;
-            case Kind.FmovWS: x[op->A] = (uint)x[KV / 8 + 2 * op->B]; break;
-            case Kind.FmovDX: { ulong* v = x + KV / 8 + 2 * op->A; v[0] = x[op->B]; v[1] = 0; break; }
-            case Kind.FmovSW: { ulong* v = x + KV / 8 + 2 * op->A; v[0] = (uint)x[op->B]; v[1] = 0; break; }
-
-            case Kind.LdLit64:
+        }
+    MrsFpcr_n:
+        goto next;
+    FmovXD_:
+        { x[op->A] = x[KV / 8 + 2 * op->B]; goto FmovXD_n;
+        }
+    FmovXD_n:
+        goto next;
+    FmovWS_:
+        { x[op->A] = (uint)x[KV / 8 + 2 * op->B]; goto FmovWS_n;
+        }
+    FmovWS_n:
+        goto next;
+    FmovDX_:
+        { { ulong* v = x + KV / 8 + 2 * op->A; v[0] = x[op->B]; v[1] = 0; goto FmovDX_n; }
+        }
+    FmovDX_n:
+        goto next;
+    FmovSW_:
+        { { ulong* v = x + KV / 8 + 2 * op->A; v[0] = (uint)x[op->B]; v[1] = 0; goto FmovSW_n; }
+        }
+    FmovSW_n:
+        goto next;
+    LdLit64_:
+        {
                 {
                     ulong ea = (ulong)((nint)at + toPc + (nint)op->Imm);
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 7) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     byte* h = (byte*)(ea + *(ulong*)(e + 8));
                     x[op->A] = *(ulong*)h;
-                    break;
+                    goto LdLit64_n;
                 }
-            case Kind.LdLit32:
+        }
+    LdLit64_n:
+        goto next;
+    LdLit32_:
+        {
                 {
                     ulong ea = (ulong)((nint)at + toPc + (nint)op->Imm);
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 3) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     byte* h = (byte*)(ea + *(ulong*)(e + 8));
                     x[op->A] = *(uint*)h;
-                    break;
+                    goto LdLit32_n;
                 }
-            case Kind.LdLitS32:
+        }
+    LdLit32_n:
+        goto next;
+    LdLitS32_:
+        {
                 {
                     ulong ea = (ulong)((nint)at + toPc + (nint)op->Imm);
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 3) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     byte* h = (byte*)(ea + *(ulong*)(e + 8));
                     x[op->A] = (ulong)(long)*(int*)h;
-                    break;
+                    goto LdLitS32_n;
                 }
-            case Kind.LdS16:
+        }
+    LdLitS32_n:
+        goto next;
+    LdS16_:
+        {
                 {
                     ulong ea = x[op->B] + (ulong)op->Imm;
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 1) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     byte* h = (byte*)(ea + *(ulong*)(e + 8));
                     x[op->A] = (ulong)(long)*(short*)h;
-                    break;
+                    goto LdS16_n;
                 }
-            case Kind.LdS8:
+        }
+    LdS16_n:
+        goto next;
+    LdS8_:
+        {
                 {
                     ulong ea = x[op->B] + (ulong)op->Imm;
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != (ea & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     byte* h = (byte*)(ea + *(ulong*)(e + 8));
                     x[op->A] = (ulong)(long)*(sbyte*)h;
-                    break;
+                    goto LdS8_n;
                 }
-            case Kind.LdS16W:
+        }
+    LdS8_n:
+        goto next;
+    LdS16W_:
+        {
                 {
                     ulong ea = x[op->B] + (ulong)op->Imm;
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 1) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     byte* h = (byte*)(ea + *(ulong*)(e + 8));
                     x[op->A] = (uint)*(short*)h;
-                    break;
+                    goto LdS16W_n;
                 }
-            case Kind.LdS8W:
+        }
+    LdS16W_n:
+        goto next;
+    LdS8W_:
+        {
                 {
                     ulong ea = x[op->B] + (ulong)op->Imm;
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != (ea & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     byte* h = (byte*)(ea + *(ulong*)(e + 8));
                     x[op->A] = (uint)*(sbyte*)h;
-                    break;
+                    goto LdS8W_n;
                 }
-            case Kind.LdRS32:
+        }
+    LdS8W_n:
+        goto next;
+    LdRS32_:
+        {
                 {
                     ulong ea = x[op->B] + Index(x[op->C], op->Imm);
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 3) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     byte* h = (byte*)(ea + *(ulong*)(e + 8));
                     x[op->A] = (ulong)(long)*(int*)h;
-                    break;
+                    goto LdRS32_n;
                 }
-            case Kind.LdRS16:
+        }
+    LdRS32_n:
+        goto next;
+    LdRS16_:
+        {
                 {
                     ulong ea = x[op->B] + Index(x[op->C], op->Imm);
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 1) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     byte* h = (byte*)(ea + *(ulong*)(e + 8));
                     x[op->A] = (ulong)(long)*(short*)h;
-                    break;
+                    goto LdRS16_n;
                 }
-            case Kind.LdRS8:
+        }
+    LdRS16_n:
+        goto next;
+    LdRS8_:
+        {
                 {
                     ulong ea = x[op->B] + Index(x[op->C], op->Imm);
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != (ea & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     byte* h = (byte*)(ea + *(ulong*)(e + 8));
                     x[op->A] = (ulong)(long)*(sbyte*)h;
-                    break;
+                    goto LdRS8_n;
                 }
-            case Kind.LdRS16W:
+        }
+    LdRS8_n:
+        goto next;
+    LdRS16W_:
+        {
                 {
                     ulong ea = x[op->B] + Index(x[op->C], op->Imm);
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 1) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     byte* h = (byte*)(ea + *(ulong*)(e + 8));
                     x[op->A] = (uint)*(short*)h;
-                    break;
+                    goto LdRS16W_n;
                 }
-            case Kind.LdRS8W:
+        }
+    LdRS16W_n:
+        goto next;
+    LdRS8W_:
+        {
                 {
                     ulong ea = x[op->B] + Index(x[op->C], op->Imm);
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != (ea & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     byte* h = (byte*)(ea + *(ulong*)(e + 8));
                     x[op->A] = (uint)*(sbyte*)h;
-                    break;
+                    goto LdRS8W_n;
                 }
-            case Kind.Ldp32:
+        }
+    LdRS8W_n:
+        goto next;
+    Ldp32_:
+        {
                 {
                     ulong ea = x[op->B] + (ulong)op->Imm;
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 7) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     byte* h = (byte*)(ea + *(ulong*)(e + 8));
                     uint first = *(uint*)h, second = *(uint*)(h + 4); x[op->C] = second; x[op->A] = first;
-                    break;
+                    goto Ldp32_n;
                 }
-            case Kind.Stp32:
+        }
+    Ldp32_n:
+        goto next;
+    Stp32_:
+        {
                 {
                     ulong ea = x[op->B] + (ulong)op->Imm;
                     byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 7) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     byte* h = (byte*)(ea + *(ulong*)(e + 8));
                     *(uint*)h = (uint)Zr(x, op->A); *(uint*)(h + 4) = (uint)Zr(x, op->C);
-                    break;
+                    goto Stp32_n;
                 }
-            case Kind.LdRV32:
+        }
+    Stp32_n:
+        goto next;
+    LdRV32_:
+        {
                 {
                     ulong ea = x[op->B] + Index(x[op->C], op->Imm);
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 3) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     byte* h = (byte*)(ea + *(ulong*)(e + 8));
                     ulong* v = x + KV / 8 + 2 * op->A; v[0] = *(uint*)h; v[1] = 0;
-                    break;
+                    goto LdRV32_n;
                 }
-            case Kind.LdRV64:
+        }
+    LdRV32_n:
+        goto next;
+    LdRV64_:
+        {
                 {
                     ulong ea = x[op->B] + Index(x[op->C], op->Imm);
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 7) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     byte* h = (byte*)(ea + *(ulong*)(e + 8));
                     ulong* v = x + KV / 8 + 2 * op->A; v[0] = *(ulong*)h; v[1] = 0;
-                    break;
+                    goto LdRV64_n;
                 }
-            case Kind.LdRV128:
+        }
+    LdRV64_n:
+        goto next;
+    LdRV128_:
+        {
                 {
                     ulong ea = x[op->B] + Index(x[op->C], op->Imm);
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 15) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     byte* h = (byte*)(ea + *(ulong*)(e + 8));
                     ulong* v = x + KV / 8 + 2 * op->A; ulong low = *(ulong*)h, high = *(ulong*)(h + 8); v[0] = low; v[1] = high;
-                    break;
+                    goto LdRV128_n;
                 }
-            case Kind.StRV32:
+        }
+    LdRV128_n:
+        goto next;
+    StRV32_:
+        {
                 {
                     ulong ea = x[op->B] + Index(x[op->C], op->Imm);
                     byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 3) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     byte* h = (byte*)(ea + *(ulong*)(e + 8));
                     *(uint*)h = (uint)x[KV / 8 + 2 * op->A];
-                    break;
+                    goto StRV32_n;
                 }
-            case Kind.StRV64:
+        }
+    StRV32_n:
+        goto next;
+    StRV64_:
+        {
                 {
                     ulong ea = x[op->B] + Index(x[op->C], op->Imm);
                     byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 7) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     byte* h = (byte*)(ea + *(ulong*)(e + 8));
                     *(ulong*)h = x[KV / 8 + 2 * op->A];
-                    break;
+                    goto StRV64_n;
                 }
-            case Kind.StRV128:
+        }
+    StRV64_n:
+        goto next;
+    StRV128_:
+        {
                 {
                     ulong ea = x[op->B] + Index(x[op->C], op->Imm);
                     byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 15) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     byte* h = (byte*)(ea + *(ulong*)(e + 8));
                     ulong* v = x + KV / 8 + 2 * op->A; *(ulong*)h = v[0]; *(ulong*)(h + 8) = v[1];
-                    break;
+                    goto StRV128_n;
                 }
-            case Kind.MovOp64: x[op->A] = Operand(x[op->C], op->Imm); break;
-            case Kind.MovOp32: x[op->A] = (uint)Operand((uint)x[op->C], op->Imm); break;
-            case Kind.AddOp64: x[op->A] = x[op->B] + Operand(x[op->C], op->Imm); break;
-            case Kind.AddOp32: x[op->A] = (uint)(x[op->B] + Operand((uint)x[op->C], op->Imm)); break;
-            case Kind.SubOp64: x[op->A] = x[op->B] - Operand(x[op->C], op->Imm); break;
-            case Kind.SubOp32: x[op->A] = (uint)(x[op->B] - Operand((uint)x[op->C], op->Imm)); break;
-            case Kind.CmpOp64: { ulong a = x[op->B], b = Operand(x[op->C], op->Imm); f = SubFlags(a, b, a - b); break; }
-            case Kind.CmpOp32: { uint a = (uint)x[op->B], b = (uint)Operand((uint)x[op->C], op->Imm); f = SubFlags(a, b, a - b); break; }
-            case Kind.Cmn64: { ulong a = x[op->B], b = x[op->C]; f = AddFlags(a, b, a + b); break; }
-            case Kind.Cmn32: { uint a = (uint)x[op->B], b = (uint)x[op->C]; f = AddFlags(a, b, a + b); break; }
-            case Kind.AddExt32: x[op->A] = (uint)(x[op->B] + Extended(x[op->C], op->Imm)); break;
-            case Kind.SubExt32: x[op->A] = (uint)(x[op->B] - Extended(x[op->C], op->Imm)); break;
-            case Kind.CmpExt32: { uint a = (uint)x[op->B], b = (uint)Extended(x[op->C], op->Imm); f = SubFlags(a, b, a - b); break; }
-            case Kind.CselG64:
-            case Kind.CselG32:
+        }
+    StRV128_n:
+        goto next;
+    MovOp64_:
+        { x[op->A] = Operand(x[op->C], op->Imm); goto MovOp64_n;
+        }
+    MovOp64_n:
+        goto next;
+    MovOp32_:
+        { x[op->A] = (uint)Operand((uint)x[op->C], op->Imm); goto MovOp32_n;
+        }
+    MovOp32_n:
+        goto next;
+    AddOp64_:
+        { x[op->A] = x[op->B] + Operand(x[op->C], op->Imm); goto AddOp64_n;
+        }
+    AddOp64_n:
+        goto next;
+    AddOp32_:
+        { x[op->A] = (uint)(x[op->B] + Operand((uint)x[op->C], op->Imm)); goto AddOp32_n;
+        }
+    AddOp32_n:
+        goto next;
+    SubOp64_:
+        { x[op->A] = x[op->B] - Operand(x[op->C], op->Imm); goto SubOp64_n;
+        }
+    SubOp64_n:
+        goto next;
+    SubOp32_:
+        { x[op->A] = (uint)(x[op->B] - Operand((uint)x[op->C], op->Imm)); goto SubOp32_n;
+        }
+    SubOp32_n:
+        goto next;
+    CmpOp64_:
+        { { ulong a = x[op->B], b = Operand(x[op->C], op->Imm); f = SubFlags(a, b, a - b); goto CmpOp64_n; }
+        }
+    CmpOp64_n:
+        goto next;
+    CmpOp32_:
+        { { uint a = (uint)x[op->B], b = (uint)Operand((uint)x[op->C], op->Imm); f = SubFlags(a, b, a - b); goto CmpOp32_n; }
+        }
+    CmpOp32_n:
+        goto next;
+    Cmn64_:
+        { { ulong a = x[op->B], b = x[op->C]; f = AddFlags(a, b, a + b); goto Cmn64_n; }
+        }
+    Cmn64_n:
+        goto next;
+    Cmn32_:
+        { { uint a = (uint)x[op->B], b = (uint)x[op->C]; f = AddFlags(a, b, a + b); goto Cmn32_n; }
+        }
+    Cmn32_n:
+        goto next;
+    AddExt32_:
+        { x[op->A] = (uint)(x[op->B] + Extended(x[op->C], op->Imm)); goto AddExt32_n;
+        }
+    AddExt32_n:
+        goto next;
+    SubExt32_:
+        { x[op->A] = (uint)(x[op->B] - Extended(x[op->C], op->Imm)); goto SubExt32_n;
+        }
+    SubExt32_n:
+        goto next;
+    CmpExt32_:
+        { { uint a = (uint)x[op->B], b = (uint)Extended(x[op->C], op->Imm); f = SubFlags(a, b, a - b); goto CmpExt32_n; }
+        }
+    CmpExt32_n:
+        goto next;
+    CselG64_:
+        {
+        }
+    CselG32_:
+        {
                 {
                     ulong r;
                     if (((op->Imm >> (int)f) & 1) != 0) r = Zr(x, op->B);
@@ -1324,125 +2342,235 @@ public sealed unsafe partial class CpuEngine
                         r = how == 0 ? r : how == 1 ? r + 1 : how == 2 ? ~r : 0 - r;
                     }
                     x[op->A] = op->Kind == (byte)Kind.CselG64 ? r : (uint)r;
-                    break;
+                    goto CselG32_n;
                 }
-            case Kind.CcmnImm64:
+        }
+    CselG32_n:
+        goto next;
+    CcmnImm64_:
+        {
                 {
-                    if (((op->Imm >> (int)f) & 1) == 0) { f = op->A; break; }
+                    if (((op->Imm >> (int)f) & 1) == 0) { f = op->A; goto CcmnImm64_n; }
                     ulong a = x[op->B], b = op->C;
                     f = AddFlags(a, b, a + b);
-                    break;
+                    goto CcmnImm64_n;
                 }
-            case Kind.CcmnImm32:
+        }
+    CcmnImm64_n:
+        goto next;
+    CcmnImm32_:
+        {
                 {
-                    if (((op->Imm >> (int)f) & 1) == 0) { f = op->A; break; }
+                    if (((op->Imm >> (int)f) & 1) == 0) { f = op->A; goto CcmnImm32_n; }
                     uint a = (uint)x[op->B], b = op->C;
                     f = AddFlags(a, b, a + b);
-                    break;
+                    goto CcmnImm32_n;
                 }
-            case Kind.CcmnReg64:
+        }
+    CcmnImm32_n:
+        goto next;
+    CcmnReg64_:
+        {
                 {
-                    if (((op->Imm >> (int)f) & 1) == 0) { f = op->A; break; }
+                    if (((op->Imm >> (int)f) & 1) == 0) { f = op->A; goto CcmnReg64_n; }
                     ulong a = x[op->B], b = x[op->C];
                     f = AddFlags(a, b, a + b);
-                    break;
+                    goto CcmnReg64_n;
                 }
-            case Kind.CcmnReg32:
+        }
+    CcmnReg64_n:
+        goto next;
+    CcmnReg32_:
+        {
                 {
-                    if (((op->Imm >> (int)f) & 1) == 0) { f = op->A; break; }
+                    if (((op->Imm >> (int)f) & 1) == 0) { f = op->A; goto CcmnReg32_n; }
                     uint a = (uint)x[op->B], b = (uint)x[op->C];
                     f = AddFlags(a, b, a + b);
-                    break;
+                    goto CcmnReg32_n;
                 }
-            case Kind.Msub64: x[op->A] = x[(int)op->Imm] - x[op->B] * x[op->C]; break;
-            case Kind.Msub32: x[op->A] = (uint)(x[(int)op->Imm] - x[op->B] * x[op->C]); break;
-            case Kind.Umaddl: x[op->A] = x[(int)op->Imm] + (ulong)(uint)x[op->B] * (uint)x[op->C]; break;
-            case Kind.Smaddl: x[op->A] = x[(int)op->Imm] + (ulong)((long)(int)x[op->B] * (int)x[op->C]); break;
-            case Kind.Umulh: x[op->A] = Math.BigMul(x[op->B], x[op->C], out _); break;
-            case Kind.Smulh: x[op->A] = (ulong)Math.BigMul((long)x[op->B], (long)x[op->C], out _); break;
-            case Kind.Asrv64: x[op->A] = (ulong)((long)x[op->B] >> (int)x[op->C]); break;
-            case Kind.Asrv32: x[op->A] = (uint)((int)x[op->B] >> (int)x[op->C]); break;
-            case Kind.Udiv64: { ulong b = x[op->C]; x[op->A] = b == 0 ? 0 : x[op->B] / b; break; }
-            case Kind.Udiv32: { uint b = (uint)x[op->C]; x[op->A] = b == 0 ? 0 : (uint)x[op->B] / b; break; }
-            case Kind.Sdiv64: { ulong a = x[op->B], b = x[op->C]; x[op->A] = b == 0 ? 0 : b == ulong.MaxValue ? 0 - a : (ulong)((long)a / (long)b); break; }
-            case Kind.Sdiv32: { uint a = (uint)x[op->B], b = (uint)x[op->C]; x[op->A] = b == 0 ? 0 : b == uint.MaxValue ? 0 - a : (uint)((int)a / (int)b); break; }
-            case Kind.Rbit64: x[op->A] = ReverseBits(x[op->B]); break;
-            case Kind.Rbit32: x[op->A] = ReverseBits(x[op->B] << 32); break;
-            case Kind.Rev64: x[op->A] = BinaryPrimitives.ReverseEndianness(x[op->B]); break;
-            case Kind.Rev32: x[op->A] = BinaryPrimitives.ReverseEndianness((uint)x[op->B]); break;
-            case Kind.LdAr64:
+        }
+    CcmnReg32_n:
+        goto next;
+    Msub64_:
+        { x[op->A] = x[(int)op->Imm] - x[op->B] * x[op->C]; goto Msub64_n;
+        }
+    Msub64_n:
+        goto next;
+    Msub32_:
+        { x[op->A] = (uint)(x[(int)op->Imm] - x[op->B] * x[op->C]); goto Msub32_n;
+        }
+    Msub32_n:
+        goto next;
+    Umaddl_:
+        { x[op->A] = x[(int)op->Imm] + (ulong)(uint)x[op->B] * (uint)x[op->C]; goto Umaddl_n;
+        }
+    Umaddl_n:
+        goto next;
+    Smaddl_:
+        { x[op->A] = x[(int)op->Imm] + (ulong)((long)(int)x[op->B] * (int)x[op->C]); goto Smaddl_n;
+        }
+    Smaddl_n:
+        goto next;
+    Umulh_:
+        { x[op->A] = Math.BigMul(x[op->B], x[op->C], out _); goto Umulh_n;
+        }
+    Umulh_n:
+        goto next;
+    Smulh_:
+        { x[op->A] = (ulong)Math.BigMul((long)x[op->B], (long)x[op->C], out _); goto Smulh_n;
+        }
+    Smulh_n:
+        goto next;
+    Asrv64_:
+        { x[op->A] = (ulong)((long)x[op->B] >> (int)x[op->C]); goto Asrv64_n;
+        }
+    Asrv64_n:
+        goto next;
+    Asrv32_:
+        { x[op->A] = (uint)((int)x[op->B] >> (int)x[op->C]); goto Asrv32_n;
+        }
+    Asrv32_n:
+        goto next;
+    Udiv64_:
+        { { ulong b = x[op->C]; x[op->A] = b == 0 ? 0 : x[op->B] / b; goto Udiv64_n; }
+        }
+    Udiv64_n:
+        goto next;
+    Udiv32_:
+        { { uint b = (uint)x[op->C]; x[op->A] = b == 0 ? 0 : (uint)x[op->B] / b; goto Udiv32_n; }
+        }
+    Udiv32_n:
+        goto next;
+    Sdiv64_:
+        { { ulong a = x[op->B], b = x[op->C]; x[op->A] = b == 0 ? 0 : b == ulong.MaxValue ? 0 - a : (ulong)((long)a / (long)b); goto Sdiv64_n; }
+        }
+    Sdiv64_n:
+        goto next;
+    Sdiv32_:
+        { { uint a = (uint)x[op->B], b = (uint)x[op->C]; x[op->A] = b == 0 ? 0 : b == uint.MaxValue ? 0 - a : (uint)((int)a / (int)b); goto Sdiv32_n; }
+        }
+    Sdiv32_n:
+        goto next;
+    Rbit64_:
+        { x[op->A] = ReverseBits(x[op->B]); goto Rbit64_n;
+        }
+    Rbit64_n:
+        goto next;
+    Rbit32_:
+        { x[op->A] = ReverseBits(x[op->B] << 32); goto Rbit32_n;
+        }
+    Rbit32_n:
+        goto next;
+    Rev64_:
+        { x[op->A] = BinaryPrimitives.ReverseEndianness(x[op->B]); goto Rev64_n;
+        }
+    Rev64_n:
+        goto next;
+    Rev32_:
+        { x[op->A] = BinaryPrimitives.ReverseEndianness((uint)x[op->B]); goto Rev32_n;
+        }
+    Rev32_n:
+        goto next;
+    LdAr64_:
+        {
                 {
                     ulong ea = x[op->B];
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (lap->Shared || (ea & 7) != 0 || *(ulong*)e != (ea & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     x[op->A] = *(ulong*)(ea + *(ulong*)(e + 8));
-                    break;
+                    goto LdAr64_n;
                 }
-            case Kind.LdAr32:
+        }
+    LdAr64_n:
+        goto next;
+    LdAr32_:
+        {
                 {
                     ulong ea = x[op->B];
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (lap->Shared || (ea & 3) != 0 || *(ulong*)e != (ea & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     x[op->A] = *(uint*)(ea + *(ulong*)(e + 8));
-                    break;
+                    goto LdAr32_n;
                 }
-            case Kind.LdAr16:
+        }
+    LdAr32_n:
+        goto next;
+    LdAr16_:
+        {
                 {
                     ulong ea = x[op->B];
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (lap->Shared || (ea & 1) != 0 || *(ulong*)e != (ea & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     x[op->A] = *(ushort*)(ea + *(ulong*)(e + 8));
-                    break;
+                    goto LdAr16_n;
                 }
-            case Kind.LdAr8:
+        }
+    LdAr16_n:
+        goto next;
+    LdAr8_:
+        {
                 {
                     ulong ea = x[op->B];
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (lap->Shared || (ea & 0) != 0 || *(ulong*)e != (ea & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     x[op->A] = *(byte*)(ea + *(ulong*)(e + 8));
-                    break;
+                    goto LdAr8_n;
                 }
-            case Kind.StLr64:
+        }
+    LdAr8_n:
+        goto next;
+    StLr64_:
+        {
                 {
                     ulong ea = x[op->B];
                     byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
                     if (lap->Shared || (ea & 7) != 0 || *(ulong*)e != (ea & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     *(ulong*)(ea + *(ulong*)(e + 8)) = (ulong)Zr(x, op->A);
-                    break;
+                    goto StLr64_n;
                 }
-            case Kind.StLr32:
+        }
+    StLr64_n:
+        goto next;
+    StLr32_:
+        {
                 {
                     ulong ea = x[op->B];
                     byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
                     if (lap->Shared || (ea & 3) != 0 || *(ulong*)e != (ea & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     *(uint*)(ea + *(ulong*)(e + 8)) = (uint)Zr(x, op->A);
-                    break;
+                    goto StLr32_n;
                 }
-            case Kind.StLr16:
+        }
+    StLr32_n:
+        goto next;
+    StLr16_:
+        {
                 {
                     ulong ea = x[op->B];
                     byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
                     if (lap->Shared || (ea & 1) != 0 || *(ulong*)e != (ea & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     *(ushort*)(ea + *(ulong*)(e + 8)) = (ushort)Zr(x, op->A);
-                    break;
+                    goto StLr16_n;
                 }
-            case Kind.StLr8:
+        }
+    StLr16_n:
+        goto next;
+    StLr8_:
+        {
                 {
                     ulong ea = x[op->B];
                     byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
                     if (lap->Shared || (ea & 0) != 0 || *(ulong*)e != (ea & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     *(byte*)(ea + *(ulong*)(e + 8)) = (byte)Zr(x, op->A);
-                    break;
+                    goto StLr8_n;
                 }
-            // (From its word: an instruction without a form here)
-            case Kind.Slow:
-            default:
-                why = Why.Slow;
-                goto back;
         }
+    StLr8_n:
+        goto next;
     next:
         at += 4;
         if (--left != 0) goto top;
+    done:
         // The last of the instructions asked for
         lap->Target = (ulong)((nint)at + toPc);
         goto back;

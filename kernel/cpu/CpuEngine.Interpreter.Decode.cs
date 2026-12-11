@@ -51,43 +51,42 @@ public sealed unsafe partial class CpuEngine
         None,
         /// <summary>Not one of the loop's own: from its word (<see cref="One"/>).</summary>
         Slow,
-        Nop,
+        // The forms that run most, each of which ends in its own jump among them
+        Nop, Mov64, Mov32, MovImm, Movk64, Movk32, Adrp, AddImm64, AddImm32, SubsImm64, SubsImm32, CmpImm64, CmpImm32, AndImm, OrrImm32, TstImm64, Ubfm, Sbfm64, Add64, Add32, Sub64, Sub32, Subs64, Cmp64, Cmp32, And32, Orr64, Orr32, Csel64, Cset, CcmpImm64, CcmpImm32, Madd64, Ld64, Ld32, Ld16, Ld8, St64, St32, St16, St8, StZ64, StZ32, StZ16, StZ8, LdR64, LdR32, LdR16, LdR8, Ldp64, Stp64, LdpPost64, StpPre64, LdWb64, LdWb32, LdWb16, LdWb8, StWb64, StWb32, StWb16, StWb8, B, Bl, Bcond, Cbz64, Cbz32, Cbnz64, Cbnz32, Tbz, Tbnz,
         // X[A] = Imm; X[A] = X[B], of 64 bits and of 32; MOVK (B: the shift, Imm: the 16 bits in their place)
-        MovImm, Mov64, Mov32, Movk64, Movk32,
         // X[A] = pc + Imm; X[A] = pc's page + Imm
-        Adr, Adrp,
+        Adr, 
         // X[A] = X[B] + Imm (SUB: Imm is negative); with flags: Imm is the operand
-        AddImm64, AddImm32, AddsImm64, AddsImm32, SubsImm64, SubsImm32, CmnImm64, CmnImm32, CmpImm64, CmpImm32,
+        AddsImm64, AddsImm32, CmnImm64, CmnImm32, 
         // X[A] = X[B] op Imm (AND of 32 bits is that of 64: the immediate has no more)
-        AndImm, OrrImm64, OrrImm32, EorImm64, EorImm32, AndsImm64, AndsImm32, TstImm64, TstImm32,
+        OrrImm64, EorImm64, EorImm32, AndsImm64, AndsImm32, TstImm32,
         // UBFM and SBFM: X[A] = X[B] << C >> Imm; BFM: Imm is the field's mask in X[A], C the rotation of X[B] that brings it there
-        Ubfm, Sbfm64, Sbfm32, Bfm64, Bfm32,
+        Sbfm32, Bfm64, Bfm32,
         // EXTR: X[A] = X[B]:X[C] from bit Imm on (which is not 0)
         Extr64, Extr32,
         // X[A] = X[B] op (X[C] << Imm); NEG has no X[B]
-        Add64, Add32, Sub64, Sub32, Neg64, Neg32,
+        Neg64, Neg32,
         // with flags, X[C] as it is
-        Adds64, Adds32, Subs64, Subs32, Cmp64, Cmp32,
+        Adds64, Adds32, Subs32, 
         // X[A] = X[B] op X[C] extended (Imm: Extended), of 64 bits
         AddExt64, SubExt64, CmpExt64,
         // X[A] = X[B] op X[C] shifted left or right, inverted or not (Imm: Operand)
-        And64, And32, Orr64, Orr32, Eor64, Eor32, Ands64, Ands32, Tst64, Tst32,
+        And64, Eor64, Eor32, Ands64, Ands32, Tst64, Tst32,
         // Imm: the values of NZCV the condition holds for, a bit each. CSET: for which X[A] is 1. CCMP: A is the NZCV where it does not hold, C the immediate
-        Csel64, Csel32, Csinc64, Csinc32, Cset, CcmpImm64, CcmpImm32, CcmpReg64, CcmpReg32,
+        Csel32, Csinc64, Csinc32, CcmpReg64, CcmpReg32,
         // MADD: Imm is Ra
-        Mul64, Mul32, Madd64, Madd32, Umull, Smull, Lslv64, Lslv32, Lsrv64, Lsrv32, Clz64, Clz32,
+        Mul64, Mul32, Madd32, Umull, Smull, Lslv64, Lslv32, Lsrv64, Lsrv32, Clz64, Clz32,
         // Loads and stores at X[B] + Imm (LdS32: LDRSW; StZ: of the zero register)
-        Ld64, Ld32, Ld16, Ld8, LdS32, St64, St32, St16, St8, StZ64, StZ32, StZ16, StZ8,
+        LdS32, 
         // at X[B] + X[C] (Imm: Index)
-        LdR64, LdR32, LdR16, LdR8, StR64, StR32, StR16, StR8,
+        StR64, StR32, StR16, StR8,
         // with write-back of Imm to X[B], before the access (C is 1) or after it (0)
-        LdWb64, LdWb32, LdWb16, LdWb8, StWb64, StWb32, StWb16, StWb8,
         // pairs of X registers (A, C) at X[B] + Imm (StpZ: the zero register twice); with write-back of Imm after the access, and before it
-        Ldp64, Stp64, StpZ64, LdpPost64, StpPost64, LdpPre64, StpPre64,
+        StpZ64, StpPost64, LdpPre64, 
         // V[A] (and V[C]) at X[B] + Imm
         LdV32, LdV64, LdV128, StV32, StV64, StV128, LdpV64, StpV64, LdpV128, StpV128,
         // Branches to pc + Imm (CBZ, TBZ: X[A], and C the bit); BR, BLR and RET to X[B]
-        B, Bl, Bcond, Cbz64, Cbz32, Cbnz64, Cbnz32, Tbz, Tbnz, Br, Blr,
+        Br, Blr,
         MrsTpidr, MsrTpidr, MrsFpcr,
         // FMOV: X[A] = the low half of V[B], and its low 32 bits; V[A] = X[B], and its low 32 bits
         FmovXD, FmovWS, FmovDX, FmovSW,
