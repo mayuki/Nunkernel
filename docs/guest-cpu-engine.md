@@ -1864,6 +1864,38 @@ templates, random words and the SIMD class in every mode of FPCR, x64 code, CIL)
 twelve runs of them one test failed; which one was not kept, and it did not fail again. The engine's tests pass
 with the arm64 back end on an emulated CPU as well (178 of 179).
 
+### Beside kwemu, every way
+
+The three ways kwemu ran guest code on `main` (78b5834: its interpreter, `--no-jit`; its JIT's modules compiled
+to CIL, the default; and to machine code, `--jit-native`) and the engine's three here (`--cpu-engine interpreter`,
+`il`, `jit`), once each on one host (a Xeon at 2.1 GHz, four cores), in seconds as the guest counts them: the
+shell's loop, awk, sort and gzip (their fourth round, added), Node.js's script, the SDK's script and the
+browser's pages (`eng/a64x/bench`; each script's total).
+
+| | Shell | Node.js | .NET SDK | Browser |
+|---|---|---|---|---|
+| kwemu's interpreter | 29.3 | 99.7 | 282.3 | 303.9 |
+| kwemu's JIT, to CIL | 6.6 | 51.0 | 190.0 | 194.7 |
+| kwemu's JIT, to machine code | 10.9 | fails | 219.0 | 275.2 |
+| The engine's interpreter | 26.9 | 102.3 | 246.5 | 343.9 |
+| The engine, blocks as CIL | 3.6 | 40.8 | 143.2 | 150.0 |
+| The engine, blocks as machine code | 1.6 | 13.9 | 45.9 | 29.8 |
+
+Node.js's hashes are the same in five rows; with `--jit-native` its first benchmark ends with 1 and the eight
+steps after it with 133, which was not looked into. The browser's pages compute the same and its screenshot has
+the same digest in all six, and every step of the SDK's script ends with 0.
+
+- **The interpreters** are a match: the engine's is ahead where code is integer code (the SDK 1.15 times, the
+  shell 1.09) and behind where much of it is SIMD, crypto or FP, which it runs from the word, a call an
+  instruction: Node.js's crypto 5.5 s to 7.7 and zlib 34.4 to 38.9, the browser's canvas 17.0 to 24.6 and js 20.3
+  to 28.0 (the browser as a whole 0.88).
+- **Blocks as CIL** against kwemu's modules as CIL, both by the runtime's JIT: 1.8 times in the shell, 1.25 to
+  1.33 in the three others.
+- **Blocks as machine code** against kwemu's default: 4.2 times in the shell, 3.7 in Node.js, 4.1 in the SDK, 6.5
+  in the browser (its dom page 73 s to 7.6, the screenshot 79 to 9.0; the SDK's build 55 to 12.6).
+
+One run each: a few percent are not a difference. Speedometer was not among them.
+
 ## What is left
 
 Candidates for later work. By what the profiles above say, in the order of what each could give (for a browser
