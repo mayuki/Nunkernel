@@ -2,6 +2,8 @@
 // Copyright (C) 2026 Mayuki Sawatari
 using System.Numerics;
 
+using System.Runtime.Intrinsics;
+
 namespace Nunkernel.GuestCpu;
 
 // The interpreter's AdvSIMD (CpuEngine.Interpreter.Rare.cs): every class of the instruction set's vector and scalar
@@ -83,9 +85,111 @@ public sealed unsafe partial class CpuEngine
 
     private static int LowestSetBit(int v) => v == 0 ? 32 : BitOperations.TrailingZeroCount(v);
 
+    /// <summary>
+    /// The vector instructions of three registers of one kind whose lanes the host's vectors compute as they are:
+    /// ADD, SUB, MUL, the logical ones and the selects, the compares, the maxima and minima. False: not one of
+    /// them, and nothing done (the lanes one by one, below, are what they are tested against).
+    /// </summary>
+    private static bool ThreeSameWhole(ulong* x, uint w)
+    {
+        bool q = (w & 1 << 30) != 0, u = (w & 1 << 29) != 0;
+        int size = (int)(w >> 22) & 3, opcode = (int)(w >> 11) & 31;
+        Vector128<ulong> n = Vector128.Load(V(x, (int)(w >> 5) & 31)), m = Vector128.Load(V(x, (int)(w >> 16) & 31)), r;
+        if (opcode == 0b00011)
+        {
+            // AND, BIC, ORR, ORN; EOR, BSL, BIT, BIF
+            Vector128<ulong> d = Vector128.Load(V(x, (int)w & 31));
+            r = ((u ? 4 : 0) + size) switch
+            {
+                0 => n & m, 1 => n & ~m, 2 => n | m, 3 => n | ~m,
+                4 => n ^ m, 5 => m ^ ((m ^ n) & d), 6 => d ^ ((d ^ n) & m), _ => d ^ ((d ^ n) & ~m),
+            };
+        }
+        else
+        {
+            // (lanes of 64 bits are of the whole register only, and not of every instruction)
+            if (size == 3 && (!q || opcode is not (0b10000 or 0b10001 or 0b00110 or 0b00111))) return false;
+            switch (opcode)
+            {
+                case 0b10000: // ADD, SUB
+                    r = size switch
+                    {
+                        0 => (u ? n.AsByte() - m.AsByte() : n.AsByte() + m.AsByte()).AsUInt64(),
+                        1 => (u ? n.AsUInt16() - m.AsUInt16() : n.AsUInt16() + m.AsUInt16()).AsUInt64(),
+                        2 => (u ? n.AsUInt32() - m.AsUInt32() : n.AsUInt32() + m.AsUInt32()).AsUInt64(),
+                        _ => u ? n - m : n + m,
+                    };
+                    break;
+                case 0b10001: // CMTST, CMEQ
+                    if (u)
+                        r = size switch
+                        {
+                            0 => Vector128.Equals(n.AsByte(), m.AsByte()).AsUInt64(), 1 => Vector128.Equals(n.AsUInt16(), m.AsUInt16()).AsUInt64(),
+                            2 => Vector128.Equals(n.AsUInt32(), m.AsUInt32()).AsUInt64(), _ => Vector128.Equals(n, m),
+                        };
+                    else
+                    {
+                        Vector128<ulong> both = n & m;
+                        r = ~(size switch
+                        {
+                            0 => Vector128.Equals(both.AsByte(), Vector128<byte>.Zero).AsUInt64(), 1 => Vector128.Equals(both.AsUInt16(), Vector128<ushort>.Zero).AsUInt64(),
+                            2 => Vector128.Equals(both.AsUInt32(), Vector128<uint>.Zero).AsUInt64(), _ => Vector128.Equals(both, Vector128<ulong>.Zero),
+                        });
+                    }
+                    break;
+                case 0b00110: // CMGT, CMHI
+                    r = ((u ? 4 : 0) + size) switch
+                    {
+                        0 => Vector128.GreaterThan(n.AsSByte(), m.AsSByte()).AsUInt64(), 1 => Vector128.GreaterThan(n.AsInt16(), m.AsInt16()).AsUInt64(),
+                        2 => Vector128.GreaterThan(n.AsInt32(), m.AsInt32()).AsUInt64(), 3 => Vector128.GreaterThan(n.AsInt64(), m.AsInt64()).AsUInt64(),
+                        4 => Vector128.GreaterThan(n.AsByte(), m.AsByte()).AsUInt64(), 5 => Vector128.GreaterThan(n.AsUInt16(), m.AsUInt16()).AsUInt64(),
+                        6 => Vector128.GreaterThan(n.AsUInt32(), m.AsUInt32()).AsUInt64(), _ => Vector128.GreaterThan(n, m),
+                    };
+                    break;
+                case 0b00111: // CMGE, CMHS
+                    r = ((u ? 4 : 0) + size) switch
+                    {
+                        0 => Vector128.GreaterThanOrEqual(n.AsSByte(), m.AsSByte()).AsUInt64(), 1 => Vector128.GreaterThanOrEqual(n.AsInt16(), m.AsInt16()).AsUInt64(),
+                        2 => Vector128.GreaterThanOrEqual(n.AsInt32(), m.AsInt32()).AsUInt64(), 3 => Vector128.GreaterThanOrEqual(n.AsInt64(), m.AsInt64()).AsUInt64(),
+                        4 => Vector128.GreaterThanOrEqual(n.AsByte(), m.AsByte()).AsUInt64(), 5 => Vector128.GreaterThanOrEqual(n.AsUInt16(), m.AsUInt16()).AsUInt64(),
+                        6 => Vector128.GreaterThanOrEqual(n.AsUInt32(), m.AsUInt32()).AsUInt64(), _ => Vector128.GreaterThanOrEqual(n, m),
+                    };
+                    break;
+                case 0b10011: // MUL (PMUL is not here)
+                    if (u) return false;
+                    r = size switch
+                    {
+                        0 => (n.AsByte() * m.AsByte()).AsUInt64(), 1 => (n.AsUInt16() * m.AsUInt16()).AsUInt64(), _ => (n.AsUInt32() * m.AsUInt32()).AsUInt64(),
+                    };
+                    break;
+                case 0b01100: // SMAX, UMAX
+                    r = ((u ? 4 : 0) + size) switch
+                    {
+                        0 => Vector128.Max(n.AsSByte(), m.AsSByte()).AsUInt64(), 1 => Vector128.Max(n.AsInt16(), m.AsInt16()).AsUInt64(), 2 => Vector128.Max(n.AsInt32(), m.AsInt32()).AsUInt64(),
+                        4 => Vector128.Max(n.AsByte(), m.AsByte()).AsUInt64(), 5 => Vector128.Max(n.AsUInt16(), m.AsUInt16()).AsUInt64(), _ => Vector128.Max(n.AsUInt32(), m.AsUInt32()).AsUInt64(),
+                    };
+                    break;
+                case 0b01101: // SMIN, UMIN
+                    r = ((u ? 4 : 0) + size) switch
+                    {
+                        0 => Vector128.Min(n.AsSByte(), m.AsSByte()).AsUInt64(), 1 => Vector128.Min(n.AsInt16(), m.AsInt16()).AsUInt64(), 2 => Vector128.Min(n.AsInt32(), m.AsInt32()).AsUInt64(),
+                        4 => Vector128.Min(n.AsByte(), m.AsByte()).AsUInt64(), 5 => Vector128.Min(n.AsUInt16(), m.AsUInt16()).AsUInt64(), _ => Vector128.Min(n.AsUInt32(), m.AsUInt32()).AsUInt64(),
+                    };
+                    break;
+                default:
+                    return false;
+            }
+        }
+        if (!q) r = r.WithUpper(Vector64<ulong>.Zero);
+        r.Store(V(x, (int)w & 31));
+        return true;
+    }
+
     private Left Simd(ulong* x, uint w)
     {
         byte* regs = (byte*)x;
+        // (the lanes' integer arithmetic that is met most, by the host's vectors)
+        if ((w & 0x9F200400) == 0x0E200400 && ThreeSameWhole(x, w)) return Left.Done;
         // AES, SHA-1, SHA-256, SHA-512, SHA-3's four, PMULL and PMUL
         if (IlTranslator.CryptoRun(regs, w)) return Left.Done;
         bool scalar;
@@ -381,6 +485,17 @@ public sealed unsafe partial class CpuEngine
         return true;
     }
 
+    /// <summary>
+    /// A lane's product, quotient, sum or difference (op 0 to 3) as the host computes it, where blocks made as CIL
+    /// take that: FPCR the default, the result and what it raises in FPSR exact (IlTranslator.Arith). False: not so,
+    /// and the lane is the soft-float's.
+    /// </summary>
+    private static bool HostLane(int op, bool dbl, ulong a, ulong b, ref uint fpsr, out ulong r)
+    {
+        fixed (uint* raised = &fpsr) r = IlTranslator.Arith(a, b, op | (dbl ? 4 : 0), (byte*)raised - KFpsr);
+        return r != IlTranslator.NotMade;
+    }
+
     private static Left ThreeSameFp(uint w, bool scalar, bool q, bool u, int opcode, byte* pn, byte* pm, byte* pd, byte* pr, uint fpcr, ref uint fpsr)
     {
         bool second = (w & 1 << 23) != 0, dbl = (w & 1 << 22) != 0;
@@ -406,6 +521,13 @@ public sealed unsafe partial class CpuEngine
             {
                 a = El(pn, size, e);
                 b = El(pm, size, e);
+            }
+            // (FADD, FSUB, FMUL and FDIV by the host's arithmetic where that is exact: HostLane)
+            int host = fpcr != 0 ? -1 : which switch { 0b00010 or 0b01010 => 2, 0b10010 => 3, 0b01011 => 0, 0b01111 => 1, _ => -1 };
+            if (host >= 0 && HostLane(host, dbl, a, b, ref fpsr, out r))
+            {
+                SetEl(pr, size, e, r);
+                continue;
             }
             switch (which)
             {

@@ -1935,6 +1935,17 @@ which the loop has in a register. In turns with the build before, three times ea
 after. Nothing gained, and it is not kept. The screenshot of that page is the same code and Skia's: there SIMD
 an element at a time and the soft-float of vectors are an eighth of the time.
 
+**Vectors' lanes by the host's.** The integer instructions of three vector registers that the screenshot met
+most (ADD, SUB, MUL, the logical ones and the selects, the compares, the maxima and minima) are computed on the
+whole register by the runtime's `Vector128`, before the lanes are gone through one by one (`ThreeSameWhole`),
+and the lanes of vector FADD, FSUB, FMUL and FDIV by the host's arithmetic where scalar FP takes it. In a
+profile of the screenshot the lane-by-lane code of three registers is gone from what shows, and SIMD with its
+soft-float is 7% where it was an eighth. In turns with the build before, twice each on a host that was
+unsteady that day (the same build's js page took 21 and 30 s): the screenshot 172.6 and 156.3 s before, 155.9
+and 148.7 after; the script as a whole 395 and 369 s before, 389 and 369 after, which is no difference that
+can be told. The fuzz beside Unicorn has no difference in 1,200,000 tests of the SIMD class and of random
+words, and the tests pass.
+
 ## What is left
 
 Candidates for later work. By what the profiles above say, in the order of what each could give (for a browser
