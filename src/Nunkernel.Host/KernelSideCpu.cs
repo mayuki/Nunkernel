@@ -40,16 +40,38 @@ internal sealed class KernelSideCpu : IDisposable
         }
     }
 
-    private static T Static<T>(string property) => (T)s_type.Value!.GetProperty(property, BindingFlags.Public | BindingFlags.Static)!.GetValue(null)!;
+    private static T Static<T>(Type type, string property) => (T)type.GetProperty(property, BindingFlags.Public | BindingFlags.Static)!.GetValue(null)!;
 
-    /// <summary>Whether the kernel's side has brought a CPU of its own at all.</summary>
+    /// <summary>Whether the kernel's side has brought a CPU of its own in an assembly beside the kernel's (or the process has it already).</summary>
     public static bool IsThere => s_type.Value is not null;
 
     /// <summary>Whether this process can have it.</summary>
-    public static bool IsSupported => IsThere && Static<bool>("IsSupported");
+    public static bool IsSupported => IsThere && Static<bool>(s_type.Value!, "IsSupported");
 
     /// <summary>Why not, for the log.</summary>
-    public static string Unsupported => IsThere ? Static<string>("Unsupported") : $"the kernel's side has brought no CPU of its own ({AssemblyFile} is not beside the application)";
+    public static string Unsupported => IsThere ? Static<string>(s_type.Value!, "Unsupported") : $"the kernel's side has brought no CPU of its own (it is not in the kernel's assembly, and {AssemblyFile} is not beside the application)";
+
+    /// <summary>The hash of the sources a kernel side's type was built from (its constant SourceHash), or null.</summary>
+    private static string? SourcesOf(Type type) => type.GetField("SourceHash", BindingFlags.Public | BindingFlags.Static)?.GetRawConstantValue() as string;
+
+    /// <summary>
+    /// The kernel side's type in a kernel's own assembly, where the two are one (eng/update-kernel puts the CPU's
+    /// assembly into the kernel's saved one), and this process can have it; else null. Where the assembly beside
+    /// the application is of other sources, that one is newer than the kernel's assembly was saved (somebody is
+    /// at work on kernel/cpu) and runs instead: the note says so.
+    /// </summary>
+    public static Type? In(Assembly kernel, out string? note)
+    {
+        note = null;
+        if (kernel.IsDynamic || kernel.GetType(TypeName) is not { } type) return null;
+        if (!Static<bool>(type, "IsSupported")) return null;
+        if (s_type.Value is { } beside && SourcesOf(beside) != SourcesOf(type))
+        {
+            note = $"the kernel's assembly holds its CPU as of other sources than {AssemblyFile} beside the application, which runs instead (eng/update-kernel puts the two together again)";
+            return null;
+        }
+        return type;
+    }
 
     /// <summary>
     /// The module of the imports by which the kernel calls its CPU, which is not in the kernel's file
@@ -67,9 +89,11 @@ internal sealed class KernelSideCpu : IDisposable
 
     /// <param name="severalCpus">The kernel may start more CPUs than one.</param>
     /// <param name="engine">What it makes of the guest's code, by the kernel side's names ("interpreter", "il", "jit"); null: the best it can here.</param>
-    public KernelSideCpu(bool severalCpus, string? engine = null)
+    /// <param name="home">The kernel side's type in the kernel's own assembly (<see cref="In"/>); null: the one of the assembly beside the application.</param>
+    public KernelSideCpu(bool severalCpus, string? engine = null, Type? home = null)
     {
-        Type type = s_type.Value!;
+        Type type = home ?? s_type.Value!;
+        OfTheKernelsAssembly = home is not null;
         try
         {
             _cpu = Activator.CreateInstance(type, [(object)severalCpus, engine])!; // (its constructor's arguments, not Activator's own flag)
@@ -82,9 +106,12 @@ internal sealed class KernelSideCpu : IDisposable
         _counters = type.GetProperty("Counters")!.GetMethod!.CreateDelegate<Func<IReadOnlyDictionary<string, long>>>(_cpu);
         _report = type.GetMethod("Report")!.CreateDelegate<Func<string[]>>(_cpu);
         Notes = (string[])type.GetProperty("Notes")!.GetValue(_cpu)!;
-        Description = (string)type.GetProperty("Description")!.GetValue(_cpu)!;
+        Description = (string)type.GetProperty("Description")!.GetValue(_cpu)! + (home is not null ? ", in the kernel's own assembly" : "");
         Engine = (string)type.GetProperty("Engine")!.GetValue(_cpu)!;
     }
+
+    /// <summary>Whether it is the one in the kernel's own assembly, and not of an assembly beside it.</summary>
+    public bool OfTheKernelsAssembly { get; }
 
     /// <summary>It in a few words, for the log.</summary>
     public string Description { get; }

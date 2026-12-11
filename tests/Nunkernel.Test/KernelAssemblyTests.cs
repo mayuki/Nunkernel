@@ -220,6 +220,35 @@ public class KernelAssemblyTests
         Assert.Equal(KernelAssemblyStatus.Current, status);
     }
 
+    /// <summary>
+    /// The kernel's CPU for guest code (kernel/cpu) is one with the kernel: the repository's saved assemblies hold
+    /// its type, built from the sources this checkout has (eng/update-kernel puts it there), and a machine on the
+    /// saved assembly runs guest code by that one.
+    /// </summary>
+    [Fact]
+    public async Task TheRepositorysKernelAssembliesHoldTheKernelsCpu()
+    {
+        string kernelPath = RepositoryKernelOrSkip();
+        string beside = Path.Combine(AppContext.BaseDirectory, "Nunkernel.Kernel.Cpu.dll");
+        string? sources = KernelAssembly.CpuSources(beside);
+        Assert.True(sources is not null, "the kernel's CPU as this checkout builds it is not beside the tests");
+        foreach (string assembly in new[] { KernelAssembly.GetPath(kernelPath), KernelAssembly.GetSmpPath(kernelPath) })
+        {
+            if (!File.Exists(assembly)) continue;
+            string? held = KernelAssembly.CpuSources(assembly);
+            Assert.True(held is not null, $"{Path.GetFileName(assembly)} does not hold the kernel's CPU: run eng/update-kernel");
+            Assert.SkipWhen(held != sources, $"{Path.GetFileName(assembly)} holds the kernel's CPU as of other sources (kernel/cpu changed): run eng/update-kernel to put the two together again");
+        }
+        var status = KernelAssembly.Check(WasmModule.Parse(File.ReadAllBytes(kernelPath)), KernelAssembly.GetPath(kernelPath));
+        Assert.SkipWhen(status != KernelAssemblyStatus.Current, "kernel/unkernel.cil.dll is not current: run eng/update-kernel");
+
+        await using var machine = BootedMachine.CreateOrSkip(o => o);
+        await machine.StartAsync(TestContext.Current.CancellationToken);
+        var result = await machine.ExecuteAsync("sh", ["-c", "echo $((6 * 7))"], new GuestProcessOptions { Timeout = TimeSpan.FromMinutes(2) }, TestContext.Current.CancellationToken);
+        Assert.Equal("42", result.StandardOutput.Trim());
+        Assert.True(machine.GuestCpuIsOfTheKernelsAssembly, $"guest code ran by {machine.GuestCodeRunner}, which is not the CPU in the kernel's assembly");
+    }
+
     /// <summary>The same for kernel/unkernel.smp.cil.dll, the assembly of the SMP kernel that the kernel file carries.</summary>
     [Fact]
     public void TheRepositorysSmpKernelAssemblyIsCurrent()

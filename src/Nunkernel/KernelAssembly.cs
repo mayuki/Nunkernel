@@ -75,6 +75,39 @@ public static class KernelAssembly
     /// </summary>
     public static bool IsSplit(string assemblyPath) => WasmCompiler.ReadSavedAssemblyInfo(assemblyPath)?.SplitFunctions ?? false;
 
+    /// <summary>
+    /// The kernel's CPU for guest code in a saved assembly, where the two are one file (eng/update-kernel puts the
+    /// CPU's assembly, kernel/cpu, into the kernel's): the hash of the sources it was built from (the constant
+    /// <c>Nunkernel.GuestCpu.KernelCpu.SourceHash</c>), read without loading the file. Null: the assembly holds none.
+    /// </summary>
+    public static string? CpuSources(string assemblyPath)
+    {
+        try
+        {
+            using var file = File.OpenRead(assemblyPath);
+            using var pe = new System.Reflection.PortableExecutable.PEReader(file);
+            if (!pe.HasMetadata) return null;
+            var md = System.Reflection.Metadata.PEReaderExtensions.GetMetadataReader(pe);
+            foreach (var handle in md.TypeDefinitions)
+            {
+                var type = md.GetTypeDefinition(handle);
+                if (!md.StringComparer.Equals(type.Name, "KernelCpu") || !md.StringComparer.Equals(type.Namespace, "Nunkernel.GuestCpu")) continue;
+                foreach (var fieldHandle in type.GetFields())
+                {
+                    var field = md.GetFieldDefinition(fieldHandle);
+                    if (!md.StringComparer.Equals(field.Name, "SourceHash") || field.GetDefaultValue().IsNil) continue;
+                    var blob = md.GetBlobReader(md.GetConstant(field.GetDefaultValue()).Value);
+                    return blob.ReadUTF16(blob.Length);
+                }
+            }
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or BadImageFormatException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
     /// <summary>The assembly next to <paramref name="kernelPath"/> (<see cref="GetPath"/>) when it is current, else null.</summary>
     public static string? Find(WasmModule kernel, string kernelPath, bool guardedMemory = true)
     {

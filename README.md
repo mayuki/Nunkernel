@@ -81,7 +81,7 @@ See [docs/architecture.md](docs/architecture.md).
 
 The kernel is in the repository: `kernel/unkernel.wasm`, upstream unkernel's kernel built from the source pinned in
 `upstream/manifest.json` without kwemu, upstream's emulator of the guest's CPU: the kernel's CPU is the engine of
-`kernel/cpu`, built with the rest (`Nunkernel.Kernel.Cpu.dll`), which the kernel calls through imports
+`kernel/cpu`, built with the rest (`Nunkernel.Kernel.Cpu.dll`) and put into the kernel's saved assemblies, which the kernel calls through imports
 ([kernel/SOURCE.md](kernel/SOURCE.md)); and
 `kernel/unkernel.cil.dll`, that kernel compiled to CIL (`kernel/unkernel.smp.cil.dll` is the same for the SMP kernel
 of the same build, which the kernel file carries as a patch and `--cpus` above 1 runs; `eng/update-kernel` saves

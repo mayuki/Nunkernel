@@ -316,6 +316,12 @@ public sealed class LinuxMachine : IAsyncDisposable
     /// <summary>What runs the guest's code, in a few words, for a log: "the guest CPU engine, x64 code" (or arm64). Known once the machine has started.</summary>
     public string GuestCodeRunner => _host.GuestCodeRunner;
 
+    /// <summary>
+    /// Whether the kernel's CPU for guest code is the one in the kernel's own assembly (the saved assembly holds
+    /// both: eng/update-kernel), and not of an assembly beside the application. Known once the kernel has started.
+    /// </summary>
+    public bool GuestCpuIsOfTheKernelsAssembly => _host.GuestCpuIsOfTheKernelsAssembly;
+
     /// <summary>What the kernel's CPU engine counts, by the names its side gives them ("instructions", "blocks", ...: kernel/cpu).</summary>
     public IReadOnlyDictionary<string, long>? GuestCpuCounters => _host.GuestCpuCounters;
 

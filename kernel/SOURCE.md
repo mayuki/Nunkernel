@@ -3,7 +3,7 @@
 | File | What | License |
 |---|---|---|
 | `unkernel.wasm` | The kernel Nunkernel runs: upstream unkernel's kernel, built from source without kwemu, upstream's emulator of the guest's CPU: the kernel's end of its contract with its CPU (`cpu/kw_emu.c`) is linked in kwemu's place. With the base initramfs, the command line and the data disk template of an upstream release, and the SMP kernel of the same build as a patch. The commits, the release and the SHA-256 are in [../upstream/manifest.json](../upstream/manifest.json) | GPL-2.0-only |
-| `unkernel.cil.dll` | `unkernel.wasm` compiled to CIL by Nunkernel's compiler (`KernelAssembly.SaveAsync`, for a guarded memory, the functions too large for the JIT split) | GPL-2.0-only |
+| `unkernel.cil.dll` | `unkernel.wasm` compiled to CIL by Nunkernel's compiler (`KernelAssembly.SaveAsync`, for a guarded memory, the functions too large for the JIT split), with the kernel's CPU of `cpu/` in the same assembly (`eng/update-kernel`) | GPL-2.0-only (the CPU's part GPL-2.0-or-later) |
 | `unkernel.smp.cil.dll` | The SMP kernel that `unkernel.wasm` carries as a patch (its custom section `unkernel.kernel.smp.kwpatch`, applied by `KernelPatch`), compiled to CIL the same way | GPL-2.0-only |
 | `cpu/` | The kernel's CPU for guest code, in source: Nunkernel's engine, which runs the guest's code where upstream's kernel has kwemu, built as `Nunkernel.Kernel.Cpu.dll`; and `cpu/kw_emu.c`, by which the kernel calls it | GPL-2.0-or-later |
 | `patches/` | Nunkernel's change to unkernel's sources, as a patch to the pinned commit: the size of a CPU's block | GPL-2.0-or-later, as the file of unkernel it changes |
@@ -26,10 +26,12 @@ The kernel's Wasm and its CPU meet in `cpu/kw_emu.c`, which is linked into the k
 (upstream's `KWEMU=`): each function of the contract is there a call of an import of the module `kw_emu`, and the
 imports are `cpu/`'s (`KernelCpu`). The kernel's own sources call the same ten functions as upstream's.
 
-The CPU is not in `unkernel.wasm` or in the kernel's saved assemblies yet. It is built from `cpu/` as an assembly
-of its own, `Nunkernel.Kernel.Cpu.dll`, which lies beside the application, and the host binds the kernel's
-`kw_emu` imports to it without knowing what is behind them. Making the two one (the kernel's CIL and its CPU's in
-one assembly, the imports resolved between them) is what is left to do.
+The CPU is not in `unkernel.wasm`. It is built from `cpu/` as an assembly, `Nunkernel.Kernel.Cpu.dll`, and
+`eng/update-kernel` puts that assembly into the kernel's saved ones (`unkernel.cil.dll`, `unkernel.smp.cil.dll`):
+the kernel and its CPU are one file there, and the host runs guest code by the CPU it finds in the kernel's
+assembly, binding the kernel's `kw_emu` imports to it without knowing what is behind them. The assembly of its
+own still lies beside the application, for a kernel that is compiled when the machine starts and has no saved
+assembly to be in.
 
 ## What is changed of upstream (`patches/`)
 

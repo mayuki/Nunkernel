@@ -54,7 +54,7 @@ public sealed record GuestCpuStatistics(CpuEngineStatistics Engine, long Runs, l
 /// of a slice. The kernel has every CPU flush its own TLB.
 /// </para>
 /// </remarks>
-public sealed unsafe class KernelCpu : IDisposable
+public sealed unsafe partial class KernelCpu : IDisposable
 {
     private const int EventBudget = 0, EventSyscall = 1, EventFault = 2, EventIllegal = 3, EventBreakpoint = 4, EventMisaligned = 5, EventInterrupt = 6;
     private const int AccessRead = 0, AccessWrite = 1, AccessExec = 2;

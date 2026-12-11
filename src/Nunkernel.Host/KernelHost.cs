@@ -168,8 +168,10 @@ public sealed class KernelHost : IDisposable
     private readonly NetDevice _net;
     private readonly ShmDevice _shm;
     private readonly VirtioHost _virtio;
-    private readonly KernelSideCpu? _cpu;
-    private readonly KernelSideCpu.Seat? _cpuSeat; // CPU 0's instance; every other CPU has its own (SecondaryCpu)
+    private KernelSideCpu? _cpu;
+    private KernelSideCpu.Seat? _cpuSeat; // CPU 0's instance; every other CPU has its own (SecondaryCpu)
+    private readonly bool _cpuOutside;    // the kernel calls its CPU by imports
+    private readonly string? _cpuEngine;
     // An SMP kernel (it imports wasm_cpu_start, and its memory is shared): the CPUs it is offered, the other CPUs it
     // has started, and their copies of the compiled kernel
     private readonly bool _smp;
@@ -213,17 +215,22 @@ public sealed class KernelHost : IDisposable
         // The kernel's CPU for guest code is not in its file: the kernel calls it by imports, and its side brings it
         if (KernelSideCpu.IsOutside(module))
         {
-            if (!KernelSideCpu.IsSupported)
-                throw new InvalidOperationException($"the kernel's CPU for guest code is not in its file (it imports the functions of \"{KernelSideCpu.ImportModule}\"), and {KernelSideCpu.Unsupported}");
-            _cpu = new KernelSideCpu(severalCpus: Cpus > 1, options.CpuEngine switch
+            _cpuOutside = true;
+            _cpuEngine = options.CpuEngine switch
             {
                 GuestCpuEngine.Interpreter => "interpreter",
                 GuestCpuEngine.IL => "il",
                 GuestCpuEngine.Jit => "jit",
                 _ => null,
-            });
-            _cpuSeat = _cpu.NewSeat();
-            foreach (string note in _cpu.Notes) Log($"[host] {note}");
+            };
+            // (The one of the assembly beside the application, for what is asked of it before the kernel starts.
+            // The kernel's own assembly may hold it, and then that is the one: TakeCpuOf)
+            if (KernelSideCpu.IsSupported)
+            {
+                _cpu = new KernelSideCpu(severalCpus: Cpus > 1, _cpuEngine);
+                _cpuSeat = _cpu.NewSeat();
+                foreach (string note in _cpu.Notes) Log($"[host] {note}");
+            }
         }
         else if (module.FunctionImports.Any(f => f.Module == "unkernel" && f.Name.StartsWith("kw_host_jit_", StringComparison.Ordinal)))
         {
@@ -254,6 +261,31 @@ public sealed class KernelHost : IDisposable
 
     /// <summary>What runs the guest's code, in a few words: the kernel's CPU engine and the instruction set of its code. Known once the kernel is loaded.</summary>
     public string GuestCodeRunner => _cpu is not null ? _cpu.Description : "nothing (the kernel has no CPU for guest code)";
+
+    /// <summary>Whether the kernel's CPU for guest code is the one in the kernel's own assembly, and not of an assembly beside it (once the kernel has started).</summary>
+    public bool GuestCpuIsOfTheKernelsAssembly => _cpu?.OfTheKernelsAssembly ?? false;
+
+    /// <summary>
+    /// The kernel's CPU for guest code where it is one with the kernel: in the assembly CPU 0's kernel is loaded
+    /// from. It takes the place of the one beside the application, which nothing has run yet; without either the
+    /// kernel cannot run guest code, and does not start.
+    /// </summary>
+    private void TakeCpuOf(CompiledModule kernel)
+    {
+        if (!_cpuOutside) return;
+        Type? home = KernelSideCpu.In(kernel.StateType.Assembly, out string? stale);
+        if (stale is not null) Log($"[host] {stale}");
+        if (home is not null)
+        {
+            string[] said = _cpu?.Notes ?? [];
+            _cpu?.Dispose();
+            _cpu = new KernelSideCpu(severalCpus: Cpus > 1, _cpuEngine, home);
+            _cpuSeat = _cpu.NewSeat();
+            foreach (string note in _cpu.Notes.Except(said)) Log($"[host] {note}");
+        }
+        if (_cpu is null)
+            throw new InvalidOperationException($"the kernel's CPU for guest code is not in its file (it imports the functions of \"{KernelSideCpu.ImportModule}\"), and {KernelSideCpu.Unsupported}");
+    }
 
     /// <summary>
     /// What the kernel's CPU engine counts, of all CPUs together, by the names its side gives them (kernel/cpu:
@@ -400,6 +432,7 @@ public sealed class KernelHost : IDisposable
         }
         _kernelCopies = [.. Enumerable.Range(1, Cpus - 1).Select(_ => Task.Run(another))];
         _compiled = compiled ??= another();
+        TakeCpuOf(compiled);
         var compile = sw.Elapsed - parse;
 
         var args = string.IsNullOrEmpty(cmdline) ? new[] { "vmlinux" } : ["vmlinux", cmdline];
