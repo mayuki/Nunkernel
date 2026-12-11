@@ -26,6 +26,15 @@ public sealed record WasmCompilerOptions
     /// instantiated on a guarded memory. False (the default): every access is checked and traps out of bounds.
     /// </summary>
     public bool GuardedMemory { get; init; }
+    /// <summary>
+    /// Import modules that are not bound when the module is instantiated but when it is compiled: by the module's
+    /// name, a type whose public static methods are the module's functions, each of the import's name and of its
+    /// signature (i32: int, i64: long, f32: float, f64: double). The compiled code calls them with nothing in
+    /// between, where an import otherwise is a delegate that the instantiation fills in. For a module that is
+    /// saved (<see cref="WasmCompiler.Save"/>) the type is meant to be put into the saved assembly afterwards:
+    /// <see cref="WasmCompiler.Load"/> takes the assembly only when it holds the type.
+    /// </summary>
+    public IReadOnlyDictionary<string, Type>? StaticImports { get; init; }
 }
 
 /// <summary>
@@ -43,6 +52,9 @@ public sealed record WasmCompilerOptions
 public static partial class WasmCompiler
 {
     public const string StateTypeName = "Wasm.State";
+    /// <summary>The literal field of <see cref="StateTypeName"/> in a saved assembly that names the import modules bound when it was compiled, and their types (<see cref="WasmCompilerOptions.StaticImports"/>).</summary>
+    public const string StaticImportsFieldName = "StaticImports";
+    private static readonly IReadOnlyDictionary<string, Type> EmptyStaticImports = new Dictionary<string, Type>();
     public const string FillMethodName = "__fill";
     /// <summary>The literal field of <see cref="StateTypeName"/> in a saved assembly that holds <see cref="GetCompilationId"/>.</summary>
     public const string CompilationIdFieldName = "__compilation";
@@ -69,6 +81,7 @@ public static partial class WasmCompiler
 
         return new CompiledModule(module, stateType, classTypes, emitted.TypeIds, emitted.ImportDelegateTypes, emitted.Names, emitted.Registry)
         {
+            StaticImports = options.StaticImports ?? EmptyStaticImports,
             EmitTime = emitTime,
             CreateTypeTime = sw.Elapsed - emitTime,
             SplitRegions = emitted.SplitRegions,
@@ -99,6 +112,13 @@ public static partial class WasmCompiler
         var split = emitted.State.DefineField(SplitFunctionsFieldName, typeof(bool),
             FieldAttributes.Public | FieldAttributes.Static | FieldAttributes.Literal | FieldAttributes.HasDefault);
         split.SetConstant(emitted.SplitRegions > 0);
+        if (options.StaticImports is { Count: > 0 } bound)
+        {
+            // (which modules, and by which types: "module=Namespace.Type;...")
+            var statics = emitted.State.DefineField(StaticImportsFieldName, typeof(string),
+                FieldAttributes.Public | FieldAttributes.Static | FieldAttributes.Literal | FieldAttributes.HasDefault);
+            statics.SetConstant(string.Join(';', bound.OrderBy(p => p.Key, StringComparer.Ordinal).Select(p => $"{p.Key}={p.Value.FullName}")));
+        }
         emitted.State.CreateType();
         foreach (var c in emitted.Classes) c.CreateType();
         ab.Save(output);
@@ -115,11 +135,25 @@ public static partial class WasmCompiler
         var classes = new List<Type>();
         for (int n = 0; assembly.GetType($"Wasm.F{n}") is { } c; n++) classes.Add(c);
 
+        // Imports bound when the module was compiled (WasmCompilerOptions.StaticImports): the types are to be in
+        // this very assembly, where the code calls them
+        var staticImports = new Dictionary<string, Type>(StringComparer.Ordinal);
+        if (stateType.GetField(StaticImportsFieldName)?.GetRawConstantValue() is string { Length: > 0 } bound)
+        {
+            foreach (string pair in bound.Split(';'))
+            {
+                int eq = pair.IndexOf('=');
+                staticImports[pair[..eq]] = assembly.GetType(pair[(eq + 1)..])
+                    ?? throw new InvalidDataException($"{name} calls the imports of \"{pair[..eq]}\" as methods of {pair[(eq + 1)..]}, which is not in it");
+            }
+        }
+
         var registry = new WasmTypeRegistry();
         var typeIds = module.Types.Select(registry.GetId).ToArray();
         var importDelegateTypes = module.FunctionImports.Select(imp => CompilationContext.DelegateType(module.Types[imp.TypeIndex])).ToArray();
         var compiled = new CompiledModule(module, stateType, [.. classes], typeIds, importDelegateTypes, new FunctionNames(module), registry)
         {
+            StaticImports = staticImports,
             GuardedMemory = stateType.GetField(GuardedMemoryFieldName)?.GetRawConstantValue() is true,
         };
         for (int i = 0; i < module.TotalFunctionCount; i++)
@@ -202,6 +236,19 @@ public static partial class WasmCompiler
             var field = state.DefineField($"I{fi}", delType, staticField);
             var wrapper = state.DefineMethod(names[fi], staticMethod, CompilationContext.ReturnType(ft), CompilationContext.ParamTypes(ft));
             var il = wrapper.GetILGenerator();
+            if (options.StaticImports is { } statics && statics.TryGetValue(imp.Module, out Type? provider))
+            {
+                // Bound now: a call of the type's method of that name (the field stays, and stays empty)
+                var target = provider.GetMethod(imp.Name, BindingFlags.Public | BindingFlags.Static | BindingFlags.DeclaredOnly, CompilationContext.ParamTypes(ft));
+                if (target is null || target.ReturnType != CompilationContext.ReturnType(ft))
+                    throw new InvalidOperationException($"{provider.FullName} has no public static method {imp.Name} of the import {imp.Module}.{imp.Name}'s signature {ft}");
+                for (int p = 0; p < ft.Params.Length; p++) il.Emit(OpCodes.Ldarg, (short)p);
+                il.Emit(OpCodes.Call, target);
+                il.Emit(OpCodes.Ret);
+                functions[fi] = wrapper;
+                fi++;
+                continue;
+            }
             il.Emit(OpCodes.Ldsfld, field);
             for (int p = 0; p < ft.Params.Length; p++) il.Emit(OpCodes.Ldarg, (short)p);
             il.Emit(OpCodes.Callvirt, delType.GetMethod("Invoke")!);

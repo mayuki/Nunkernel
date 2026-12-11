@@ -20,9 +20,9 @@ if ($have -ne $want) {
 # saved on, and one saved on a newer runtime would not load on an older one
 $env:DOTNET_ROLL_FORWARD = 'Major'
 try {
-    dotnet run --project (Join-Path $root 'src/Nunkernel.Cli') -c Release -- --kernel $wasm --save-assembly (Join-Path $root 'kernel/unkernel.cil.dll')
+    dotnet run --project (Join-Path $root 'src/Nunkernel.Cli') -c Release -- --kernel $wasm --save-assembly (Join-Path $root 'kernel/unkernel.cil.dll') --cpu-in-assembly
     if ($LASTEXITCODE -ne 0) { throw "saving the kernel assembly failed ($LASTEXITCODE)" }
-    dotnet run --project (Join-Path $root 'src/Nunkernel.Cli') -c Release --no-build -- --kernel $wasm --cpus 2 --save-assembly (Join-Path $root 'kernel/unkernel.smp.cil.dll')
+    dotnet run --project (Join-Path $root 'src/Nunkernel.Cli') -c Release --no-build -- --kernel $wasm --cpus 2 --save-assembly (Join-Path $root 'kernel/unkernel.smp.cil.dll') --cpu-in-assembly
     if ($LASTEXITCODE -ne 0) { throw "saving the SMP kernel's assembly failed ($LASTEXITCODE)" }
     # The kernel's CPU for guest code (kernel/cpu, as the build above laid it beside the application) into each:
     # the kernel and its CPU are one file (ILRepack, a tool of the build alone: .config/dotnet-tools.json)

@@ -126,9 +126,17 @@ public static class KernelAssembly
     /// assembly's methods. False keeps every function whole, which is what <see cref="KernelPrecompiler"/> hands to
     /// crossgen2: that has no such limits, and whole functions are faster then.
     /// </param>
+    /// <param name="cpuInAssembly">
+    /// The kernel's code calls its CPU for guest code (the imports of "kw_emu") as methods of the kernel side's type
+    /// with nothing in between. The saved assembly then is of use only once that type's assembly has been put into
+    /// it (eng/update-kernel does both); until then it does not load, and the kernel is compiled instead.
+    /// </param>
     public static async Task SaveAsync(WasmModule kernel, string assemblyPath, bool guardedMemory = true, bool splitFunctions = true,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, bool cpuInAssembly = false)
     {
+        var staticImports = cpuInAssembly
+            ? Host.KernelHost.GuestCpuStaticImports ?? throw new InvalidOperationException("the kernel's CPU for guest code is not beside the application: there is nothing for the kernel's code to call")
+            : null;
         string full = Path.GetFullPath(assemblyPath);
         Directory.CreateDirectory(Path.GetDirectoryName(full)!);
         string temp = $"{full}.{Guid.NewGuid():N}.tmp";
@@ -142,6 +150,7 @@ public static class KernelAssembly
                     AssemblyName = AssemblyName,
                     GuardedMemory = guardedMemory,
                     SplitFunctions = splitFunctions ? FunctionSplitOptions.OutsideLoops : null,
+                    StaticImports = staticImports,
                 });
             }, cancellationToken).ConfigureAwait(false);
             File.Move(temp, full, overwrite: true);

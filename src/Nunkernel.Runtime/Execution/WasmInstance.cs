@@ -88,6 +88,12 @@ public sealed unsafe class WasmInstance
         foreach (var imp in module.FunctionImports)
         {
             var expected = compiled.ImportDelegateTypes[fi];
+            // (bound when the module was compiled: the code calls a type's method itself)
+            if (compiled.StaticImports.ContainsKey(imp.Module))
+            {
+                fi++;
+                continue;
+            }
             if (!imports.TryGetFunction(imp.Module, imp.Name, out var d))
             {
                 missing.Add($"{imp.Module}.{imp.Name} {module.Types[imp.TypeIndex]}");

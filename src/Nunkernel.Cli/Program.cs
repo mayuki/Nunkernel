@@ -31,7 +31,7 @@ if (opts.SaveAssembly is not null)
         Console.Error.WriteLine($"[host] {kernelPath} has no SMP kernel to save an assembly of");
         return 1;
     }
-    await KernelAssembly.SaveAsync(kernel, opts.SaveAssembly, guardedMemory: !opts.CheckedMemory, splitFunctions: !opts.NoKernelSplit);
+    await KernelAssembly.SaveAsync(kernel, opts.SaveAssembly, guardedMemory: !opts.CheckedMemory, splitFunctions: !opts.NoKernelSplit, cpuInAssembly: opts.CpuInAssembly);
     Console.Error.WriteLine($"[host] saved {opts.SaveAssembly} ({new FileInfo(opts.SaveAssembly).Length / 1048576.0:F1} MiB, {saveTime.Elapsed.TotalSeconds:F1} s)");
     return 0;
 }
@@ -428,6 +428,7 @@ internal sealed record CliOptions
     public IReadOnlyList<string> Forwards { get; init; } = [];
     public IReadOnlyList<string> Mounts { get; init; } = [];
     public string? SaveAssembly { get; init; }
+    public bool CpuInAssembly { get; init; }
     public string? Restore { get; init; }
     public bool CpusGiven { get; init; }
 
@@ -491,7 +492,9 @@ internal sealed record CliOptions
                              compile the kernel to CIL, save it as an assembly and exit (kernel/unkernel.cil.dll:
                              eng/update-kernel does it); with --checked-memory, for checked memory; with
                              --no-kernel-split, with every function whole; with --cpus above 1, the SMP kernel
-                             (kernel/unkernel.smp.cil.dll)
+                             (kernel/unkernel.smp.cil.dll); with --cpu-in-assembly, with the kernel's code
+                             calling its CPU for guest code as methods of its own assembly, which the CPU's
+                             assembly is put into afterwards (the saved file does not load before that)
         Interactive when stdin is a terminal; Ctrl-] quits.
         Snapshots: a writable --disk or --data image gets an IMAGE.kwsnap with its write generation when a snapshot
         first includes it; a restore refuses an image written after the snapshot, and the first write after a restore
@@ -547,6 +550,7 @@ internal sealed record CliOptions
                     "--forward" => o with { Forwards = [.. o.Forwards, Next()] },
                     "--mount" => o with { Mounts = [.. o.Mounts, Next()] },
                     "--save-assembly" => o with { SaveAssembly = Next() },
+                    "--cpu-in-assembly" => o with { CpuInAssembly = true },
                     "--restore" => o with { Restore = Next() },
                     "-h" or "--help" => throw new OperationCanceledException(),
                     var a => throw new ArgumentException($"unknown option {a}"),

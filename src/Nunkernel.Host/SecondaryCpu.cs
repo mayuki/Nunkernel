@@ -24,7 +24,11 @@ internal sealed class SecondaryCpu
     private readonly KernelOptions _options;
     private readonly long _idle;
     private TaskSwitcher? _tasks;
-    private readonly KernelSideCpu.Seat? _cpuSeat;
+    private KernelSideCpu.Seat? _cpuSeat;
+    private KernelSideCpu? _ownCpu;
+
+    /// <summary>The kernel side's CPU of this CPU's kernel, where each CPU's kernel has its own (<see cref="KernelHost.SeatFor"/>).</summary>
+    public KernelSideCpu? OwnCpu => Volatile.Read(ref _ownCpu);
     private readonly KernelThreads _threads;
 
     public SecondaryCpu(KernelHost host, WasiHost wasi, KernelOptions options, int number, long idle, KernelThreads threads)
@@ -35,7 +39,6 @@ internal sealed class SecondaryCpu
         _options = options;
         Number = number;
         _idle = idle;
-        _cpuSeat = host.GuestCpu?.NewSeat();
     }
 
     public int Number { get; }
@@ -86,6 +89,8 @@ internal sealed class SecondaryCpu
                 _host.Fatal($"CPU {Number}: the data-segment flag at 0x{initFlag:x} is not 2: a new instance would initialise the memory again");
                 return;
             }
+            _cpuSeat = _host.SeatFor(compiled, out KernelSideCpu? own);
+            Volatile.Write(ref _ownCpu, own);
             var imports = new WasmImports { Memory = _host.Memory };
             _wasi.RegisterSecondary(imports);
             RegisterUnkernelImports(imports, initFlag);

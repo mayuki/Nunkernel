@@ -44,6 +44,11 @@ public sealed class CompiledModule
     /// guarded memory.
     /// </summary>
     public bool GuardedMemory { get; init; }
+    /// <summary>
+    /// The import modules whose functions the code calls as static methods of a type, by the module's name
+    /// (<see cref="WasmCompilerOptions.StaticImports"/>): nothing is bound for them when the module is instantiated.
+    /// </summary>
+    public IReadOnlyDictionary<string, Type> StaticImports { get; init; } = new Dictionary<string, Type>();
 
     /// <summary>The length of the module's function table (it does not grow), 0 without one.</summary>
     public int TableSize => Module.Tables.Count > 0 ? checked((int)Module.Tables[0].Limits.Min) : 0;

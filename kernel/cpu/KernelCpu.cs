@@ -78,7 +78,11 @@ public sealed unsafe partial class KernelCpu : IDisposable
     /// no translation. Null: the best this process can have, or what NUNKERNEL_CPU_BACKEND says (il, none). One
     /// that this process cannot have gives way to the next (jit, il, interpreter), and <see cref="Notes"/> says so.
     /// </param>
-    public KernelCpu(bool severalCpus = false, string? engine = null)
+    /// <param name="shared">
+    /// For one more CPU of a machine: what the machine's first has to share (<see cref="Shared"/>). Each CPU of a
+    /// machine is an instance of the kernel, with the kernel's assembly loaded for itself and this type in it.
+    /// </param>
+    public KernelCpu(bool severalCpus = false, string? engine = null, object? shared = null)
     {
         // (NUNKERNEL_CPU_CACHE_MB: the size of a CPU's code cache; NUNKERNEL_CPU_MAP, _TLB, _GROUPS: the guest
         // registers held in host registers, as 31,8,9,...; the TLB's entries; 0 for no access groups: to try others)
@@ -109,7 +113,7 @@ public sealed unsafe partial class KernelCpu : IDisposable
             // (each address space with the registers its own code refers to most, unless a map is given or
             // NUNKERNEL_CPU_ADAPT=0 says no)
             AdaptRegisters = Env("NUNKERNEL_CPU_MAP") is null && Env("NUNKERNEL_CPU_ADAPT") != "0",
-            Peers = severalCpus ? new CpuEnginePeers() : null,
+            Peers = severalCpus || shared is not null ? new CpuEnginePeers(shared) : null,
             PollInterrupts = severalCpus,
             // Where the engine makes no machine code of its own, its blocks are CIL for the runtime's JIT; where the
             // runtime compiles no dynamic methods either, it makes no blocks and interprets (NUNKERNEL_CPU_BACKEND=none too)
@@ -270,8 +274,20 @@ public sealed unsafe partial class KernelCpu : IDisposable
         return [.. lines];
     }
 
-    /// <summary>A place for one instance of the kernel, which is one CPU of an SMP kernel: made before the instance, for its imports.</summary>
-    public Seat NewSeat() => new(this);
+    /// <summary>
+    /// What the CPUs of one machine share (new code announced to all, the lock of what no instruction of the host's
+    /// makes atomic), for the CPUs after the first to be made with; null: a machine of one CPU. Of the runtime's own
+    /// types, so that it goes from one load of the kernel's assembly to another.
+    /// </summary>
+    public object? Shared => _options.Peers?.Shared;
+
+    /// <summary>
+    /// A place for one instance of the kernel, which is one CPU of an SMP kernel: made before the instance, for its
+    /// imports. It is also the one the kernel's own code calls, where the kernel's assembly holds this type and its
+    /// imports of <see cref="ImportModule"/> are calls of <see cref="KwEmu"/>: an assembly's static state is one
+    /// instance's, and so is the seat.
+    /// </summary>
+    public Seat NewSeat() => KwEmu.Seat = new(this);
 
     /// <summary>One instance of the kernel, and the CPU (<c>struct kw_cpu</c>) that its threads run, one of them at a time.</summary>
     public sealed class Seat
@@ -284,6 +300,8 @@ public sealed unsafe partial class KernelCpu : IDisposable
 
         internal Seat(KernelCpu host) => _host = host;
 
+        internal bool Of(KernelCpu host) => _host == host;
+
         /// <summary>
         /// The functions of the contract, for the kernel's imports of <see cref="ImportModule"/>:
         /// by the imports' names, each a delegate of the import's own signature (the kernel's pointers and 64-bit
@@ -292,27 +310,36 @@ public sealed unsafe partial class KernelCpu : IDisposable
         public IReadOnlyDictionary<string, Delegate> Imports => new Dictionary<string, Delegate>
         {
             ["kw_cpu_init"] = new Action<long, long, int>(CpuInit),
-            ["kw_run"] = new Func<long, long, int>((cpu, regs) => CoreOf(cpu, make: true)!.Run(regs)),
-            ["kw_set_pgd"] = new Action<long, long>((cpu, pgd) => CoreOf(cpu, make: true)!.SetPgd((ulong)pgd)),
-            ["kw_flush_tlb_all"] = new Action<long>(cpu => CoreOf(cpu, make: false)?.FlushAll()),
-            ["kw_flush_tlb_range"] = new Action<long, long, long>((cpu, start, end) =>
-            {
-                if (CoreOf(cpu, make: false) is not { } core) return;
-                core.FlushFrom = (ulong)start;
-                core.FlushRange((ulong)end);
-            }),
-            ["kw_clear_reservation"] = new Action<long>(cpu => CoreOf(cpu, make: false)?.ClearReservation()),
-            ["kw_isa_supported"] = new Func<long>(() => (long)CpuEngine.IsaAll),
-            ["kw_set_isa"] = new Func<long, long, long>((cpu, isa) => (long)CoreOf(cpu, make: true)!.SetIsa((ulong)isa)),
-            ["kw_host_reset"] = new Action<long>(cpu => CoreOf(cpu, make: true)!.Reset()),
+            ["kw_run"] = new Func<long, long, int>(Run),
+            ["kw_set_pgd"] = new Action<long, long>(SetPgd),
+            ["kw_flush_tlb_all"] = new Action<long>(FlushAll),
+            ["kw_flush_tlb_range"] = new Action<long, long, long>(FlushRange),
+            ["kw_clear_reservation"] = new Action<long>(ClearReservation),
+            ["kw_isa_supported"] = new Func<long>(IsaSupported),
+            ["kw_set_isa"] = new Func<long, long, long>(SetIsa),
+            ["kw_host_reset"] = new Action<long>(Reset),
         };
+
+        internal int Run(long cpu, long regs) => CoreOf(cpu, make: true)!.Run(regs);
+        internal void SetPgd(long cpu, long pgd) => CoreOf(cpu, make: true)!.SetPgd((ulong)pgd);
+        internal void FlushAll(long cpu) => CoreOf(cpu, make: false)?.FlushAll();
+        internal void FlushRange(long cpu, long start, long end)
+        {
+            if (CoreOf(cpu, make: false) is not { } core) return;
+            core.FlushFrom = (ulong)start;
+            core.FlushRange((ulong)end);
+        }
+        internal void ClearReservation(long cpu) => CoreOf(cpu, make: false)?.ClearReservation();
+        internal static long IsaSupported() => (long)CpuEngine.IsaAll;
+        internal long SetIsa(long cpu, long isa) => (long)CoreOf(cpu, make: true)!.SetIsa((ulong)isa);
+        internal void Reset(long cpu) => CoreOf(cpu, make: true)!.Reset();
 
         /// <summary>
         /// kw_cpu_init: the CPU's block is cleared and the CPU is as new, with every optional part of the
         /// instruction set. The kernel says how large it has made the block and which version of the contract it
         /// was built with (kernel/cpu/kw_emu.c).
         /// </summary>
-        private void CpuInit(long cpu, long size, int abi)
+        internal void CpuInit(long cpu, long size, int abi)
         {
             if (abi != AbiVersion)
                 throw new InvalidOperationException($"the kernel was built with version {abi} of its contract with its CPU (include/kw_emu.h); this CPU answers version {AbiVersion}");
@@ -349,6 +376,7 @@ public sealed unsafe partial class KernelCpu : IDisposable
         // (NUNKERNEL_CPU_DUMP=file: the first CPU's code, before the engines go)
         if (Environment.GetEnvironmentVariable("NUNKERNEL_CPU_DUMP") is { Length: > 0 } dump && _cores.Length > 0) _cores[0].Engine.DumpCode(dump);
         foreach (Core c in _cores) c.Engine.Dispose();
+        if (KwEmu.Seat is { } seat && seat.Of(this)) KwEmu.Seat = null;
     }
 
     /// <summary>One guest CPU: its engine, and what the engine knows of that CPU's address space.</summary>

@@ -220,24 +220,47 @@ public sealed class CpuEngineOptions
 /// </summary>
 public sealed class CpuEnginePeers
 {
-    private readonly Lock _gate = new();
-    private volatile CpuEngine[] _engines = [];
+    // What the CPUs share is made of the runtime's own types and of nothing of the engine's: each CPU of a machine
+    // has the kernel's assembly, and the engine in it, loaded for itself, and one load's types are not another's
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<Action<nint>, byte> _told;
+    private readonly Lock _pairs;
 
-    internal void Add(CpuEngine engine)
+    /// <param name="shared">Another CPU's <see cref="Shared"/>, of the machine this CPU is one more of; null: the first.</param>
+    public CpuEnginePeers(object? shared = null)
     {
-        lock (_gate) _engines = [.. _engines, engine];
+        if (shared is object[] { Length: 2 } parts && parts[0] is System.Collections.Concurrent.ConcurrentDictionary<Action<nint>, byte> told && parts[1] is Lock pairs)
+        {
+            _told = told;
+            _pairs = pairs;
+        }
+        else if (shared is not null) throw new ArgumentException("not what a CPU's engine shares with the others of its machine", nameof(shared));
+        else
+        {
+            _told = new();
+            _pairs = new();
+        }
     }
 
-    internal void Remove(CpuEngine engine)
-    {
-        lock (_gate) _engines = [.. _engines.Where(e => e != engine)];
-    }
+    /// <summary>What the machine's other CPUs are made with.</summary>
+#pragma warning disable CS9216 // (the lock goes as an object and is a Lock again before anything locks it: the constructor)
+    public object Shared => new object[] { _told, _pairs };
+#pragma warning restore CS9216
+
+    /// <summary>
+    /// A pair of 64-bit registers is compared and stored as one by no instruction that the runtime has: with several
+    /// CPUs those go one at a time, which is atomic among themselves and not against a plain store in between.
+    /// </summary>
+    internal Lock Pairs => _pairs;
+
+    internal void Add(CpuEngine engine) => _told[engine.Told] = 0;
+
+    internal void Remove(CpuEngine engine) => _told.TryRemove(engine.Told, out _);
 
     /// <summary>New code in a page of guest memory (its host address), announced on one engine's CPU.</summary>
     internal void Announce(CpuEngine from, nint page)
     {
-        foreach (CpuEngine engine in _engines)
-            if (engine != from) engine.Announced(page);
+        foreach (Action<nint> tell in _told.Keys)
+            if (tell != from.Told) tell(page);
     }
 }
 
@@ -760,6 +783,10 @@ public sealed unsafe partial class CpuEngine : IDisposable
     /// own code of the page before it runs another block (generated code reads the word at every block's start).
     /// A CPU that runs no guest code for long is told "every page" once its list is long.
     /// </summary>
+    /// <summary><see cref="Announced"/>, as the other CPUs' engines call it (<see cref="CpuEnginePeers"/>).</summary>
+    internal Action<nint> Told => _told ??= Announced;
+    private Action<nint>? _told;
+
     internal void Announced(nint page)
     {
         if (Interlocked.Increment(ref _announcedCount) <= AnnouncedMost) _announced.Enqueue(page);

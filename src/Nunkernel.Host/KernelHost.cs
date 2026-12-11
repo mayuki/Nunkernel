@@ -273,7 +273,11 @@ public sealed class KernelHost : IDisposable
     private void TakeCpuOf(CompiledModule kernel)
     {
         if (!_cpuOutside) return;
-        Type? home = KernelSideCpu.In(kernel.StateType.Assembly, out string? stale);
+        string? stale = null;
+        // (a kernel whose code calls its CPU in its own assembly runs by that one, whatever lies beside the application)
+        Type? home = kernel.StaticImports.TryGetValue(KernelSideCpu.ImportModule, out Type? called)
+            ? called.Assembly.GetType(KernelSideCpu.TypeName)
+            : KernelSideCpu.In(kernel.StateType.Assembly, out stale);
         if (stale is not null) Log($"[host] {stale}");
         if (home is not null)
         {
@@ -291,10 +295,64 @@ public sealed class KernelHost : IDisposable
     /// What the kernel's CPU engine counts, of all CPUs together, by the names its side gives them (kernel/cpu:
     /// "instructions", "blocks", ...); null for a module that has no CPU for guest code.
     /// </summary>
-    public IReadOnlyDictionary<string, long>? GuestCpuCounters => _cpu?.Counters;
+    public IReadOnlyDictionary<string, long>? GuestCpuCounters
+    {
+        get
+        {
+            if (_cpu is null) return null;
+            // (each CPU of a kernel that calls its CPU in its own assembly has one of its own: added up)
+            var all = new Dictionary<string, long>(_cpu.Counters);
+            foreach (KernelSideCpu other in OtherCpus)
+                foreach (var (name, count) in other.Counters) all[name] = all.GetValueOrDefault(name) + count;
+            return all;
+        }
+    }
+
+    /// <summary>The kernel side's CPUs of the CPUs after the first, where each has its own.</summary>
+    private KernelSideCpu[] OtherCpus => [.. Secondaries.Select(s => s.OwnCpu).OfType<KernelSideCpu>()];
+
+    /// <summary>
+    /// The kernel side's CPU for one more CPU's kernel, and its seat there. A kernel whose code calls its CPU in its
+    /// own assembly has it in every load of the assembly, and this CPU's is made with what the first shares; else
+    /// the machine's one CPU object seats them all.
+    /// </summary>
+    internal KernelSideCpu.Seat? SeatFor(CompiledModule kernel, out KernelSideCpu? own)
+    {
+        own = null;
+        if (_cpu is null) return null;
+        if (kernel.StaticImports.TryGetValue(KernelSideCpu.ImportModule, out Type? called) && called.Assembly.GetType(KernelSideCpu.TypeName) is { } home)
+        {
+            own = new KernelSideCpu(severalCpus: true, _cpuEngine, home, _cpu.Shared);
+            return own.NewSeat();
+        }
+        return _cpu.NewSeat();
+    }
+
+    /// <summary>
+    /// The type whose static methods are the kernel's imports of its CPU for guest code, as the assembly beside the
+    /// application has it, by the imports' module: what a kernel's assembly is saved with when the CPU's assembly is
+    /// put into it afterwards (WasmCompilerOptions.StaticImports, eng/update-kernel). Null: no such assembly.
+    /// </summary>
+    public static IReadOnlyDictionary<string, Type>? GuestCpuStaticImports
+        => KernelSideCpu.ImportsType is { } type ? new Dictionary<string, Type> { [KernelSideCpu.ImportModule] = type } : null;
 
     /// <summary>What the kernel's CPU engine did, as its side words it for a log.</summary>
-    public IReadOnlyList<string>? GuestCpuReport => _cpu?.Report();
+    public IReadOnlyList<string>? GuestCpuReport
+    {
+        get
+        {
+            if (_cpu is null) return null;
+            List<string> lines = [.. _cpu.Report()];
+            // (each further CPU of a kernel that calls its CPU in its own assembly reports for itself)
+            int number = 0;
+            foreach (KernelSideCpu other in OtherCpus)
+            {
+                number++;
+                lines.AddRange(other.Report().Select(line => line.Replace("[host] cpu:", $"[host] cpu {number}:")));
+            }
+            return lines;
+        }
+    }
 
     /// <summary>The kernel's CPU engine, for another CPU's instance to take its seat at.</summary>
     internal KernelSideCpu? GuestCpu => _cpu;
@@ -403,7 +461,14 @@ public sealed class KernelHost : IDisposable
             try
             {
                 compiled = KernelLoadContext.Load(_module, precompiledKernelPath);
-                if (compiled.GuardedMemory && !_memory.IsGuarded)
+                if (compiled.StaticImports.TryGetValue(KernelSideCpu.ImportModule, out Type? called) && KernelSideCpu.IsOlder(called))
+                {
+                    // (its code calls the CPU that is in it, which is not the one somebody has built since)
+                    KernelLoadContext.Return(compiled, precompiledKernelPath);
+                    compiled = null;
+                    Log($"[host] {precompiledKernelPath} holds the kernel's CPU as of other sources than {KernelSideCpu.AssemblyFile} beside the application (eng/update-kernel puts the two together again); compiling the kernel instead");
+                }
+                else if (compiled.GuardedMemory && !_memory.IsGuarded)
                 {
                     KernelLoadContext.Return(compiled, precompiledKernelPath); // never instantiated: as good as new for the next machine
                     compiled = null;
@@ -1127,6 +1192,7 @@ public sealed class KernelHost : IDisposable
             ReleaseState(kernel);
             if (_kernelAssemblyPath is { } path) KernelLoadContext.Return(kernel, path);
         }
+        foreach (KernelSideCpu other in OtherCpus) other.Dispose();
         _cpu?.Dispose();
         if (Gpu is null && !_shm.Enabled)
         {

@@ -21,8 +21,8 @@ fi
 # On the oldest runtime the project supports (.NET 10): the assembly references the System.Private.CoreLib it is
 # saved on, and one saved on a newer runtime would not load on an older one
 export DOTNET_ROLL_FORWARD=Major
-dotnet run --project "$root/src/Nunkernel.Cli" -c Release -- --kernel "$wasm" --save-assembly "$root/kernel/unkernel.cil.dll"
-dotnet run --project "$root/src/Nunkernel.Cli" -c Release --no-build -- --kernel "$wasm" --cpus 2 --save-assembly "$root/kernel/unkernel.smp.cil.dll"
+dotnet run --project "$root/src/Nunkernel.Cli" -c Release -- --kernel "$wasm" --save-assembly "$root/kernel/unkernel.cil.dll" --cpu-in-assembly
+dotnet run --project "$root/src/Nunkernel.Cli" -c Release --no-build -- --kernel "$wasm" --cpus 2 --save-assembly "$root/kernel/unkernel.smp.cil.dll" --cpu-in-assembly
 # The kernel's CPU into each: its assembly as the build above laid it beside the application (ILRepack, a tool
 # of the build alone: .config/dotnet-tools.json)
 bin="$root/src/Nunkernel.Cli/bin/Release/net10.0"

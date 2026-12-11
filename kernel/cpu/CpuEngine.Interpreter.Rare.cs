@@ -290,10 +290,6 @@ public sealed unsafe partial class CpuEngine
     // The second half of what a load-exclusive of a pair read, for the store-exclusive of a CPU among several to
     // compare (the first is in the state, SExclValue, as generated code keeps it for one register)
     private ulong _monitorSecond;
-    // A pair of 64-bit registers is compared and stored as one by no instruction that the runtime has: with several
-    // CPUs those go one at a time, which is atomic among themselves and not against a plain store in between.
-    private static readonly Lock s_pairs = new();
-
     private Left Exclusive(ulong* x, uint w)
     {
         int size = (int)(w >> 30), rs = (int)(w >> 16) & 31, rt2 = (int)(w >> 10) & 31, rn = (int)(w >> 5) & 31, rt = (int)w & 31;
@@ -353,14 +349,14 @@ public sealed unsafe partial class CpuEngine
                 }
                 else
                 {
-                    if (shared) s_pairs.Enter();
+                    if (shared) Opt.Peers!.Pairs.Enter();
                     o1v = LoadBytes(h, scale); o2v = LoadBytes(h + half, scale);
                     if (o1v == e1 && o2v == e2)
                     {
                         StoreBytes(h, scale, v1);
                         StoreBytes(h + half, scale, v2);
                     }
-                    if (shared) s_pairs.Exit();
+                    if (shared) Opt.Peers!.Pairs.Exit();
                 }
                 x[rs] = o1v;
                 if (rs + 1 != 31) x[rs + 1] = o2v;
@@ -402,7 +398,7 @@ public sealed unsafe partial class CpuEngine
                     }
                     else
                     {
-                        lock (s_pairs)
+                        lock (Opt.Peers!.Pairs)
                         {
                             if (*(ulong*)h == *(ulong*)(state + SExclValue) && *(ulong*)(h + 8) == _monitorSecond)
                             {

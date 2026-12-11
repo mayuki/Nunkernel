@@ -1681,8 +1681,8 @@ here). The host has no reference to its assembly (`Nunkernel.Kernel.Cpu.dll`). I
 kernel's module before that is compiled, each instance's memory and the one import the rewritten functions call,
 and shows what it reports: counters by name (`LinuxMachine.GuestCpuCounters`) and the lines of `-v`
 (`GuestCpuReport`), which are the kernel side's own words. Nothing of the engine's types is in the host's.
-It is one file with the kernel's own assembly since (One file with the kernel, below); the kernel's functions
-still reach it through imports that the host binds.
+It is one file with the kernel's own assembly since, and the kernel's functions call it there (One file with the
+kernel, below).
 
 ### A kernel without kwemu
 
@@ -1781,25 +1781,43 @@ hold the engine: `eng/update-kernel` saves the kernel's CIL as before and then p
 checkout builds it, into the same file (ILRepack, a tool of that script alone: `.config/dotnet-tools.json`). The
 host looks for the kernel side's type in the assembly that CPU 0's kernel is loaded from, and runs guest code by
 that one (`-v`: `the guest CPU engine, x64 code, in the kernel's own assembly`; `LinuxMachine.
-GuestCpuIsOfTheKernelsAssembly`). Every CPU of a machine loads the kernel's assembly for itself, since the
-kernel's state is in static fields; the engine that runs is the one in CPU 0's, for all of them.
+GuestCpuIsOfTheKernelsAssembly`).
 
 - **Which sources.** The engine carries a hash of its sources (`KernelCpu.SourceHash`, made when it is built),
   which stays with the type where it goes. `Nunkernel.Kernel.Cpu.dll` is still built and laid beside the
   application: where it is of other sources than the engine in the kernel's assembly, somebody is at work on
-  `kernel/cpu`, and it runs instead, with a line in the log that says so; `eng/update-kernel` puts the two
-  together again, and the test `TheRepositorysKernelAssembliesHoldTheKernelsCpu` is skipped with that advice
-  until then.
+  `kernel/cpu`. The kernel's assembly calls the engine it holds and no other, so it is left aside then: the
+  kernel is compiled when the machine starts and the assembly beside the application runs, with a line in the
+  log that says so; `eng/update-kernel` puts the two together again, and the test
+  `TheRepositorysKernelAssembliesHoldTheKernelsCpu` is skipped with that advice until then.
 - **Where the two are not one.** A kernel that is compiled when the machine starts (another kernel file, a stale
   saved assembly), and one precompiled to native code from the kernel's module (`--precompile`, whose image is
   made of whole functions and not of the saved assembly, which has them split), have no engine in them: the
-  assembly beside the application runs, as before. Without either the machine does not start.
-- **The imports are bound as they were**: the host gives the kernel's imports of `kw_emu` the delegates of the
-  engine it found. A call from the kernel's code straight into the engine's, with no delegate, needs the compiler
-  to emit it and the engine's state to be per assembly, as the kernel's is; that is not done.
+  assembly beside the application runs, by imports that the host binds, as before. Without either the machine
+  does not start.
+- **The kernel's code calls the engine's.** The saved assemblies are compiled with the imports of `kw_emu` bound
+  to a type of the engine's, `Nunkernel.GuestCpu.KwEmu`, whose static methods are the contract's functions by
+  name: where an import is a delegate that the host fills in, these are calls of those methods, and once the two
+  assemblies are one the calls stay inside it (`kw_emu_run` is `call KwEmu.kw_run`, and the file has no reference
+  to another assembly of the engine's). That is a thing of the compiler's, for any module
+  (`WasmCompilerOptions.StaticImports`: an import module by a type's static methods; the saved assembly says
+  which, loads only when it holds the type, and is instantiated with nothing bound for that module), and of
+  `--save-assembly` with `--cpu-in-assembly`, which `eng/update-kernel` gives. An assembly saved so and not put
+  together yet does not load, and the kernel is compiled instead.
+- **A CPU's engine is its kernel's.** The kernel's state is static fields of its assembly, so each CPU of a
+  machine is a load of the assembly, and now of the engine in it: `KwEmu`'s calls go to the seat of that load.
+  What the CPUs of a machine share (new code announced to all, the lock of what no instruction of the host's
+  makes atomic) is made of the runtime's own types and handed from the first CPU's engine to the others'
+  (`KernelCpu.Shared`), since one load's types are not another's. Each CPU counts and reports for itself: the
+  host adds the counters up, and `-v` has the lines of the CPUs after the first as `cpu 1:`, `cpu 2:`.
+- **What the host still does** for a kernel of this kind: it finds `KernelCpu` in the assembly it loaded, makes
+  one for each CPU with the engine that was asked for, hands it the instance's memory, and prints what it
+  reports. It binds nothing of `kw_emu`, and nothing of the engine's is called through it.
 
-Checked: the shell's workload with one CPU and two, on each engine, on .NET 10 and 11; the kernel's tests (62 of
-64, two skipped for what is not built here), the host's (92 of 98) and the containers' (128).
+Checked: the shell's workload with one CPU and two on each engine, by calls inside the assembly; an assembly
+saved for it and not put together is refused, and the kernel compiled; the compiler's tests with one for imports
+bound when a module is compiled (209 of 210), the kernel's (62 of 64, two skipped for what is not built here),
+the host's (92 of 98), the engine's and the containers'.
 
 ### The interpreter on a decoded form
 

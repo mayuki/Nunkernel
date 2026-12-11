@@ -28,8 +28,8 @@ imports are `cpu/`'s (`KernelCpu`). The kernel's own sources call the same ten f
 
 The CPU is not in `unkernel.wasm`. It is built from `cpu/` as an assembly, `Nunkernel.Kernel.Cpu.dll`, and
 `eng/update-kernel` puts that assembly into the kernel's saved ones (`unkernel.cil.dll`, `unkernel.smp.cil.dll`):
-the kernel and its CPU are one file there, and the host runs guest code by the CPU it finds in the kernel's
-assembly, binding the kernel's `kw_emu` imports to it without knowing what is behind them. The assembly of its
+the kernel and its CPU are one file there, in which the kernel's code calls its CPU's (the imports of `kw_emu`
+are calls of `Nunkernel.GuestCpu.KwEmu`'s methods, compiled so), and the host binds nothing of it. The assembly of its
 own still lies beside the application, for a kernel that is compiled when the machine starts and has no saved
 assembly to be in.
 

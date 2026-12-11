@@ -21,6 +21,22 @@ internal sealed class KernelSideCpu : IDisposable
     /// <summary>The kernel side's assembly for its CPU, and its type there.</summary>
     public const string AssemblyFile = "Nunkernel.Kernel.Cpu.dll", TypeName = "Nunkernel.GuestCpu.KernelCpu";
 
+    /// <summary>
+    /// The kernel side's type whose static methods are the imports of <see cref="ImportModule"/>, for a kernel's
+    /// code to call with nothing in between where the two are one assembly (WasmCompilerOptions.StaticImports).
+    /// </summary>
+    public const string ImportsTypeName = "Nunkernel.GuestCpu.KwEmu";
+
+    /// <summary>That type of the assembly beside the application, to save a kernel's assembly with: the two are put together afterwards (eng/update-kernel).</summary>
+    public static Type? ImportsType => s_type.Value?.Assembly.GetType(ImportsTypeName);
+
+    /// <summary>
+    /// Whether a kernel whose code calls the CPU in its own assembly holds another CPU than the assembly beside
+    /// the application, which then is newer than the kernel's assembly was saved (somebody is at work on kernel/cpu).
+    /// </summary>
+    public static bool IsOlder(Type importsInKernel)
+        => s_type.Value is { } beside && importsInKernel.Assembly.GetType(TypeName) is { } held && SourcesOf(beside) != SourcesOf(held);
+
     private static readonly Lazy<Type?> s_type = new(Find);
 
     private static Type? Find()
@@ -90,13 +106,14 @@ internal sealed class KernelSideCpu : IDisposable
     /// <param name="severalCpus">The kernel may start more CPUs than one.</param>
     /// <param name="engine">What it makes of the guest's code, by the kernel side's names ("interpreter", "il", "jit"); null: the best it can here.</param>
     /// <param name="home">The kernel side's type in the kernel's own assembly (<see cref="In"/>); null: the one of the assembly beside the application.</param>
-    public KernelSideCpu(bool severalCpus, string? engine = null, Type? home = null)
+    /// <param name="shared">For one more CPU of a machine: what the machine's first CPU shares (<see cref="Shared"/>).</param>
+    public KernelSideCpu(bool severalCpus, string? engine = null, Type? home = null, object? shared = null)
     {
         Type type = home ?? s_type.Value!;
         OfTheKernelsAssembly = home is not null;
         try
         {
-            _cpu = Activator.CreateInstance(type, [(object)severalCpus, engine])!; // (its constructor's arguments, not Activator's own flag)
+            _cpu = Activator.CreateInstance(type, [(object)severalCpus, engine, shared])!; // (its constructor's arguments, not Activator's own flag)
         }
         catch (TargetInvocationException ex) when (ex.InnerException is ArgumentException inner)
         {
@@ -109,6 +126,12 @@ internal sealed class KernelSideCpu : IDisposable
         Description = (string)type.GetProperty("Description")!.GetValue(_cpu)! + (home is not null ? ", in the kernel's own assembly" : "");
         Engine = (string)type.GetProperty("Engine")!.GetValue(_cpu)!;
     }
+
+    /// <summary>
+    /// What the CPUs of one machine share, for the CPUs after the first to be made with (each CPU's kernel is a
+    /// load of the kernel's assembly, and its CPU for guest code is the one in that load); null: one CPU.
+    /// </summary>
+    public object? Shared => _cpu.GetType().GetProperty("Shared")!.GetValue(_cpu);
 
     /// <summary>Whether it is the one in the kernel's own assembly, and not of an assembly beside it.</summary>
     public bool OfTheKernelsAssembly { get; }
