@@ -211,6 +211,14 @@ public sealed class CpuEngineOptions
     /// that makes no blocks, 512 for one whose interpreter stands behind its blocks.
     /// </summary>
     public int DecodedPages { get; init; } = int.TryParse(Environment.GetEnvironmentVariable("NUNKERNEL_CPU_DECODED_PAGES"), out int pages) && pages >= 0 ? pages : -1;
+
+    /// <summary>
+    /// The interpreter of an engine that makes no blocks: whether the forms that run most end each in their own
+    /// jump by the next op's form (CpuEngine.Interpreter.Alone.g.cs), and not all in the one jump of the loop. A CPU
+    /// that predicts one jump with many targets badly gains by it (Zen 3: a third fewer branches mispredicted in
+    /// the shell's workload, and a sixth less time); <c>NUNKERNEL_CPU_OWN_JUMPS=0</c> is the one loop, to compare.
+    /// </summary>
+    public bool OwnJumps { get; init; } = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_OWN_JUMPS") != "0";
 }
 
 /// <summary>

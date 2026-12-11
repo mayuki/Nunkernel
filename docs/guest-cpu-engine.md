@@ -1888,6 +1888,20 @@ not an ORR of the zero register); what a form does not cover stays undecoded.
   loop counts the instructions it may still run, and no longer where the stretch ends, and a page's ops have one
   more op after the last, which says that the page has ended (`Kind.End`). The shell's short workload took 4.6
   to 4.8 s of `kw_run` after it (4.9 to 5.7 s before), and Node.js's script 83.1 s in all (88.9 s).
+- **Each form its own jump.** With counters of a real CPU (a Ryzen 7 5825U, Zen 3: `perf stat`) the loop was
+  two thirds of the cycles and three quarters of the mispredicted branches, 0.4 of them an instruction of the
+  guest's, and taking the conditional branch out (above) took none of them away there: what that CPU predicts
+  badly is the one jump by the next op's form, which has two hundred targets. So an engine that makes no blocks
+  runs a second loop, `LoopAlone`, in which each of the 70 forms that run most ends in its own jump by the next
+  op's form, among those 70 (they are the first of `Kind`, so that each jump's table is short; any other form
+  goes by the one jump as before). The jump after an ADD is then predicted by what follows an ADD. There: 338 M
+  mispredicted branches before and 238 M after, 25.2 G cycles and 22.1 G, 6.16 s of `kw_run` and 5.07 s (three
+  runs each). On the Xeon this was written on, the two loops take the same time. The second loop is not
+  written by hand: `tests/Nunkernel.GuestCpu.Test/LoopSourceTests.cs` makes
+  `CpuEngine.Interpreter.Alone.g.cs` from `Loop` and fails when the file is not what `Loop` makes. With all
+  195 forms that go on to a next instruction the method was more than the JIT optimizes (it fell back to
+  unoptimized code, three times slower), and with its many ways back the tiers compiled it ten times, so it
+  is compiled once, with full optimization. `NUNKERNEL_CPU_OWN_JUMPS=0` runs the one loop, to compare.
 - **How many pages.** A page's ops are 16 KiB from when its code is first interpreted, of
   `CpuEngineOptions.DecodedPages` pages at most (`NUNKERNEL_CPU_DECODED_PAGES`): 2,048 where the interpreter is
   the whole engine (32 MiB) and 512 behind blocks. One page more takes the ops of the next page in turn that the
