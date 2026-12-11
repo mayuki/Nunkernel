@@ -1790,11 +1790,19 @@ GuestCpuIsOfTheKernelsAssembly`).
   kernel is compiled when the machine starts and the assembly beside the application runs, with a line in the
   log that says so; `eng/update-kernel` puts the two together again, and the test
   `TheRepositorysKernelAssembliesHoldTheKernelsCpu` is skipped with that advice until then.
-- **Where the two are not one.** A kernel that is compiled when the machine starts (another kernel file, a stale
-  saved assembly), and one precompiled to native code from the kernel's module (`--precompile`, whose image is
-  made of whole functions and not of the saved assembly, which has them split), have no engine in them: the
-  assembly beside the application runs, by imports that the host binds, as before. Without either the machine
-  does not start.
+- **Precompiled, too.** An image precompiled to native code (`--precompile`) is made of the saved assembly where
+  that holds the engine, and so has the engine in it, compiled ahead with the kernel, and the calls between them.
+  Until then it was made of the kernel's module again, with every function whole, which crossgen2 compiles best,
+  and the saved assembly has the huge ones split; in the fork, pipe and yes loops of the checks the two took the
+  same (0.13 and 0.14 s, 0.33 and 0.31, 1.27 and 1.27).
+- **Where the two are not one.** A kernel that is compiled when the machine starts (another kernel file, a
+  saved assembly that is stale) has no engine in it: the assembly beside the application runs, by imports that
+  the host binds, as before. Without either the machine does not start, and says which is missing.
+- **An application without the engine's assembly.** `Nunkernel.Kernel.Cpu.dll` beside the application is for
+  that case alone. Built with `-p:NunkernelKernelCpuBeside=false`, an application has nothing of the kernel's
+  side in it but the kernel's own files (`unkernel.wasm` and its saved assemblies), and runs them as they are:
+  one CPU and two, each engine, precompiled or not. What it cannot do is compile a kernel that has no saved
+  assembly.
 - **The kernel's code calls the engine's.** The saved assemblies are compiled with the imports of `kw_emu` bound
   to a type of the engine's, `Nunkernel.GuestCpu.KwEmu`, whose static methods are the contract's functions by
   name: where an import is a delegate that the host fills in, these are calls of those methods, and once the two

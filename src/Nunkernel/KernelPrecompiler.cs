@@ -105,9 +105,23 @@ public static class KernelPrecompiler
             .Append("runtime=").Append(RuntimeVersion).Append('\n')
             .Append("rid=").Append(RuntimeIdentifier).Append('\n')
             .Append("codegen=").AppendJoin(' ', s_codegenOptions).Append('\n')
-            .Append("memory=").Append(Guarded(options) ? "guarded" : "checked").Append('\n');
+            .Append("memory=").Append(Guarded(options) ? "guarded" : "checked").Append('\n')
+            // (made of the saved assembly that holds the kernel's CPU for guest code, and of which sources' CPU: FromSaved)
+            .Append("cpu=").Append(FromSaved(kernel, options) is { } saved ? KernelAssembly.CpuSources(saved) : null).Append('\n');
         string id = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(key.ToString())))[..32];
         return Path.Combine(CacheRoot(options), "kernels", $"kernel-{id}.dll");
+    }
+
+    /// <summary>
+    /// The saved assembly the image is made of, where it is not compiled from the kernel's module again: one that
+    /// is current and has the kernel's functions whole, which crossgen2 compiles best; or one that holds the
+    /// kernel's CPU for guest code (eng/update-kernel), although its functions are split: the image then has the
+    /// CPU in it as the saved assembly has, and the kernel's code calls it there. Null: compiled from the module.
+    /// </summary>
+    private static string? FromSaved(WasmModule kernel, KernelPrecompilerOptions? options)
+    {
+        if (options?.KernelAssemblyPath is not { } saved || KernelAssembly.Check(kernel, saved, Guarded(options)) != KernelAssemblyStatus.Current) return null;
+        return !KernelAssembly.IsSplit(saved) || KernelAssembly.CpuSources(saved) is not null ? saved : null;
     }
 
     /// <summary>The cached precompiled image of <paramref name="kernel"/>, or null when it has not been built.</summary>
@@ -143,10 +157,9 @@ public static class KernelPrecompiler
             string il = temp + ".il.dll", output = temp + ".tmp";
             try
             {
-                if (options?.KernelAssemblyPath is { } saved && KernelAssembly.Check(kernel, saved, Guarded(options)) == KernelAssemblyStatus.Current
-                    && !KernelAssembly.IsSplit(saved))
+                if (FromSaved(kernel, options) is { } saved)
                 {
-                    // The kernel is already compiled to CIL, its functions whole
+                    // The kernel is already compiled to CIL: its functions whole, or its CPU for guest code in it
                     File.Copy(saved, il);
                 }
                 else
