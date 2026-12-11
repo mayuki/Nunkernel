@@ -13,9 +13,9 @@ namespace Nunkernel.GuestCpu.Test;
 /// </summary>
 public class LoopSourceTests
 {
-    private const string Head = "        Op* op = (Op*)(toOp + ((nint)at << 2));\n        switch ((Kind)op->Kind)\n        {\n";
+    private const string Head = "        switch ((Kind)op->Kind)\n        {\n";
     private const string Rest = "            // (From its word: an instruction without a form here)\n            case Kind.Slow:";
-    private const string Tail = "    next:\n        at += 4;\n        if (--left != 0) goto top;\n        // The last of the instructions asked for\n";
+    private const string Tail = "    next:\n        op++;\n        if (--left != 0) goto top;\n        // The last of the instructions asked for\n";
     private const string Most = "        // The forms that run most, each of which ends in its own jump among them\n";
 
     private static string Cpu()
@@ -47,7 +47,7 @@ public class LoopSourceTests
         string all = "switch ((Kind)op->Kind) { " + string.Join(" ", cases.Select(k => $"case Kind.{k.Kind}: goto {k.Kind}_;")) + " default: why = Why.Slow; goto back; }";
         string among = "switch ((Kind)op->Kind) { " + string.Join(" ", cases.Where(k => hot.Contains(k.Kind)).Select(k => $"case Kind.{k.Kind}: goto {k.Kind}_;")) + " default: goto top; }";
         var made = new StringBuilder();
-        made.Append("        op = (Op*)(toOp + ((nint)at << 2));\n        ").Append(all).Append('\n');
+        made.Append("        ").Append(all).Append('\n');
         foreach (var (kind, code) in cases)
         {
             bool own = hot.Contains(kind), goesOn = code.Contains("break;"), jumps = code.Contains("goto jump;");
@@ -63,16 +63,15 @@ public class LoopSourceTests
                         {{kind}}_j:
                             if (isTaken == 0) goto {{kind}}_n;
                             {
-                                byte* to = at + by;
-                                if (!lap->Plain || (((nint)to ^ (nint)at) & ~(nint)0xFFF) != 0)
+                                Op* to = (Op*)((byte*)op + (by << 2));
+                                if (!lap->Plain || (((nint)to ^ (nint)op) & ~(nint)0x3FFF) != 0)
                                 {
-                                    target = (ulong)((nint)at + toPc + by);
+                                    target = (ulong)((nint)AtOf(op, toOp) + toPc + by);
                                     goto taken;
                                 }
-                                at = to;
+                                op = to;
                                 lap->More++;
                                 if (--left == 0 || **(uint**)(state + SIrq) != 0 || *(int*)(state + SPoll) != 0) goto done;
-                                op = (Op*)(toOp + ((nint)at << 2));
                                 {{among}}
                             }
 
@@ -84,18 +83,16 @@ public class LoopSourceTests
             {
                 made.Append($$"""
                         {{kind}}_n:
-                            at += 4;
+                            op++;
                             if (--left == 0) goto done;
-                            op = (Op*)(toOp + ((nint)at << 2));
                             {{among}}
 
                     """);
             }
             else made.Append($"    {kind}_n:\n        goto next;\n");
         }
-        string body = loop[..a] + made + "    next:\n        at += 4;\n        if (--left != 0) goto top;\n    done:\n        // The last of the instructions asked for\n" + loop[(c + Tail.Length)..];
+        string body = loop[..a] + made + "    next:\n        op++;\n        if (--left != 0) goto top;\n    done:\n        // The last of the instructions asked for\n" + loop[(c + Tail.Length)..];
         body = body.Replace("    private static Why Loop(ulong* x, byte* state, Lap* lap)\n", "    [MethodImpl(MethodImplOptions.AggressiveOptimization)]\n    private static Why LoopAlone(ulong* x, byte* state, Lap* lap)\n");
-        body = body.Replace("        nint by, isTaken;\n", "        nint by, isTaken;\n        Op* op;\n");
         return $$"""
             // SPDX-License-Identifier: GPL-2.0-or-later
             // Copyright (C) 2026 Mayuki Sawatari

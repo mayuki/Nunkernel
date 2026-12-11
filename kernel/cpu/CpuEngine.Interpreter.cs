@@ -504,14 +504,20 @@ public sealed unsafe partial class CpuEngine
     private const int ReachedPages = 4096;
     private Reached* _reached;
 
+    /// <summary>Where the instruction of an op is, in the host's memory (<see cref="Lap.ToOp"/>).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static byte* AtOf(Op* op, nint toOp) => (byte*)(((nint)op - toOp) >> 2);
+
     /// <summary>
     /// The interpreter's loop: the instructions from <see cref="Lap.At"/> on, by their decoded forms. It calls
     /// nothing, so that what it goes by stays in registers from one instruction to the next.
     /// </summary>
     private static Why Loop(ulong* x, byte* state, Lap* lap)
     {
-        byte* at = lap->At;
+        // The instruction that runs is known by its op, which is where the loop is: the next instruction's is the
+        // next op. Where the instruction is (for its pc, and when the loop comes back) is worked out from the op
         nint toPc = lap->ToPc, toOp = lap->ToOp;
+        Op* op = (Op*)(toOp + ((nint)lap->At << 2));
         uint f = lap->F;
         ulong target;
         int left = lap->Left;
@@ -524,7 +530,6 @@ public sealed unsafe partial class CpuEngine
             goto taken;
         }
     top:
-        Op* op = (Op*)(toOp + ((nint)at << 2));
         switch ((Kind)op->Kind)
         {
             case Kind.None:
@@ -542,7 +547,7 @@ public sealed unsafe partial class CpuEngine
             case Kind.Mov32: x[op->A] = (uint)x[op->B]; break;
             case Kind.Movk64: x[op->A] = (x[op->A] & ~(0xFFFFUL << op->B)) | (ulong)op->Imm; break;
             case Kind.Movk32: x[op->A] = (uint)((x[op->A] & ~(0xFFFFUL << op->B)) | (ulong)op->Imm); break;
-            case Kind.Adr: x[op->A] = (ulong)((nint)at + toPc + (nint)op->Imm); break;
+            case Kind.Adr: x[op->A] = (ulong)((nint)AtOf(op, toOp) + toPc + (nint)op->Imm); break;
             case Kind.Adrp: x[op->A] = (ulong)((nint)lap->Source + toPc + (nint)op->Imm); break;
 
             // ---- an immediate ----
@@ -1089,7 +1094,7 @@ public sealed unsafe partial class CpuEngine
                 isTaken = -1;
                 goto jump;
             case Kind.Bl:
-                x[30] = (ulong)((nint)at + toPc + 4);
+                x[30] = (ulong)((nint)AtOf(op, toOp) + toPc + 4);
                 by = (nint)op->Imm;
                 isTaken = -1;
                 goto jump;
@@ -1108,7 +1113,7 @@ public sealed unsafe partial class CpuEngine
                 goto taken;
             case Kind.Blr:
                 target = x[op->B];
-                x[30] = (ulong)((nint)at + toPc + 4);
+                x[30] = (ulong)((nint)AtOf(op, toOp) + toPc + 4);
                 goto taken;
 
             case Kind.MrsTpidr: x[op->A] = *(ulong*)((byte*)x + OffTpidr + RegsBias); break;
@@ -1123,7 +1128,7 @@ public sealed unsafe partial class CpuEngine
 
             case Kind.LdLit64:
                 {
-                    ulong ea = (ulong)((nint)at + toPc + (nint)op->Imm);
+                    ulong ea = (ulong)((nint)AtOf(op, toOp) + toPc + (nint)op->Imm);
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 7) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     byte* h = (byte*)(ea + *(ulong*)(e + 8));
@@ -1132,7 +1137,7 @@ public sealed unsafe partial class CpuEngine
                 }
             case Kind.LdLit32:
                 {
-                    ulong ea = (ulong)((nint)at + toPc + (nint)op->Imm);
+                    ulong ea = (ulong)((nint)AtOf(op, toOp) + toPc + (nint)op->Imm);
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 3) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     byte* h = (byte*)(ea + *(ulong*)(e + 8));
@@ -1141,7 +1146,7 @@ public sealed unsafe partial class CpuEngine
                 }
             case Kind.LdLitS32:
                 {
-                    ulong ea = (ulong)((nint)at + toPc + (nint)op->Imm);
+                    ulong ea = (ulong)((nint)AtOf(op, toOp) + toPc + (nint)op->Imm);
                     byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
                     if (*(ulong*)e != ((ea + 3) & ~0xFFFUL)) { why = Why.Slow; goto back; }
                     byte* h = (byte*)(ea + *(ulong*)(e + 8));
@@ -1443,10 +1448,10 @@ public sealed unsafe partial class CpuEngine
                 goto back;
         }
     next:
-        at += 4;
+        op++;
         if (--left != 0) goto top;
         // The last of the instructions asked for
-        lap->Target = (ulong)((nint)at + toPc);
+        lap->Target = (ulong)((nint)AtOf(op, toOp) + toPc);
         goto back;
 
     jump:
@@ -1454,18 +1459,19 @@ public sealed unsafe partial class CpuEngine
             // A branch, taken or not: on at the instruction it leads to, where that is in this page and nothing
             // of the page's code is counted. Which of the two it is decides nothing here but an address.
             by = 4 + ((by - 4) & isTaken);
-            byte* to = at + by;
-            if (!lap->Plain || (((nint)to ^ (nint)at) & ~(nint)0xFFF) != 0)
+            // (a page's ops are 16 KiB at a multiple of 16 KiB, and the op after them is the next 16 KiB's)
+            Op* to = (Op*)((byte*)op + (by << 2));
+            if (!lap->Plain || (((nint)to ^ (nint)op) & ~(nint)0x3FFF) != 0)
             {
                 if (isTaken == 0) goto next;
-                target = (ulong)((nint)at + toPc + by);
+                target = (ulong)((nint)AtOf(op, toOp) + toPc + by);
                 goto taken;
             }
-            at = to;
+            op = to;
             lap->More -= (int)isTaken;
             if (--left == 0 || **(uint**)(state + SIrq) != 0 || *(int*)(state + SPoll) != 0)
             {
-                lap->Target = (ulong)((nint)at + toPc);
+                lap->Target = (ulong)((nint)AtOf(op, toOp) + toPc);
                 goto back;
             }
             goto top;
@@ -1473,7 +1479,7 @@ public sealed unsafe partial class CpuEngine
 
     ended:
         // The page's end: nothing has run here
-        target = (ulong)((nint)at + toPc);
+        target = (ulong)((nint)AtOf(op, toOp) + toPc);
         lap->Target = target;
         goto other;
 
@@ -1521,12 +1527,12 @@ public sealed unsafe partial class CpuEngine
         {
             // The next stretch
             lap->More++;
-            at = lap->Source + (target & 0xFFF);
+            op = (Op*)(toOp + ((nint)(lap->Source + (target & 0xFFF)) << 2));
             goto top;
         }
 
     back:
-        lap->At = at;
+        lap->At = AtOf(op, toOp);
         lap->Left = left;
         lap->ToPc = toPc;
         lap->ToOp = toOp;

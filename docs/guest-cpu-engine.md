@@ -1906,6 +1906,17 @@ not an ORR of the zero register); what a form does not cover stays undecoded.
   195 forms that go on to a next instruction the method was more than the JIT optimizes (it fell back to
   unoptimized code, three times slower), and with its many ways back the tiers compiled it ten times, so it
   is compiled once, with full optimization. `NUNKERNEL_CPU_OWN_JUMPS=0` runs the one loop, to compare.
+- **The loop is where its op is.** The loop went by where the instruction is in the host's memory and worked
+  out the op's place from that at every instruction, with what it added to get there, which the host had no
+  register for, read from the stack each time. Now the op is where the loop is and the next instruction's is the
+  next op; where the instruction is, for its pc or when the loop comes back, is worked out from the op, by the
+  few forms that ask (ADR, BL, the loads of literals, a branch that leaves the page). A page's ops are 16 KiB at
+  a multiple of 16 KiB, so that a branch stays in its page where the two ops' addresses differ below that. The
+  shell's short workload: 3.4 to 3.5 s of `kw_run` (3.8 to 3.9 s before, on the same day).
+- **Beside what it was** (the same host and hour, the base's interpreter and this one in turns, once each, before
+  the last of these): the shell's four workloads 25.7 s and 20.4 s (106.2 s and 82.8 s of `kw_run` for all four
+  rounds), Node.js's script 80.7 s and 71.1 s, the .NET SDK's 265.8 s and 222.3 s, the browser's 336.0 s and
+  301.2 s. Node.js's script ran 24 times in a row after that, 71.2 to 79.5 s, every step as it should be.
 - **How many pages.** A page's ops are 16 KiB from when its code is first interpreted, of
   `CpuEngineOptions.DecodedPages` pages at most (`NUNKERNEL_CPU_DECODED_PAGES`): 2,048 where the interpreter is
   the whole engine (32 MiB) and 512 behind blocks. One page more takes the ops of the next page in turn that the

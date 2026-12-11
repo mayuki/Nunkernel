@@ -152,7 +152,7 @@ public sealed unsafe partial class CpuEngine
             _opsOf = new SourcePage?[pages];
             if (_fromWords)
             {
-                _slowOps = (Op*)NativeMemory.AllocZeroed(1025, (nuint)sizeof(Op));
+                _slowOps = NewOps();
                 for (int i = 0; i < 1024; i++) _slowOps[i].Kind = (byte)Kind.Slow;
                 _slowOps[1024].Kind = (byte)Kind.End;
             }
@@ -173,9 +173,7 @@ public sealed unsafe partial class CpuEngine
             }
             if (_ops[at] == 0)
             {
-                // (with one more op than the page has instructions: the page's end)
-                _ops[at] = (nint)NativeMemory.AllocZeroed(1025, (nuint)sizeof(Op));
-                ((Op*)_ops[at])[1024].Kind = (byte)Kind.End;
+                _ops[at] = (nint)NewOps();
                 _decodedPages++;
             }
             else
@@ -190,6 +188,18 @@ public sealed unsafe partial class CpuEngine
         // From now on a store into the page comes by the engine
         if (AddCodeSource(page)) Protect(page.Source);
         return (Op*)of.Ops;
+    }
+
+    /// <summary>
+    /// A page's ops, none decoded: 16 KiB at a multiple of 16 KiB, so that two ops are one page's where their
+    /// addresses differ below that (the loop's branches), and one more op, which says that the page has ended.
+    /// </summary>
+    private static Op* NewOps()
+    {
+        Op* ops = (Op*)NativeMemory.AlignedAlloc(1025 * (nuint)sizeof(Op), 1024 * (nuint)sizeof(Op));
+        new Span<byte>(ops, 1025 * sizeof(Op)).Clear();
+        ops[1024].Kind = (byte)Kind.End;
+        return ops;
     }
 
     /// <summary>The page's ops are another page's from now on: the loop is not to go on into it by what it knew.</summary>
@@ -221,10 +231,10 @@ public sealed unsafe partial class CpuEngine
 
     private void FreeDecoded()
     {
-        foreach (nint ops in _ops) NativeMemory.Free((void*)ops);
+        foreach (nint ops in _ops) NativeMemory.AlignedFree((void*)ops);
         _ops = [];
         _opsOf = [];
-        NativeMemory.Free(_slowOps);
+        NativeMemory.AlignedFree(_slowOps);
         _slowOps = null;
         _opsMost = -1;
     }
