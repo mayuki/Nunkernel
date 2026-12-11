@@ -202,6 +202,15 @@ public sealed class CpuEngineOptions
     /// only from the first instruction that is not (<c>NUNKERNEL_CPU_IL_INTERP=0</c>: all of it the caller's).
     /// </summary>
     public bool IlInterpret { get; init; } = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_IL_INTERP") != "0";
+    /// <summary>
+    /// The engine's interpreter: of how many pages of code it keeps the decoded form, a power of two
+    /// (CpuEngine.Interpreter.Decode.cs; <c>NUNKERNEL_CPU_DECODED_PAGES</c>). A page's is 16 KiB of the host's
+    /// memory from when its code is first interpreted; pages that share a place in the table decode each other's
+    /// instructions again, which costs time and nothing else. 0: no decoded form, every instruction from its word
+    /// (what the decoded forms must agree with). Less than 0: 512 for an engine that makes no blocks, 64 for one
+    /// whose interpreter stands behind its blocks.
+    /// </summary>
+    public int DecodedPages { get; init; } = int.TryParse(Environment.GetEnvironmentVariable("NUNKERNEL_CPU_DECODED_PAGES"), out int pages) && pages >= 0 ? pages : -1;
 }
 
 /// <summary>
@@ -241,7 +250,7 @@ public readonly record struct CpuEngineStatistics(
     long CodeFlushes = 0, TimeSpan CodeFlushTime = default, long[]? HostInstructionsOf = null, long UnalignedLooks = 0,
     long IlBytes = 0, TimeSpan JitTime = default,
     long IlCompiledLater = 0, long IlStretches = 0, TimeSpan InBlocks = default, long IlPromoted = 0, TimeSpan JitWait = default, long IlPendingHits = 0,
-    long OwnInstructions = 0, long OwnStretches = 0, long OwnLeftOver = 0, long OwnStepped = 0)
+    long OwnInstructions = 0, long OwnStretches = 0, long OwnLeftOver = 0, long OwnStepped = 0, long DecodedPages = 0)
 {
     /// <summary>What the kinds of <see cref="HostInstructionsOf"/> are, in its order.</summary>
     public static readonly string[] KindNames = ["the guest's own", "looks into the TLB", "addresses", "registers in the engine's state", "the budget", "transfers", "emulated"];
@@ -259,7 +268,7 @@ public readonly record struct CpuEngineStatistics(
         a.UnalignedLooks + b.UnalignedLooks, a.IlBytes + b.IlBytes, a.JitTime + b.JitTime,
         a.IlCompiledLater + b.IlCompiledLater, a.IlStretches + b.IlStretches, a.InBlocks + b.InBlocks, a.IlPromoted + b.IlPromoted,
         a.JitWait > b.JitWait ? a.JitWait : b.JitWait, a.IlPendingHits + b.IlPendingHits, // (the JIT's threads are the process's: the same for every engine)
-        a.OwnInstructions + b.OwnInstructions, a.OwnStretches + b.OwnStretches, a.OwnLeftOver + b.OwnLeftOver, a.OwnStepped + b.OwnStepped);
+        a.OwnInstructions + b.OwnInstructions, a.OwnStretches + b.OwnStretches, a.OwnLeftOver + b.OwnLeftOver, a.OwnStepped + b.OwnStepped, a.DecodedPages + b.DecodedPages);
 }
 
 /// <summary>
@@ -664,7 +673,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         _switches, _broughtBack, Stopwatch.GetElapsedTime(0, _switchTicks), *(long*)(_state + (Arm ? A64Host : SHost)), _maps.Count, _mapChanges, _veneersMade,
         _codeFlushes, Stopwatch.GetElapsedTime(0, _codeFlushTicks), HostInstructionsOf, Arm && Opt.CountKinds ? *(long*)(_state + A64Unaligned) : 0,
         _il?.IlBytes ?? 0, Stopwatch.GetElapsedTime(0, _il?.JitTicks ?? 0), _ilInstalled, _ilStretches, Stopwatch.GetElapsedTime(0, BlockTicks), _ilPromoted, Stopwatch.GetElapsedTime(0, IlCompilerWaitTicks), _ilPendingHits,
-        _ownInstructions, _ownStretches, _ownLeftOver, _ownStepped);
+        _ownInstructions, _ownStretches, _ownLeftOver, _ownStepped, _decodedPages);
 
     // ---- NZCV, as generated code keeps it when it is not in the host's flags ----
 
@@ -2279,6 +2288,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     {
         Opt.Peers?.Remove(this);
         FreeSnapshots();
+        FreeOwn();
         DisposeIl();
         Emulated?.Dispose();
         if (_managed) { NativeMemory.AlignedFree(_state); return; }

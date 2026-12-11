@@ -223,6 +223,7 @@ public sealed unsafe class KernelCpu : IDisposable
                 ["instructionsInBlocks"] = c.NativeInstructions,
                 ["instructionsInterpreted"] = e.OwnInstructions,
                 ["instructionsNotInBlocks"] = e.OwnStepped,
+                ["decodedPages"] = e.DecodedPages,
                 ["runs"] = c.Runs,
                 ["blocks"] = e.Blocks,
                 ["blockInstructions"] = e.Instructions,
@@ -247,6 +248,8 @@ public sealed unsafe class KernelCpu : IDisposable
         CpuEngineStatistics e = c.Engine;
         List<string> lines = [];
         lines.Add($"[host] cpu: {c.NativeInstructions:N0} instructions in blocks, {e.OwnInstructions:N0} interpreted ({100.0 * e.OwnInstructions / Math.Max(1, c.NativeInstructions + e.OwnInstructions):F2}%) in {e.OwnStretches:N0} stretches; {c.Runs:N0} runs, {e.NativeExits:N0} exits from blocks ({e.LinkExits:N0} to link, {e.IndirectMisses:N0} indirect, {e.TlbFills:N0} TLB fills, {e.Faults:N0} faults, {e.HandBacks:N0} handed back, {e.TwoPageAccesses:N0} accesses in two pages)");
+        if (e.DecodedPages != 0)
+            lines.Add($"[host] cpu: the interpreter has the decoded form of {e.DecodedPages:N0} pages of code ({e.DecodedPages * 16:N0} KiB)");
         if (c.InRun > TimeSpan.Zero)
             lines.Add($"[host] cpu: {c.InRun.TotalMilliseconds:F0} ms in kw_run, of which {c.InEngine.TotalMilliseconds:F0} ms in the engine ({e.InBlocks.TotalMilliseconds:F0} in blocks made as CIL)");
         if (e.IlBytes > 0)

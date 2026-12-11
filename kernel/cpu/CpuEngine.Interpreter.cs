@@ -3,27 +3,31 @@
 using System.Buffers.Binary;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace Nunkernel.GuestCpu;
 
 // The engine's own interpreter: every instruction of the guest's CPU (ARMv8.0-A at EL0 with FP, AdvSIMD and the
-// optional features of kwemu's contract), straight from the words, with nothing decoded ahead or kept.
+// optional features of kwemu's contract).
 //
 // It is the first tier of blocks made as CIL (CpuEngineOptions.IlInterpret): code is interpreted until it has been
-// reached often enough for a block, and while the block waits for the JIT (CpuEngineOptions.IlHot). And it is what
+// reached often enough for a block, and while the block waits for the JIT (CpuEngineOptions.IlHot). It is what
 // every back end falls back on (CpuEngineOptions.Complete): an instruction without a translation, one that hands
 // itself back, an access in two pages that faults, the last instructions of a slice that no block fits into.
-// With it the engine needs no other interpreter behind it, and says itself what an instruction that does not
-// run raises (CpuExit.Fault, Illegal, Breakpoint, Misaligned).
+// And it is all of an engine that makes no blocks (CpuBackend.None). With it the engine needs no other
+// interpreter behind it, and says itself what an instruction that does not run raises (CpuExit.Fault, Illegal,
+// Breakpoint, Misaligned).
 //
-// Integer code, branches, loads and stores, which is nearly all of what is met, are in the loop below; the rest
-// (FP and SIMD, exclusives and atomics, system instructions, an access that lies in two pages) is one call each
+// Integer code, branches, loads and stores, which is nearly all of what is met, run in the loop below by a
+// decoded form that is kept (CpuEngine.Interpreter.Decode.cs). Behind it is every instruction from its word, a
+// call each: the same instructions again in the forms the loop has none for (CpuEngine.Interpreter.Word.cs), and
+// the rest: FP and SIMD, exclusives and atomics, system instructions, an access that lies in two pages
 // (CpuEngine.Interpreter.Rare.cs and the files beside it).
 //
 // A stretch ends where a branch is taken. Where that leads on in the same page, to code that has no block and is
 // not about to have one, the interpreter counts the arrival itself (PageCode.Heat, as the run loop does for code
 // it finds no block for) and goes on: the way round the run loop, two lookups for a handful of instructions, cost
-// as much as running them.
+// as much as running them. An engine that makes no blocks goes on in another page too, where it has been before.
 //
 // It reads and writes the register file and NZCV as blocks made as CIL leave them at their ways out, looks into
 // the TLB as they do and fills it as the run loop does for them, and takes a store into a page of code by the
@@ -52,6 +56,7 @@ public sealed unsafe partial class CpuEngine
     private bool _own, _whole;
     private long _tlbIndexMask;
     private Left _left;
+    private uint _leftWord; // (the instruction that has not run, where the interpreter stopped at one)
     private long _ownInstructions, _ownStretches, _ownLeftOver;
     private long _ownStepped; // (of them, those that blocks do not hold: not the first tier's)
     private int _ownMore; // (the stretches of the last call after its first)
@@ -86,7 +91,7 @@ public sealed unsafe partial class CpuEngine
         PageCode page = b.Page;
         // (for a caller that takes a block at a time, a stretch at a time)
         _stepBudget = budget;
-        int ran = Interpret(x, page.Source, (int)Math.Min(budget, int.MaxValue), Opt.NoChain ? null : page.Heat, out Left left);
+        int ran = Interpret(x, page, (int)Math.Min(budget, int.MaxValue), Opt.NoChain ? null : page.Heat, out Left left);
         budget -= ran;
         _ownInstructions += ran;
         _ownStretches += 1 + _ownMore;
@@ -103,12 +108,12 @@ public sealed unsafe partial class CpuEngine
                 exit = CpuExit.Syscall;
                 return false;
             case Left.Illegal or Left.Breakpoint or Left.Misaligned when _whole:
-                exit = Raised(left, *(uint*)(page.Source + (x[32] & 0xFFF)));
+                exit = Raised(left, _leftWord);
                 return false;
             default:
                 _ownLeftOver++;
                 ExitCount = StretchAt(page.Source, x[32]);
-                ExitWord = *(uint*)(page.Source + (x[32] & 0xFFF));
+                ExitWord = _leftWord;
                 return false;
         }
     }
@@ -145,7 +150,7 @@ public sealed unsafe partial class CpuEngine
             return false;
         }
         _stepBudget = budget;
-        int ran = Interpret(x, page.Source, (int)Math.Min(Math.Min(budget, count), int.MaxValue), null, out Left left);
+        int ran = Interpret(x, page, (int)Math.Min(Math.Min(budget, count), int.MaxValue), null, out Left left);
         budget -= ran;
         _ownInstructions += ran;
         _ownStepped += ran;
@@ -165,11 +170,11 @@ public sealed unsafe partial class CpuEngine
                 // (not yet the interpreter's: the caller's, one instruction)
                 _ownLeftOver++;
                 ExitCount = 1;
-                ExitWord = *(uint*)(page.Source + (x[32] & 0xFFF));
+                ExitWord = _leftWord;
                 exit = CpuExit.Unsupported;
                 return false;
             default:
-                exit = Raised(left, *(uint*)(page.Source + (x[32] & 0xFFF)));
+                exit = Raised(left, _leftWord);
                 return false;
         }
     }
@@ -187,12 +192,12 @@ public sealed unsafe partial class CpuEngine
         ulong pc = x[32];
         if ((pc & 3) != 0 || PageAt(pc >> 12) is not { } page) return CpuExit.NoBlock;
         _runBudget = _stepBudget = budget;
-        int ran = Interpret(x, page.Source, count, null, out Left left);
+        int ran = Interpret(x, page, count, null, out Left left);
         budget -= ran;
         return left switch
         {
             Left.Done => CpuExit.Block, Left.Fault => CpuExit.Fault, Left.Syscall => CpuExit.Syscall, Left.NotOwn => CpuExit.Unsupported,
-            _ => Raised(left, *(uint*)(page.Source + (x[32] & 0xFFF))),
+            _ => Raised(left, _leftWord),
         };
     }
 
@@ -325,515 +330,878 @@ public sealed unsafe partial class CpuEngine
         StoreBytes(h, scale, v[0]);
     }
 
+    /// <summary>a - b = r: its NZCV.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint SubFlags(ulong a, ulong b, ulong r) => (uint)(r >> 63) << 3 | (r == 0 ? 4u : 0) | (a >= b ? 2u : 0) | (uint)(((a ^ b) & (a ^ r)) >> 63);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint SubFlags(uint a, uint b, uint r) => r >> 31 << 3 | (r == 0 ? 4u : 0) | (a >= b ? 2u : 0) | ((a ^ b) & (a ^ r)) >> 31;
+
+    /// <summary>a + b = r: its NZCV.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint AddFlags(ulong a, ulong b, ulong r) => (uint)(r >> 63) << 3 | (r == 0 ? 4u : 0) | (r < a ? 2u : 0) | (uint)(((a ^ r) & (b ^ r)) >> 63);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint AddFlags(uint a, uint b, uint r) => r >> 31 << 3 | (r == 0 ? 4u : 0) | (r < a ? 2u : 0) | ((a ^ r) & (b ^ r)) >> 31;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint Nz(ulong r) => (uint)(r >> 63) << 3 | (r == 0 ? 4u : 0);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint Nz(uint r) => r >> 31 << 3 | (r == 0 ? 4u : 0);
+
     /// <summary>
-    /// Runs the instructions at the pc in x from the page whose bytes are at source: count of them at most, to a
-    /// branch taken at most, and to the first that is not the interpreter's. How many have run; pc is where it left.
+    /// Runs the instructions at the pc in x, which is in the page: count of them at most, to a branch taken at most
+    /// (an engine that makes no blocks: to one that the run loop must look at), and to the first that is not the
+    /// interpreter's. How many have run; pc is where it left.
     /// </summary>
-    private int Interpret(ulong* x, byte* source, int count, ushort[]? heat, out Left left)
+    /// <remarks>
+    /// The instructions run in <see cref="Loop"/>, by their decoded form (CpuEngine.Interpreter.Decode.cs). What
+    /// that cannot do without a call it comes back for: an instruction whose decoded form is to be made, and one
+    /// that is run from its word (<see cref="One"/>): the instructions without a form of the loop's, and every load
+    /// or store that finds no entry of the TLB for its bytes, which One fills, or finds to be a fault.
+    /// </remarks>
+    private int Interpret(ulong* x, PageCode page, int count, ushort[]? heat, out Left left)
     {
-        byte* state = _state;
-        ulong pc = x[32], start = pc;
-        // (NZCV as four bits, N to V: what blocks made as CIL keep; the machine code's form is the host's)
-        uint f = _managed ? *(uint*)(state + SFlags) & 15 : NzcvFromFlags(Flags) >> 28;
-        int ran = 0, further = 0;
-        ushort hot = _hotLess1;
+        byte* state = _state, source = page.Source;
         left = Left.Done;
-        while (ran < count)
+        _ownMore = 0;
+        if (count <= 0) return 0;
+        ulong pc = x[32];
+        Lap lap;
+        // (NZCV as four bits, N to V: what blocks made as CIL keep; the machine code's form is the host's)
+        lap.F = _managed ? *(uint*)(state + SFlags) & 15 : NzcvFromFlags(Flags) >> 28;
+        lap.At = source + (pc & 0xFFF);
+        lap.ToPc = (nint)(pc & ~0xFFFUL) - (nint)source;
+        lap.ToOp = (nint)OpsOf(source) - ((nint)source << 2);
+        lap.Mask = (ulong)_tlbIndexMask;
+        lap.Hot = _hotLess1;
+        lap.Alone = _alone;
+        lap.More = 0;
+        lap.Jump = false;
+        lap.Target = 0;
+        lap.Source = source;
+        lap.Pages = null;
+        if (_alone && !Opt.NoChain)
         {
-            uint w = *(uint*)(source + (pc & 0xFFF));
-            int rd = (int)w & 31, rn = (int)(w >> 5) & 31, rm = (int)(w >> 16) & 31;
-            bool sf = (int)w < 0;
-            switch ((w >> 25) & 15)
+            // (an engine that makes no blocks: the loop goes on in a page it has been in before, while the engine
+            // has that page where it was: this one, the next time)
+            if (_reached == null) _reached = (Reached*)NativeMemory.AllocZeroed(ReachedPages, (nuint)sizeof(Reached));
+            lap.Pages = _reached;
+            Reached* r = _reached + (page.Vpage & (ReachedPages - 1));
+            r->Vpage = page.Vpage;
+            r->Source = source;
+            r->ToOp = lap.ToOp;
+            r->Id = page.Id;
+        }
+        // (the first stretch: to the page's end at most)
+        int most = Math.Min(count, (int)((source + 0x1000 - lap.At) >> 2));
+        lap.Rest = count - most;
+        lap.End = lap.At + ((nint)most << 2);
+        fixed (ushort* reached = heat)
+        {
+            lap.Heat = reached;
+            while (true)
             {
-                case 8 or 9:
-                    switch ((w >> 23) & 7)
+                Why why = Loop(x, state, &lap);
+                if (why == Why.Decode)
+                {
+                    Op* op = (Op*)(lap.ToOp + ((nint)lap.At << 2));
+                    Decode(op, *(uint*)lap.At);
+                    if (_fromWords) op->Kind = (byte)Kind.Slow;
+                    continue;
+                }
+                if (why == Why.Slow)
+                {
+                    // From its word: an instruction without a form of the loop's, or an access the TLB has no entry for
+                    ulong here = (ulong)((nint)lap.At + lap.ToPc);
+                    uint flags = lap.F;
+                    _ranInStep = count - lap.Rest - (int)((lap.End - lap.At) >> 2);
+                    Way way = One(x, *(uint*)lap.At, ref here, ref flags);
+                    lap.F = flags;
+                    if (way == Way.Next)
                     {
-                        case 0 or 1:
-                            {
-                                // ADR, ADRP
-                                long imm = (long)((int)(w << 8) >> 13) << 2 | ((w >> 29) & 3);
-                                if (rd != 31) x[rd] = sf ? (pc & ~0xFFFUL) + (ulong)(imm << 12) : pc + (ulong)imm;
-                                break;
-                            }
-                        case 2:
-                            {
-                                // ADD, ADDS, SUB, SUBS of an immediate (Xn and, without flags, Xd: 31 is SP)
-                                ulong imm = (w >> 10) & 0xFFF, a = x[rn];
-                                if ((w & 1 << 22) != 0) imm <<= 12;
-                                bool sub = (w & 1 << 30) != 0;
-                                if ((w & 1 << 29) == 0)
-                                {
-                                    ulong r = sub ? a - imm : a + imm;
-                                    x[rd] = sf ? r : (uint)r;
-                                }
-                                else
-                                {
-                                    ulong r = sf ? Add64(a, sub ? ~imm : imm, sub ? 1u : 0, out f) : Add32((uint)a, sub ? ~(uint)imm : (uint)imm, sub ? 1u : 0, out f);
-                                    if (rd != 31) x[rd] = r;
-                                }
-                                break;
-                            }
-                        case 4:
-                            {
-                                // AND, ORR, EOR (Xd: 31 is SP) and ANDS of an immediate
-                                if (!LogicalImmediate(w, out ulong imm)) goto rare;
-                                ulong a = rn == 31 ? 0 : x[rn];
-                                uint opc = (w >> 29) & 3;
-                                ulong r = opc == 1 ? a | imm : opc == 2 ? a ^ imm : a & imm;
-                                if (!sf) r = (uint)r;
-                                if (opc != 3) x[rd] = r;
-                                else
-                                {
-                                    f = Nz(r, sf);
-                                    if (rd != 31) x[rd] = r;
-                                }
-                                break;
-                            }
-                        case 5:
-                            {
-                                // MOVN, MOVZ, MOVK
-                                uint opc = (w >> 29) & 3;
-                                int shift = (int)((w >> 21) & 3) * 16;
-                                if (opc == 1 || (!sf && shift > 16)) goto rare;
-                                ulong imm = (ulong)((w >> 5) & 0xFFFF) << shift;
-                                ulong r = opc == 0 ? ~imm : opc == 2 ? imm : ((rd == 31 ? 0 : x[rd]) & ~(0xFFFFUL << shift)) | imm;
-                                if (rd != 31) x[rd] = sf ? r : (uint)r;
-                                break;
-                            }
-                        case 6:
-                            {
-                                // SBFM, BFM, UBFM: a field of Xn at the bottom of Xd, or the bottom of Xn as a field of Xd
-                                uint opc = (w >> 29) & 3;
-                                int immr = (int)(w >> 16) & 63, imms = (int)(w >> 10) & 63, size = sf ? 64 : 32;
-                                if (opc == 3 || ((w >> 22) & 1) != (sf ? 1u : 0) || immr >= size || imms >= size) goto rare;
-                                ulong src = rn == 31 ? 0 : x[rn];
-                                int width, at;
-                                if (imms >= immr) { width = imms - immr + 1; at = 0; src >>= immr; }
-                                else { width = imms + 1; at = size - immr; }
-                                ulong field = (src & Ones(width)) << at, r;
-                                if (opc == 2) r = field;
-                                else if (opc == 0) r = (field >> (at + width - 1) & 1) != 0 ? field | ~Ones(at + width) : field;
-                                else r = ((rd == 31 ? 0 : x[rd]) & ~(Ones(width) << at)) | field;
-                                if (rd != 31) x[rd] = sf ? r : (uint)r;
-                                break;
-                            }
-                        case 7:
-                            {
-                                // EXTR
-                                int lsb = (int)(w >> 10) & 63;
-                                if ((w & 0x60200000) != 0 || ((w >> 22) & 1) != (sf ? 1u : 0) || (!sf && lsb >= 32)) goto rare;
-                                ulong high = rn == 31 ? 0 : x[rn], low = rm == 31 ? 0 : x[rm], r;
-                                if (sf) r = lsb == 0 ? low : low >> lsb | high << (64 - lsb);
-                                else r = lsb == 0 ? (uint)low : (uint)low >> lsb | (uint)high << (32 - lsb);
-                                if (rd != 31) x[rd] = r;
-                                break;
-                            }
-                        default:
-                            goto rare;
+                        lap.At += 4;
+                        if (lap.At != lap.End) continue;
                     }
-                    break;
-
-                case 10 or 11:
-                    if ((w & 0x7C000000) == 0x14000000)
+                    else if (way == Way.Taken)
                     {
-                        // B, BL
-                        if (sf) x[30] = pc + 4;
-                        pc += (ulong)(long)((int)(w << 6) >> 4);
-                        goto taken;
+                        // (where the stretch goes on, or does not, is the loop's to say)
+                        lap.Target = here;
+                        lap.Jump = true;
+                        continue;
                     }
-                    if ((w & 0x7E000000) == 0x34000000)
+                    else
                     {
-                        // CBZ, CBNZ
-                        ulong v = rd == 31 ? 0 : x[rd];
-                        if (!sf) v = (uint)v;
-                        if ((v == 0) == ((w & 1 << 24) == 0)) goto taken19;
-                        break;
+                        // (an SVC has retired; anything else has not run)
+                        if (way == Way.Syscall) { lap.At += 4; left = Left.Syscall; }
+                        else { left = _left; _leftWord = *(uint*)lap.At; }
+                        lap.Rest += (int)((lap.End - lap.At) >> 2);
                     }
-                    if ((w & 0x7E000000) == 0x36000000)
-                    {
-                        // TBZ, TBNZ
-                        ulong v = rd == 31 ? 0 : x[rd];
-                        int bit = (int)(w >> 31 << 5 | ((w >> 19) & 31));
-                        if (((v >> bit) & 1) == ((w >> 24) & 1))
-                        {
-                            pc += (ulong)((long)((int)(w << 13) >> 18) << 2);
-                            goto taken;
-                        }
-                        break;
-                    }
-                    if ((w & 0xFF000010) == 0x54000000)
-                    {
-                        // B.cond
-                        if (Holds(w & 15, f)) goto taken19;
-                        break;
-                    }
-                    if ((w & 0xFF9FFC1F) == 0xD61F0000)
-                    {
-                        // BR, BLR, RET
-                        uint opc = (w >> 21) & 3;
-                        if (opc == 3) goto rare;
-                        ulong target = rn == 31 ? 0 : x[rn];
-                        if (opc == 1) x[30] = pc + 4;
-                        pc = target;
-                        goto taken;
-                    }
-                    if ((w & 0xFFE0001F) == 0xD4000001)
-                    {
-                        // SVC: retired, pc behind it
-                        if (!Opt.SvcExits) { left = Left.NotOwn; goto done; }
-                        pc += 4;
-                        ran++;
-                        left = Left.Syscall;
-                        goto done;
-                    }
-                    if ((w & 0xFFFFF01F) == 0xD503201F) break; // hints
-                    if ((w & 0xFFFFF01F) == 0xD503301F)
-                    {
-                        // DSB, DMB, ISB: nothing for one CPU
-                        if ((w >> 5 & 7) is not (4 or 5 or 6)) goto rare;
-                        if (Opt.Peers is not null) Interlocked.MemoryBarrier();
-                        break;
-                    }
-                    if ((w & 0xFFDFFFE0) == 0xD51BD040)
-                    {
-                        // MRS, MSR of TPIDR_EL0
-                        ulong* tpidr = (ulong*)((byte*)x + OffTpidr + RegsBias);
-                        if ((w & 1 << 21) == 0) *tpidr = rd == 31 ? 0 : x[rd];
-                        else if (rd != 31) x[rd] = *tpidr;
-                        break;
-                    }
-                    goto rare;
-
-                taken19:
-                    pc += (ulong)((long)((int)(w << 8) >> 13) << 2);
-                    goto taken;
-
-                case 4 or 6 or 12 or 14:
-                    {
-                        uint cls = (w >> 28) & 3;
-                        bool vec = (w & 1 << 26) != 0;
-                        int size = (int)(w >> 30);
-                        if (cls == 0) goto rare; // exclusives, acquire and release, compare and swap; structures
-                        if (cls == 1)
-                        {
-                            // LDR and LDRSW of a literal; PRFM
-                            if ((w & 1 << 24) != 0) goto rare;
-                            if (size == 3) { if (vec) goto rare; break; }
-                            ulong at = pc + (ulong)((long)((int)(w << 8) >> 13) << 2);
-                            int scale = vec ? 2 + size : size == 1 ? 3 : 2;
-                            byte* h = HostOf(state, at, 1 << scale, false);
-                            if (h == null) goto missed;
-                            if (vec) LoadVector(x, rd, h, scale);
-                            else if (rd != 31) x[rd] = size == 2 ? (ulong)(long)*(int*)h : LoadBytes(h, scale);
-                            break;
-                        }
-                        if (cls == 2)
-                        {
-                            // LDP, STP, LDPSW, and the pairs of V registers; the no-allocate forms as the others
-                            int mode = (int)(w >> 23) & 3, rt2 = (int)(w >> 10) & 31;
-                            bool load = (w & 1 << 22) != 0;
-                            if (size == 3 || (!vec && size == 1 && (!load || mode == 0))) goto rare;
-                            int scale = vec ? 2 + size : size == 2 ? 3 : 2, bytes = 1 << scale;
-                            long disp = (long)((int)(w << 10) >> 25) << scale;
-                            ulong ea = x[rn] + (ulong)(mode == 1 ? 0 : disp);
-                            // (both halves found before anything is loaded or stored)
-                            byte* h, h2;
-                            if ((ea & 0xFFF) + (ulong)(2 * bytes) <= 0x1000)
-                            {
-                                h = HostOf(state, ea, 2 * bytes, !load);
-                                if (h == null) goto missed;
-                                h2 = h + bytes;
-                            }
-                            else
-                            {
-                                h = HostOf(state, ea, bytes, !load);
-                                if (h == null) goto missed;
-                                h2 = HostOf(state, ea + (ulong)bytes, bytes, !load);
-                                if (h2 == null) goto missed;
-                            }
-                            if (vec)
-                            {
-                                if (load) { LoadVector(x, rd, h, scale); LoadVector(x, rt2, h2, scale); }
-                                else { StoreVector(x, rd, h, scale); StoreVector(x, rt2, h2, scale); }
-                            }
-                            else if (load)
-                            {
-                                ulong first = size == 1 ? (ulong)(long)*(int*)h : LoadBytes(h, scale);
-                                ulong second = size == 1 ? (ulong)(long)*(int*)h2 : LoadBytes(h2, scale);
-                                if (rt2 != 31) x[rt2] = second;
-                                if (rd != 31) x[rd] = first;
-                            }
-                            else
-                            {
-                                StoreBytes(h, scale, rd == 31 ? 0 : x[rd]);
-                                StoreBytes(h2, scale, rt2 == 31 ? 0 : x[rt2]);
-                            }
-                            if (mode is 1 or 3) x[rn] += (ulong)disp;
-                            break;
-                        }
-                        {
-                            // The loads and stores of one register: at an unsigned offset, at a register's, at an
-                            // immediate's with or without write-back (the unprivileged ones as LDUR and STUR)
-                            uint opc = (w >> 22) & 3;
-                            bool indexed = (w & 1 << 24) == 0 && (w & 1 << 21) == 0;
-                            int mode = (int)(w >> 10) & 3;
-                            if ((w & 1 << 24) == 0 && (w & 1 << 21) != 0 && (mode != 2 || (w & 1 << 14) == 0)) goto rare; // atomics; with authentication
-                            bool load;
-                            int scale = size;
-                            if (vec)
-                            {
-                                if ((opc & 2) != 0) { if (size != 0) goto rare; scale = 4; }
-                                if (indexed && mode == 2) goto rare;
-                                load = (opc & 1) != 0;
-                            }
-                            else
-                            {
-                                if (opc == 2 && size == 3)
-                                {
-                                    // PRFM: nothing (it has no forms with write-back)
-                                    if (indexed && mode != 0) goto rare;
-                                    break;
-                                }
-                                if (opc == 3 && size >= 2) goto rare;
-                                load = opc != 0;
-                            }
-                            ulong ea = x[rn];
-                            long writeBack = 0;
-                            if ((w & 1 << 24) != 0) ea += (ulong)((w >> 10) & 0xFFF) << scale;
-                            else if (!indexed)
-                            {
-                                // UXTW, LSL, SXTW, SXTX, scaled by the access or not
-                                ulong index = rm == 31 ? 0 : x[rm];
-                                uint option = (w >> 13) & 7;
-                                if (option == 2) index = (uint)index;
-                                else if (option == 6) index = (ulong)(long)(int)index;
-                                ea += index << ((w & 1 << 12) != 0 ? scale : 0);
-                            }
-                            else
-                            {
-                                long imm = (int)(w << 11) >> 23;
-                                if (mode != 1) ea += (ulong)imm;
-                                if (mode is 1 or 3) writeBack = imm;
-                            }
-                            byte* h = HostOf(state, ea, 1 << scale, !load);
-                            if (h == null) goto missed;
-                            if (vec)
-                            {
-                                if (load) LoadVector(x, rd, h, scale); else StoreVector(x, rd, h, scale);
-                            }
-                            else if (!load) StoreBytes(h, scale, rd == 31 ? 0 : x[rd]);
-                            else
-                            {
-                                ulong v = opc == 1 ? LoadBytes(h, scale)
-                                    : scale == 0 ? (ulong)(long)*(sbyte*)h : scale == 1 ? (ulong)(long)*(short*)h : (ulong)(long)*(int*)h;
-                                if (opc == 3) v = (uint)v;
-                                if (rd != 31) x[rd] = v;
-                            }
-                            if (indexed && mode is 1 or 3) x[rn] += (ulong)writeBack;
-                            break;
-                        }
-                    }
-
-                case 5 or 13:
-                    if ((w & 1 << 28) == 0)
-                    {
-                        uint type = (w >> 22) & 3;
-                        int imm6 = (int)(w >> 10) & 63;
-                        bool sub = (w & 1 << 30) != 0, sets = (w & 1 << 29) != 0;
-                        if ((w & 1 << 24) == 0)
-                        {
-                            // AND, BIC, ORR, ORN, EOR, EON, ANDS, BICS of a shifted register
-                            if (!sf && imm6 >= 32) goto rare;
-                            ulong a = rn == 31 ? 0 : x[rn], b = Shifted(rm == 31 ? 0 : x[rm], type, imm6, sf);
-                            if ((w & 1 << 21) != 0) b = ~b;
-                            uint opc = (w >> 29) & 3;
-                            ulong r = opc == 1 ? a | b : opc == 2 ? a ^ b : a & b;
-                            if (!sf) r = (uint)r;
-                            if (opc == 3) f = Nz(r, sf);
-                            if (rd != 31) x[rd] = r;
-                            break;
-                        }
-                        ulong left0, right;
-                        if ((w & 1 << 21) == 0)
-                        {
-                            // ADD, ADDS, SUB, SUBS of a shifted register
-                            if (type == 3 || (!sf && imm6 >= 32)) goto rare;
-                            left0 = rn == 31 ? 0 : x[rn];
-                            right = Shifted(rm == 31 ? 0 : x[rm], type, imm6, sf);
-                        }
-                        else
-                        {
-                            // and of an extended one (Xn and, without flags, Xd: 31 is SP)
-                            int by = (int)(w >> 10) & 7;
-                            if (type != 0 || by > 4) goto rare;
-                            left0 = x[rn];
-                            right = rm == 31 ? 0 : x[rm];
-                            right = ((w >> 13) & 7) switch
-                            {
-                                0 => (byte)right, 1 => (ushort)right, 2 => (uint)right, 4 => (ulong)(long)(sbyte)right,
-                                5 => (ulong)(long)(short)right, 6 => (ulong)(long)(int)right, _ => right,
-                            } << by;
-                        }
-                        ulong sum;
-                        if (!sets) sum = sub ? left0 - right : left0 + right;
-                        else sum = sf ? Add64(left0, sub ? ~right : right, sub ? 1u : 0, out f) : Add32((uint)left0, sub ? ~(uint)right : (uint)right, sub ? 1u : 0, out f);
-                        if (!sf) sum = (uint)sum;
-                        if ((w & 1 << 21) != 0 && !sets) x[rd] = sum;
-                        else if (rd != 31) x[rd] = sum;
-                        break;
-                    }
-                    switch ((w >> 21) & 15)
-                    {
-                        case 0:
-                            {
-                                // ADC, ADCS, SBC, SBCS
-                                if ((w & 0xFC00) != 0) goto rare;
-                                ulong a = rn == 31 ? 0 : x[rn], b = rm == 31 ? 0 : x[rm];
-                                if ((w & 1 << 30) != 0) b = ~b;
-                                uint carry = f >> 1 & 1;
-                                ulong r;
-                                if ((w & 1 << 29) != 0) r = sf ? Add64(a, b, carry, out f) : Add32((uint)a, (uint)b, carry, out f);
-                                else r = a + b + carry;
-                                if (rd != 31) x[rd] = sf ? r : (uint)r;
-                                break;
-                            }
-                        case 2:
-                            {
-                                // CCMN, CCMP, of a register or an immediate
-                                if ((w & 0x20000410) != 0x20000000) goto rare;
-                                if (!Holds((w >> 12) & 15, f)) { f = w & 15; break; }
-                                ulong a = rn == 31 ? 0 : x[rn], b = (w & 1 << 11) != 0 ? (ulong)rm : rm == 31 ? 0 : x[rm];
-                                bool sub = (w & 1 << 30) != 0;
-                                if (sf) Add64(a, sub ? ~b : b, sub ? 1u : 0, out f);
-                                else Add32((uint)a, sub ? ~(uint)b : (uint)b, sub ? 1u : 0, out f);
-                                break;
-                            }
-                        case 4:
-                            {
-                                // CSEL, CSINC, CSINV, CSNEG
-                                if ((w & 0x20000800) != 0) goto rare;
-                                ulong r;
-                                if (Holds((w >> 12) & 15, f)) r = rn == 31 ? 0 : x[rn];
-                                else
-                                {
-                                    r = rm == 31 ? 0 : x[rm];
-                                    bool inverts = (w & 1 << 30) != 0, more = (w & 1 << 10) != 0;
-                                    r = !inverts ? more ? r + 1 : r : more ? 0 - r : ~r;
-                                }
-                                if (rd != 31) x[rd] = sf ? r : (uint)r;
-                                break;
-                            }
-                        case 6:
-                            {
-                                if ((w & 1 << 29) != 0) goto rare;
-                                uint opcode = (w >> 10) & 63;
-                                ulong a = rn == 31 ? 0 : x[rn], r;
-                                if ((w & 1 << 30) != 0)
-                                {
-                                    // RBIT, REV16, REV, REV32, CLZ, CLS
-                                    if (rm != 0) goto rare;
-                                    if (!sf) a = (uint)a;
-                                    switch (opcode)
-                                    {
-                                        case 0: r = sf ? ReverseBits(a) : ReverseBits(a << 32); break;
-                                        case 1: r = (a & 0xFF00FF00FF00FF00) >> 8 | (a & 0x00FF00FF00FF00FF) << 8; break;
-                                        case 2: r = sf ? (ulong)BinaryPrimitives.ReverseEndianness((uint)(a >> 32)) << 32 | BinaryPrimitives.ReverseEndianness((uint)a) : BinaryPrimitives.ReverseEndianness((uint)a); break;
-                                        case 3: if (!sf) goto rare; r = BinaryPrimitives.ReverseEndianness(a); break;
-                                        case 4: r = sf ? (ulong)BitOperations.LeadingZeroCount(a) : (ulong)BitOperations.LeadingZeroCount((uint)a); break;
-                                        case 5: r = sf ? (ulong)BitOperations.LeadingZeroCount(a ^ (ulong)((long)a >> 1)) - 1 : (ulong)BitOperations.LeadingZeroCount((uint)a ^ (uint)((int)a >> 1)) - 1; break;
-                                        default: goto rare;
-                                    }
-                                }
-                                else
-                                {
-                                    // UDIV, SDIV, LSLV, LSRV, ASRV, RORV
-                                    ulong b = rm == 31 ? 0 : x[rm];
-                                    if (!sf) { a = (uint)a; b = (uint)b; }
-                                    switch (opcode)
-                                    {
-                                        case 2: r = b == 0 ? 0 : a / b; break;
-                                        case 3:
-                                            if (sf) r = b == 0 ? 0 : b == ulong.MaxValue ? 0 - a : (ulong)((long)a / (long)b);
-                                            else r = b == 0 ? 0 : b == uint.MaxValue ? 0 - a : (ulong)((int)a / (int)b);
-                                            break;
-                                        case 8 or 9 or 10 or 11: r = Shifted(a, opcode - 8, (int)b & (sf ? 63 : 31), sf); break;
-                                        default: goto rare;
-                                    }
-                                }
-                                if (rd != 31) x[rd] = sf ? r : (uint)r;
-                                break;
-                            }
-                        case >= 8:
-                            {
-                                // MADD, MSUB, SMADDL, SMSUBL, UMADDL, UMSUBL, SMULH, UMULH
-                                if ((w & 0x60000000) != 0) goto rare;
-                                uint kind = (w >> 21) & 7;
-                                int ra = (int)(w >> 10) & 31;
-                                bool minus = (w & 1 << 15) != 0;
-                                ulong a = rn == 31 ? 0 : x[rn], b = rm == 31 ? 0 : x[rm], add = ra == 31 ? 0 : x[ra], r;
-                                if (kind == 0) r = a * b;
-                                else if (!sf) goto rare;
-                                else if (kind == 1) r = (ulong)((long)(int)a * (int)b);
-                                else if (kind == 5) r = (ulong)(uint)a * (uint)b;
-                                else if (kind is 2 or 6)
-                                {
-                                    if (minus) goto rare;
-                                    if (rd != 31) x[rd] = kind == 2 ? (ulong)Math.BigMul((long)a, (long)b, out _) : Math.BigMul(a, b, out _);
-                                    break;
-                                }
-                                else goto rare;
-                                r = minus ? add - r : add + r;
-                                if (rd != 31) x[rd] = sf ? r : (uint)r;
-                                break;
-                            }
-                        default:
-                            goto rare;
-                    }
-                    break;
-
-                default:
-                    goto rare;
+                    lap.Target = (ulong)((nint)lap.At + lap.ToPc);
+                }
+                break;
             }
-            ran++;
-            pc += 4;
-            if ((pc & 0xFFF) == 0) break; // (the page's end)
-            continue;
-        missed:
-            // (bytes in two pages are found the long way; a fault is the instruction's end)
-            if (_left != Left.NotOwn) { left = _left; goto done; }
-        rare:
-            {
-                // The rest of the instruction set, an instruction a call: it changes nothing unless it retires
-                _ranInStep = ran;
-                Left how = Rare(x, w, pc, ref f);
-                if (how != Left.Done) { left = how; goto done; }
-                ran++;
-                pc += 4;
-                if ((pc & 0xFFF) == 0) break;
-                continue;
-            }
-        taken:
-            // A branch was taken, and a stretch ends. On with the next where that is in this page, has no block and
-            // is not to have one now, and nothing waits for the run loop (which counts as this does: Heat)
-            ran++;
-            if (ran >= count || ((pc ^ start) & ~0xFFFUL) != 0 || (pc & 3) != 0) break;
-            if (heat is null)
+        }
+        _ownMore = lap.More;
+        x[32] = lap.Target;
+        if (_managed) *(uint*)(state + SFlags) = lap.F;
+        else Flags = FlagsFromNzcv(lap.F << 28);
+        return count - lap.Rest;
+    }
+
+    /// <summary>Why <see cref="Loop"/> came back.</summary>
+    private enum Why
+    {
+        /// <summary>The instructions asked for have run, or the page's, or a branch was taken to where the run loop must look: <see cref="Lap.Target"/> is the pc.</summary>
+        Done,
+        /// <summary>The instruction at <see cref="Lap.At"/> has another decoded form than its word's.</summary>
+        Decode,
+        /// <summary>The instruction at <see cref="Lap.At"/> is to run from its word.</summary>
+        Slow,
+    }
+
+    /// <summary>What <see cref="Loop"/> goes by, and where it is when it comes back.</summary>
+    private struct Lap
+    {
+        // The instruction that runs is at At, in the host's memory, and the stretch ends at End: the page's end, or
+        // the last of the instructions asked for. pc is At and ToPc; the instruction's op is at At, four times
+        // (an op is four words), and ToOp
+        public byte* At, End;
+        public byte* Source;    // the page's bytes
+        public nint ToPc, ToOp;
+        public ulong Mask;      // the TLB's index, in an address shifted by 8
+        public ulong Target;    // where a branch was taken to, and the pc when the loop is done
+        public ushort* Heat;    // PageCode.Heat, or null
+        public Reached* Pages;  // (an engine that makes no blocks) the pages of code the loop may go on in, or null
+        public int Rest;        // of the instructions asked for, those that are not the running stretch's: a stretch is
+                                // counted when it starts, and what it does not run is given back where it ends
+        public uint F;          // NZCV (N 8, Z 4, C 2, V 1)
+        public int More;        // stretches after the first
+        public ushort Hot;
+        public bool Alone;      // the engine makes no blocks
+        public bool Jump;       // the instruction at At has run, from its word, and branched to Target
+    }
+
+    /// <summary>
+    /// A page of code the interpreter has been in, of an engine that makes no blocks: where its bytes and its ops
+    /// are, for as long as the engine has the page with this id at its address (<see cref="PageAt"/>).
+    /// </summary>
+    private struct Reached
+    {
+        public ulong Vpage;
+        public byte* Source;
+        public nint ToOp;
+        public uint Id;
+    }
+
+    private const int ReachedPages = 4096;
+    private Reached* _reached;
+
+    /// <summary>
+    /// The interpreter's loop: the instructions from <see cref="Lap.At"/> on, by their decoded forms. It calls
+    /// nothing, so that what it goes by stays in registers from one instruction to the next.
+    /// </summary>
+    private static Why Loop(ulong* x, byte* state, Lap* lap)
+    {
+        byte* at = lap->At, end = lap->End;
+        nint toPc = lap->ToPc, toOp = lap->ToOp;
+        uint f = lap->F;
+        ulong target;
+        int rest;
+        Why why = Why.Done;
+        if (lap->Jump)
+        {
+            lap->Jump = false;
+            target = lap->Target;
+            goto taken;
+        }
+    top:
+        uint w = *(uint*)at;
+        Op* op = (Op*)(toOp + ((nint)at << 2));
+        if (op->Word != w)
+        {
+            why = Why.Decode;
+            goto back;
+        }
+        switch ((Kind)op->Kind)
+        {
+            case Kind.Nop:
+                break;
+
+            // ---- constants and moves ----
+            case Kind.MovImm: x[op->A] = (ulong)op->Imm; break;
+            case Kind.Mov64: x[op->A] = x[op->B]; break;
+            case Kind.Mov32: x[op->A] = (uint)x[op->B]; break;
+            case Kind.Movk64: x[op->A] = (x[op->A] & ~(0xFFFFUL << op->B)) | (ulong)op->Imm; break;
+            case Kind.Movk32: x[op->A] = (uint)((x[op->A] & ~(0xFFFFUL << op->B)) | (ulong)op->Imm); break;
+            case Kind.Adr: x[op->A] = (ulong)((nint)at + toPc + (nint)op->Imm); break;
+            case Kind.Adrp: x[op->A] = (ulong)((nint)lap->Source + toPc + (nint)op->Imm); break;
+
+            // ---- an immediate ----
+            case Kind.AddImm64: x[op->A] = x[op->B] + (ulong)op->Imm; break;
+            case Kind.AddImm32: x[op->A] = (uint)(x[op->B] + (ulong)op->Imm); break;
+            case Kind.AddsImm64: { ulong a = x[op->B], b = (ulong)op->Imm, r = a + b; f = AddFlags(a, b, r); x[op->A] = r; break; }
+            case Kind.AddsImm32: { uint a = (uint)x[op->B], b = (uint)op->Imm, r = a + b; f = AddFlags(a, b, r); x[op->A] = r; break; }
+            case Kind.SubsImm64: { ulong a = x[op->B], b = (ulong)op->Imm, r = a - b; f = SubFlags(a, b, r); x[op->A] = r; break; }
+            case Kind.SubsImm32: { uint a = (uint)x[op->B], b = (uint)op->Imm, r = a - b; f = SubFlags(a, b, r); x[op->A] = r; break; }
+            case Kind.CmnImm64: { ulong a = x[op->B], b = (ulong)op->Imm; f = AddFlags(a, b, a + b); break; }
+            case Kind.CmnImm32: { uint a = (uint)x[op->B], b = (uint)op->Imm; f = AddFlags(a, b, a + b); break; }
+            case Kind.CmpImm64: { ulong a = x[op->B], b = (ulong)op->Imm; f = SubFlags(a, b, a - b); break; }
+            case Kind.CmpImm32: { uint a = (uint)x[op->B], b = (uint)op->Imm; f = SubFlags(a, b, a - b); break; }
+            case Kind.AndImm: x[op->A] = x[op->B] & (ulong)op->Imm; break;
+            case Kind.OrrImm64: x[op->A] = x[op->B] | (ulong)op->Imm; break;
+            case Kind.OrrImm32: x[op->A] = (uint)x[op->B] | (ulong)op->Imm; break;
+            case Kind.EorImm64: x[op->A] = x[op->B] ^ (ulong)op->Imm; break;
+            case Kind.EorImm32: x[op->A] = (uint)x[op->B] ^ (ulong)op->Imm; break;
+            case Kind.AndsImm64: { ulong r = x[op->B] & (ulong)op->Imm; f = Nz(r); x[op->A] = r; break; }
+            case Kind.AndsImm32: { uint r = (uint)x[op->B] & (uint)op->Imm; f = Nz(r); x[op->A] = r; break; }
+            case Kind.TstImm64: f = Nz(x[op->B] & (ulong)op->Imm); break;
+            case Kind.TstImm32: f = Nz((uint)x[op->B] & (uint)op->Imm); break;
+
+            // ---- fields ----
+            case Kind.Ubfm: x[op->A] = (x[op->B] << op->C) >> (int)op->Imm; break;
+            case Kind.Sbfm64: x[op->A] = (ulong)((long)(x[op->B] << op->C) >> (int)op->Imm); break;
+            case Kind.Sbfm32: x[op->A] = (uint)((long)(x[op->B] << op->C) >> (int)op->Imm); break;
+            case Kind.Bfm64: { ulong m = (ulong)op->Imm; x[op->A] = (x[op->A] & ~m) | (BitOperations.RotateRight(x[op->B], op->C) & m); break; }
+            case Kind.Bfm32: { uint m = (uint)op->Imm; x[op->A] = ((uint)x[op->A] & ~m) | (BitOperations.RotateRight((uint)x[op->B], op->C) & m); break; }
+            case Kind.Extr64: x[op->A] = x[op->C] >> (int)op->Imm | x[op->B] << (64 - (int)op->Imm); break;
+            case Kind.Extr32: x[op->A] = (uint)x[op->C] >> (int)op->Imm | (uint)x[op->B] << (32 - (int)op->Imm); break;
+
+            // ---- registers ----
+            case Kind.Add64: x[op->A] = x[op->B] + (x[op->C] << (int)op->Imm); break;
+            case Kind.Add32: x[op->A] = (uint)(x[op->B] + (x[op->C] << (int)op->Imm)); break;
+            case Kind.Sub64: x[op->A] = x[op->B] - (x[op->C] << (int)op->Imm); break;
+            case Kind.Sub32: x[op->A] = (uint)(x[op->B] - (x[op->C] << (int)op->Imm)); break;
+            case Kind.Neg64: x[op->A] = 0 - (x[op->C] << (int)op->Imm); break;
+            case Kind.Neg32: x[op->A] = (uint)(0 - (x[op->C] << (int)op->Imm)); break;
+            case Kind.Adds64: { ulong a = x[op->B], b = x[op->C], r = a + b; f = AddFlags(a, b, r); x[op->A] = r; break; }
+            case Kind.Adds32: { uint a = (uint)x[op->B], b = (uint)x[op->C], r = a + b; f = AddFlags(a, b, r); x[op->A] = r; break; }
+            case Kind.Subs64: { ulong a = x[op->B], b = x[op->C], r = a - b; f = SubFlags(a, b, r); x[op->A] = r; break; }
+            case Kind.Subs32: { uint a = (uint)x[op->B], b = (uint)x[op->C], r = a - b; f = SubFlags(a, b, r); x[op->A] = r; break; }
+            case Kind.Cmp64: { ulong a = x[op->B], b = x[op->C]; f = SubFlags(a, b, a - b); break; }
+            case Kind.Cmp32: { uint a = (uint)x[op->B], b = (uint)x[op->C]; f = SubFlags(a, b, a - b); break; }
+            case Kind.AddExt64: x[op->A] = x[op->B] + Extended(x[op->C], op->Imm); break;
+            case Kind.SubExt64: x[op->A] = x[op->B] - Extended(x[op->C], op->Imm); break;
+            case Kind.CmpExt64: { ulong a = x[op->B], b = Extended(x[op->C], op->Imm); f = SubFlags(a, b, a - b); break; }
+            case Kind.And64: x[op->A] = x[op->B] & Operand(x[op->C], op->Imm); break;
+            case Kind.And32: x[op->A] = (uint)(x[op->B] & Operand((uint)x[op->C], op->Imm)); break;
+            case Kind.Orr64: x[op->A] = x[op->B] | Operand(x[op->C], op->Imm); break;
+            case Kind.Orr32: x[op->A] = (uint)(x[op->B] | Operand((uint)x[op->C], op->Imm)); break;
+            case Kind.Eor64: x[op->A] = x[op->B] ^ Operand(x[op->C], op->Imm); break;
+            case Kind.Eor32: x[op->A] = (uint)(x[op->B] ^ Operand((uint)x[op->C], op->Imm)); break;
+            case Kind.Ands64: { ulong r = x[op->B] & Operand(x[op->C], op->Imm); f = Nz(r); x[op->A] = r; break; }
+            case Kind.Ands32: { uint r = (uint)(x[op->B] & Operand((uint)x[op->C], op->Imm)); f = Nz(r); x[op->A] = r; break; }
+            case Kind.Tst64: f = Nz(x[op->B] & Operand(x[op->C], op->Imm)); break;
+            case Kind.Tst32: f = Nz((uint)(x[op->B] & Operand((uint)x[op->C], op->Imm))); break;
+
+            // ---- by a condition ----
+            case Kind.Csel64: x[op->A] = ((op->Imm >> (int)f) & 1) != 0 ? x[op->B] : x[op->C]; break;
+            case Kind.Csel32: x[op->A] = (uint)(((op->Imm >> (int)f) & 1) != 0 ? x[op->B] : x[op->C]); break;
+            case Kind.Csinc64: x[op->A] = ((op->Imm >> (int)f) & 1) != 0 ? x[op->B] : x[op->C] + 1; break;
+            case Kind.Csinc32: x[op->A] = (uint)(((op->Imm >> (int)f) & 1) != 0 ? x[op->B] : x[op->C] + 1); break;
+            case Kind.Cset: x[op->A] = (ulong)(op->Imm >> (int)f) & 1; break;
+            case Kind.CcmpImm64:
+                {
+                    if (((op->Imm >> (int)f) & 1) == 0) { f = op->A; break; }
+                    ulong a = x[op->B], b = op->C;
+                    f = SubFlags(a, b, a - b);
+                    break;
+                }
+            case Kind.CcmpImm32:
+                {
+                    if (((op->Imm >> (int)f) & 1) == 0) { f = op->A; break; }
+                    uint a = (uint)x[op->B], b = op->C;
+                    f = SubFlags(a, b, a - b);
+                    break;
+                }
+            case Kind.CcmpReg64:
+                {
+                    if (((op->Imm >> (int)f) & 1) == 0) { f = op->A; break; }
+                    ulong a = x[op->B], b = x[op->C];
+                    f = SubFlags(a, b, a - b);
+                    break;
+                }
+            case Kind.CcmpReg32:
+                {
+                    if (((op->Imm >> (int)f) & 1) == 0) { f = op->A; break; }
+                    uint a = (uint)x[op->B], b = (uint)x[op->C];
+                    f = SubFlags(a, b, a - b);
+                    break;
+                }
+
+            // ---- products, shifts by a register ----
+            case Kind.Mul64: x[op->A] = x[op->B] * x[op->C]; break;
+            case Kind.Mul32: x[op->A] = (uint)(x[op->B] * x[op->C]); break;
+            case Kind.Madd64: x[op->A] = x[(int)op->Imm] + x[op->B] * x[op->C]; break;
+            case Kind.Madd32: x[op->A] = (uint)(x[(int)op->Imm] + x[op->B] * x[op->C]); break;
+            case Kind.Umull: x[op->A] = (ulong)(uint)x[op->B] * (uint)x[op->C]; break;
+            case Kind.Smull: x[op->A] = (ulong)((long)(int)x[op->B] * (int)x[op->C]); break;
+            case Kind.Lslv64: x[op->A] = x[op->B] << (int)x[op->C]; break;
+            case Kind.Lslv32: x[op->A] = (uint)x[op->B] << (int)x[op->C]; break;
+            case Kind.Lsrv64: x[op->A] = x[op->B] >> (int)x[op->C]; break;
+            case Kind.Lsrv32: x[op->A] = (uint)x[op->B] >> (int)x[op->C]; break;
+            case Kind.Clz64: x[op->A] = (ulong)BitOperations.LeadingZeroCount(x[op->B]); break;
+            case Kind.Clz32: x[op->A] = (ulong)BitOperations.LeadingZeroCount((uint)x[op->B]); break;
+
+            // ---- loads and stores: where the TLB has the bytes ----
+            case Kind.Ld64:
+                {
+                    ulong ea = x[op->B] + (ulong)op->Imm;
+                    byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 7) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    x[op->A] = *(ulong*)(ea + *(ulong*)(e + 8));
+                    break;
+                }
+            case Kind.Ld32:
+                {
+                    ulong ea = x[op->B] + (ulong)op->Imm;
+                    byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 3) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    x[op->A] = *(uint*)(ea + *(ulong*)(e + 8));
+                    break;
+                }
+            case Kind.Ld16:
+                {
+                    ulong ea = x[op->B] + (ulong)op->Imm;
+                    byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 1) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    x[op->A] = *(ushort*)(ea + *(ulong*)(e + 8));
+                    break;
+                }
+            case Kind.Ld8:
+                {
+                    ulong ea = x[op->B] + (ulong)op->Imm;
+                    byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != (ea & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    x[op->A] = *(byte*)(ea + *(ulong*)(e + 8));
+                    break;
+                }
+            case Kind.LdS32:
+                {
+                    ulong ea = x[op->B] + (ulong)op->Imm;
+                    byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 3) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    x[op->A] = (ulong)(long)*(int*)(ea + *(ulong*)(e + 8));
+                    break;
+                }
+            case Kind.St64:
+                {
+                    ulong ea = x[op->B] + (ulong)op->Imm;
+                    byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 7) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    *(ulong*)(ea + *(ulong*)(e + 8)) = x[op->A];
+                    break;
+                }
+            case Kind.St32:
+                {
+                    ulong ea = x[op->B] + (ulong)op->Imm;
+                    byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 3) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    *(uint*)(ea + *(ulong*)(e + 8)) = (uint)x[op->A];
+                    break;
+                }
+            case Kind.St16:
+                {
+                    ulong ea = x[op->B] + (ulong)op->Imm;
+                    byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 1) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    *(ushort*)(ea + *(ulong*)(e + 8)) = (ushort)x[op->A];
+                    break;
+                }
+            case Kind.St8:
+                {
+                    ulong ea = x[op->B] + (ulong)op->Imm;
+                    byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != (ea & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    *(byte*)(ea + *(ulong*)(e + 8)) = (byte)x[op->A];
+                    break;
+                }
+            case Kind.StZ64:
+                {
+                    ulong ea = x[op->B] + (ulong)op->Imm;
+                    byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 7) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    *(ulong*)(ea + *(ulong*)(e + 8)) = 0;
+                    break;
+                }
+            case Kind.StZ32:
+                {
+                    ulong ea = x[op->B] + (ulong)op->Imm;
+                    byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 3) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    *(uint*)(ea + *(ulong*)(e + 8)) = 0;
+                    break;
+                }
+            case Kind.StZ16:
+                {
+                    ulong ea = x[op->B] + (ulong)op->Imm;
+                    byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 1) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    *(ushort*)(ea + *(ulong*)(e + 8)) = 0;
+                    break;
+                }
+            case Kind.StZ8:
+                {
+                    ulong ea = x[op->B] + (ulong)op->Imm;
+                    byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != (ea & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    *(byte*)(ea + *(ulong*)(e + 8)) = 0;
+                    break;
+                }
+            case Kind.LdR64:
+                {
+                    ulong ea = x[op->B] + Index(x[op->C], op->Imm);
+                    byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 7) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    x[op->A] = *(ulong*)(ea + *(ulong*)(e + 8));
+                    break;
+                }
+            case Kind.LdR32:
+                {
+                    ulong ea = x[op->B] + Index(x[op->C], op->Imm);
+                    byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 3) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    x[op->A] = *(uint*)(ea + *(ulong*)(e + 8));
+                    break;
+                }
+            case Kind.LdR16:
+                {
+                    ulong ea = x[op->B] + Index(x[op->C], op->Imm);
+                    byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 1) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    x[op->A] = *(ushort*)(ea + *(ulong*)(e + 8));
+                    break;
+                }
+            case Kind.LdR8:
+                {
+                    ulong ea = x[op->B] + Index(x[op->C], op->Imm);
+                    byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != (ea & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    x[op->A] = *(byte*)(ea + *(ulong*)(e + 8));
+                    break;
+                }
+            case Kind.StR64:
+                {
+                    ulong ea = x[op->B] + Index(x[op->C], op->Imm);
+                    byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 7) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    *(ulong*)(ea + *(ulong*)(e + 8)) = x[op->A];
+                    break;
+                }
+            case Kind.StR32:
+                {
+                    ulong ea = x[op->B] + Index(x[op->C], op->Imm);
+                    byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 3) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    *(uint*)(ea + *(ulong*)(e + 8)) = (uint)x[op->A];
+                    break;
+                }
+            case Kind.StR16:
+                {
+                    ulong ea = x[op->B] + Index(x[op->C], op->Imm);
+                    byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 1) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    *(ushort*)(ea + *(ulong*)(e + 8)) = (ushort)x[op->A];
+                    break;
+                }
+            case Kind.StR8:
+                {
+                    ulong ea = x[op->B] + Index(x[op->C], op->Imm);
+                    byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != (ea & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    *(byte*)(ea + *(ulong*)(e + 8)) = (byte)x[op->A];
+                    break;
+                }
+
+            // (with write-back: C says whether the offset is the access's too)
+            case Kind.LdWb64:
+                {
+                    ulong b = x[op->B], ea = b + (ulong)(op->Imm & -(long)op->C);
+                    byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 7) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    x[op->A] = *(ulong*)(ea + *(ulong*)(e + 8));
+                    x[op->B] = b + (ulong)op->Imm;
+                    break;
+                }
+            case Kind.LdWb32:
+                {
+                    ulong b = x[op->B], ea = b + (ulong)(op->Imm & -(long)op->C);
+                    byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 3) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    x[op->A] = *(uint*)(ea + *(ulong*)(e + 8));
+                    x[op->B] = b + (ulong)op->Imm;
+                    break;
+                }
+            case Kind.LdWb16:
+                {
+                    ulong b = x[op->B], ea = b + (ulong)(op->Imm & -(long)op->C);
+                    byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 1) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    x[op->A] = *(ushort*)(ea + *(ulong*)(e + 8));
+                    x[op->B] = b + (ulong)op->Imm;
+                    break;
+                }
+            case Kind.LdWb8:
+                {
+                    ulong b = x[op->B], ea = b + (ulong)(op->Imm & -(long)op->C);
+                    byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != (ea & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    x[op->A] = *(byte*)(ea + *(ulong*)(e + 8));
+                    x[op->B] = b + (ulong)op->Imm;
+                    break;
+                }
+            case Kind.StWb64:
+                {
+                    ulong b = x[op->B], ea = b + (ulong)(op->Imm & -(long)op->C);
+                    byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 7) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    *(ulong*)(ea + *(ulong*)(e + 8)) = x[op->A];
+                    x[op->B] = b + (ulong)op->Imm;
+                    break;
+                }
+            case Kind.StWb32:
+                {
+                    ulong b = x[op->B], ea = b + (ulong)(op->Imm & -(long)op->C);
+                    byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 3) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    *(uint*)(ea + *(ulong*)(e + 8)) = (uint)x[op->A];
+                    x[op->B] = b + (ulong)op->Imm;
+                    break;
+                }
+            case Kind.StWb16:
+                {
+                    ulong b = x[op->B], ea = b + (ulong)(op->Imm & -(long)op->C);
+                    byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 1) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    *(ushort*)(ea + *(ulong*)(e + 8)) = (ushort)x[op->A];
+                    x[op->B] = b + (ulong)op->Imm;
+                    break;
+                }
+            case Kind.StWb8:
+                {
+                    ulong b = x[op->B], ea = b + (ulong)(op->Imm & -(long)op->C);
+                    byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != (ea & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    *(byte*)(ea + *(ulong*)(e + 8)) = (byte)x[op->A];
+                    x[op->B] = b + (ulong)op->Imm;
+                    break;
+                }
+
+            // (pairs: both halves in one page, or the slow way)
+            case Kind.Ldp64:
+                {
+                    ulong ea = x[op->B] + (ulong)op->Imm;
+                    byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 15) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    ulong* h = (ulong*)(ea + *(ulong*)(e + 8));
+                    ulong first = h[0], second = h[1];
+                    x[op->C] = second;
+                    x[op->A] = first;
+                    break;
+                }
+            case Kind.Stp64:
+                {
+                    ulong ea = x[op->B] + (ulong)op->Imm;
+                    byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 15) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    ulong* h = (ulong*)(ea + *(ulong*)(e + 8));
+                    h[0] = x[op->A];
+                    h[1] = x[op->C];
+                    break;
+                }
+            case Kind.StpZ64:
+                {
+                    ulong ea = x[op->B] + (ulong)op->Imm;
+                    byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 15) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    ulong* h = (ulong*)(ea + *(ulong*)(e + 8));
+                    h[0] = 0;
+                    h[1] = 0;
+                    break;
+                }
+            case Kind.LdpPost64:
+                {
+                    ulong ea = x[op->B];
+                    byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 15) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    ulong* h = (ulong*)(ea + *(ulong*)(e + 8));
+                    ulong first = h[0], second = h[1];
+                    x[op->C] = second;
+                    x[op->A] = first;
+                    x[op->B] = ea + (ulong)op->Imm;
+                    break;
+                }
+            case Kind.StpPost64:
+                {
+                    ulong ea = x[op->B];
+                    byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 15) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    ulong* h = (ulong*)(ea + *(ulong*)(e + 8));
+                    h[0] = x[op->A];
+                    h[1] = x[op->C];
+                    x[op->B] = ea + (ulong)op->Imm;
+                    break;
+                }
+            case Kind.LdpPre64:
+                {
+                    ulong ea = x[op->B] + (ulong)op->Imm;
+                    byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 15) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    ulong* h = (ulong*)(ea + *(ulong*)(e + 8));
+                    ulong first = h[0], second = h[1];
+                    x[op->C] = second;
+                    x[op->A] = first;
+                    x[op->B] = ea;
+                    break;
+                }
+            case Kind.StpPre64:
+                {
+                    ulong ea = x[op->B] + (ulong)op->Imm;
+                    byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 15) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    ulong* h = (ulong*)(ea + *(ulong*)(e + 8));
+                    h[0] = x[op->A];
+                    h[1] = x[op->C];
+                    x[op->B] = ea;
+                    break;
+                }
+
+            // (V registers: they are behind the others, 16 bytes each; a load of less clears the rest)
+            case Kind.LdV32:
+                {
+                    ulong ea = x[op->B] + (ulong)op->Imm;
+                    byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 3) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    ulong* v = x + KV / 8 + 2 * op->A;
+                    v[0] = *(uint*)(ea + *(ulong*)(e + 8));
+                    v[1] = 0;
+                    break;
+                }
+            case Kind.LdV64:
+                {
+                    ulong ea = x[op->B] + (ulong)op->Imm;
+                    byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 7) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    ulong* v = x + KV / 8 + 2 * op->A;
+                    v[0] = *(ulong*)(ea + *(ulong*)(e + 8));
+                    v[1] = 0;
+                    break;
+                }
+            case Kind.LdV128:
+                {
+                    ulong ea = x[op->B] + (ulong)op->Imm;
+                    byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 15) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    ulong* h = (ulong*)(ea + *(ulong*)(e + 8)), v = x + KV / 8 + 2 * op->A;
+                    ulong low = h[0], high = h[1];
+                    v[0] = low;
+                    v[1] = high;
+                    break;
+                }
+            case Kind.StV32:
+                {
+                    ulong ea = x[op->B] + (ulong)op->Imm;
+                    byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 3) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    *(uint*)(ea + *(ulong*)(e + 8)) = (uint)x[KV / 8 + 2 * op->A];
+                    break;
+                }
+            case Kind.StV64:
+                {
+                    ulong ea = x[op->B] + (ulong)op->Imm;
+                    byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 7) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    *(ulong*)(ea + *(ulong*)(e + 8)) = x[KV / 8 + 2 * op->A];
+                    break;
+                }
+            case Kind.StV128:
+                {
+                    ulong ea = x[op->B] + (ulong)op->Imm;
+                    byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 15) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    ulong* h = (ulong*)(ea + *(ulong*)(e + 8)), v = x + KV / 8 + 2 * op->A;
+                    h[0] = v[0];
+                    h[1] = v[1];
+                    break;
+                }
+            case Kind.LdpV64:
+                {
+                    ulong ea = x[op->B] + (ulong)op->Imm;
+                    byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 15) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    ulong* h = (ulong*)(ea + *(ulong*)(e + 8)), v = x + KV / 8 + 2 * op->A, v2 = x + KV / 8 + 2 * op->C;
+                    ulong first = h[0], second = h[1];
+                    v[0] = first;
+                    v[1] = 0;
+                    v2[0] = second;
+                    v2[1] = 0;
+                    break;
+                }
+            case Kind.StpV64:
+                {
+                    ulong ea = x[op->B] + (ulong)op->Imm;
+                    byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 15) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    ulong* h = (ulong*)(ea + *(ulong*)(e + 8));
+                    h[0] = x[KV / 8 + 2 * op->A];
+                    h[1] = x[KV / 8 + 2 * op->C];
+                    break;
+                }
+            case Kind.LdpV128:
+                {
+                    ulong ea = x[op->B] + (ulong)op->Imm;
+                    byte* e = state + STlbR + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 31) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    ulong* h = (ulong*)(ea + *(ulong*)(e + 8)), v = x + KV / 8 + 2 * op->A, v2 = x + KV / 8 + 2 * op->C;
+                    ulong a = h[0], b = h[1], c = h[2], d = h[3];
+                    v[0] = a;
+                    v[1] = b;
+                    v2[0] = c;
+                    v2[1] = d;
+                    break;
+                }
+            case Kind.StpV128:
+                {
+                    ulong ea = x[op->B] + (ulong)op->Imm;
+                    byte* e = state + STlbW + (long)(ea >> 8 & lap->Mask);
+                    if (*(ulong*)e != ((ea + 31) & ~0xFFFUL)) { why = Why.Slow; goto back; }
+                    ulong* h = (ulong*)(ea + *(ulong*)(e + 8)), v = x + KV / 8 + 2 * op->A, v2 = x + KV / 8 + 2 * op->C;
+                    h[0] = v[0];
+                    h[1] = v[1];
+                    h[2] = v2[0];
+                    h[3] = v2[1];
+                    break;
+                }
+
+            // ---- branches ----
+            case Kind.B:
+                target = (ulong)((nint)at + toPc + (nint)op->Imm);
+                goto taken;
+            case Kind.Bl:
+                x[30] = (ulong)((nint)at + toPc + 4);
+                target = (ulong)((nint)at + toPc + (nint)op->Imm);
+                goto taken;
+            case Kind.Bcond:
+                if (((op->Mask >> (int)f) & 1) == 0) break;
+                target = (ulong)((nint)at + toPc + (nint)op->Imm);
+                goto taken;
+            case Kind.Cbz64:
+                if (x[op->A] != 0) break;
+                target = (ulong)((nint)at + toPc + (nint)op->Imm);
+                goto taken;
+            case Kind.Cbz32:
+                if ((uint)x[op->A] != 0) break;
+                target = (ulong)((nint)at + toPc + (nint)op->Imm);
+                goto taken;
+            case Kind.Cbnz64:
+                if (x[op->A] == 0) break;
+                target = (ulong)((nint)at + toPc + (nint)op->Imm);
+                goto taken;
+            case Kind.Cbnz32:
+                if ((uint)x[op->A] == 0) break;
+                target = (ulong)((nint)at + toPc + (nint)op->Imm);
+                goto taken;
+            case Kind.Tbz:
+                if (((x[op->A] >> op->C) & 1) != 0) break;
+                target = (ulong)((nint)at + toPc + (nint)op->Imm);
+                goto taken;
+            case Kind.Tbnz:
+                if (((x[op->A] >> op->C) & 1) == 0) break;
+                target = (ulong)((nint)at + toPc + (nint)op->Imm);
+                goto taken;
+            case Kind.Br:
+                target = x[op->B];
+                goto taken;
+            case Kind.Blr:
+                target = x[op->B];
+                x[30] = (ulong)((nint)at + toPc + 4);
+                goto taken;
+
+            case Kind.MrsTpidr: x[op->A] = *(ulong*)((byte*)x + OffTpidr + RegsBias); break;
+            case Kind.MsrTpidr: *(ulong*)((byte*)x + OffTpidr + RegsBias) = x[op->A]; break;
+            case Kind.MrsFpcr: x[op->A] = *(uint*)((byte*)x + KFpcr); break;
+
+            // ---- the bits of a V register's low half, to and from a general register ----
+            case Kind.FmovXD: x[op->A] = x[KV / 8 + 2 * op->B]; break;
+            case Kind.FmovWS: x[op->A] = (uint)x[KV / 8 + 2 * op->B]; break;
+            case Kind.FmovDX: { ulong* v = x + KV / 8 + 2 * op->A; v[0] = x[op->B]; v[1] = 0; break; }
+            case Kind.FmovSW: { ulong* v = x + KV / 8 + 2 * op->A; v[0] = (uint)x[op->B]; v[1] = 0; break; }
+
+            // (From its word: an instruction without a form here; and a word of 0, which is none)
+            case Kind.None:
+            case Kind.Slow:
+            default:
+                why = Why.Slow;
+                goto back;
+        }
+        at += 4;
+        if (at != end) goto top;
+        // The page's end, or the last of the instructions asked for
+        target = (ulong)((nint)at + toPc);
+        lap->Target = target;
+        rest = lap->Rest;
+        if (rest <= 0) goto back;
+        goto other;
+
+    taken:
+        // A branch was taken, and a stretch ends
+        rest = lap->Rest + (int)((end - at) >> 2) - 1;
+        lap->Rest = rest;
+        lap->Target = target;
+        if (rest <= 0 || (target & 3) != 0) goto back;
+        if (((target ^ (ulong)((nint)lap->Source + toPc)) & ~0xFFFUL) != 0) goto other;
+        {
+            // On with the next where that is in this page, has no block and is not to have one now, and nothing
+            // waits for the run loop (which counts as this does: Heat)
+            ushort* heat = lap->Heat;
+            if (heat == null)
             {
                 // (an engine that makes no blocks goes on in the page, unless something waits for the run loop)
-                if (!_alone || **(uint**)(state + SIrq) != 0 || *(int*)(state + SPoll) != 0) break;
-                further++;
-                continue;
+                if (!lap->Alone || **(uint**)(state + SIrq) != 0 || *(int*)(state + SPoll) != 0) goto back;
             }
-            ref ushort reached = ref heat[(int)(pc >> 2) & 0x3FF];
-            if (reached >= hot || **(uint**)(state + SIrq) != 0 || *(int*)(state + SPoll) != 0) break;
-            reached++;
-            further++;
+            else
+            {
+                ushort* reached = heat + ((int)(target >> 2) & 0x3FF);
+                if (*reached >= lap->Hot || **(uint**)(state + SIrq) != 0 || *(int*)(state + SPoll) != 0) goto back;
+                ++*reached;
+            }
+            goto on;
         }
-    done:
-        _ownMore = further;
-        x[32] = pc;
-        if (_managed) *(uint*)(state + SFlags) = f;
-        else Flags = FlagsFromNzcv(f << 28);
-        return ran;
+
+    other:
+        {
+            // Another page. An engine that makes no blocks goes on there too, where the loop has been in it and
+            // the engine still has it at that address (what PageAt answers without a look at the guest's tables)
+            Reached* pages = lap->Pages;
+            if (pages == null) goto back;
+            ulong vpage = target >> 12;
+            Reached* r = pages + (vpage & (ReachedPages - 1));
+            uint id = *(uint*)(state + SSlots + (long)(vpage & (SlotCount - 1)) * 4);
+            if (id == 0 || r->Id != id || r->Vpage != vpage) goto back;
+            if (**(uint**)(state + SIrq) != 0 || *(int*)(state + SPoll) != 0) goto back;
+            lap->Source = r->Source;
+            toOp = r->ToOp;
+            toPc = (nint)(target & ~0xFFFUL) - (nint)r->Source;
+        }
+
+    on:
+        {
+            // The next stretch: to the page's end at most
+            lap->More++;
+            int most = Math.Min(rest, (int)(0x1000 - (target & 0xFFF)) >> 2);
+            at = lap->Source + (target & 0xFFF);
+            lap->Rest = rest - most;
+            end = at + ((nint)most << 2);
+            goto top;
+        }
+
+    back:
+        lap->At = at;
+        lap->End = end;
+        lap->ToPc = toPc;
+        lap->ToOp = toOp;
+        lap->F = f;
+        return why;
     }
 }

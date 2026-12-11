@@ -54,8 +54,11 @@ internal sealed unsafe class FuzzCases : IGuestPages, IDisposable
     public CpuEngine NewEngine(bool lazyFlags, int[]? mapped = null, bool shared = false) => new(new CpuEngineOptions
     {
         NoChain = true, AlwaysSaveFlags = !lazyFlags, Mapped = mapped, HostArchitecture = _host,
-        Peers = shared ? new CpuEnginePeers() : null, Backend = _backend,
+        Peers = shared ? new CpuEnginePeers() : null, Backend = _backend, DecodedPages = DecodedPages ?? new CpuEngineOptions().DecodedPages,
     }, this);
+
+    /// <summary>The engines' <see cref="CpuEngineOptions.DecodedPages"/>; null: the default.</summary>
+    public int? DecodedPages { get; init; }
 
     // ---- what to run ----
 

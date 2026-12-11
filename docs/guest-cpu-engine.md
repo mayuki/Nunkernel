@@ -72,9 +72,10 @@ host's side kwemu's JIT, which the comparisons are with.
   own behind its blocks, with every instruction of the guest's CPU, and the host makes every event the kernel
   sees: the shell's workloads, Node.js's script and the SDK's script run without one call of kwemu's interpreter,
   on machine code and on CIL, in the time they took or less. Where a process can have neither machine code of
-  the engine's nor dynamic methods the engine makes no blocks and interprets everything, at half the speed of
-  kwemu's interpreter. What is left of kwemu is its code in the kernel's file, of which the flushes of its own
-  TLBs still run.
+  the engine's nor dynamic methods the engine makes no blocks and interprets everything: at half the speed of
+  kwemu's interpreter as it was built, and at about that interpreter's speed since it goes by a decoded form
+  (The interpreter on a decoded form, below). What is left of kwemu is its code in the kernel's file, of which
+  the flushes of its own TLBs still run.
 
 ## The engine as built
 
@@ -1390,7 +1391,8 @@ itself:
   literals, of FP and SIMD registers too), hints, barriers, TPIDR_EL0 and SVC. Straight from the words, by a
   switch on an instruction's class each time, with nothing decoded ahead or kept: what kwemu's interpreter costs
   is decoding code it sees the first time, and code that runs a few times is all the first tier sees; there is
-  nothing to drop when code changes. It reads and writes the register file and NZCV as blocks leave them at their
+  nothing to drop when code changes. (So it was built. It keeps a decoded form now, which also has nothing to
+  drop: The interpreter on a decoded form, below.) It reads and writes the register file and NZCV as blocks leave them at their
   ways out, looks into their TLB and fills it by the run loop's way (`FillTlb`, so a store into a page of code is
   taken as a block's is), and gives a fault, a system call and the budget's end as blocks do, the budget to the
   instruction.
@@ -1662,7 +1664,7 @@ for 16.45 G instructions, 9.6 ns each: the shell loop 3.4 s, awk 23.2, sort 10.1
 interpreter alone (`--no-jit`) takes 2.0, 12.7, 4.3 and 1.3. Two thirds of the time is the loop over the words
 itself: kwemu decodes a block once into operations and runs those, and this decodes every word every time,
 which is right for code that runs a few times and not for a CPU's only tier. A decoded form would be the next
-thing for a host that has nothing else.
+thing for a host that has nothing else. (It has one now: The interpreter on a decoded form, below.)
 
 **What is weaker, or other, than kwemu.** A store into code takes effect as before (The engine as built). CASP of
 two 64-bit registers and STXP of two, with several CPUs, are atomic among themselves and not against a plain
@@ -1778,6 +1780,89 @@ leaves `fp asimd cpuid`.
 **What is left.** The engine is an assembly beside the kernel's, and the kernel reaches it through imports that
 the host binds: one assembly of both, with the imports resolved between them, is the step that is left (A part of
 the kernel, above).
+
+### The interpreter on a decoded form
+
+`--cpu-engine interpreter` is all a process has that may make neither machine code nor dynamic methods, and the
+interpreter was built as a first tier: every word through a nest of switches every time, 13 ns an instruction
+here. In a profile of the short script of the checks (773 M instructions, 10.5 to 11.3 s of `kw_run`) the loop
+was 76% of the process: taking the fields out of a word and finding the instruction's form by two or three jumps
+were the larger part of it, and the loop's own variables (the pc, the count) lived on the stack, since the loop
+called the TLB's fill and the rest of the instruction set.
+
+**The decoded form** (`CpuEngine.Interpreter.Decode.cs`): 16 bytes an instruction, the word it was made from, one
+of 144 forms, three registers and an immediate as the form wants it (a branch's offset, a logical immediate's 64
+bits, the two shifts that a bit-field instruction is, a condition as the sixteen values of NZCV it holds for).
+The forms are those that were met: of the instructions the short script ran, thirty kinds (counted finer than the
+forms: by width, by which register is 31) were 79% and a hundred 97%. Register 31 is what each form's
+instructions have it as, and the decoder picks the form by it (CMP is not a SUBS that throws its result away, MOV
+not an ORR of the zero register); what a form does not cover stays undecoded.
+
+- **Nothing to invalidate.** A decoded instruction says nothing but what its word says: not where it is (a branch
+  keeps its offset), nor what this CPU has (the instructions that an ISA option leaves out are none of the
+  forms). So it is kept beside its word, and the loop compares the two at every instruction: a load and a
+  compare. Code that the guest writes, or the kernel, or another CPU, needs no announcement, and no page has to
+  be watched: where the word is another, the instruction is decoded again. The table is by page of guest memory
+  and place in the page, with no tag: two pages that share a place take each other's ops where their words
+  differ, which costs a decode and nothing else. It is 512 pages at most where the interpreter is the whole
+  engine (8 MiB, 16 KiB a page from when its code is first interpreted) and 64 behind blocks
+  (`CpuEngineOptions.DecodedPages`, `NUNKERNEL_CPU_DECODED_PAGES`): Node.js's script, which runs code of more
+  than 4,000 pages, took 91.8 s of `kw_run` with 512, 91.3 with 2,048 and 92.5 with 8,192, and on CIL 33.2 s with
+  64 and 33.0 with 2,048.
+- **A loop that calls nothing** (`CpuEngine.Loop`). The word, the op, a jump by the op's form, the form's few
+  instructions, the next. What needs a call the loop comes back for: an op to decode, and an instruction that is
+  run from its word (`CpuEngine.One`, the loop of before with one instruction a call): every instruction without
+  a form, and every load or store that finds no entry of the TLB, which that fills or finds to be a fault. A form
+  is all of its instruction or none of it, so nothing is half done when the loop comes back. In the shell's
+  workloads 1.9% of the instructions were run from their words before the last few forms were added (FMOV between
+  X and D, EXTR, STP of the zero register, MRS of FPCR: a third of them); what is left is FP and SIMD arithmetic,
+  the exclusives, and a long row of rare forms.
+- **From page to page.** A stretch ended wherever a branch left its page, every eighteen instructions: back to
+  the run loop, the page's look-up, the interpreter's set-up. An engine that makes no blocks now goes on in the
+  loop where it has been in the page before and the engine still has that page at that address (the page's id in
+  the slot the run loop itself looks at, so that a flush or another address space ends it as it ends the run
+  loop's own answer), unless an interrupt or another CPU's announcement waits. The four workloads were 818 M
+  calls of the interpreter, and are 1.9 M.
+
+**Measured**, the old interpreter (the commit before) and the new in turns on one host, a Xeon at 2.1 GHz
+(seconds as the guest's `time` has them, the fourth round; `kw_run` of the four rounds, 16.45 G instructions):
+
+| | Before | Decoded | |
+|---|---|---|---|
+| The shell loop | 4.77 | 2.67 | 1.8 |
+| awk | 31.80 | 16.09 | 2.0 |
+| sort | 13.62 | 5.05 | 2.7 |
+| gzip | 3.49 | 1.48 | 2.4 |
+| `kw_run`, the four rounds | 218.7 | 104.2 | 2.1 |
+| Node.js's script, `kw_run` (14.6 G instructions, its eleven hashes as they were) | 184.6 | 91.8 | 2.0 |
+| Node.js's script on CIL, `kw_run` (199 M of 15.0 G instructions interpreted) | 33.8 | 33.2 | |
+
+13.3 ns an instruction became 6.3. kwemu's interpreter cannot be run beside it any more; by the old interpreter's
+times on both hosts (The engine alone: 2.0, 12.7, 4.3 and 1.3 s for kwemu's where the old one took 3.4, 23.2,
+10.1 and 2.5) the new one takes 5 to 18% less than kwemu's did. On CIL the first tier is a hundredth of the
+instructions, and the gain is within what two runs differ by. Blocks as machine code leave the interpreter one
+instruction in ten thousand.
+
+On the short script the decoded form alone took `kw_run` from 10.5–11.3 s to 5.8, going on from page to page to
+5.1–5.3, and the last forms to 5.0. Two things changed nothing that could be measured: the loop's variables in
+registers (the loop apart from everything that calls: 5.6 to 5.8 s), and a jump by the next op's form at the end
+of each of the 48 most frequent forms instead of the one jump all share (4.96 to 5.37 s against 5.15 to 5.23),
+which is not kept. So the 13 cycles an instruction are not the 25 or so host instructions it takes; a quarter of
+the loop's samples are at the jump by the form and the load before it. Whether that is the jump mispredicted or
+its operands late from the cache, this host does not say (it counts nothing).
+
+**Checked.** The golden files of the interpreter's tests, recorded with the old interpreter once Unicorn had
+agreed, are unchanged and pass. `DecodedFormTests`: 40,000 random tests (instructions of every kind, random
+words, the FP and SIMD class) leave the same registers, flags, memory and stops by the decoded forms as from the
+words (`DecodedPages` 0), with the default table and with one page for all code; loops that call into another
+page and run from a page's end into the next count every instruction and end a slice of 1 or 7 instructions at
+its last; a page that is another page now, or has other words, runs as it is once the engine is told; an
+instruction that the code writes over one it is about to run is the one the interpreter runs. The fuzz beside
+Unicorn has no difference in 1,300,000 tests, a million of them with the forms as they are (the interpreter on
+templates, random words and the SIMD class in every mode of FPCR, x64 code, CIL). Under the kernel the tests pass
+(61 of 63, two skipped for what is not built here; with two CPUs on the interpreter among them). In the first of
+twelve runs of them one test failed; which one was not kept, and it did not fail again. The engine's tests pass
+with the arm64 back end on an emulated CPU as well (178 of 179).
 
 ## What is left
 
@@ -2105,11 +2190,13 @@ So it would be a tier above the translator where it is available, not one in its
   a run would narrow the spread of a score, which is a tenth here.
 - kwemu's interpreter alone (`--no-jit`) on the Node.js and browser workloads: only its JIT was run beside the
   engine there.
+- Where the engine's interpreter spends what it still takes, 13 cycles an instruction: the host of these
+  measurements has no counters of mispredicted branches or of cache misses (The interpreter on a decoded form).
 
 ## Reproducing
 
-- The engine in the kernel: `dotnet run --project src/Nunkernel.Cli -c Release -- --cpu-native -v ...` (x64 or
-  arm64, Linux or Windows; elsewhere the option does nothing). The SDK workload: `eng/a64x/bench/sdk-bench.sh /sdk /tmp/w` in the
+- The engine in the kernel: `dotnet run --project src/Nunkernel.Cli -c Release -- -v ...` (`--cpu-engine
+  interpreter`, `il` or `jit` for one of its kinds; machine code on x64 or arm64, Linux or Windows). The SDK workload: `eng/a64x/bench/sdk-bench.sh /sdk /tmp/w` in the
   guest (`--distro debian --mem 2048 --mount <linux-arm64 SDK>:/sdk:ro`).
 - Node.js: `sh /b/node/node-bench.sh /node` in the guest (`--distro debian --mem 2048 --mount <unpacked
   node-v22-linux-arm64>:/node:ro --mount eng/a64x/bench:/b:ro`).
@@ -2126,10 +2213,11 @@ So it would be a tier above the translator where it is available, not one in its
   unicorn` brings one), `--lockstep`, `--translate-all FILE` for the translator's speed, and the study's
   benchmarks (`bench/build.sh`, needs `gcc-aarch64-linux-gnu`).
 - The arm64 back end without an arm64 machine: `--host arm64` to `eng/a64x`, or `NUNKERNEL_CPU_HOST=arm64` to
-  anything that makes an engine (the CLI with `--cpu-native`, the tests), with `libunicorn.so.2` on the library
+  anything that makes an engine (the CLI, the tests), with `libunicorn.so.2` on the library
   path. As an arm64 process: the harness's or the tests' `.dll` on the linux-arm64 .NET runtime under
   `qemu-aarch64-static -L <an arm64 sysroot>`, with `DOTNET_TieredCompilation=0` (eng/a64x/README.md).
-- Blocks made as CIL: `NUNKERNEL_CPU_BACKEND=il` with `--cpu-native` (the kernel), `--il` in `eng/a64x`. On arm64
+- Blocks made as CIL: `--cpu-engine il` (the kernel), `--il` in `eng/a64x`; the interpreter alone:
+  `--cpu-engine interpreter`. On arm64
   under qemu-user: `dotnet publish -r linux-arm64 --self-contained` of `eng/a64x` or `src/Nunkernel.Cli`, run by
   `qemu-aarch64 -L /usr/aarch64-linux-gnu` (`libc6-arm64-cross`, `libstdc++6-arm64-cross`; the CLI also needs
   arm64's `libssl3t64` on `LD_LIBRARY_PATH`) with `DOTNET_TieredCompilation=0 DOTNET_EnableWriteXorExecute=0`.
