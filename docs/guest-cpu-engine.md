@@ -1869,18 +1869,26 @@ forms: by width, by which register is 31) were 79% and a hundred 97%. Register 3
 instructions have it as, and the decoder picks the form by it (CMP is not a SUBS that throws its result away, MOV
 not an ORR of the zero register); what a form does not cover stays undecoded.
 
-- **Nothing to invalidate.** A decoded instruction says nothing but what its word says: not where it is (a branch
-  keeps its offset), nor what this CPU has (the instructions that an ISA option leaves out are none of the
-  forms). So it is kept beside its word, and the loop compares the two at every instruction: a load and a
-  compare. Code that the guest writes, or the kernel, or another CPU, needs no announcement, and no page has to
-  be watched: where the word is another, the instruction is decoded again. The table is by page of guest memory
-  and place in the page, with no tag: two pages that share a place take each other's ops where their words
-  differ, which costs a decode and nothing else. It is 512 pages at most where the interpreter is the whole
-  engine (8 MiB, 16 KiB a page from when its code is first interpreted) and 64 behind blocks
-  (`CpuEngineOptions.DecodedPages`, `NUNKERNEL_CPU_DECODED_PAGES`): Node.js's script, which runs code of more
-  than 4,000 pages, took 91.8 s of `kw_run` with 512, 91.3 with 2,048 and 92.5 with 8,192, and on CIL 33.2 s with
-  64 and 33.0 with 2,048.
-- **A loop that calls nothing** (`CpuEngine.Loop`). The word, the op, a jump by the op's form, the form's few
+- **Kept true by the page, not by the word.** A decoded instruction says nothing but what its word says: not
+  where it is (a branch keeps its offset), nor what this CPU has (the instructions that an ISA option leaves out
+  are none of the forms). At first the loop compared the op's word with the code's at every instruction, and
+  nothing had to be watched. That was two loads and a compare of the eighteen instructions between one guest
+  instruction and the next, and a second stream of memory (the code itself) beside the ops. Now a page's ops are
+  the page's (`SourcePage.Ops`), and a page with ops is one that code was made from, as a page with blocks is: it
+  is in no entry of the write TLB, a store into it comes by the engine, and the ops are compared with the page
+  before the loop runs any of them again (`TrustOps`, `CheckOps`: 1,024 compares). An instruction that the code
+  itself stores is still the one that runs next. One that the kernel or another CPU stores is seen where the
+  blocks see it, and where hardware has to: at the kernel's flush of the mapping, at IC IVAU. The shell's short
+  workload took 4.9 to 5.7 s of `kw_run` after it and 6.1 to 7.1 s before (one host, four runs each).
+- **How many pages.** A page's ops are 16 KiB from when its code is first interpreted, of
+  `CpuEngineOptions.DecodedPages` pages at most (`NUNKERNEL_CPU_DECODED_PAGES`): 2,048 where the interpreter is
+  the whole engine (32 MiB) and 512 behind blocks. One page more takes the ops of the next page in turn that the
+  interpreter has not started in since its turn came last. With the word compared at every instruction the
+  number hardly mattered (Node.js's script, code of more than 4,000 pages: 91.8 s of `kw_run` with 512 pages and
+  91.3 with 2,048); now a page that loses its ops is entered by the run loop again, and it does: 670,000 pages
+  lost theirs with 512 and 34,000 with 2,048, and the script's own total was 91.2 s and 88.9 s; on CIL 46.4 s
+  with 64 and 42.7 with 512.
+- **A loop that calls nothing** (`CpuEngine.Loop`). The op, a jump by the op's form, the form's few
   instructions, the next. What needs a call the loop comes back for: an op to decode, and an instruction that is
   run from its word (`CpuEngine.One`, the loop of before with one instruction a call): every instruction without
   a form, and every load or store that finds no entry of the TLB, which that fills or finds to be a fault. A form

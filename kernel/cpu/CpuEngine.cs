@@ -203,12 +203,12 @@ public sealed class CpuEngineOptions
     /// </summary>
     public bool IlInterpret { get; init; } = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_IL_INTERP") != "0";
     /// <summary>
-    /// The engine's interpreter: of how many pages of code it keeps the decoded form, a power of two
+    /// The engine's interpreter: of how many pages of code it keeps the decoded form
     /// (CpuEngine.Interpreter.Decode.cs; <c>NUNKERNEL_CPU_DECODED_PAGES</c>). A page's is 16 KiB of the host's
-    /// memory from when its code is first interpreted; pages that share a place in the table decode each other's
-    /// instructions again, which costs time and nothing else. 0: no decoded form, every instruction from its word
-    /// (what the decoded forms must agree with). Less than 0: 512 for an engine that makes no blocks, 64 for one
-    /// whose interpreter stands behind its blocks.
+    /// memory from when its code is first interpreted; one page more than this takes the decoded form of a page
+    /// the interpreter has not started in for longest, which is decoded again when it runs. 0: no decoded form,
+    /// every instruction from its word (what the decoded forms must agree with). Less than 0: 2048 for an engine
+    /// that makes no blocks, 512 for one whose interpreter stands behind its blocks.
     /// </summary>
     public int DecodedPages { get; init; } = int.TryParse(Environment.GetEnvironmentVariable("NUNKERNEL_CPU_DECODED_PAGES"), out int pages) && pages >= 0 ? pages : -1;
 }
@@ -408,6 +408,8 @@ public sealed unsafe partial class CpuEngine : IDisposable
         public bool SnapshotValid;  // every block of the page is made from what the snapshot holds
         public int Checks;
         public bool Protected;      // the page is among _codeSources: no write-TLB entry holds it
+        public nint Ops;            // the interpreter's decoded form of the page's instructions (CpuEngine.Interpreter.Decode.cs), or 0
+        public bool OpsAsked;       // and whether the interpreter has started in the page since the ops' turn to go came last
         public bool Compared;       // and every block made from it has been compared with it since it is,
         public uint ComparedAt;     // at this count of the kernel's flushes
         public RegisterMap? Liked;  // the register map of the address space that last settled on one while it ran this page's code
@@ -1419,7 +1421,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
             if (!of.Compared || of.ComparedAt < _flushedAllAt || of.ComparedAt < _flushedAt[vpage & 0xFFFF])
             {
                 Validate(of, source);
-                if (page.Blocks.Count != 0 && AddCodeSource(page)) Protect(source);
+                if ((page.Blocks.Count != 0 || of.Ops != 0) && AddCodeSource(page)) Protect(source);
                 of.Compared = of.Protected;
             }
         }
@@ -1439,6 +1441,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     /// </summary>
     private void Validate(SourcePage of, byte* source)
     {
+        if (of.Ops != 0) CheckOps(of, source);
         if (of.SnapshotValid && new ReadOnlySpan<byte>(of.Snapshot, 4096).SequenceEqual(new ReadOnlySpan<byte>(source, 4096)))
         {
             of.ComparedAt = _flushClock;
@@ -1512,7 +1515,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
             }
             (page.Dead ??= [])[Key(b.Pc, b.Form)] = b;
         }
-        if (page.Blocks.Count == 0 && !HasBlocks((nint)page.Source))
+        if (page.Blocks.Count == 0 && page.Of.Ops == 0 && !HasBlocks((nint)page.Source))
         {
             _codeSources.Remove((nint)page.Source);
             page.Of.Protected = page.Of.Compared = false;
@@ -1892,6 +1895,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         if (Arm) ResetRegionsArm64();
         FreeSnapshots();
         _pageCodes.Clear(); _bySource.Clear(); _codeSources.Clear();
+        ForgetOps();
         Array.Clear(_codeHas);
         ForgetSpaces();
         _lives.Made.Clear();

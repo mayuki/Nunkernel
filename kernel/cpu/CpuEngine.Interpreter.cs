@@ -374,7 +374,7 @@ public sealed unsafe partial class CpuEngine
         lap.F = _managed ? *(uint*)(state + SFlags) & 15 : NzcvFromFlags(Flags) >> 28;
         lap.At = source + (pc & 0xFFF);
         lap.ToPc = (nint)(pc & ~0xFFFUL) - (nint)source;
-        lap.ToOp = (nint)OpsOf(source) - ((nint)source << 2);
+        lap.ToOp = (nint)OpsOf(page) - ((nint)source << 2);
         lap.Mask = (ulong)_tlbIndexMask;
         lap.Hot = _hotLess1;
         lap.Alone = _alone;
@@ -410,7 +410,7 @@ public sealed unsafe partial class CpuEngine
                 {
                     Op* op = (Op*)(lap.ToOp + ((nint)lap.At << 2));
                     Decode(op, *(uint*)lap.At);
-                    if (_fromWords) op->Kind = (byte)Kind.Slow;
+                    if (op->Kind == (byte)Kind.None) op->Kind = (byte)Kind.Slow;
                     continue;
                 }
                 if (why == Why.Slow)
@@ -419,12 +419,19 @@ public sealed unsafe partial class CpuEngine
                     ulong here = (ulong)((nint)lap.At + lap.ToPc);
                     uint flags = lap.F;
                     _ranInStep = count - lap.Rest - (int)((lap.End - lap.At) >> 2);
+                    long stored = _unprotected;
                     Way way = One(x, *(uint*)lap.At, ref here, ref flags);
                     lap.F = flags;
                     if (way == Way.Next)
                     {
                         lap.At += 4;
-                        if (lap.At != lap.End) continue;
+                        if (lap.At != lap.End)
+                        {
+                            if (_unprotected == stored) continue;
+                            // It stored into a page of code, which may be this one: the loop goes on once the
+                            // page's ops are compared with it (the run loop comes back here by OpsOf)
+                            lap.Rest += (int)((lap.End - lap.At) >> 2);
+                        }
                     }
                     else if (way == Way.Taken)
                     {
@@ -457,7 +464,7 @@ public sealed unsafe partial class CpuEngine
     {
         /// <summary>The instructions asked for have run, or the page's, or a branch was taken to where the run loop must look: <see cref="Lap.Target"/> is the pc.</summary>
         Done,
-        /// <summary>The instruction at <see cref="Lap.At"/> has another decoded form than its word's.</summary>
+        /// <summary>The instruction at <see cref="Lap.At"/> has no decoded form yet.</summary>
         Decode,
         /// <summary>The instruction at <see cref="Lap.At"/> is to run from its word.</summary>
         Slow,
@@ -520,15 +527,13 @@ public sealed unsafe partial class CpuEngine
             goto taken;
         }
     top:
-        uint w = *(uint*)at;
         Op* op = (Op*)(toOp + ((nint)at << 2));
-        if (op->Word != w)
-        {
-            why = Why.Decode;
-            goto back;
-        }
         switch ((Kind)op->Kind)
         {
+            case Kind.None:
+                why = Why.Decode;
+                goto back;
+
             case Kind.Nop:
                 break;
 
@@ -1446,8 +1451,7 @@ public sealed unsafe partial class CpuEngine
                     *(byte*)(ea + *(ulong*)(e + 8)) = (byte)Zr(x, op->A);
                     break;
                 }
-            // (From its word: an instruction without a form here; and a word of 0, which is none)
-            case Kind.None:
+            // (From its word: an instruction without a form here)
             case Kind.Slow:
             default:
                 why = Why.Slow;

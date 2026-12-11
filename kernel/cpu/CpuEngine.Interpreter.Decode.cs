@@ -10,17 +10,24 @@ namespace Nunkernel.GuestCpu;
 // word and finding the form by them was most of what an instruction cost to interpret.
 //
 // A decoded instruction says nothing but what its word says: not where it is, nor what this CPU has (the
-// instructions that an ISA option leaves out are none of the loop's forms). So it is kept beside the word it was
-// made from, and is good wherever that word is met. The loop compares the two at every instruction, which is the
-// whole of what keeps the decoded form true: code that the guest writes, or the kernel, or another CPU, needs no
-// announcement, and no page of code has to be watched for it.
+// instructions that an ISA option leaves out are none of the loop's forms). It is kept with the word it was made
+// from, by the page of guest memory the code is in (SourcePage.Ops) and the instruction's place in it.
 //
-// The ops are kept by the page of guest memory the code is in and the instruction's place in it, in a table of
-// CpuEngineOptions.DecodedPages pages that is not looked up by anything but that: two pages of code that share a
-// place in the table take each other's ops where their words differ, and decode again. A page's ops are memory
-// of the host's from the first time code of the page is interpreted (16 bytes an instruction: four times the
-// code). The table is small, 8 MiB at most where the interpreter is all of the engine and 1 MiB where it stands
-// behind blocks: with eight and sixteen times as much, Node.js's script (4,000 pages of code and more) ran no faster.
+// The loop does not look at the word again. What keeps the decoded form true is what keeps the blocks made from
+// a page true: a page that has ops is one that code was made from, and is in no entry of the write TLB, so that a
+// store into it comes by the engine (Unprotect), which then has the page's ops compared with the page before the
+// loop runs any of them again; and whatever has the page's blocks compared with it (the kernel's flush of the
+// mapping, IC IVAU on this CPU or another) has its ops compared too (Validate, CheckOps). So an instruction that
+// the code itself stores is the one that runs next, and one that the kernel or another CPU stores is seen where
+// hardware would have to see it. A page whose ops are not to be trusted yet is compared when the interpreter
+// next starts in it (TrustOps).
+//
+// A page's ops are memory of the host's from the first time code of the page is interpreted (16 bytes an
+// instruction: four times the code), of CpuEngineOptions.DecodedPages pages at most: one page more takes the ops
+// of the next page in turn that the interpreter has not started in since its turn came last, which is then no
+// page the loop goes on into until the interpreter starts in it again and decodes what it runs. 32 MiB at most
+// where the interpreter is all of the engine and 8 MiB where it stands behind blocks: Node.js's script (4,000
+// pages of code and more) took a page's ops away 670,000 times with 512 pages and 34,000 times with 2,048.
 public sealed unsafe partial class CpuEngine
 {
     /// <summary>
@@ -29,8 +36,8 @@ public sealed unsafe partial class CpuEngine
     [StructLayout(LayoutKind.Explicit, Size = 16)]
     private struct Op
     {
-        [FieldOffset(0)] public uint Word;   // what it was decoded from
-        [FieldOffset(4)] public byte Kind;   // (0: nothing decoded, which a word of 0 is too: no instruction)
+        [FieldOffset(0)] public uint Word;   // what it was decoded from (CheckOps)
+        [FieldOffset(4)] public byte Kind;   // (0: nothing decoded yet)
         [FieldOffset(5)] public byte A;
         [FieldOffset(6)] public byte B;
         [FieldOffset(7)] public byte C;
@@ -111,50 +118,111 @@ public sealed unsafe partial class CpuEngine
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static ulong Zr(ulong* x, int r) => r == 31 ? 0 : x[r];
 
-    private Op** _decoded;       // by page of code (its host address) the ops of its instructions, or null: none yet
-    private nuint _decodedMask;
+    // The pages of ops, each with the page of code that has it now (or none), in the order they were given
+    private nint[] _ops = [];
+    private SourcePage?[] _opsOf = [];
+    private int _opsMost = -1, _opsNext;
+    private Op* _slowOps;        // (CpuEngineOptions.DecodedPages is 0) ops that say of every word that it is run as it is
     private long _decodedPages;
-    private bool _fromWords;     // (CpuEngineOptions.DecodedPages is 0)
+    private bool _fromWords;
 
-    /// <summary>The ops of the page of code at source: as they were left by whatever code had them last.</summary>
+    /// <summary>
+    /// The ops of a page of code, for the loop to run by: the page's own, which are what its words say while no
+    /// store has come to the page since they were compared with it.
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private Op* OpsOf(byte* source)
+    private Op* OpsOf(PageCode page)
     {
-        Op** table = _decoded;
-        if (table != null)
-        {
-            Op* ops = table[((nuint)source >> 12) & _decodedMask];
-            if (ops != null) return ops;
-        }
-        return NewOps(source);
+        SourcePage of = page.Of;
+        of.OpsAsked = true;
+        return of.Ops != 0 && of.Protected ? (Op*)of.Ops : TrustOps(page);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private Op* NewOps(byte* source)
+    private Op* TrustOps(PageCode page)
     {
-        if (_decoded == null)
+        if (_opsMost < 0)
         {
-            // (none: a page of ops all the same, which say of every word that it is run as it is)
             int pages = Opt.DecodedPages;
-            if (pages < 0) pages = _alone ? 512 : 64;
+            if (pages < 0) pages = _alone ? 2048 : 512;
             _fromWords = pages == 0;
-            if (_fromWords) pages = 1;
-            if (pages < 1 || (pages & (pages - 1)) != 0) throw new ArgumentException("the pages of code with a decoded form: a power of two, or none");
-            _decoded = (Op**)NativeMemory.AllocZeroed((nuint)pages, (nuint)sizeof(Op*));
-            _decodedMask = (nuint)pages - 1;
+            _opsMost = pages;
+            _ops = new nint[pages];
+            _opsOf = new SourcePage?[pages];
+            if (_fromWords)
+            {
+                _slowOps = (Op*)NativeMemory.AllocZeroed(1024, (nuint)sizeof(Op));
+                for (int i = 0; i < 1024; i++) _slowOps[i].Kind = (byte)Kind.Slow;
+            }
         }
-        Op* ops = (Op*)NativeMemory.AllocZeroed(1024, (nuint)sizeof(Op));
-        _decoded[((nuint)source >> 12) & _decodedMask] = ops;
-        _decodedPages++;
-        return ops;
+        if (_fromWords) return _slowOps;
+        SourcePage of = page.Of;
+        if (of.Ops == 0)
+        {
+            // A page of ops for it: a new one while there may be more, else that of the next page in turn that
+            // has not been asked for its ops since its turn came last
+            int at;
+            while (true)
+            {
+                at = _opsNext;
+                _opsNext = at + 1 == _opsMost ? 0 : at + 1;
+                if (_ops[at] == 0 || _opsOf[at] is not { OpsAsked: true } asked) break;
+                asked.OpsAsked = false;
+            }
+            if (_ops[at] == 0)
+            {
+                _ops[at] = (nint)NativeMemory.AllocZeroed(1024, (nuint)sizeof(Op));
+                _decodedPages++;
+            }
+            else
+            {
+                if (_opsOf[at] is { } had) LoseOps(had);
+                new Span<byte>((void*)_ops[at], 1024 * sizeof(Op)).Clear();
+            }
+            _opsOf[at] = of;
+            of.Ops = _ops[at];
+        }
+        else if (!of.Protected) CheckOps(of, page.Source);
+        // From now on a store into the page comes by the engine
+        if (AddCodeSource(page)) Protect(page.Source);
+        return (Op*)of.Ops;
+    }
+
+    /// <summary>The page's ops are another page's from now on: the loop is not to go on into it by what it knew.</summary>
+    private void LoseOps(SourcePage of)
+    {
+        of.Ops = 0;
+        foreach (PageCode p in of.Codes)
+        {
+            int index = (int)(p.Vpage & (SlotCount - 1));
+            if (_slotPage[index] == p) Slot(index) = 0;
+            if (_reached != null && _reached[p.Vpage & (ReachedPages - 1)] is { } r && r.Source == p.Source) _reached[p.Vpage & (ReachedPages - 1)].Id = 0;
+        }
+    }
+
+    /// <summary>Compares a page's ops with what the page holds: an op of another word than is there is no op.</summary>
+    private static void CheckOps(SourcePage of, byte* source)
+    {
+        Op* ops = (Op*)of.Ops;
+        uint* words = (uint*)source;
+        for (int i = 0; i < 1024; i++)
+            if (ops[i].Kind != 0 && ops[i].Word != words[i]) ops[i] = default;
+    }
+
+    /// <summary>No page of code is what it was (the engine has let go of them all): no ops are any page's.</summary>
+    private void ForgetOps()
+    {
+        Array.Clear(_opsOf);
     }
 
     private void FreeDecoded()
     {
-        if (_decoded == null) return;
-        for (nuint i = 0; i <= _decodedMask; i++) NativeMemory.Free(_decoded[i]);
-        NativeMemory.Free(_decoded);
-        _decoded = null;
+        foreach (nint ops in _ops) NativeMemory.Free((void*)ops);
+        _ops = [];
+        _opsOf = [];
+        NativeMemory.Free(_slowOps);
+        _slowOps = null;
+        _opsMost = -1;
     }
 
     private void FreeOwn()
