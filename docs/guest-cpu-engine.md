@@ -1922,6 +1922,19 @@ The engine's tests and the kernel's pass as before; the fuzz beside Unicorn has 
 more tests (the interpreter on templates, random words and the SIMD class, with FPCR's modes at random and
 without, and as a CPU among several).
 
+**The browser's dom page, and an op of half the size.** That page is 10.3 G instructions of code in 11,000
+pages (44 MB), and takes 10.5 ns an instruction where the shell's workloads take 6.3: 80% of the time is the
+loop itself, spread as it is in the shell's (the jump by the form and the loads before it a fifth, the loads'
+forms next), and a few percent is everything that is run from words. kwemu's interpreter took 107 s for it and
+this one 115. A table of 512 pages, of 4,096 or of 32,768 makes no difference (108 to 110 s; 149 with 64). Ops
+padded to 32 bytes took a sixth longer (145 to 150 s where 16 bytes took 123 to 134 on that day), so ops of
+8 bytes were tried: the immediates in an array of their own behind a page's ops, and the frequent forms
+(branches, ADD, SUB and CMP of an immediate, loads and stores at an offset, pairs) taking theirs from the word,
+which the loop has in a register. In turns with the build before, three times each: the dom page 113, 122 and
+125 s before and 117, 119 and 130 after; the short script 5.0, 5.1 and 6.8 s before and 5.3, 5.6 and 6.3
+after. Nothing gained, and it is not kept. The screenshot of that page is the same code and Skia's: there SIMD
+an element at a time and the soft-float of vectors are an eighth of the time.
+
 ## What is left
 
 Candidates for later work. By what the profiles above say, in the order of what each could give (for a browser
