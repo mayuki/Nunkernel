@@ -1896,7 +1896,11 @@ not an ORR of the zero register); what a form does not cover stays undecoded.
   op's form, among those 70 (they are the first of `Kind`, so that each jump's table is short; any other form
   goes by the one jump as before). The jump after an ADD is then predicted by what follows an ADD. There: 338 M
   mispredicted branches before and 238 M after, 25.2 G cycles and 22.1 G, 6.16 s of `kw_run` and 5.07 s (three
-  runs each). On the Xeon this was written on, the two loops take the same time. The second loop is not
+  runs each). On the Xeon this was written on, the two loops took the same time. In that loop a branch of
+  the guest's is a branch of the host's again, with a jump of its own for each way: not taken, and taken. The
+  host predicts which, and then what follows a branch of that form that went that way, where the arithmetic
+  above left it one jump to predict both by. On the Xeon: 3.8 to 3.9 s of `kw_run` in the shell's short
+  workload against 4.6 to 4.7 s of the one loop, run in turns. The second loop is not
   written by hand: `tests/Nunkernel.GuestCpu.Test/LoopSourceTests.cs` makes
   `CpuEngine.Interpreter.Alone.g.cs` from `Loop` and fails when the file is not what `Loop` makes. With all
   195 forms that go on to a next instruction the method was more than the JIT optimizes (it fell back to

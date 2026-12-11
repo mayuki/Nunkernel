@@ -56,26 +56,28 @@ public class LoopSourceTests
             made.Append($"    {kind}_:\n        {{{text.TrimEnd()}\n        }}\n");
             if (jumps && own)
             {
-                // (the loop's `jump`, with its own jump by the next op's form)
+                // The loop's `jump`, as two ways on, each with its own jump by the next op's form: not taken
+                // (the form's way to the next instruction, below), and taken. The host predicts which, as it
+                // does any branch, and then what follows a branch of this form that was taken, or one that was not.
                 made.Append($$"""
                         {{kind}}_j:
+                            if (isTaken == 0) goto {{kind}}_n;
                             {
-                                by = 4 + ((by - 4) & isTaken);
                                 byte* to = at + by;
                                 if (!lap->Plain || (((nint)to ^ (nint)at) & ~(nint)0xFFF) != 0)
                                 {
-                                    if (isTaken == 0) goto next;
                                     target = (ulong)((nint)at + toPc + by);
                                     goto taken;
                                 }
                                 at = to;
-                                lap->More -= (int)isTaken;
+                                lap->More++;
                                 if (--left == 0 || **(uint**)(state + SIrq) != 0 || *(int*)(state + SPoll) != 0) goto done;
                                 op = (Op*)(toOp + ((nint)at << 2));
                                 {{among}}
                             }
 
                     """);
+                goesOn = true;
             }
             if (!goesOn) continue;
             if (own)
