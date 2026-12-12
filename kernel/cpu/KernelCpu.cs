@@ -547,7 +547,7 @@ public sealed unsafe partial class KernelCpu : IDisposable
         // snapshot of the kernel's memory: a word that says the rest is its own, and the optional parts of the
         // instruction set that the kernel left on (kw_set_isa).
         public const int BlockMagic = 128, BlockIsa = 136, BlockUsed = 144;
-        private const ulong Magic = 0x3155_5043_4B4E_554E; // "NUNKCPU1"
+        private const ulong Magic = 0x3155_5043_4B44_4C52; // "RLDKCPU1"
 
         /// <summary>kw_set_pgd: another address space is the CPU's, or the same one with nothing known of it.</summary>
         public void SetPgd(ulong pgd)
