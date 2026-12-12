@@ -27,11 +27,6 @@ on:
         required: true
         type: boolean
         default: true
-      tool-ready-to-run:
-        description: "Pack the CLIs as ReadyToRun: RID-specific packages for net10.0 and net11.0 (README.md, Packages)"
-        required: true
-        type: boolean
-        default: false
 
 concurrency:
   group: release
@@ -80,12 +75,6 @@ jobs:
         with:
           dotnet-version: 10.0.x
 
-      # The ReadyToRun tools are packed for net11.0 too, which needs its SDK
-      - if: inputs.tool-ready-to-run
-        uses: actions/setup-dotnet@v5
-        with:
-          dotnet-version: 11.0.x
-
       # Each project on its own: the solution has a Windows-only project (src/Rulidot.Desktop.Windows). Among them,
       # Rulidot.Test fails when the repository's saved kernel (kernel/unkernel.cil.dll) is stale.
       - name: Test
@@ -100,13 +89,7 @@ jobs:
       - name: Pack
         env:
           VERSION: ${{ steps.version.outputs.version }}
-          READY_TO_RUN: ${{ inputs.tool-ready-to-run }}
-        run: |
-          args=("-p:Version=$VERSION")
-          if [[ "$READY_TO_RUN" == "true" ]]; then
-            args+=("-p:RulidotToolReadyToRun=true" "-p:RulidotToolTargetFrameworks=net10.0%3Bnet11.0")
-          fi
-          eng/pack.sh artifacts/packages "${args[@]}"
+        run: eng/pack.sh artifacts/packages "-p:Version=$VERSION"
 
       - name: Check the packages
         env:
@@ -157,22 +140,12 @@ jobs:
         with:
           user: ${{ secrets.NUGET_USER }}
 
-      # The tools' top-level packages last: with ReadyToRun they only point at the RID-specific ones, which must be
-      # on nuget.org first. --skip-duplicate lets a failed run be run again.
+      # The symbol packages (.snupkg) beside them go with them. --skip-duplicate lets a failed run be run again.
       - name: Push to nuget.org
         env:
-          VERSION: ${{ needs.pack.outputs.version }}
           NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
         run: |
-          cd packages
-          top=("Rulidot.Cli.$VERSION.nupkg" "rulic.$VERSION.nupkg")
-          for package in *.nupkg; do
-            [[ " ${top[*]} " == *" $package "* ]] && continue
-            dotnet nuget push "$package" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
-          done
-          for package in "${top[@]}"; do
-            dotnet nuget push "$package" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
-          done
+          dotnet nuget push "packages/*.nupkg" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
 
       - name: Create the GitHub release
         env:

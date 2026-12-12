@@ -3,46 +3,15 @@
   <!--
     The CLIs (rulidot: src/Rulidot.Cli, rulic: src/Rulidot.Containers.Cli) as .NET tools. Imported by their projects.
 
-    A tool carries the kernel (the repository's kernel/, laid as kernel/ beside it by
+    A tool is one framework-dependent package for every machine (RollForward=LatestMajor, as the repository's
+    builds). It carries the kernel (the repository's kernel/, laid as kernel/ beside it by
     src/Rulidot.Kernel/buildTransitive, on publish only: a build in the repository finds the repository's kernel) and
     the kernel's CPU (through Rulidot.Host), so it is under the host's license and the kernel's.
-
-    By default one framework-dependent package for every machine, JIT-compiled (RollForward=LatestMajor, as the
-    repository's builds).
-
-    -p:RulidotToolReadyToRun=true: ReadyToRun instead. A package for each RID of RulidotToolRuntimeIdentifiers,
-    framework-dependent and precompiled with crossgen2, and one for any other machine (any), JIT-compiled; a
-    top-level package points at them, and dotnet tool install picks the one for the machine. The precompiled code is
-    used only on the major version of the runtime it was compiled for: the runtime JIT-compiles the whole tool again
-    when it rolls forward to a later one. RulidotToolTargetFrameworks (for example "net10.0;net11.0", with an SDK
-    that has both) packs the tool for each of them, and dotnet tool install takes the latest that the machine runs.
   -->
   <PropertyGroup>
     <IsPackable>true</IsPackable>
     <PackAsTool>true</PackAsTool>
     <PackageLicenseExpression>MIT AND GPL-2.0-only AND GPL-2.0-or-later</PackageLicenseExpression>
-    <RulidotToolReadyToRun Condition="'$(RulidotToolReadyToRun)' == ''">false</RulidotToolReadyToRun>
-    <RulidotToolRuntimeIdentifiers Condition="'$(RulidotToolRuntimeIdentifiers)' == ''">win-x64;win-arm64;linux-x64;linux-arm64;osx-arm64</RulidotToolRuntimeIdentifiers>
-  </PropertyGroup>
-
-  <PropertyGroup Condition="'$(RulidotToolTargetFrameworks)' != ''">
-    <TargetFrameworks>$(RulidotToolTargetFrameworks)</TargetFrameworks>
-  </PropertyGroup>
-
-  <PropertyGroup Condition="'$(RulidotToolReadyToRun)' == 'true'">
-    <RuntimeIdentifiers>$(RulidotToolRuntimeIdentifiers);any</RuntimeIdentifiers>
-    <ToolPackageRuntimeIdentifiers>$(RuntimeIdentifiers)</ToolPackageRuntimeIdentifiers>
-    <SelfContained>false</SelfContained>
-  </PropertyGroup>
-
-  <!-- The top-level package only points at the RIDs' packages, and has no symbols to pack -->
-  <PropertyGroup Condition="'$(RulidotToolReadyToRun)' == 'true' and '$(RuntimeIdentifier)' == ''">
-    <IncludeSymbols>false</IncludeSymbols>
-  </PropertyGroup>
-
-  <!-- Set for the restore too, which then brings crossgen2; used by publish only (a build is not changed by it) -->
-  <PropertyGroup Condition="'$(RulidotToolReadyToRun)' == 'true' and '$(RuntimeIdentifier)' != 'any'">
-    <PublishReadyToRun>true</PublishReadyToRun>
   </PropertyGroup>
 
   <PropertyGroup>

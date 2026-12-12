@@ -4,7 +4,6 @@
 #   eng/pack.sh [OUTPUT] [MSBUILD ARGS...]
 #
 #   eng/pack.sh artifacts/packages -p:Version=0.1.0
-#   eng/pack.sh artifacts/packages -p:Version=0.1.0 -p:RulidotToolReadyToRun=true
 #
 # OUTPUT defaults to artifacts/packages. The projects are packed one by one: the solution has a Windows-only project
 # (src/Rulidot.Desktop.Windows) that is not packed and does not build elsewhere.

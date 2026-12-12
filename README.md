@@ -450,12 +450,7 @@ the tests, packs, pushes the packages to nuget.org and creates the GitHub releas
 (`LinuxMachine.FindKernel`). `Rulidot.Wayland`, `Rulidot.Desktop.Windows` and `Rulidot.Tools.Inspect` are not packed.
 The version is `VersionPrefix` in `Directory.Build.props` (`-p:VersionSuffix=preview.1`, or `-p:Version=...`).
 
-The tools are framework-dependent and JIT-compiled by default, one package for every machine. With
-`-p:RulidotToolReadyToRun=true` they are packed as ReadyToRun instead: a package for each of `win-x64`, `win-arm64`,
-`linux-x64`, `linux-arm64` and `osx-arm64` (`RulidotToolRuntimeIdentifiers`), one for any other machine and a
-top-level one that points at them, all of the same version, the top-level one pushed last. The precompiled code is
-used only on the runtime's major version it was compiled for (a tool rolls forward to the latest runtime), so
-`-p:RulidotToolTargetFrameworks=net10.0%3Bnet11.0` packs it for each (an SDK with both).
+The tools are framework-dependent, one package for every machine.
 
 ## Tests
 
