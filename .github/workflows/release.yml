@@ -1,0 +1,190 @@
+# Releases Rulidot: runs the tests, packs the NuGet packages (eng/pack.sh), pushes them to nuget.org and creates the
+# GitHub release v<version> with the packages attached. Run by hand (Actions → Release → Run workflow) on the commit to
+# release, normally main.
+#
+# Set up once:
+#   - nuget.org: a Trusted Publishing policy for this repository with the workflow file release.yml and the
+#     environment release (nuget.org → your user name → Trusted Publishing). No API key is stored.
+#   - GitHub: the environment release (Settings → Environments; required reviewers there make a release wait for an
+#     approval before anything is pushed), with the secret NUGET_USER: the nuget.org user name (profile name, not
+#     the e-mail address) that owns the policy.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, without a leading v (1.2.3, or 1.2.3-preview.1 for a prerelease)"
+        required: true
+        type: string
+      publish:
+        description: "Push to nuget.org and create the GitHub release (off: build, test and pack only)"
+        required: true
+        type: boolean
+        default: true
+      run-tests:
+        description: "Run the tests before packing"
+        required: true
+        type: boolean
+        default: true
+      tool-ready-to-run:
+        description: "Pack the CLIs as ReadyToRun: RID-specific packages for net10.0 and net11.0 (README.md, Packages)"
+        required: true
+        type: boolean
+        default: false
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: "true"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "true"
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "true"
+
+jobs:
+  pack:
+    name: Test and pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check the version
+        id: version
+        env:
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ ! "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "::error::'$VERSION' is not a version (1.2.3 or 1.2.3-preview.1, without a leading v)"
+            exit 1
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" > /dev/null; then
+            echo "::error::the tag v$VERSION already exists"
+            exit 1
+          fi
+          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "::warning::releasing from $GITHUB_REF, not main"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [[ "$VERSION" == *-* ]]; then echo "prerelease=true" >> "$GITHUB_OUTPUT"; else echo "prerelease=false" >> "$GITHUB_OUTPUT"; fi
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+
+      # The ReadyToRun tools are packed for net11.0 too, which needs its SDK
+      - if: inputs.tool-ready-to-run
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 11.0.x
+
+      # Each project on its own: the solution has a Windows-only project (src/Rulidot.Desktop.Windows). Among them,
+      # Rulidot.Test fails when the repository's saved kernel (kernel/unkernel.cil.dll) is stale.
+      - name: Test
+        if: inputs.run-tests
+        run: |
+          for project in tests/*/*.Test.csproj; do
+            echo "::group::$project"
+            dotnet test --project "$project" -c Release
+            echo "::endgroup::"
+          done
+
+      - name: Pack
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          READY_TO_RUN: ${{ inputs.tool-ready-to-run }}
+        run: |
+          args=("-p:Version=$VERSION")
+          if [[ "$READY_TO_RUN" == "true" ]]; then
+            args+=("-p:RulidotToolReadyToRun=true" "-p:RulidotToolTargetFrameworks=net10.0%3Bnet11.0")
+          fi
+          eng/pack.sh artifacts/packages "${args[@]}"
+
+      - name: Check the packages
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          cd artifacts/packages
+          for id in Rulidot.Runtime Rulidot.Host Rulidot.Kernel Rulidot Rulidot.Containers Rulidot.Containers.DockerApi Rulidot.Cli rulic; do
+            test -f "$id.$VERSION.nupkg" || { echo "::error::$id.$VERSION.nupkg is missing"; exit 1; }
+          done
+          # The kernel's package carries the kernel; the host's (MIT) carries nothing of it
+          unzip -l "Rulidot.Kernel.$VERSION.nupkg" | grep -q 'kernel/unkernel.wasm'
+          unzip -l "Rulidot.Kernel.$VERSION.nupkg" | grep -q 'kernel/Rulidot.Kernel.Cpu.dll'
+          if unzip -l "Rulidot.Host.$VERSION.nupkg" | grep -q 'Rulidot.Kernel.Cpu.dll'; then
+            echo "::error::Rulidot.Host carries the kernel's CPU"; exit 1
+          fi
+          unzip -p "Rulidot.$VERSION.nupkg" Rulidot.nuspec | grep -q "id=\"Rulidot.Kernel\" version=\"$VERSION\""
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: packages
+          path: artifacts/packages/
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: pack
+    if: inputs.publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: write # the tag and the GitHub release
+      id-token: write # nuget.org Trusted Publishing
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: packages
+          path: packages
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+
+      # A short-lived API key (an hour), requested just before the push
+      - name: NuGet login
+        id: login
+        uses: NuGet/login@v1
+        with:
+          user: ${{ secrets.NUGET_USER }}
+
+      # The tools' top-level packages last: with ReadyToRun they only point at the RID-specific ones, which must be
+      # on nuget.org first. --skip-duplicate lets a failed run be run again.
+      - name: Push to nuget.org
+        env:
+          VERSION: ${{ needs.pack.outputs.version }}
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+        run: |
+          cd packages
+          top=("Rulidot.Cli.$VERSION.nupkg" "rulic.$VERSION.nupkg")
+          for package in *.nupkg; do
+            [[ " ${top[*]} " == *" $package "* ]] && continue
+            dotnet nuget push "$package" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
+          done
+          for package in "${top[@]}"; do
+            dotnet nuget push "$package" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
+          done
+
+      - name: Create the GitHub release
+        env:
+          VERSION: ${{ needs.pack.outputs.version }}
+          PRERELEASE: ${{ needs.pack.outputs.prerelease }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=()
+          [[ "$PRERELEASE" == "true" ]] && flags+=(--prerelease)
+          gh release create "v$VERSION" packages/*.nupkg \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "v$VERSION" \
+            --generate-notes \
+            "${flags[@]}"

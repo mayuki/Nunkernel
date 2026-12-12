@@ -434,11 +434,11 @@ var ping = await redis.ExecAsync(["redis-cli", "ping"]);
 ## Packages
 
 ```bash
-for p in Rulidot.Runtime Rulidot.Host Rulidot.Kernel Rulidot Rulidot.Containers Rulidot.Containers.DockerApi \
-         Rulidot.Cli Rulidot.Containers.Cli; do
-  dotnet pack src/$p -c Release -o artifacts/packages
-done
+eng/pack.sh artifacts/packages -p:Version=0.1.0
 ```
+
+Releases are made by the Release workflow (`.github/workflows/release.yml`, run by hand with the version): it runs
+the tests, packs, pushes the packages to nuget.org and creates the GitHub release `v<version>` with them.
 
 | Package | Project | License |
 |---|---|---|
