@@ -1,7 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using A64x;
-using Nunkernel.GuestCpu;
+using Rulidot.GuestCpu;
 
 // a64x: the guest CPU engine (kernel/cpu) on its own, to time it and to check it against another
 // emulator (docs/guest-cpu-engine.md). It runs a static, freestanding AArch64 ELF whose only system calls are write,
@@ -24,7 +24,7 @@ using Nunkernel.GuestCpu;
 //                         of random ones), --lazy-flags (NZCV stored only where needed), --fpsr (compare FPSR too),
 //                         --record FILE (when nothing differs: the run's digests, a golden file of the unit tests)
 //     --il                blocks made as CIL that the runtime's JIT compiles (CpuBackend.Il), not as x64 code;
-//                         NUNKERNEL_CPU_BACKEND=il says the same, also to --fuzz
+//                         RULIDOT_CPU_BACKEND=il says the same, also to --fuzz
 //     --translate-all FILE [ROUNDS]
 //                         translate every instruction of an ELF's executable segments and report the time
 //     --host arm64|x64    the instruction set of the code the engine makes (default: the process's own). Arm64 on
@@ -32,7 +32,7 @@ using Nunkernel.GuestCpu;
 //                         end where there is no arm64 machine: every option above applies, at a fraction of the speed
 unsafe
 {
-    bool il = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_BACKEND") == "il";
+    bool il = Environment.GetEnvironmentVariable("RULIDOT_CPU_BACKEND") == "il";
     bool fixedOffset = false, lockstep = false, alwaysSave = false, abiFlags = false, callRet = true, lazyFlags = false, fpsr = false, shared = false;
     long fuzz = 0;
     int seed = 1;

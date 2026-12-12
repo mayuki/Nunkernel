@@ -4,7 +4,7 @@ using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
-namespace Nunkernel.GuestCpu;
+namespace Rulidot.GuestCpu;
 
 /// <summary>The guest's pages, as its page tables have them now. The engine asks and never keeps an answer past a flush.</summary>
 public unsafe interface IGuestPages
@@ -86,7 +86,7 @@ public sealed class CpuEngineOptions
     /// of the host's at all. Where the host checks its returns against a shadow stack
     /// (<see cref="CpuEngine.ReturnsAreChecked"/>) it is off whatever this says.
     /// </summary>
-    public bool CallRet { get; init; } = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_CALLRET") != "0";
+    public bool CallRet { get; init; } = Environment.GetEnvironmentVariable("RULIDOT_CPU_CALLRET") != "0";
     /// <summary>
     /// The engine's own entry and exit follow the Windows x64 calling convention (arguments in RCX, RDX, R8 and R9;
     /// RSI, RDI, XMM6 and XMM7, which generated code uses, kept for the caller). On Windows they do whatever this
@@ -94,28 +94,28 @@ public sealed class CpuEngineOptions
     /// instructions that speak the caller's convention on one side and Windows' on the other, and that look at what
     /// must be kept (RSI, RDI, XMM6 to XMM15) when generated code comes back.
     /// </summary>
-    public bool WindowsAbi { get; init; } = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_ABI") == "windows";
+    public bool WindowsAbi { get; init; } = Environment.GetEnvironmentVariable("RULIDOT_CPU_ABI") == "windows";
     /// <summary>
     /// Generated code counts the host instructions it runs (<see cref="CpuEngineStatistics.HostInstructions"/>):
     /// each stretch of a block adds how many its own code has, the ones written for what rarely happens apart.
     /// For measuring what a change to the translator gives: the count is the same from run to run of a program,
-    /// which no time is on a host that others share. Off unless asked for (NUNKERNEL_CPU_COUNT=1): the counting is
+    /// which no time is on a host that others share. Off unless asked for (RULIDOT_CPU_COUNT=1): the counting is
     /// three instructions more for every stretch.
     /// </summary>
-    public bool CountHostInstructions { get; init; } = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_COUNT") is "1" or "kinds";
+    public bool CountHostInstructions { get; init; } = Environment.GetEnvironmentVariable("RULIDOT_CPU_COUNT") is "1" or "kinds";
     /// <summary>
     /// With <see cref="CountHostInstructions"/>, on the arm64 back end: the count by what the instructions are for
     /// (the guest's own, the looks into the TLB, addresses, guest registers that no host register holds, the
     /// budget, transfers, what is emulated): <see cref="CpuEngineStatistics.HostInstructionsOf"/>
-    /// (NUNKERNEL_CPU_COUNT=kinds). It is three instructions more for every kind and stretch.
+    /// (RULIDOT_CPU_COUNT=kinds). It is three instructions more for every kind and stretch.
     /// </summary>
-    public bool CountKinds { get; init; } = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_COUNT") == "kinds";
+    public bool CountKinds { get; init; } = Environment.GetEnvironmentVariable("RULIDOT_CPU_COUNT") == "kinds";
     /// <summary>
     /// On the arm64 back end, an access of two, four or eight bytes is looked for in the TLB as one at a multiple
     /// of its size, with an instruction less; one that is elsewhere takes a branch to a look that makes no such
-    /// assumption (NUNKERNEL_CPU_ALIGNED=0: every look is of that kind).
+    /// assumption (RULIDOT_CPU_ALIGNED=0: every look is of that kind).
     /// </summary>
-    public bool AlignedLooks { get; init; } = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_ALIGNED") != "0";
+    public bool AlignedLooks { get; init; } = Environment.GetEnvironmentVariable("RULIDOT_CPU_ALIGNED") != "0";
     /// <summary>
     /// The guest registers that host registers hold are chosen again for each address space by what its code
     /// refers to (<see cref="Mapped"/> is where each starts): the code of a JavaScript engine wants other
@@ -127,11 +127,11 @@ public sealed class CpuEngineOptions
     /// space takes what those before it settled on, once <see cref="AdaptBlocks"/> of its blocks are of pages
     /// that only address spaces with one and the same choice have run.
     /// </summary>
-    public bool AdaptRegisters { get; init; } = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_ADAPT") == "1";
+    public bool AdaptRegisters { get; init; } = Environment.GetEnvironmentVariable("RULIDOT_CPU_ADAPT") == "1";
     /// <summary>How many guest instructions an address space runs before its register map is looked at.</summary>
-    public long AdaptInstructions { get; init; } = long.TryParse(Environment.GetEnvironmentVariable("NUNKERNEL_CPU_ADAPT_AFTER"), out long after) && after > 0 ? after : 8_000_000_000;
+    public long AdaptInstructions { get; init; } = long.TryParse(Environment.GetEnvironmentVariable("RULIDOT_CPU_ADAPT_AFTER"), out long after) && after > 0 ? after : 8_000_000_000;
     /// <summary>How many blocks of a new address space must be of pages with a map to their name before it takes that map.</summary>
-    public int AdaptBlocks { get; init; } = int.TryParse(Environment.GetEnvironmentVariable("NUNKERNEL_CPU_ADAPT_BLOCKS"), out int n) && n > 0 ? n : 32;
+    public int AdaptBlocks { get; init; } = int.TryParse(Environment.GetEnvironmentVariable("RULIDOT_CPU_ADAPT_BLOCKS"), out int n) && n > 0 ? n : 32;
     /// <summary>An SVC ends the run with <see cref="CpuExit.Syscall"/>; false: it is an instruction without a translation.</summary>
     public bool SvcExits { get; init; }
     /// <summary>
@@ -160,16 +160,16 @@ public sealed class CpuEngineOptions
     public int[]? Mapped { get; init; }
     /// <summary>
     /// The instruction set of the code the engine makes: the process's own, x64 or arm64. Arm64 where the process
-    /// is not one (set here, or NUNKERNEL_CPU_HOST=arm64) is for testing the arm64 back end without an arm64
+    /// is not one (set here, or RULIDOT_CPU_HOST=arm64) is for testing the arm64 back end without an arm64
     /// machine: its code then runs on an emulated CPU (Unicorn, with libunicorn.so.2 on the library path), which
     /// is given the process's memory at its own addresses.
     /// </summary>
     public Architecture HostArchitecture { get; init; } = CpuEngine.DefaultHost;
     // The arm64 back end's code cache is regions that a B crosses, with veneers for the jumps that reach farther
     // (CpuEngine.Arm64.cs). Smaller ones, and a shorter reach than a B has, are for testing the veneers without
-    // gigabytes of code (NUNKERNEL_CPU_ARM64_REGION_KB, NUNKERNEL_CPU_ARM64_REACH_KB).
-    internal int Arm64RegionBytes { get; init; } = int.TryParse(Environment.GetEnvironmentVariable("NUNKERNEL_CPU_ARM64_REGION_KB"), out int kb) && kb > 0 ? kb << 10 : 1 << 26;
-    internal int Arm64Reach { get; init; } = int.TryParse(Environment.GetEnvironmentVariable("NUNKERNEL_CPU_ARM64_REACH_KB"), out int kb) && kb > 0 ? kb << 10 : (1 << 27) - (1 << 21);
+    // gigabytes of code (RULIDOT_CPU_ARM64_REGION_KB, RULIDOT_CPU_ARM64_REACH_KB).
+    internal int Arm64RegionBytes { get; init; } = int.TryParse(Environment.GetEnvironmentVariable("RULIDOT_CPU_ARM64_REGION_KB"), out int kb) && kb > 0 ? kb << 10 : 1 << 26;
+    internal int Arm64Reach { get; init; } = int.TryParse(Environment.GetEnvironmentVariable("RULIDOT_CPU_ARM64_REACH_KB"), out int kb) && kb > 0 ? kb << 10 : (1 << 27) - (1 << 21);
     /// <summary>
     /// Entries of each data TLB, a power of two up to 65536. An entry is found by its page's number alone, so two
     /// pages in use can want the same one: with 16384 entries half of a compiler run's fills were for that.
@@ -186,9 +186,9 @@ public sealed class CpuEngineOptions
     public int Spaces { get; init; } = 16;
     /// <summary>
     /// What blocks are made as: x64 machine code, or CIL that the runtime's JIT compiles (IlTranslator.cs;
-    /// <c>NUNKERNEL_CPU_BACKEND=il</c>), for one CPU and integer code: FP and SIMD arithmetic is the interpreter's there.
+    /// <c>RULIDOT_CPU_BACKEND=il</c>), for one CPU and integer code: FP and SIMD arithmetic is the interpreter's there.
     /// </summary>
-    public CpuBackend Backend { get; init; } = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_BACKEND") switch { "il" => CpuBackend.Il, "none" => CpuBackend.None, _ => CpuBackend.Native };
+    public CpuBackend Backend { get; init; } = Environment.GetEnvironmentVariable("RULIDOT_CPU_BACKEND") switch { "il" => CpuBackend.Il, "none" => CpuBackend.None, _ => CpuBackend.Native };
     /// <summary>
     /// Blocks made as CIL: how often the code at a pc is reached before its block is made, which the runtime's JIT
     /// then compiles in the background; until then, and while it compiles, it is interpreted: by the engine itself
@@ -199,26 +199,26 @@ public sealed class CpuEngineOptions
     /// <summary>
     /// Blocks made as CIL, with <see cref="IlHot"/>: code that has no block's code yet is interpreted by the engine
     /// itself where it is integer code, branches, loads and stores (CpuEngine.Interpreter.cs), and the caller's
-    /// only from the first instruction that is not (<c>NUNKERNEL_CPU_IL_INTERP=0</c>: all of it the caller's).
+    /// only from the first instruction that is not (<c>RULIDOT_CPU_IL_INTERP=0</c>: all of it the caller's).
     /// </summary>
-    public bool IlInterpret { get; init; } = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_IL_INTERP") != "0";
+    public bool IlInterpret { get; init; } = Environment.GetEnvironmentVariable("RULIDOT_CPU_IL_INTERP") != "0";
     /// <summary>
     /// The engine's interpreter: of how many pages of code it keeps the decoded form
-    /// (CpuEngine.Interpreter.Decode.cs; <c>NUNKERNEL_CPU_DECODED_PAGES</c>). A page's is 16 KiB of the host's
+    /// (CpuEngine.Interpreter.Decode.cs; <c>RULIDOT_CPU_DECODED_PAGES</c>). A page's is 16 KiB of the host's
     /// memory from when its code is first interpreted; one page more than this takes the decoded form of a page
     /// the interpreter has not started in for longest, which is decoded again when it runs. 0: no decoded form,
     /// every instruction from its word (what the decoded forms must agree with). Less than 0: 2048 for an engine
     /// that makes no blocks, 512 for one whose interpreter stands behind its blocks.
     /// </summary>
-    public int DecodedPages { get; init; } = int.TryParse(Environment.GetEnvironmentVariable("NUNKERNEL_CPU_DECODED_PAGES"), out int pages) && pages >= 0 ? pages : -1;
+    public int DecodedPages { get; init; } = int.TryParse(Environment.GetEnvironmentVariable("RULIDOT_CPU_DECODED_PAGES"), out int pages) && pages >= 0 ? pages : -1;
 
     /// <summary>
     /// The interpreter of an engine that makes no blocks: whether the forms that run most end each in their own
     /// jump by the next op's form (CpuEngine.Interpreter.Alone.g.cs), and not all in the one jump of the loop. A CPU
     /// that predicts one jump with many targets badly gains by it (Zen 3: a third fewer branches mispredicted in
-    /// the shell's workload, and a sixth less time); <c>NUNKERNEL_CPU_OWN_JUMPS=0</c> is the one loop, to compare.
+    /// the shell's workload, and a sixth less time); <c>RULIDOT_CPU_OWN_JUMPS=0</c> is the one loop, to compare.
     /// </summary>
-    public bool OwnJumps { get; init; } = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_OWN_JUMPS") != "0";
+    public bool OwnJumps { get; init; } = Environment.GetEnvironmentVariable("RULIDOT_CPU_OWN_JUMPS") != "0";
 }
 
 /// <summary>
@@ -564,7 +564,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
     public static bool DefaultHostIsEmulated => DefaultHost != RuntimeInformation.ProcessArchitecture;
 
     /// <summary>The instruction set an engine makes code of unless its options say otherwise.</summary>
-    public static Architecture DefaultHost { get; } = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_HOST") switch
+    public static Architecture DefaultHost { get; } = Environment.GetEnvironmentVariable("RULIDOT_CPU_HOST") switch
     {
         "arm64" => Architecture.Arm64,
         "x64" => Architecture.X64,
@@ -2071,10 +2071,10 @@ public sealed unsafe partial class CpuEngine : IDisposable
     }
 
     private static int FromEnvironment(string name, int otherwise) => int.TryParse(Environment.GetEnvironmentVariable(name), out int n) ? n : otherwise;
-    private static readonly int SpaceEntries = FromEnvironment("NUNKERNEL_CPU_SPACE_ENTRIES", 4096); // of each kind, for one address space
+    private static readonly int SpaceEntries = FromEnvironment("RULIDOT_CPU_SPACE_ENTRIES", 4096); // of each kind, for one address space
     // For how many turns a page is brought back without being asked for: at first, and at most (see Asked)
-    private static readonly int SpaceTurnsFirst = Math.Clamp(FromEnvironment("NUNKERNEL_CPU_SPACE_FIRST", 2), 1, 255);
-    private static readonly int SpaceTurns = Math.Clamp(FromEnvironment("NUNKERNEL_CPU_SPACE_TURNS", 64), SpaceTurnsFirst, 255);
+    private static readonly int SpaceTurnsFirst = Math.Clamp(FromEnvironment("RULIDOT_CPU_SPACE_FIRST", 2), 1, 255);
+    private static readonly int SpaceTurns = Math.Clamp(FromEnvironment("RULIDOT_CPU_SPACE_TURNS", 64), SpaceTurnsFirst, 255);
     // Bringing a page back costs a walk of the page tables every turn, asking for it a way out of generated code
     // when it is used: four times as much for a page of data, and a dozen times for a page of code, where it is
     // a jump that leaves and nothing of what it needs is in the host's caches. A page asked for after fewer turns
@@ -2363,7 +2363,7 @@ public sealed unsafe partial class CpuEngine : IDisposable
         if (p == -1) throw new OutOfMemoryException($"mmap of {size} bytes failed ({Marshal.GetLastPInvokeError()})");
         nint aligned = (p + (2 << 20) - 1) & ~(nint)((2 << 20) - 1);
         if (aligned != p) munmap(p, (nuint)(aligned - p));
-        if (Environment.GetEnvironmentVariable("NUNKERNEL_CPU_HUGEPAGES") != "0") madvise(aligned, size, MADV_HUGEPAGE);
+        if (Environment.GetEnvironmentVariable("RULIDOT_CPU_HUGEPAGES") != "0") madvise(aligned, size, MADV_HUGEPAGE);
         return aligned;
     }
 

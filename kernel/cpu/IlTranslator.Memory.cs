@@ -3,7 +3,7 @@
 using System.Reflection;
 using System.Reflection.Emit;
 
-namespace Nunkernel.GuestCpu;
+namespace Rulidot.GuestCpu;
 
 // Loads and stores. An access looks its page up in the TLB inline; where the TLB has no entry for it (or the
 // bytes are in two pages) the block leaves before anything of the instruction has happened, the engine fills the

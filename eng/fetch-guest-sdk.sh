@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Fetches the latest .NET SDK for linux-arm64 (the guest's architecture) into artifacts/guest-sdk, for the guest SDK
-# test (tests/Nunkernel.Test, GuestSdkTests) and for trying the SDK in the guest:
-#   Nunkernel.Cli --distro debian --mem 2048 --mount artifacts/guest-sdk:/sdk:ro --exec '/sdk/dotnet --info'
+# test (tests/Rulidot.Test, GuestSdkTests) and for trying the SDK in the guest:
+#   Rulidot.Cli --distro debian --mem 2048 --mount artifacts/guest-sdk:/sdk:ro --exec '/sdk/dotnet --info'
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 channel="${DOTNET_CHANNEL:-10.0}"

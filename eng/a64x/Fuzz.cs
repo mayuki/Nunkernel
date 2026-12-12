@@ -1,6 +1,6 @@
 using System.Runtime.InteropServices;
-using Nunkernel.GuestCpu;
-using Nunkernel.GuestCpu.Test;
+using Rulidot.GuestCpu;
+using Rulidot.GuestCpu.Test;
 
 namespace A64x;
 
@@ -226,7 +226,7 @@ internal sealed unsafe partial class Fuzz : IDisposable
     }
 
     /// <summary>
-    /// The golden file of tests/Nunkernel.GuestCpu.Test: the digests of the same tests run by the engine alone, to
+    /// The golden file of tests/Rulidot.GuestCpu.Test: the digests of the same tests run by the engine alone, to
     /// write once Unicorn has agreed with every one of them.
     /// </summary>
     public static void Record(string path, int seed, long count, bool vectorsOnly, Architecture host)

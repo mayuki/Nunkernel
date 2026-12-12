@@ -8,9 +8,9 @@
   </PropertyGroup>
   <ItemGroup>
     <!-- The random tests, shared with the unit tests that replay them -->
-    <Compile Include="..\..\tests\Nunkernel.GuestCpu.Test\FuzzCases.cs" Link="FuzzCases.cs" />
+    <Compile Include="..\..\tests\Rulidot.GuestCpu.Test\FuzzCases.cs" Link="FuzzCases.cs" />
   </ItemGroup>
   <ItemGroup>
-    <ProjectReference Include="..\..\kernel\cpu\Nunkernel.Kernel.Cpu.csproj" />
+    <ProjectReference Include="..\..\kernel\cpu\Rulidot.Kernel.Cpu.csproj" />
   </ItemGroup>
 </Project>

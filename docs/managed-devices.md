@@ -3,7 +3,7 @@
 This document is the design for character devices that the host adds to the guest and serves in C#: the host says
 "`mydevice0`", a node `/dev/mydevice0` appears in the guest, and every `open`, `read`, `write`, `ioctl`, `poll` and
 `close` a guest program makes on it is answered by a C# object of the host. The first of the
-[milestones](#milestones) is built: the guest's driver (in the kernel Nunkernel carries, `kernel/patches/0007-*`),
+[milestones](#milestones) is built: the guest's driver (in the kernel Rulidot carries, `kernel/patches/0007-*`),
 the host's device model and the public API, with the helpers of the second; the later ones are not.
 
 ## In short
@@ -39,8 +39,8 @@ On the host:
 ```csharp
 using System.Runtime.InteropServices;
 using System.Text;
-using Nunkernel;
-using Nunkernel.Devices;
+using Rulidot;
+using Rulidot.Devices;
 
 await using var machine = LinuxMachine.Create(new LinuxMachineOptions
 {
@@ -155,7 +155,7 @@ What the guest kernel already has (`arch/wasm/configs/kw_defconfig` of unkernel'
 | A kw driver with imports | a driver | none | `/dev/NAME` | yes | yes | yes | yes | new imports, an IRQ bit |
 | **rlcdev on kwvirtio** | **a driver** | **none** | **`/dev/NAME`** | **yes** | **yes** | **yes (M3)** | **yes** | **virtqueue** |
 
-- **kwserial** is upstream's driver for the host's serial ports, and Nunkernel's host answers it `-ENODEV` today.
+- **kwserial** is upstream's driver for the host's serial ports, and Rulidot's host answers it `-ENODEV` today.
   Its host side alone would give byte streams on `/dev/ttyACM0`–`3` with no kernel change. They are ttys: a line
   discipline in between (raw mode has to be set by the program), at most four, no ioctl of our own. Worth doing for
   what is a serial port (a C# end of a guest's `/dev/ttyACM0`), but not this.
@@ -189,11 +189,11 @@ guest kernel   rlcdev (drivers/char/rlcdev.c): a cdev per node, the class rlcdev
                                         │ virtio split rings in kernel memory
                kwvirtio (exists): wasm_driver_virtio_* imports, WASM_IRQ_VIRTIO
 ═══════════════════════════════════════════════════════════════════════════════════ kernel ⇅ host
-Nunkernel.Host VirtioHost (exists) → ManagedDeviceTransport : IVirtioDevice (new)
+Rulidot.Host VirtioHost (exists) → ManagedDeviceTransport : IVirtioDevice (new)
                  pops chains on CPU 0's thread, dispatches each request, completes it from any thread,
                  keeps the nodes, the open files, the requests in flight and the events to send
                                         │
-Nunkernel      ManagedDevice / ManagedDeviceFile (the application's), LinuxMachine.ManagedDevices
+Rulidot      ManagedDevice / ManagedDeviceFile (the application's), LinuxMachine.ManagedDevices
 ```
 
 ## The guest's driver (rlcdev)
@@ -202,12 +202,12 @@ A virtio driver, built in (`CONFIG_RLCDEV=y`, depends on `KWVIRTIO`), in a patch
 series with its UAPI header `include/uapi/linux/virtio_rlcdev.h` (the [wire protocol](#wire-protocol) below). It
 binds to the device ID `VIRTIO_ID_RLCDEV`; kwvirtio matches drivers by device ID alone (`id.vendor` is
 `VIRTIO_DEV_ANY_ID`). Its name has no `kw`: that prefix is unkernel's, for its own drivers (kwvirtio, kwtty,
-kwshm, ...), and this driver is Nunkernel's.
+kwshm, ...), and this driver is Rulidot's.
 
 ### Device, features, queues and configuration
 
 - **Device ID** `0x524c0001` (`"RL"` and a number): a private ID far above the range the virtio specification
-  assigns (below 64 so far), so that no stock driver claims it. The device is Nunkernel's own and is not proposed
+  assigns (below 64 so far), so that no stock driver claims it. The device is Rulidot's own and is not proposed
   to OASIS or to unkernel, so the ID stays private.
 - **Queues**: 0 `requestq` (requests and room for their answers, 256 entries), 1 `eventq` (empty buffers the host
   fills with events, 64 entries), 2 `cancelq` (cancellations, 16 entries: a queue of their own, so that a full
@@ -488,7 +488,7 @@ file: only the newest mask of a file waits, so a busy device can never fill the 
 The features are the version: a later protocol adds a feature bit, and either side uses what both accepted. The
 `reserved` fields are 0 and ignored.
 
-## The host's device model (Nunkernel.Host)
+## The host's device model (Rulidot.Host)
 
 `ManagedDeviceTransport` (internal, `Devices/ManagedDevices/`) is the `IVirtioDevice`. `KernelHost` adds it to its
 `VirtioHost` before the kernel starts when `KernelOptions.ManagedDevices` is set (`VirtioHost.Add` takes devices
@@ -534,14 +534,14 @@ only then); with the graphics card both are offered, the card first.
 
 ## Public API
 
-Everything in `Nunkernel.Host`, namespace `Nunkernel.Devices` (as `IBlockDevice`, `VirtioGpu` and
+Everything in `Rulidot.Host`, namespace `Rulidot.Devices` (as `IBlockDevice`, `VirtioGpu` and
 `VirtioGpuOptions`, since `KernelOptions` and the device model use them too), but the two members of
-`LinuxMachineOptions` and `LinuxMachine` in `Nunkernel`.
+`LinuxMachineOptions` and `LinuxMachine` in `Rulidot`.
 
 ### Types
 
 ```csharp
-namespace Nunkernel.Devices;
+namespace Rulidot.Devices;
 
 /// <summary>The C# side of a character device: one object serves a node and opens its files.</summary>
 public abstract class ManagedDevice
@@ -673,7 +673,7 @@ public enum LinuxErrno { EPERM = 1, ENOENT = 2, EINTR = 4, EIO = 5, ENXIO = 6, E
 ```
 
 ```csharp
-namespace Nunkernel.Devices;
+namespace Rulidot.Devices;
 
 public sealed record ManagedDevicesOptions
 {
@@ -737,7 +737,7 @@ public sealed class ManagedDeviceNode : IAsyncDisposable
 ```
 
 ```csharp
-namespace Nunkernel;
+namespace Rulidot;
 
 public sealed record LinuxMachineOptions
 {
@@ -839,12 +839,12 @@ registered under a name), added to the sandbox's machine and, since the containe
 
 ## Testing
 
-- **Unit tests** (`tests/Nunkernel.Host.Test`), with the existing `VirtioDriver` (a C# stand-in for kwvirtio and a
+- **Unit tests** (`tests/Rulidot.Host.Test`), with the existing `VirtioDriver` (a C# stand-in for kwvirtio and a
   driver, on a `LinearMemory`) playing rlcdev: nodes announced at the first event kick, OPEN/READ/WRITE/IOCTL
   answered, a held READ answered after a CANCEL with `-EINTR` and with data, readiness events coalesced, sequence
   numbers, malformed requests (lengths, unknown handles, oversized payloads), removal with requests in flight,
   `DisposeAsync` after the last call, inline dispatch answering inside the kick.
-- **Integration tests** (`tests/Nunkernel.Test/ManagedDeviceTests.cs`): BusyBox in the base shell, on one CPU and
+- **Integration tests** (`tests/Rulidot.Test/ManagedDeviceTests.cs`): BusyBox in the base shell, on one CPU and
   on two, for the nodes at boot, their modes, owners and device numbers (`stat`), reads at an offset (`cat`, `dd
   skip=`), writes, an `_IOR` ioctl (`blockdev --getsize64`, `BLKGETSIZE64`), poll (the shell's `read -t`, which
   polls before each byte) on a node that becomes readable later and on one that never does, a `FromPipe` echo, and

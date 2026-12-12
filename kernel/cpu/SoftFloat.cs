@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Mayuki Sawatari
 using System.Numerics;
 
-namespace Nunkernel.GuestCpu;
+namespace Rulidot.GuestCpu;
 
 /// <summary>
 /// The guest's floating-point arithmetic on the bits of its numbers: every result and every flag as the

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Publishes tests/guest/Nunkernel.GuestApp with Native AOT for linux-arm64 into artifacts/guest/Nunkernel.GuestApp.Aot.
+# Publishes tests/guest/Rulidot.GuestApp with Native AOT for linux-arm64 into artifacts/guest/Rulidot.GuestApp.Aot.
 #
 # Cross-compiling needs clang and lld on the host and a sysroot of the target: this script builds one in
 # artifacts/sysroot/debian-arm64 from Debian's arm64 packages (glibc and libgcc; .NET brings its own C++ support),
@@ -40,9 +40,9 @@ if [ ! -f "$sysroot/.complete" ]; then
   echo "sysroot ready: artifacts/sysroot/debian-arm64"
 fi
 
-out="$root/artifacts/guest/Nunkernel.GuestApp.Aot"
-dotnet publish "$root/tests/guest/Nunkernel.GuestApp" -c Release \
+out="$root/artifacts/guest/Rulidot.GuestApp.Aot"
+dotnet publish "$root/tests/guest/Rulidot.GuestApp" -c Release \
   -p:PublishAot=true -p:SysRoot="$sysroot" -p:LinkerFlavor=lld \
-  -p:OutputPath="$root/artifacts/obj/Nunkernel.GuestApp.Aot/" -p:IntermediateOutputPath="$root/artifacts/obj/Nunkernel.GuestApp.Aot/obj/" \
+  -p:OutputPath="$root/artifacts/obj/Rulidot.GuestApp.Aot/" -p:IntermediateOutputPath="$root/artifacts/obj/Rulidot.GuestApp.Aot/obj/" \
   -o "$out"
-echo "published artifacts/guest/Nunkernel.GuestApp.Aot"
+echo "published artifacts/guest/Rulidot.GuestApp.Aot"

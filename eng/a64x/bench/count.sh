@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # count.sh [CHECKOUT...]: host instructions a guest instruction in the blocks' own code, for each part of kb.a64 (see
 # build.sh), with the software TLB and at a fixed offset, by each checkout's eng/a64x built in Release (default: this
-# one). The count is the engine's own (NUNKERNEL_CPU_COUNT=1, docs/guest-cpu-engine.md, Counting host instructions):
+# one). The count is the engine's own (RULIDOT_CPU_COUNT=1, docs/guest-cpu-engine.md, Counting host instructions):
 # it is the same every run, which no time is on a host that others share, so two checkouts compare by one run each.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -16,7 +16,7 @@ for checkout in "$@"; do
   for mode in "" "--fixed-offset"; do
     printf '%-28s %-12s' "$(basename "$checkout")" "${mode:-soft TLB}"
     for p in $parts ""; do
-      NUNKERNEL_CPU_COUNT=1 dotnet "$dll" $mode "$kb" $p 2>&1 >/dev/null | sed -n 's/.*code: \([0-9.]*\) a guest instruction.*/\1/p' | xargs printf ' %8s'
+      RULIDOT_CPU_COUNT=1 dotnet "$dll" $mode "$kb" $p 2>&1 >/dev/null | sed -n 's/.*code: \([0-9.]*\) a guest instruction.*/\1/p' | xargs printf ' %8s'
     done
     echo
   done

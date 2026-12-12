@@ -1,4 +1,4 @@
-# Nunkernel architecture and design decisions
+# Rulidot architecture and design decisions
 
 This document describes the implementation of milestones M0–M7 (and the precompiled kernel of M8) of the design document
 "unkernel.NET — a pure .NET unkernel: design and implementation plan", focusing on where and why it departs from the plan.
@@ -22,7 +22,7 @@ KernelHost                         … runs _start on a dedicated thread; WASI a
   │                                   kwshm (ShmDevice), kwvirtio (VirtioHost) with a graphics card (VirtioGpu, VirglRenderer)
   │                                   the kernel's CPU for guest code (KernelPart → kernel/cpu): the imports of kw_emu
   ▼
-LinuxMachine / Nunkernel.Cli       … lifecycle, console, guest programs (kwtty), port forwarding, mounts, distro images
+LinuxMachine / Rulidot.Cli       … lifecycle, console, guest programs (kwtty), port forwarding, mounts, distro images
 ```
 
 ## Upstream artifacts
@@ -56,7 +56,7 @@ carries one of its own: `eng/build-kernel.sh` builds the SMP kernel from the sam
 bundler (`kernel/tools/bundle.mjs`) makes the patch from the two. Upstream's own bundle, whose kernel has kwemu in
 it, does not run on this host (`eng/fetch-unkernel` downloads it for the parts of it that the build takes).
 
-`Nunkernel.Tools.Inspect` reports 15,398 defined functions, 83 imported functions plus the memory, 369 types, a table of 8,615 elements and 7.0 MB of code.
+`Rulidot.Tools.Inspect` reports 15,398 defined functions, 83 imported functions plus the memory, 369 types, a table of 8,615 elements and 7.0 MB of code.
 The code uses the MVP instructions, sign extension, non-trapping float-to-int conversions and bulk memory (`memory.copy` / `memory.fill`).
 It uses no SIMD, no atomics, no multi-value functions and no block types given by type index (`target_features` declares multivalue and
 reference-types, but the code does not use them). The largest functions belong to kwemu: `.La64.decode.exec` (47 KB),
@@ -157,7 +157,7 @@ given), and the request is advice: a kernel that refuses it leaves the memory as
 with it. A touched page then costs 2 MiB instead of 4 KiB: a boot that only runs `sleep` took 172 MiB of the host's
 memory instead of 163 MiB (`--mem 2048`), and the SDK benchmark, which fills 1.5 GiB, showed no difference. Where
 free memory is fragmented, the kernel may also compact it during a page fault of memory that asked (`madvise` in
-`transparent_hugepage/defrag`, the usual setting), which this host did not show. `NUNKERNEL_HUGEPAGES=0` leaves the
+`transparent_hugepage/defrag`, the usual setting), which this host did not show. `RULIDOT_HUGEPAGES=0` leaves the
 request out. Windows has nothing like it for this memory: its large pages must be
 reserved and committed in one step, are never paged out and need the privilege to lock memory, and a guarded memory
 is committed inside a larger reservation.
@@ -211,25 +211,25 @@ forward):
 - `WasmCompiler.Save` emits the same code into a `PersistedAssemblyBuilder` (.NET 9+) and writes an assembly file. A
   literal field records `WasmCompiler.GetCompilationId` (a SHA-256 of the module and of the compiler's source, see
   below); `WasmCompiler.Load` binds a loaded assembly to its module and refuses one compiled from anything else.
-- `KernelPrecompiler` (in `Nunkernel`) runs crossgen2, the SDK's ReadyToRun compiler, on that assembly against the
-  running runtime's own assemblies and `Nunkernel.Runtime`, and keeps the image in the cache directory
+- `KernelPrecompiler` (in `Rulidot`) runs crossgen2, the SDK's ReadyToRun compiler, on that assembly against the
+  running runtime's own assemblies and `Rulidot.Runtime`, and keeps the image in the cache directory
   (`kernels/kernel-<hash>.dll`, about 28 MB, or 55 MB with bounds checks), named after the compilation ID, the build
-  of `Nunkernel.Runtime` (its MVID: the image inlines its helpers), the runtime version, the platform and the
+  of `Rulidot.Runtime` (its MVID: the image inlines its helpers), the runtime version, the platform and the
   compiler options. The assembly it compiles has every function whole (`KernelAssembly.SaveAsync` with
   `splitFunctions: false`): the saved kernel assembly below is split for the JIT, and is the input only if it was
   saved whole. It takes about 11 s on 4 cores (2 s to save, 9 s for crossgen2).
 - crossgen2 must be of the running runtime's version. It is the `Microsoft.NETCore.App.Crossgen2.<rid>` package: taken
   from the NuGet packages folder when restored there, else downloaded once from nuget.org (15 MB) into the cache
-  (`KernelPrecompilerOptions`, `NUNKERNEL_CROSSGEN2` and `NUNKERNEL_NUGET_SOURCE` change where it comes from).
+  (`KernelPrecompilerOptions`, `RULIDOT_CROSSGEN2` and `RULIDOT_NUGET_SOURCE` change where it comes from).
 - crossgen2 gets `--codegenopt JitMaxLocalsToTrack=16384`. The JIT tracks (enregisters, analyses) only 1,024 locals of a
   method by default, and once it has added its own temporaries the biggest kernel functions have more: with the default
   the precompiled `kw_run` keeps almost every value on the stack, and the interpreter runs at half the speed.
-- crossgen2 also gets `--opt-cross-module:Nunkernel.Runtime`. An image's code may normally inline only code of its own
+- crossgen2 also gets `--opt-cross-module:Rulidot.Runtime`. An image's code may normally inline only code of its own
   assembly (its version bubble), so every use of a `WasmOps` helper (`select`, bit counts, rotations,
   reinterpretations) was a call through an import cell of the image and then through the runtime's stub for the
   helper, in code that is rarely recompiled: the interpreter stays in the image's code for good. With the option
   the compiler inlines the helpers and records their IL, which the runtime checks against the loaded
-  `Nunkernel.Runtime` when it prepares a method. Of 23 helpers the image called, 4 are left (the two that make traps,
+  `Rulidot.Runtime` when it prepares a method. Of 23 helpers the image called, 4 are left (the two that make traps,
   `memory.copy` and `memory.fill`); the interpreter's workloads below run 7% faster together, and the image is 1%
   smaller.
 - `KernelHost.StartAsync(precompiledKernelPath)` loads the image into a new, non-collectible `AssemblyLoadContext`:
@@ -246,7 +246,7 @@ forward):
 
 ### The saved kernel assembly
 
-The CIL `WasmCompiler.Save` writes depends only on the kernel and on the source of `Nunkernel.Runtime`, not on the
+The CIL `WasmCompiler.Save` writes depends only on the kernel and on the source of `Rulidot.Runtime`, not on the
 machine, so the repository carries it: `kernel/unkernel.cil.dll`, saved by `eng/update-kernel` (CLI
 `--save-assembly`) for a guarded memory. `LinuxMachine` loads it like a precompiled image (`KernelAssembly`) and the
 runtime JIT-compiles its methods as it would a dynamic assembly's, without the 2 s of compilation at start-up.
@@ -261,7 +261,7 @@ so without it the kernel is compiled once per CPU at each start, and with it eve
 in a load context of its own. Booting to the shell's prompt and off again takes 2.6 s on two CPUs where it took
 5.0 s, and 4.1 s on four where it took 7.2 s (one CPU on the UP kernel: 2.3 s and 3.8 s; three runs each, 4 cores).
 
-- The compilation ID hashes `WasmCompiler.CompilerSourceHash`, a SHA-256 of `Nunkernel.Runtime`'s C# sources and
+- The compilation ID hashes `WasmCompiler.CompilerSourceHash`, a SHA-256 of `Rulidot.Runtime`'s C# sources and
   project file computed by its build (an inline MSBuild task, line endings normalized), rather than the assembly's
   MVID, which changes with the Roslyn version, the paths and the line endings of a checkout. Any change to the
   runtime's source therefore makes the saved assembly stale, and the kernel is compiled at start-up as without it;
@@ -289,7 +289,7 @@ until then, and runs the decoder (65 KB of IL) for good. Until then is the first
 benchmark, since the runtime pauses tiering while methods are still being called for the first time; for this loop
 the image's code is as fast as the tier-1 code.
 
-The repository's apps run without dynamic PGO (`<TieredPGO>false</TieredPGO>` in `Nunkernel.Cli` and the Windows
+The repository's apps run without dynamic PGO (`<TieredPGO>false</TieredPGO>` in `Rulidot.Cli` and the Windows
 app; `DOTNET_TieredPGO=1` in the environment turns it on, and a host of its own decides for its process). With it
 the runtime compiles a hot precompiled method twice, the first time with instrumentation, and what the JIT then
 makes of the loop is no better for it: its listing says "optimized using Synthesized PGO", the code was 24.4 KB
@@ -299,7 +299,7 @@ base shell lose nothing (dotnet-guest-performance.md, The exec TLB, dynamic PGO 
 
 ## Task switching
 
-Upstream suspends and resumes a Wasm stack per Linux task with JSPI. Nunkernel follows section 7.2 of the design document and gives every task its own CLR thread (`TaskSwitcher`).
+Upstream suspends and resumes a Wasm stack per Linux task with JSPI. Rulidot follows section 7.2 of the design document and gives every task its own CLR thread (`TaskSwitcher`).
 
 - `wasm_switch_to(prev, next, isNew, prevDead)` registers `prev` as parked, wakes `next` and waits. With `isNew` it has a thread run
   `ret_from_fork(prev, next)`. When the caller is resumed, it returns the task that switched back to it.
@@ -327,7 +327,7 @@ Booting the base shell and powering off takes about 60 tasks on 30 threads and 4
 6.75 s). What is left of a hand-over was measured in that loop: 10 µs from the wake-up until the woken task runs,
 and 18 µs to unwind the stack of a dead task, together a tenth of the loop's time.
 
-## Host (Nunkernel.Host)
+## Host (Rulidot.Host)
 
 ### WASI
 
@@ -408,7 +408,7 @@ machine apart once nothing can touch it any more:
   host's threads, through objects the application holds), or when a thread has not unwound within the timeout (10 s;
   reported in the trace). The machine then keeps it, as every machine did before.
 
-None of it is in `Nunkernel.Runtime`, whose source the saved kernel assembly's compilation ID hashes: the host
+None of it is in `Rulidot.Runtime`, whose source the saved kernel assembly's compilation ID hashes: the host
 clears the fields through the compiled module's public types, and binds a fresh `CompiledModule` to the assembly for
 each instance. Starting and disposing machines one after another (`kw.root=base`, 256 MiB, `true` run in each, the
 saved assembly): the process held 117 MiB after the first and 134 MiB after the 24th, where it held 570 MiB after the
@@ -604,9 +604,9 @@ renderer back, reset). Its thread and GL contexts live as long as the process.
 The native library is not in the repository. `eng/fetch-virglrenderer.ps1` (or `.sh`) downloads the packages pinned in
 `eng/virglrenderer.txt` (MSYS2's CLANG64 and CLANGARM64 builds of virglrenderer 1.3.0, libepoxy and winpthreads; they
 link the UCRT and need nothing else), checks each SHA-256 and puts the DLLs with their licenses into
-`artifacts/virglrenderer/win-x64` and `win-arm64`. `Nunkernel.Host`'s project copies what is there into
+`artifacts/virglrenderer/win-x64` and `win-arm64`. `Rulidot.Host`'s project copies what is there into
 `runtimes/<rid>/native` of every output. A process loads its own architecture's library: from the directory
-`VirglDirectory` names, else from the one `NUNKERNEL_VIRGLRENDERER` names, from `runtimes/<rid>/native` of the
+`VirglDirectory` names, else from the one `RULIDOT_VIRGLRENDERER` names, from `runtimes/<rid>/native` of the
 application directory, from the application directory, or from `artifacts/virglrenderer/<rid>` of the current or the
 application directory or one of their parents (`VirtioGpu.FindRenderer` tells which). Where there is none, or the
 host has no OpenGL the renderer can use, `Preferred` gives the 2D card and `Required` none; the log says why.
@@ -624,7 +624,7 @@ program makes on it (`open`, `read`, `write`, `ioctl`, `poll`, `fsync`, `close`)
 and the `ManagedDeviceFile`s it opens. The nodes are given at boot (`ManagedDevices` in `LinuxMachineOptions`; they
 exist before init runs) or added and removed while the machine runs (`LinuxMachine.ManagedDevices`).
 
-The guest's side is a driver of the kernel Nunkernel carries (`kernel/patches/0007-*`): rlcdev
+The guest's side is a driver of the kernel Rulidot carries (`kernel/patches/0007-*`): rlcdev
 (`drivers/char/rlcdev.c`), bound to a virtio device of a private ID (`0x524c0001`) on kwvirtio. Each node is a device
 of the class `rlcdev` whose node devtmpfs makes with the host's mode and owner; each operation is a request on the
 device's request queue that the caller sleeps on, cancelled through a queue of its own when a signal comes; each open
@@ -650,11 +650,11 @@ can have.
 Until the kernel was built without kwemu, the host served kwemu's JIT here (M6: `JitHost`, which compiled the Wasm
 modules that kwemu made of hot guest code to CIL and installed them in the kernel's function table, with chaining
 by tail calls, SIMD, the guest's registers kept in kwemu's register file, and a spike of a compiler straight to
-x64, `Nunkernel.Runtime.Native`). That code is gone with kwemu; the history of the repository and
+x64, `Rulidot.Runtime.Native`). That code is gone with kwemu; the history of the repository and
 [dotnet-guest-performance.md](dotnet-guest-performance.md) have it and what it measured. The compiler's parts that
 were for kwemu's modules alone went with it: modules linked to another module's memory and table
 (`WasmCompiler.CompileLinked`), locals that mirror memory (register homes) and address bases kept for a parameter.
-What `Nunkernel.Runtime` keeps of that work is WebAssembly's own or the kernel's too: tail calls, SIMD, dispatch
+What `Rulidot.Runtime` keeps of that work is WebAssembly's own or the kernel's too: tail calls, SIMD, dispatch
 loops and the splitting of functions past the JIT's limits. Where the sections below (Performance, Next steps)
 speak of the first three, they speak of what is gone.
 
@@ -809,9 +809,9 @@ every task at a point where all of its state is in memory, so a snapshot is the 
   read-only image that nothing wrote yet). A restore with a missing data disk is refused rather than given a new one.
 - **Format.** Upstream's (`KernelSnapshot.WriteTo`): `KWSNAP1\n`, a u32 header length, a JSON header (version,
   fingerprint, CPUs, memory size, free bytes, monotonic clock, console size, input length, chunk count, disks,
-  devices, and `host: "nunkernel"`), the unread input, then each kept chunk as a u32 index and its 64 KiB,
+  devices, and `host: "rulidot"`), the unread input, then each kept chunk as a u32 index and its 64 KiB,
   little-endian. Readers ignore header fields they do not know. A snapshot resumes only on the kernel build it came
-  from, and the repository's kernel carries Nunkernel's patches, so upstream's snapshots and Nunkernel's do not
+  from, and the repository's kernel carries Rulidot's patches, so upstream's snapshots and Rulidot's do not
   cross in practice.
 
 - **Mounts** survive a restore, as upstream's (`mounts.ts`, `9p.ts`). At the consistent point every 9p session must
@@ -833,7 +833,7 @@ Departures from upstream: guest programs, port forwards and the guest's TCP conn
 Network frames, and without a mount vsock packets, queued for the guest do not make a snapshot fail as upstream's
 do: the restored machine starts without them, which is a frame lost on the network and nothing on vsock, whose
 other connections are reset. Upstream's detachable terminal sessions (`tty.ts`) and the devices
-Nunkernel has no host side for (display, input, sound, camera, serial, USB, Bluetooth) are not there either.
+Rulidot has no host side for (display, input, sound, camera, serial, USB, Bluetooth) are not there either.
 
 Measured on the 4-core container that runs the tests (Release, the precompiled kernel): a snapshot of Alpine with
 the network and vsock, 256 MiB, stores 26.6 MiB (209 MiB of free pages left out), parked and copied in 27 ms and
@@ -847,7 +847,7 @@ guest's Linux and kwemu (upstream) run CoreCLR as they are, and the host's devic
 vsock for running them and for port forwarding) carry the rest.
 
 The test programs are in `tests/guest` and the solution builds them self-contained for linux-arm64 into
-`artifacts/guest` (`Nunkernel.GuestApp`, runtime checks; `Nunkernel.GuestWeb`, an ASP.NET Core app). They run on the
+`artifacts/guest` (`Rulidot.GuestApp`, runtime checks; `Rulidot.GuestWeb`, an ASP.NET Core app). They run on the
 **Debian** distro image, which has what .NET needs (glibc, libstdc++, libgcc_s, OpenSSL); neither image has ICU, so the
 programs use invariant globalization. Alpine's base image lacks libstdc++, which the .NET host and CoreCLR link:
 linux-musl-arm64 builds run there after `apk add libstdc++` (as root, `--user root`), which the tests do not depend on.
@@ -855,7 +855,7 @@ linux-musl-arm64 builds run there after `apk add libstdc++` (as root, `--user ro
 | Test (section 12) | What runs | Result (precompiled kernel, guest JIT on) |
 |---|---|---|
 | C / BusyBox programs | the base shell, Alpine, Debian | since M4/M5 |
-| Native AOT app | `Nunkernel.GuestApp` built with Native AOT (eng/build-guest-aot.sh), 7 MB | every check passes, all of them in about 1 s |
+| Native AOT app | `Rulidot.GuestApp` built with Native AOT (eng/build-guest-aot.sh), 7 MB | every check passes, all of them in about 1 s |
 | CoreCLR Hello World | self-contained linux-arm64 app from the 9p mount | 2.2 s in the guest, 3.3 s from the host's command line |
 | `Task`, `Thread`, GC, P/Invoke | threads, Monitor, thread-local storage, tasks, channels, collections, finalizers, the large object heap, libc calls with a managed callback, exceptions from faults (null dereference), Reflection.Emit and compiled expressions, Vector128 (AdvSIMD), OpenSSL, memory-mapped files, `Process.Start` | every check passes, all of them in about 9 s |
 | `Socket` / async I/O | TCP and UDP over loopback (epoll); `HttpClient` to a server on the host through the NAT | passes |
@@ -878,8 +878,8 @@ Notes:
 ## Wayland desktop
 
 Linux GUI apps of the guest show on the host as windows of their own, one host window per app window, as with WSLg.
-The compositor (`Nunkernel.Wayland`) is platform-independent and has no UI: it hands the windows, their pixels and
-their requests to the host's app, which shows them and feeds it input. `Nunkernel.Desktop.Windows` is that app for
+The compositor (`Rulidot.Wayland`) is platform-independent and has no UI: it hands the windows, their pixels and
+their requests to the host's app, which shows them and feeds it input. `Rulidot.Desktop.Windows` is that app for
 Windows (WPF).
 
 ```text
@@ -901,7 +901,7 @@ guest has a render node (`/dev/dri/renderD128`: the graphics card with 3D, see D
 names the virtio-gpu resource behind it. It does not wait for the buffer's fence before it sends the commit: an app
 submits its rendering before it commits, and the kernel hands the host the commands before the commit's bytes.
 
-**The link** (`Nunkernel.Wayland.Link`) is wland's STREAM framing v2: records of a u32 length and a message of
+**The link** (`Rulidot.Wayland.Link`) is wland's STREAM framing v2: records of a u32 length and a message of
 self-delimiting frames (WIRE, CONN_OPEN/CLOSE, FDMSG, HANDLE_OPEN/CLOSE, COMMIT, BUFFER, FEATURE, ...; LZ4 for the
 compressed ones). `StreamLinkTransport` runs it over the vsock connection's stream. The relay connects on demand, when
 the first app does.
@@ -941,7 +941,7 @@ transfers through the relay's pipes). A protocol error ends the app's connection
 - *Frames.* Frame callbacks fire when the host's app ticks the compositor (the Windows app ticks with WPF's rendering,
   once per frame while an app waits for one).
 
-**The Windows desktop app** (`Nunkernel.Desktop.Windows`, WPF) boots Debian with the relay, kwshm and the network
+**The Windows desktop app** (`Rulidot.Desktop.Windows`, WPF) boots Debian with the relay, kwshm and the network
 (`--cpus N` on the SMP kernel: see Several CPUs) and, where the host can and `--no-gl` does not say otherwise, the
 graphics card with 3D (`VirglMode.Required`: without 3D the guest gets no card, and its init starts the relay
 without dmabufs, as before). It listens on vsock port 1023 and shows what the compositor maps:
@@ -1031,7 +1031,7 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
 
 ## Verification
 
-- `tests/Nunkernel.Runtime.Test` builds Wasm modules in C# (`WasmModuleBuilder`) and checks integer and float semantics and traps, branches that drop extra operands,
+- `tests/Rulidot.Runtime.Test` builds Wasm modules in C# (`WasmModuleBuilder`) and checks integer and float semantics and traps, branches that drop extra operands,
   `br_table`, block parameters, unreachable code, memory bounds checks, bulk memory, data segments, `call_indirect` type checks, imports, globals,
   the start function and instance isolation. The function table: its layout at a fixed address across collections, replacing an
   entry point, and indirect calls (and tail calls) with an index outside the table, into an empty table, to an empty entry and to a
@@ -1039,9 +1039,9 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
   model, a constant outside the table, code at the loop's head that every pass must run, and that the IL has no branch back to the
   table from a constant transition. Compact IL: integer compares fused with `if` and `br_if` in every branch position and shifts
   by constants, against the plain forms. Tail calls: five million in a row in constant stack space (direct, indirect, and in a function that is split), the table's type check, operands left below the arguments. Guarded memories: the reservation's layout (from `/proc/self/maps` on Linux), accesses up to the
-  last byte and above 2 GiB, saved modules, and split regions; `NUNKERNEL_TEST_GUARDED=1` runs the whole suite on code compiled
-  without bounds checks (and `NUNKERNEL_TEST_SPLIT=1` or `seq` with every function split).
-- `tests/Nunkernel.Host.Test` checks that a round robin of tasks never runs two tasks at once, that stopped and re-forked tasks unwind their
+  last byte and above 2 GiB, saved modules, and split regions; `RULIDOT_TEST_GUARDED=1` runs the whole suite on code compiled
+  without bounds checks (and `RULIDOT_TEST_SPLIT=1` or `seq` with every function split).
+- `tests/Rulidot.Host.Test` checks that a round robin of tasks never runs two tasks at once, that stopped and re-forked tasks unwind their
   stacks, and fatal errors; that the thread of a dead task or of a dropped stack (a re-forked task's, or one the kernel moved to another CPU) runs the next new task, that only so many idle threads
   are kept and that they end when the kernel stops (with the futex and with the semaphore); on Linux, that a resumed task starts on the
   processor of the task that woke it and may use all its processors afterwards; the block devices and kwsparse images; the 9p host directory backend (including that symlinks are never followed); the kwblk request protocol (synchronous and asynchronous completion,
@@ -1063,13 +1063,13 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
   in-memory overlay only until written, and the checks of disks and devices against a snapshot; a vsock connection
   kept by a snapshot only while quiet and taken over by another host with its counters, and the connections a
   restored kernel keeps.
-- `tests/Nunkernel.Wayland.Test` runs the compositor against a scripted relay (`FakeRelay`: link frames in, the
+- `tests/Rulidot.Wayland.Test` runs the compositor against a scripted relay (`FakeRelay`: link frames in, the
   events and frames that come back), without a guest: the wire and the link's frames, surfaces, xdg-shell and
   positioners, and for linux-dmabuf that the global is offered only where its buffers can be shown, the feedback
   (the relay's table on its device) and the events of older versions, the protocol errors of
   zwp_linux_buffer_params_v1, a buffer made by `create` named to the relay before its `created` event, and a GPU
   commit showing the picture read from a GPU source.
-- `tests/Nunkernel.Runtime.Test` also compiles modules linked to a host module: shared memory and table, `call_indirect`
+- `tests/Rulidot.Runtime.Test` also compiles modules linked to a host module: shared memory and table, `call_indirect`
   in both directions, separate globals, that a released module is unloaded, that the entry point of a prepared module is
   the one the runtime gives for compiled code, and that regions are compiled before the function that calls them. Every module the tests compile is also
   saved as an assembly, loaded and JIT-compiled method by method; some run from the saved assembly, and `Load` must
@@ -1083,8 +1083,8 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
   afterwards, also where only a branch out of the region leads to the read, nothing for the rest), and with random
   functions of nested blocks, loops and ifs with branches to the labels around them, in both orders and cut into
   sequences (each rule of the liveness pass left out fails one of these); the whole suite also
-  passes with every block and loop, or every few instructions, split off (`NUNKERNEL_TEST_SPLIT=1` or `seq`).
-- `tests/Nunkernel.Test` snapshots a booted machine and resumes it: a file in `/tmp`, a background job, the memory
+  passes with every block and loop, or every few instructions, split off (`RULIDOT_TEST_SPLIT=1` or `seq`).
+- `tests/Rulidot.Test` snapshots a booted machine and resumes it: a file in `/tmp`, a background job, the memory
   size and the console's shell there after a stop and a restore through the file format, with the monotonic clock
   going on from the snapshot; a machine that runs on after one and its snapshot resumed next to it; a commit that
   stops the machine, and a failed and a timed-out one that leave it running; the data disk restored twice while
@@ -1092,7 +1092,7 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
   CPUs busy at the snapshot resumed on two; and a mount with a file the console's shell holds open and works in,
   restored on its directory (and refused without it, read-only, or with one more), the file reading on, requests both
   ways, another mount next to it, the restored one unmounted, and one the guest unmounted itself left out.
-- `tests/Nunkernel.Test` boots the kernel and runs `uname -a`, `cat /proc/meminfo`, `echo`, a pipe into awk, Ctrl-C (`$?` = 130) and `poweroff`
+- `tests/Rulidot.Test` boots the kernel and runs `uname -a`, `cat /proc/meminfo`, `echo`, a pipe into awk, Ctrl-C (`$?` = 130) and `poweroff`
   on the console; runs guest programs (output, exit codes, stdin, signals, timeouts, streaming, guest ports); mounts host directories
   read-write and read-only; keeps a file on the data disk
   across boots; reaches a host server through the NAT; boots Alpine from its distro image; checks that a workload
@@ -1118,7 +1118,7 @@ API waits for the guest's kwtty server instead, which is up once the guest has b
 
 Indicative numbers on a 4-core Linux x64 container, .NET 11 runtime, Release build.
 
-| | Nunkernel `--precompile` | Nunkernel | Upstream (Node.js 24) |
+| | Rulidot `--precompile` | Rulidot | Upstream (Node.js 24) |
 |---|---|---|---|
 | Preparing the kernel | 40 ms to load the image (11 s to build it, once) | about 2 s to compile it to CIL | — |
 | Kernel start to `/init` (kernel time) | about 0.22 s | about 0.65–0.8 s | about 0.05 s |
@@ -1158,7 +1158,7 @@ median, measured with the SIMD helpers): awk 0.78 of the time (a third of its mo
 1.04, sort 0.99, md5sum 0.89 and gzip 1.03, the last four within the runs' spread (±16%).
 
 Guest workloads in the base shell (seconds of guest time, `time` in the guest; the three columns with the guest JIT
-are medians of four runs taken in turns, Nunkernel's two without it of three; Upstream `--no-jit` is from an earlier
+are medians of four runs taken in turns, Rulidot's two without it of three; Upstream `--no-jit` is from an earlier
 session, medians of three runs or one run; this container's timings vary by ±10% from run to run and drift by as
 much within minutes, and between sessions). The default is the kernel that the JIT compiles, its huge functions
 split; whole, it took 1.29, 4.8, 2.2, 0.21 and 1.6 s with the guest JIT in the same rounds, and 4.2, 34.9, 11.8,
@@ -1384,7 +1384,7 @@ Performance:
   CPUs). Sharing compiled code between CPUs is kwemu's to do: the host sees different modules. What the host could
   still do: ending the threads of CPUs that wait in the kernel when the session ends (they stay parked until
   the process exits), and waits on Windows by address (`WaitOnAddress`) in place of the table
-  (`NUNKERNEL_PORTABLE_WAITS=1` runs the table's waits on Linux too, which is how that path is tested).
+  (`RULIDOT_PORTABLE_WAITS=1` runs the table's waits on Linux too, which is how that path is tested).
 
 Features:
 

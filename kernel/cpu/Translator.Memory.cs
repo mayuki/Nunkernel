@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Mayuki Sawatari
-using static Nunkernel.GuestCpu.Asm;
+using static Rulidot.GuestCpu.Asm;
 
-namespace Nunkernel.GuestCpu;
+namespace Rulidot.GuestCpu;
 
 // System instructions, the atomic and exclusive accesses, and the loads and stores of FP and SIMD registers.
 internal unsafe sealed partial class Translator

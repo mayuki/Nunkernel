@@ -3,10 +3,10 @@ From: Claude <noreply@anthropic.com>
 Date: Thu, 10 Dec 2026 17:14:21 +0000
 Subject: [PATCH] kernel: rlcdev, character devices served by the host
 
-Nunkernel's change to unkernel's Linux patches, for the kernel Nunkernel
+Rulidot's change to unkernel's Linux patches, for the kernel Rulidot
 carries.
 
-Nunkernel lets a .NET application serve character devices to the guest
+Rulidot lets a .NET application serve character devices to the guest
 (ManagedDevices: /dev/NAME, whose file operations its C# code answers).
 The guest's side is a driver for a virtio device of a private ID on
 kwvirtio, the transport to the host: drivers/char/rlcdev.c, its wire
@@ -14,7 +14,7 @@ format in include/uapi/linux/virtio_rlcdev.h, and CONFIG_RLCDEV=y in
 kw_defconfig. The patch is the last of the series, after kw_defconfig.
 
 A host that offers no such device (unkernel's JavaScript host, or
-Nunkernel without managed devices) registers nothing, and the driver
+Rulidot without managed devices) registers nothing, and the driver
 does nothing: the kernel is the same as before for it.
 ---
  kernel/patches/linux/series                   |    1 +

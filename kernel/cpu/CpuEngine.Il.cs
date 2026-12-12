@@ -4,9 +4,9 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Reflection.Emit;
 using System.Runtime.InteropServices;
-using Fc = Nunkernel.GuestCpu.Translator.Fc;
+using Fc = Rulidot.GuestCpu.Translator.Fc;
 
-namespace Nunkernel.GuestCpu;
+namespace Rulidot.GuestCpu;
 
 /// <summary>What the engine makes a block of guest code into.</summary>
 public enum CpuBackend
@@ -42,8 +42,8 @@ public sealed unsafe partial class CpuEngine
     private long _ilBlocks;
     private const long IlBlocksMost = 1 << 18;
     private ulong _lastMissPc = ulong.MaxValue, _lastMissAddress;
-    // (diagnostics: NUNKERNEL_CPU_TIMES=1 times the blocks' code apart from the engine's own work between them)
-    private static readonly bool s_times = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_TIMES") == "1";
+    // (diagnostics: RULIDOT_CPU_TIMES=1 times the blocks' code apart from the engine's own work between them)
+    private static readonly bool s_times = Environment.GetEnvironmentVariable("RULIDOT_CPU_TIMES") == "1";
     internal long BlockTicks;
 
     /// <summary>Diagnostics: the ways out of blocks made as CIL, by reason.</summary>
@@ -55,8 +55,8 @@ public sealed unsafe partial class CpuEngine
     private int _ilGeneration;
     private long _ilStretches, _ilInstalled, _ilPendingHits;
     private readonly Block _notMade = new(); // (what LookupOrMake gives for code that is not made yet)
-    // (diagnostics: NUNKERNEL_CPU_IL_STRETCH=n has the interpreter run at least n instructions of code not made yet)
-    private static readonly int s_stretch = int.TryParse(Environment.GetEnvironmentVariable("NUNKERNEL_CPU_IL_STRETCH"), out int n) ? n : 0;
+    // (diagnostics: RULIDOT_CPU_IL_STRETCH=n has the interpreter run at least n instructions of code not made yet)
+    private static readonly int s_stretch = int.TryParse(Environment.GetEnvironmentVariable("RULIDOT_CPU_IL_STRETCH"), out int n) ? n : 0;
 
     /// <summary>In a page's counts (PageCode.Heat): a block of the page starts here.</summary>
     private const ushort BlockThere = 0xFFFF;
@@ -118,7 +118,7 @@ public sealed unsafe partial class CpuEngine
     // the code of its blocks again (and a block of straight-line code is in the region of every block that leads
     // to it), which the JIT costs three times as much for code that is warm only (in a session of Node.js 329 MB
     // of CIL for 105, the JIT's 117 s for 48, and the session 62 s for 40). Entered so often (IlTranslator.Promotes:
-    // NUNKERNEL_CPU_IL_PROMOTE) its method leaves to ask for its region, which the JIT compiles in the background
+    // RULIDOT_CPU_IL_PROMOTE) its method leaves to ask for its region, which the JIT compiles in the background
     // and which then takes the place of its code: the cells and the jump cache that lead to it lead there.
 
     private long _ilPromoted;
@@ -237,7 +237,7 @@ public sealed unsafe partial class CpuEngine
 
     /// <summary>
     /// The JIT's threads for blocks compiled in the background, for every engine of the process: all the cores but
-    /// one, one to four (<c>NUNKERNEL_CPU_IL_THREADS</c>: another number). A JIT's compile is a millisecond of one core.
+    /// one, one to four (<c>RULIDOT_CPU_IL_THREADS</c>: another number). A JIT's compile is a millisecond of one core.
     /// </summary>
     private static class IlCompiler
     {
@@ -250,7 +250,7 @@ public sealed unsafe partial class CpuEngine
         {
             // (three on this study's host of four cores: Node.js's session took 39 s for 43 with two, 1 for 2 for the
             // shell's workloads' first round)
-            int threads = int.TryParse(Environment.GetEnvironmentVariable("NUNKERNEL_CPU_IL_THREADS"), out int n) && n > 0 ? n : Math.Clamp(Environment.ProcessorCount - 1, 1, 4);
+            int threads = int.TryParse(Environment.GetEnvironmentVariable("RULIDOT_CPU_IL_THREADS"), out int n) && n > 0 ? n : Math.Clamp(Environment.ProcessorCount - 1, 1, 4);
             for (int i = 0; i < threads; i++)
                 new Thread(Work) { IsBackground = true, Name = "CIL blocks" }.Start();
             return [];

@@ -37,7 +37,7 @@ commit=$(sed -n '/^  "kernel": {/,/^  }/s/.*"commit": "\([0-9a-f]\{40\}\)".*/\1/
 repo="${UNKERNEL_REPO:-$(sed -n 's/.*"upstream": "\(.*\)".*/\1/p' "$manifest")}"
 [[ -n "$commit" && -n "$repo" ]] || { echo "upstream/manifest.json: no kernel.commit (40 hex digits) or upstream" >&2; exit 1; }
 
-# Upstream at the commit, as it is there (vendor/ is ignored by its .gitignore and stays), then Nunkernel's patches
+# Upstream at the commit, as it is there (vendor/ is ignored by its .gitignore and stays), then Rulidot's patches
 if [[ ! -e "$src/.git" ]]; then
   mkdir -p "$src"
   git -C "$src" init -q
@@ -61,7 +61,7 @@ done
 ksrc="$src/vendor/src/linux-wasm-kernel"
 series=$(cd "$src/kernel/patches/linux" && cat series $(cat series) | sha256sum | cut -d' ' -f1)
 if [[ -e "$ksrc/.git" ]] && git -C "$ksrc" rev-parse -q --verify kw-arm64-user >/dev/null &&
-  [[ "$(git -C "$ksrc" config --get nunkernel.series || true)" != "$series" ]]; then
+  [[ "$(git -C "$ksrc" config --get rulidot.series || true)" != "$series" ]]; then
   echo "the Linux tree in $ksrc was made from another patch series: applying this commit's again"
   git -C "$ksrc" reset -q --hard
   git -C "$ksrc" -c advice.detachedHead=false checkout -q --detach
@@ -82,7 +82,7 @@ llvm-ar rcsD "$work/kw_emu/up/libkw_emu.a" "$work/kw_emu/up/kw_emu.o"
 llvm-ar rcsD "$work/kw_emu/smp/libkw_emu.a" "$work/kw_emu/smp/kw_emu.o"
 # The build's number in the kernel's banner (#<12 hex digits>, which a snapshot is matched against). Upstream
 # makes it of the kernel tree and of kwemu's sources, which are not in this kernel: here it is made of upstream's
-# commit, Nunkernel's patches to it, the Linux patch series, the wasm-ld patches, the compiler and the kernel's
+# commit, Rulidot's patches to it, the Linux patch series, the wasm-ld patches, the compiler and the kernel's
 # end, so that it is another than that of a kernel with kwemu from the same commit, and the same for the same
 # sources
 export KBUILD_BUILD_VERSION="${KBUILD_BUILD_VERSION:-$({
@@ -95,7 +95,7 @@ export KBUILD_BUILD_VERSION="${KBUILD_BUILD_VERSION:-$({
 } | sha256sum | cut -c1-12)}"
 (cd "$src" && export KWEMU="$work/kw_emu/up/libkw_emu.a" KWEMU_SMP="$work/kw_emu/smp/libkw_emu.a" &&
   kernel/build.sh kernel && kernel/build.sh smp)
-git -C "$ksrc" config nunkernel.series "$series"
+git -C "$ksrc" config rulidot.series "$series"
 vmlinux="$src/vendor/build/kernel/vmlinux32.wasm"
 smp="$src/vendor/build/kernel-smp/vmlinux32.wasm"
 
@@ -140,7 +140,7 @@ EOF
 
 # Upstream's bundler puts them into the new kernel as they are (the initramfs and the template are gzipped
 # already), and adds the patch that turns the UP kernel into the SMP kernel (unkernel.kernel.smp.kwpatch, which
-# Nunkernel applies for several CPUs). It refuses kernels that are not the two builds of one tree. The release
+# Rulidot applies for several CPUs). It refuses kernels that are not the two builds of one tree. The release
 # bundle's own patch is left out: it fits only the kernel it was made from.
 node "$src/kernel/tools/bundle.mjs" "$vmlinux" "$parts/initrd" -o "$out" --no-gzip --cmdline "$(cat "$parts/cmdline")" \
   --datadisk "$parts/datadisk" --smp "$smp" --smp-patch "$work/up.kwpatch"

@@ -10,7 +10,7 @@ the host's side with kwemu left in place for what the engine does not run, then 
 everything itself (The engine alone, below), and now the only CPU of a kernel that is built without kwemu (A kernel
 without kwemu, below). What was built for the way there, and is named in the sections before those two, is gone
 again with kwemu: the option `--cpu-native` (the CLI takes and ignores it), the rewriting of a kernel with kwemu
-as it is loaded (`KernelCpuHooks`), kwemu's interpreter behind the blocks (`NUNKERNEL_CPU_KWEMU=1`), and on the
+as it is loaded (`KernelCpuHooks`), kwemu's interpreter behind the blocks (`RULIDOT_CPU_KWEMU=1`), and on the
 host's side kwemu's JIT, which the comparisons are with.
 
 ## In short
@@ -18,7 +18,7 @@ host's side kwemu's JIT, which the comparisons are with.
 - **The .NET SDK workload runs four times as fast** as with kwemu's JIT (160–165 s to 37–45 s for the
   benchmark script; a compiler run 10.6 s to 2.4 s; `dotnet build` 48 s to 11 s), and shell workloads 3 to 4
   times (1.7 times where the kernel does most of the work). Against kwemu's interpreter alone it is 10 to 20
-  times. On the study's host QEMU's user mode took 120 s for the script, Nunkernel with kwemu 154 s and the x64
+  times. On the study's host QEMU's user mode took 120 s for the script, Rulidot with kwemu 154 s and the x64
   SDK on the host itself 6.8 s; by the same proportion the engine is at about three times QEMU's speed and six
   times the native time (not measured side by side).
 - **Node.js and a browser gain as much or more.** A script of Node.js 22 (its start, plain JavaScript, npm,
@@ -62,7 +62,7 @@ host's side kwemu's JIT, which the comparisons are with.
   under QEMU's user mode, where it computes what the x64 back end computes, in 2 to 4 host instructions a guest
   instruction for x64's 3 to 5 on the harness's kernels and 3.7 for 5.2 on a run of Node.js. On an arm64
   machine it has run on Windows on Arm; nothing was timed there.
-- **The same engine with its blocks made as CIL for RyuJIT** (`NUNKERNEL_CPU_BACKEND=il`, and wherever the engine
+- **The same engine with its blocks made as CIL for RyuJIT** (`RULIDOT_CPU_BACKEND=il`, and wherever the engine
   makes no machine code of its own: Blocks made as CIL, below) runs hot loops within a tenth or two of the machine
   code, regions of a loop's blocks faster, but a block costs 0.4 ms to make, a hundred times as much: so kwemu
   interprets code first, and hot blocks are compiled in regions in the background. Under the kernel that takes
@@ -150,7 +150,7 @@ any store costs. A JIT in the guest that writes its code through one mapping and
 does, is covered because both mappings are the same page of memory.
 
 **Exactness.** Whatever the engine runs it runs as the architecture says, and what its blocks cannot they leave
-to an interpreter: the engine's own (The engine alone, below), and before that, or with `NUNKERNEL_CPU_KWEMU=1`,
+to an interpreter: the engine's own (The engine alone, below), and before that, or with `RULIDOT_CPU_KWEMU=1`,
 kwemu's:
 
 - An instruction without a translation ends its block; the interpreter runs it (and its neighbours without
@@ -544,7 +544,7 @@ A change to the translator that gives a few percent cannot be seen in a time on 
 benchmarks without a kernel (`eng/a64x/bench`), takes 1.4 s of nothing but CPU, and in twelve runs each part's
 time in the faster half of the runs was 3 to 28% above its best, the slowest run's 32 to 144%. The hosts have
 no hardware counters either (`perf stat` says `<not supported>`). So generated code counts for itself
-(`NUNKERNEL_CPU_COUNT=1`, `CpuEngineOptions.CountHostInstructions`): the assembler counts the instructions it
+(`RULIDOT_CPU_COUNT=1`, `CpuEngineOptions.CountHostInstructions`): the assembler counts the instructions it
 writes, and each stretch of a block adds to a counter how many its own code has, by three instructions that are
 not counted and leave the host's flags alone. What is written aside for what rarely happens (a miss, a
 saturation) is not counted, and an instruction that a taken forward jump skips is. A disassembler's count of
@@ -589,7 +589,7 @@ V8's code keeps its values in the argument registers, .NET's in x8 to x11, and t
 x8, x9, x19, x20, x2, x10) were chosen on the SDK script. With its own nine the Node.js script takes 4.40 host
 instructions for 4.64 (5.1% fewer), the SDK script 5.09 for 5.13 (0.9%), and the SDK script with Node's nine
 5.55 (8.1% more). So the choice is made **for each address space** (`CpuEngineOptions.AdaptRegisters`, on under
-the kernel; `NUNKERNEL_CPU_ADAPT=0` for one choice as before):
+the kernel; `RULIDOT_CPU_ADAPT=0` for one choice as before):
 
 - A register map is a choice of registers with its own ways into generated code and out of it (they load and
   store just those registers). A page's code is made for a map, and again for every other map it runs under:
@@ -619,7 +619,7 @@ host instructions for 4.857.
 ### The hot blocks
 
 What a second pass over the code that stays hot could gain was measured before one was built: a profile's samples
-laid on the blocks of the code cache (`NUNKERNEL_CPU_DUMP`), and for one run counters in generated code. Nine
+laid on the blocks of the code cache (`RULIDOT_CPU_DUMP`), and for one run counters in generated code. Nine
 tenths of generated code's time is in 8,200 of the 1.3 M blocks, 4.9 MB of code. Those blocks:
 
 - **are short**: 20 guest instructions on average. Of their instructions 27% are loads, 13% stores, 14%
@@ -679,8 +679,8 @@ how well a block is translated.
   register file has its map changed by what runs, computes the same and takes fewer host instructions, and a
   second address space that runs the same page at another address takes that map with its first block. The
   unit tests and the random tests against Unicorn also pass with the map looked at every few dozen
-  instructions (`NUNKERNEL_CPU_ADAPT=1 NUNKERNEL_CPU_ADAPT_AFTER=20`), and with the count on.
-- **Without Unicorn** (`tests/Nunkernel.GuestCpu.Test`): the same random tests replayed against the digests of
+  instructions (`RULIDOT_CPU_ADAPT=1 RULIDOT_CPU_ADAPT_AFTER=20`), and with the count on.
+- **Without Unicorn** (`tests/Rulidot.GuestCpu.Test`): the same random tests replayed against the digests of
   runs that Unicorn agreed with (also as a CPU among several runs them: `--shared`), and small programs for what
   the engine does where it stops: the budget, hand-backs, faults, the monitor, jumps to code not made yet (which
   leave once, for the block and the link together), code that changes (also where the
@@ -695,7 +695,7 @@ how well a block is translated.
 - **Several CPUs** (`SeveralCpusTests`): two engines on one memory in two threads count together with LDADD, with
   a loop of LDXR and STXR, with CAS and with LDSET, and lose nothing; code that one announces is made again by the
   other, also while the other runs it in a loop that never leaves generated code.
-- **Under the kernel** (`tests/Nunkernel.Test/GuestCpuTests.cs`): a shell workload against kwemu's interpreter,
+- **Under the kernel** (`tests/Rulidot.Test/GuestCpuTests.cs`): a shell workload against kwemu's interpreter,
   processes on two CPUs against one, and CoreCLR's runtime checks (threads, tasks, GC, exceptions, its JIT, SIMD,
   crypto, files, processes, sockets) on one CPU and on two.
 - **Whole programs against kwemu** (by hand, with the scripts of `eng/a64x/bench`): every step of the Node.js
@@ -731,7 +731,7 @@ The translated code is the same bytes on Windows as on Linux. What differs is ar
   shadow stacks are on, generated code has no call and no return of its own: a guest call is a jump, a guest return
   goes through the jump cache as any indirect branch does, and an access that missed the TLB tells the engine which
   one it is in a register, not by a return address. The kernel's log says so when it starts the engine. What that
-  costs was measured on Linux, where `NUNKERNEL_CPU_CALLRET=0` asks for the same code: the Node.js script takes
+  costs was measured on Linux, where `RULIDOT_CPU_CALLRET=0` asks for the same code: the Node.js script takes
   9.9 s for 8.9 (9.7 to 10.1 in four runs, for 8.4 to 9.3), a tenth more, and its step with the most calls, `npm
   ls`, a fifth more (3.3 to 3.5 s for 2.5 to 2.9). `<CETCompat>false</CETCompat>` in the project of the executable turns shadow stacks off for the
   process, and the engine then pairs calls with returns as on Linux; the CLI's project does not set it, since it
@@ -752,15 +752,15 @@ ran with `--cpu-native`, with host calls and without, and with kwemu's JIT, and 
 steps with `node` what they print on Linux, several times as fast as with kwemu's JIT there too, and its two
 steps with `npm` an error (npm's tree has links, which the mount does not show through Wine's files). The
 engine made 75 MiB of code in that run, so its cache was committed in many steps. Wine has no shadow stacks, and
-says so when asked for the policy: what a process with one runs was run as code (`NUNKERNEL_CPU_CALLRET=0`, and a
+says so when asked for the policy: what a process with one runs was run as code (`RULIDOT_CPU_CALLRET=0`, and a
 test that no block then holds a call or a return of the host's), not under a shadow stack.
 
 To run that again: the win-x64 build of the .NET runtime unpacked somewhere, and `wine64 <there>/dotnet.exe
-Nunkernel.GuestCpu.Test.dll` in the test's output directory (`Nunkernel.Test.dll -class "*GuestCpuTests"` and
-`Nunkernel.Cli.dll` likewise, with `NUNKERNEL_CACHE_DIR` set to the cache as Wine names it, `Z:\...`; Ubuntu's Wine
+Rulidot.GuestCpu.Test.dll` in the test's output directory (`Rulidot.Test.dll -class "*GuestCpuTests"` and
+`Rulidot.Cli.dll` likewise, with `RULIDOT_CACHE_DIR` set to the cache as Wine names it, `Z:\...`; Ubuntu's Wine
 wants `/run/user/<uid>` to exist).
 
-*With Windows' convention on Linux itself.* With `CpuEngineOptions.WindowsAbi` (`NUNKERNEL_CPU_ABI=windows`) the
+*With Windows' convention on Linux itself.* With `CpuEngineOptions.WindowsAbi` (`RULIDOT_CPU_ABI=windows`) the
 engine has its Windows entry and exit on any system, entered through a few instructions that turn the caller's
 convention into Windows' and that look, when generated code comes back, whether RSI, RDI and XMM6 to XMM15 hold
 what they held (with the instruction that puts XMM7 back taken out, the tests that shift bytes by a register fail
@@ -770,9 +770,9 @@ kernel, and the Node.js script, which prints what it prints otherwise.
 
 Left for a Windows machine: Windows itself where Wine stood in for it, and a process that has a shadow stack
 (that the policy reads as on, and that nothing in generated code then trips it). On one, the same tests say:
-`dotnet run --project tests/Nunkernel.GuestCpu.Test -c Release`, `dotnet run --project tests/Nunkernel.Test -c
+`dotnet run --project tests/Rulidot.GuestCpu.Test -c Release`, `dotnet run --project tests/Rulidot.Test -c
 Release -- -class "*GuestCpuTests"`, and then the CLI with `--cpu-native -v`. The desktop app
-(`Nunkernel.Desktop.Windows`) takes `--cpu-native` too: its log says that guest code runs on the engine, and
+(`Rulidot.Desktop.Windows`) takes `--cpu-native` too: its log says that guest code runs on the engine, and
 whether the process has a shadow stack, when the guest is up, and what the engine did when the app closes; the
 `counters` of its control pipe have the engine's among them. (Built here, for Windows; not run: it is a WPF
 app.)
@@ -780,28 +780,28 @@ app.)
 ### Diagnostics
 
 `-v` says what runs the guest's code, once the machine has started and again at the end: `[host] guest code: the
-guest CPU engine, x64 code` (or `arm64 code`, or `arm64 code on an emulated CPU (NUNKERNEL_CPU_HOST)`), and without
+guest CPU engine, x64 code` (or `arm64 code`, or `arm64 code on an emulated CPU (RULIDOT_CPU_HOST)`), and without
 the engine `kwemu's JIT, compiled to CIL` (or `to machine code`) or `kwemu's interpreter`. It is what runs, not
 what was asked for: `--cpu-native` on a host without an engine says kwemu's JIT, under the line that says why.
 The desktop app logs the same line, and `LinuxMachine.GuestCodeRunner` is where both have it from. `-v` also
-prints the engine's counters at the end. `NUNKERNEL_CPU_UNTRANSLATED=file` writes every instruction word the
+prints the engine's counters at the end. `RULIDOT_CPU_UNTRANSLATED=file` writes every instruction word the
 interpreter was called for and how often (and `file.handback`: the translated instructions handed back);
-`NUNKERNEL_CPU_DUMP=prefix` the generated code and its blocks, for a profiler's samples;
-`NUNKERNEL_CPU_MAP`, `NUNKERNEL_CPU_TLB`, `NUNKERNEL_CPU_GROUPS=0`, `NUNKERNEL_CPU_CACHE_MB` and
-`NUNKERNEL_CPU_HUGEPAGES=0` try other register maps, TLB sizes, no access groups, another code cache and small
-pages; `NUNKERNEL_CPU_COUNT=1` has generated code count its host instructions (Counting host instructions,
-above) and `NUNKERNEL_CPU_COUNT=kinds`, on the arm64 back end, also by what they are for, with the accesses that
-were not at a multiple of their size (`NUNKERNEL_CPU_ALIGNED=0`: no look assumes that they are),
-`NUNKERNEL_CPU_ADAPT=0` leaves every address space the first register map, and `NUNKERNEL_CPU_ADAPT_AFTER`
-and `NUNKERNEL_CPU_ADAPT_BLOCKS` say after how many instructions a map is looked at and how many blocks a new
-address space waits for; `NUNKERNEL_CPU_ARM64_REGION_KB` and `NUNKERNEL_CPU_ARM64_REACH_KB` give the arm64 back
+`RULIDOT_CPU_DUMP=prefix` the generated code and its blocks, for a profiler's samples;
+`RULIDOT_CPU_MAP`, `RULIDOT_CPU_TLB`, `RULIDOT_CPU_GROUPS=0`, `RULIDOT_CPU_CACHE_MB` and
+`RULIDOT_CPU_HUGEPAGES=0` try other register maps, TLB sizes, no access groups, another code cache and small
+pages; `RULIDOT_CPU_COUNT=1` has generated code count its host instructions (Counting host instructions,
+above) and `RULIDOT_CPU_COUNT=kinds`, on the arm64 back end, also by what they are for, with the accesses that
+were not at a multiple of their size (`RULIDOT_CPU_ALIGNED=0`: no look assumes that they are),
+`RULIDOT_CPU_ADAPT=0` leaves every address space the first register map, and `RULIDOT_CPU_ADAPT_AFTER`
+and `RULIDOT_CPU_ADAPT_BLOCKS` say after how many instructions a map is looked at and how many blocks a new
+address space waits for; `RULIDOT_CPU_ARM64_REGION_KB` and `RULIDOT_CPU_ARM64_REACH_KB` give the arm64 back
 end's cache smaller regions and its jumps a shorter reach, so that veneers are made without gigabytes of code
-(`-v` counts them); `NUNKERNEL_CPU_CALLRET=0` has generated code make no calls of the host's (as where the host has a shadow
-stack) and `NUNKERNEL_CPU_ABI=windows` has the engine entered by Windows' convention on another system (The
-engine on Windows, above); `NUNKERNEL_CPU_SPACES` how many address spaces are remembered (0: none, the engine as it was),
-`NUNKERNEL_CPU_SPACE_FIRST` and `NUNKERNEL_CPU_SPACE_TURNS` for how many turns a page is brought back without
-being asked for, at first and at most, and `NUNKERNEL_CPU_SPACE_ENTRIES` how many pages of a kind at most.
-`NUNKERNEL_CPU_BACKEND=il` has the engine make its blocks as CIL for the runtime's JIT (Blocks made as CIL, below).
+(`-v` counts them); `RULIDOT_CPU_CALLRET=0` has generated code make no calls of the host's (as where the host has a shadow
+stack) and `RULIDOT_CPU_ABI=windows` has the engine entered by Windows' convention on another system (The
+engine on Windows, above); `RULIDOT_CPU_SPACES` how many address spaces are remembered (0: none, the engine as it was),
+`RULIDOT_CPU_SPACE_FIRST` and `RULIDOT_CPU_SPACE_TURNS` for how many turns a page is brought back without
+being asked for, at first and at most, and `RULIDOT_CPU_SPACE_ENTRIES` how many pages of a kind at most.
+`RULIDOT_CPU_BACKEND=il` has the engine make its blocks as CIL for the runtime's JIT (Blocks made as CIL, below).
 
 ## Where the time went under kwemu, and why
 
@@ -829,12 +829,12 @@ cycles per guest instruction in compiled modules, a host that is front-end bound
 modules at 190 host instructions, and every change that bought fewer transfers with more code lost
 (`.agents/kwemu.md` and `.agents/a64/performance.md` in unkernel).
 
-These are not flaws of kwemu's or of Nunkernel's compiler. They follow from where kwemu runs. It is linked into the
+These are not flaws of kwemu's or of Rulidot's compiler. They follow from where kwemu runs. It is linked into the
 kernel, so it is Wasm, and the only code it can make is more Wasm: structured control flow and no jump to an
 address, registers that are locals of one function, a memory access that is a dozen instructions of TLB lookup, and
 a host that must compile each module as a whole before any of it runs. kwemu was built for a browser, where nothing
-else is possible and where the engine compiles a module in a fraction of a millisecond. Nunkernel is not in a
-browser. It can make machine code (the performance branch's `Nunkernel.Runtime.Native` does), and it sees the
+else is possible and where the engine compiles a module in a fraction of a millisecond. Rulidot is not in a
+browser. It can make machine code (the performance branch's `Rulidot.Runtime.Native` does), and it sees the
 guest's memory directly. What it has not done so far is use that for the guest's instructions themselves instead of
 for kwemu's Wasm translation of them.
 
@@ -846,10 +846,10 @@ host of the other measurements (4 cores of a Xeon at 2.3 GHz in a virtual machin
 `build --no-incremental` and the built app (`eng/a64x/bench/sdk-bench.sh`), with the linux-arm64 SDK 10.0.405 and
 the guest's .NET in invariant globalization mode.
 
-- **Nunkernel** at 3a5be5b (the performance branch's head): `--distro debian --mem 2048 --precompile`, the SDK
+- **Rulidot** at 3a5be5b (the performance branch's head): `--distro debian --mem 2048 --precompile`, the SDK
   mounted over 9p.
 - **QEMU user mode**: `qemu-aarch64-static` through binfmt_misc in a chroot of the same Debian root (the release's
-  `debian.erofs`, unpacked), pinned to one CPU so that the guest's .NET sees one, as in Nunkernel. The system calls
+  `debian.erofs`, unpacked), pinned to one CPU so that the guest's .NET sees one, as in Rulidot. The system calls
   are the host kernel's own, and the guest's memory is the host's at a fixed offset.
 - **QEMU system mode**: `qemu-system-aarch64 -M virt -cpu neoverse-n1 -accel tcg,thread=single -smp 1 -m 2048`
   booting Debian 13's arm64 cloud image (Linux 6.12) and running the script in a chroot of the same Debian root on a
@@ -860,14 +860,14 @@ One run each, seconds:
 
 | | `--version` | csc (three runs) | The program | `new` | `restore` | `build` | `build --no-incremental` | The app | Whole script |
 |---|---|---|---|---|---|---|---|---|---|
-| Nunkernel | 1.70 | 11.8, 10.3, 10.5 | 0.52, 0.51 | 10.6 | 18.1 | 45.2 | 44.8 | 0.35 | 154 |
-| Nunkernel `--no-jit` | 1.91 | 14.7, 14.1, 14.5 | 0.72, 0.75 | 12.4 | 20.6 | 57.1 | 56.8 | 0.48 | 194 |
+| Rulidot | 1.70 | 11.8, 10.3, 10.5 | 0.52, 0.51 | 10.6 | 18.1 | 45.2 | 44.8 | 0.35 | 154 |
+| Rulidot `--no-jit` | 1.91 | 14.7, 14.1, 14.5 | 0.72, 0.75 | 12.4 | 20.6 | 57.1 | 56.8 | 0.48 | 194 |
 | QEMU, user mode | 1.66 | 8.3, 8.7, 9.3 | 1.03, 1.14 | 8.4 | 15.9 | 33.1 | 31.7 | 0.64 | 120 |
 | QEMU, system mode | 2.48 | 12.8, 11.8, 12.3 | 1.31, 1.29 | 10.8 | 15.5 | 42.8 | 44.4 | 0.97 | 157 |
 | Native x64 | 0.07 | 0.50–0.59 | 0.03–0.05 | 0.46 | 0.90 | 1.8 | 1.8 | 0.02 | 6.8 |
 
 QEMU is no faster. In system mode, which is the like-for-like comparison (a software MMU, one CPU), the script takes
-what it takes in Nunkernel, and a short program takes two to three times as long. User mode, which has no MMU to
+what it takes in Rulidot, and a short program takes two to three times as long. User mode, which has no MMU to
 emulate and runs system calls natively, is 1.3 times as fast on the SDK's commands and half as fast on a hello world,
 since every process starts with an empty translation cache.
 
@@ -937,9 +937,9 @@ every emulator; the times are the program's own (`clock_gettime` around each ker
 | a64x, memory at a fixed offset | 0.78–1.00 s | 1.3–1.7 | 0.27–0.34 ns |
 | a64x, software TLB | 1.06–1.19 s | 1.8–2.0 | 0.36–0.41 ns |
 | QEMU, user mode | 1.60–1.87 s | 2.7–3.2 | 0.55–0.64 ns |
-| Nunkernel, kwemu's JIT (the second and the first run of a boot) | 2.09, 2.37 s | 3.5, 4.0 | 0.71, 0.81 ns |
+| Rulidot, kwemu's JIT (the second and the first run of a boot) | 2.09, 2.37 s | 3.5, 4.0 | 0.71, 0.81 ns |
 | QEMU, system mode (two runs) | 2.50, 2.61 s | 4.2, 4.4 | 0.85, 0.89 ns |
-| Nunkernel `--no-jit`, kwemu's interpreter (one run) | 8.73 s | 14.8 | 2.98 ns |
+| Rulidot `--no-jit`, kwemu's interpreter (one run) | 8.73 s | 14.8 | 2.98 ns |
 
 The host's timings vary by 10–15% between runs, as in the other documents; three variants of the prototype are
 inside that and say nothing either way: NZCV taken as dead across calls and returns (0.82–0.87 s), calls and
@@ -963,8 +963,8 @@ no cache. Milliseconds per pass (three runs of sixteen passes, or as said):
 | Native x64 | 1.0–3.6 | 0.5 | 0.4 | 0.4–0.5 | 0.11 s |
 | a64x, fixed offset | 168–201 | 17–20 | 4.5–5.9 | 1.16–1.22 | 0.47 s |
 | a64x, software TLB | 190–216 | 16–17 | 5.3–5.8 | 1.8–2.0 | 0.47 s |
-| Nunkernel, kwemu (the JIT on: no block gets to its threshold) | 22.5 | 19.8 | 17.1 | 16.2 | 4.07 s |
-| Nunkernel `--no-jit` | 28.5 | 21.8 | 20.0 | 14.2 | |
+| Rulidot, kwemu (the JIT on: no block gets to its threshold) | 22.5 | 19.8 | 17.1 | 16.2 | 4.07 s |
+| Rulidot `--no-jit` | 28.5 | 21.8 | 20.0 | 14.2 | |
 | QEMU, user mode | 634–649 | 65–76 | 26–29 | 10.6–14.7 | 3.31 s |
 | QEMU, system mode (the first process, then a second) | 762, 38 | 77, 34 | 50, 32 | 33, 32 | |
 
@@ -1075,7 +1075,7 @@ to 4 times, most of it from floating point and vectors as the host's.
 
 ## Blocks made as CIL: the same engine on RyuJIT
 
-An experiment (`CpuEngineOptions.Backend = CpuBackend.Il`, `NUNKERNEL_CPU_BACKEND=il`, `eng/a64x --il`): the engine
+An experiment (`CpuEngineOptions.Backend = CpuBackend.Il`, `RULIDOT_CPU_BACKEND=il`, `eng/a64x --il`): the engine
 as it is, with a block made into CIL that the runtime's JIT compiles instead of into x64 by the engine's own
 translator. It asks what RyuJIT makes of AArch64 seen directly, without kwemu's Wasm between them (kwemu's JIT goes
 AArch64, Wasm, CIL, RyuJIT, for hot code only), and gives the engine to hosts it makes no machine code for.
@@ -1113,7 +1113,7 @@ checks of code, the run loop and its ways out are the engine's own; what a block
   interpreter before it, a block has no other, since a region of code not known to be hot is all the code it
   leads to, at the JIT's price.
 - **Regions as a second tier.** A block made when it is hot (below) is a method of its own, without a region but
-  its loop to itself, that counts its entries; entered 8,192 times (`NUNKERNEL_CPU_IL_PROMOTE`) it leaves to ask
+  its loop to itself, that counts its entries; entered 8,192 times (`RULIDOT_CPU_IL_PROMOTE`) it leaves to ask
   for its region, which the JIT compiles in the background and which then takes the place of its code: the cells
   and the jump cache that lead to the block lead to the region (where the page still has the words the region
   was made of; the old code stays while a frame of it may wait on a call). A region is the code of its blocks
@@ -1132,7 +1132,7 @@ checks of code, the run loop and its ways out are the engine's own; what a block
   step of Node.js prints the same with them, but they made the shell's workloads slower (awk 1.38 to 1.72 s for
   1.12, with the regions' CIL two to three times as long): library functions are in the regions of all their hot
   callers, at the JIT's price, which competes with the guest for the host's cores.
-- **Hot code only, compiled in the background** (`CpuEngineOptions.IlHot`, `NUNKERNEL_CPU_IL_HOT`; the kernel's
+- **Hot code only, compiled in the background** (`CpuEngineOptions.IlHot`, `RULIDOT_CPU_IL_HOT`; the kernel's
   host has 256, a64x 0). Code that no block is made for is counted where the engine reaches it; till it has been
   reached so often it is interpreted, a stretch at a time: by the engine itself where it is integer code (The
   engine's own interpreter, below), and from the first instruction that is not by kwemu, for which the engine
@@ -1140,7 +1140,7 @@ checks of code, the run loop and its ways out are the engine's own; what a block
   the engine's thread (a few µs), the JIT compiles it on a thread of its own, and the engine takes the code in at
   its next look-up, interpreting the block meanwhile. (The threshold was 128 while every stretch was a way out to
   kwemu and back: 3 µs against the JIT's 0.4 ms.) The JIT has all the cores but one, one to four threads
-  (`NUNKERNEL_CPU_IL_THREADS`), and takes first the block that has been reached most while it waited (The first
+  (`RULIDOT_CPU_IL_THREADS`), and takes first the block that has been reached most while it waited (The first
   tier, below).
 - What it has: the integer instructions; loads and stores of every kind, of FP and SIMD registers too; exclusives,
   CAS and LSE atomics, for several CPUs as the machine code has them (`Interlocked`'s compare-and-swaps and swaps,
@@ -1178,7 +1178,7 @@ blocks as CIL, so `--cpu-native` has an engine on arm64 (Windows on Arm, macOS) 
 linux-arm64 under qemu-user (with `DOTNET_TieredCompilation=0` and `DOTNET_EnableWriteXorExecute=0`: with the
 runtime's tiering, qemu-user ran stale code of methods that the runtime had patched, and failed in the runtime's own
 code): `kb`, regions and not, and the cold-code program print the same checksums as on x64, and 110,000 random
-tests against Unicorn (built for arm64 too) agree. Nunkernel itself, the CLI for linux-arm64, boots the base shell
+tests against Unicorn (built for arm64 too) agree. Rulidot itself, the CLI for linux-arm64, boots the base shell
 there with `--cpu-native` (in 37 s under the emulation) and runs a shell loop, awk, md5sum, sort and gzip on the
 engine's CIL blocks, printing what they print on x64. (What the translator has of FP and SIMD it classifies itself:
 the machine code's classification of those instructions depends on the host's AVX2, which arm64 has not.)
@@ -1287,7 +1287,7 @@ runs, ms:
 - What is left is still the JIT: in the SDK script 172,000 methods of 365 MB of CIL took 144 s of its threads,
   200 bytes of CIL a guest instruction (Shorter CIL, below).
 
-**The first tier.** In Node.js (`NUNKERNEL_CPU_TIMES=1`): of 40.9 s in `kw_run`, 22.3 s in blocks, 7.4 s in the
+**The first tier.** In Node.js (`RULIDOT_CPU_TIMES=1`): of 40.9 s in `kw_run`, 22.3 s in blocks, 7.4 s in the
 engine around them and 9.8 s in kwemu's interpreter (210 to 290 M instructions in 17 to 23 M calls). Of perf's
 samples of the guest's threads: blocks 35 %, kwemu 29 % (its decoder two fifths of that), the translator's helpers
 that blocks call 10 %, the engine 7 %, its dictionaries 5.5 %, the CIL emitted 2 %.
@@ -1299,7 +1299,7 @@ that blocks call 10 %, the engine 7 %, its dictionaries 5.5 %, the CIL emitted 2
   order, as before). With three threads the blocks that waited took 6.1 to 7.4 M calls, and kwemu interpreted a
   seventh fewer instructions, but the session took what it took (41.7 s on average for 41.1, five turns of each):
   what kwemu costs is the code it sees the first time and decodes, not the blocks it runs again. With one thread
-  (`NUNKERNEL_CPU_IL_THREADS=1`, as on a host of two cores) Node.js took 52.5 and 56.4 s for 62.5 and 67.8 (34 M
+  (`RULIDOT_CPU_IL_THREADS=1`, as on a host of two cores) Node.js took 52.5 and 56.4 s for 62.5 and 67.8 (34 M
   calls of the interpreter for 122 M), and the shell's first round awk 1.52 s for 1.89, the loop 0.56 for 0.78.
 - The stretch to a block's first jump was found once and kept in the upper half of its count (the classification
   of its words each time was a percent of the samples); it is found when kwemu is asked for one, which the
@@ -1351,7 +1351,7 @@ stands out, and a DynamicMethod can turn off none of them but all at once.
   (20,000 random instructions against Unicorn: none differs, either way). `IL_SPLIT=2`: as before. Without any
   such way (`IL_SPLIT=0`) the CIL is 123 MB and the JIT's part 66 s, but 70,000 to 200,000 pairs more run alone on
   the engine's window: not that.
-- **Without optimizations first** (`NUNKERNEL_CPU_IL_UNOPT=1`; off). A block that counts its entries is made in
+- **Without optimizations first** (`RULIDOT_CPU_IL_UNOPT=1`; off). A block that counts its entries is made in
   the module of a dynamic assembly marked `DebuggableAttribute(Default | DisableOptimizations)` (set when the
   assembly is defined, before its module is), whose methods the JIT compiles as MinOpts (`DOTNET_JitDisasmSummary`
   says so), and made again optimized when promoted, region or not. Such a compile takes two thirds of an
@@ -1378,7 +1378,7 @@ stands out, and a DynamicMethod can turn off none of them but all at once.
 What is left is the JIT's own speed: each KB of CIL a third of a millisecond of a core, whatever is in it.
 
 **The engine's own interpreter** (`CpuEngine.Interpreter.cs`, 700 lines; `CpuEngineOptions.IlInterpret`, on with
-a threshold; `NUNKERNEL_CPU_IL_INTERP=0`: kwemu's alone, as before). kwemu's JIT has its interpreter beside it,
+a threshold; `RULIDOT_CPU_IL_INTERP=0`: kwemu's alone, as before). kwemu's JIT has its interpreter beside it,
 and compiles 1,300 modules where the engine compiled 68,000 methods; the engine's first tier was the same
 interpreter, but reached by leaving the engine. In Node.js that was 10.0 s of `kw_run`'s 44.2: 211 M instructions
 in 16.8 M calls, 0.6 µs a call for 12.6 instructions, fifty times what they take. Of the stretches 93 % were
@@ -1443,7 +1443,7 @@ rounds), seconds:
 | `--cpu-native`, x64 machine code | 0.10 | 0.52 | 0.27 | 0.06 | 0.12 | 5.4 |
 | `--cpu-native`, CIL: hot blocks in regions, in the background | 0.24 | 1.35 | 0.57 | 0.07 | 0.18 | 11.5 |
 | the same without regions (`IL_REGION=0`) | 0.26 | 1.67 | 0.69 | 0.07 | 0.18 | 12.6 |
-| every block made the first time (`NUNKERNEL_CPU_IL_HOT=0`) | 0.24 | 1.62 | 0.68 | 0.07 | 0.18 | 16.4 |
+| every block made the first time (`RULIDOT_CPU_IL_HOT=0`) | 0.24 | 1.62 | 0.68 | 0.07 | 0.18 | 16.4 |
 | kwemu's JIT | 0.53 | 2.48 | 1.06 | 0.10 | 0.45 | 17.3 |
 
 - The first round: hot blocks in regions 0.73, 1.59, 0.78, 0.11 and 0.43 s; every block made the first time 0.38,
@@ -1452,7 +1452,7 @@ rounds), seconds:
   took 2.9 s of the JIT's thread, and kwemu interpreted 450,000 stretches before their code was made.
 - On a ninth of the engine's own blocks' price the session takes two thirds of the time, and CIL is faster than
   kwemu's JIT, which sees the same code through Wasm, in every workload and by half in all.
-- Where the time goes (`NUNKERNEL_CPU_TIMES=1`, four rounds of the shell loop, awk, sort and gzip in a boot): of
+- Where the time goes (`RULIDOT_CPU_TIMES=1`, four rounds of the shell loop, awk, sort and gzip in a boot): of
   22.5 s in the engine's `kw_run`, 20.2 s in blocks made as CIL, 0.8 s in the engine around them and 1.35 s in
   kwemu's interpreter (12 M instructions in 1.2 M calls). A block is entered every 16 guest instructions. In
   perf's samples of the forty hottest blocks: arithmetic and the like 28 %, the TLB's look-ups 17 %, stores to
@@ -1472,7 +1472,7 @@ rounds), seconds:
   save less than a hundredth of these rounds (of a session with its first rounds it saved a twelfth: The
   engine's own interpreter, above); and a threshold of 64 or 256 instead of 128 changed the session's time by
   nothing measurable.
-- Guest registers as arguments (`NUNKERNEL_CPU_IL_ARGS`, a list of registers): SP, X0 and X1 (or X8) after the
+- Guest registers as arguments (`RULIDOT_CPU_IL_ARGS`, a list of registers): SP, X0 and X1 (or X8) after the
   method's three arguments, in the host's registers from block to block, the argument the register within the
   method and stored on every way out. The JIT keeps them in its registers as asked, but the shell's workloads
   took what they take without, and Node.js longer (46 and 52 s, for 37 and 44 without, in turns): every way out
@@ -1562,15 +1562,15 @@ Diagnostics: `IL_REGION=n` (regions of n instructions at most, made the first ti
 halves looked up apart (`IL_SPLIT=2`: on a way of their own, as before), and registers stored as written (stored
 on every way out instead); `IL_GROUPS=1` makes
 groups of accesses (`IL_GROUP_LEAST=n`, of n accesses at least, three by default);
-`NUNKERNEL_CPU_IL_THREADS` the JIT's threads for blocks compiled in the background (by default all the cores but
-one, one to four), `IL_JIT_ORDER=fifo` their queue in the order asked for, `NUNKERNEL_CPU_IL_PROMOTE=n` the entries after which a block gets its region (0: regions with
-every block, as before), `NUNKERNEL_CPU_IL_UNOPT=1` blocks compiled without the JIT's optimizations until then,
+`RULIDOT_CPU_IL_THREADS` the JIT's threads for blocks compiled in the background (by default all the cores but
+one, one to four), `IL_JIT_ORDER=fifo` their queue in the order asked for, `RULIDOT_CPU_IL_PROMOTE=n` the entries after which a block gets its region (0: regions with
+every block, as before), `RULIDOT_CPU_IL_UNOPT=1` blocks compiled without the JIT's optimizations until then,
 `IL_JIT_LOG=file` the bytes of CIL and the JIT's microseconds of every compile (written at the process's end),
-`NUNKERNEL_CPU_IL_INTERP=0` all code without a block's code kwemu's to interpret (none of it the engine's own), `IL_REGION_LOOPS=1` regions of loops only, `NUNKERNEL_CPU_IL_STRETCH=n` the least the interpreter runs of code not made yet (longer stretches
-were not faster); `NUNKERNEL_CPU_TIMES=1` times `kw_run`, the engine, its blocks and kwemu's interpreter (`-v`
+`RULIDOT_CPU_IL_INTERP=0` all code without a block's code kwemu's to interpret (none of it the engine's own), `IL_REGION_LOOPS=1` regions of loops only, `RULIDOT_CPU_IL_STRETCH=n` the least the interpreter runs of code not made yet (longer stretches
+were not faster); `RULIDOT_CPU_TIMES=1` times `kw_run`, the engine, its blocks and kwemu's interpreter (`-v`
 prints them), and `IL_COUNT=1` has every method count its entries where the machine code counts its host
-instructions (`-v` prints the count as theirs). `NUNKERNEL_CPU_KWEMU=1` puts kwemu's interpreter behind the
-blocks again, and `NUNKERNEL_CPU_BACKEND=none` has the engine make no blocks (The engine alone).
+instructions (`-v` prints the count as theirs). `RULIDOT_CPU_KWEMU=1` puts kwemu's interpreter behind the
+blocks again, and `RULIDOT_CPU_BACKEND=none` has the engine make no blocks (The engine alone).
 
 ## The engine alone: kwemu's run loop not called
 
@@ -1622,7 +1622,7 @@ interface (`include/kw_emu.h`), with none of kwemu's code read or copied:
   instructions moves it by as many, on kwemu and on the engine), TPIDRRO_EL0 as zero. The same program has an
   atomic, an acquiring and an exclusive access at an odd address, a BRK and an undefined word: SIGBUS, SIGTRAP
   and SIGILL on both. Its output on the engine is kwemu's, line for line.
-- **An engine that makes no blocks** (`CpuBackend.None`, `NUNKERNEL_CPU_BACKEND=none`): the interpreter from one
+- **An engine that makes no blocks** (`CpuBackend.None`, `RULIDOT_CPU_BACKEND=none`): the interpreter from one
   page of code to the next, for a process that can have neither the engine's machine code nor dynamic methods.
   Without it such a process would have no CPU once kwemu is gone.
 
@@ -1659,7 +1659,7 @@ machine code and on CIL. `-v` prints the calls by reason, should there be any. T
 On CIL the first tier now runs everything of code that is not hot: the 1.1 M ways out to kwemu and back are
 what Node.js gains.
 
-**The interpreter alone** (`NUNKERNEL_CPU_BACKEND=none`) runs the shell's four workloads in 157.6 s of `kw_run`
+**The interpreter alone** (`RULIDOT_CPU_BACKEND=none`) runs the shell's four workloads in 157.6 s of `kw_run`
 for 16.45 G instructions, 9.6 ns each: the shell loop 3.4 s, awk 23.2, sort 10.1, gzip 2.5, where kwemu's
 interpreter alone (`--no-jit`) takes 2.0, 12.7, 4.3 and 1.3. Two thirds of the time is the loop over the words
 itself: kwemu decodes a block once into operations and runs those, and this decodes every word every time,
@@ -1676,8 +1676,8 @@ contract says, and need not be the byte kwemu names.
 it is the kernel's, not the host's, and is under the kernel's license (GPL-2.0-or-later, as kwemu and its
 contract are). Its sources are in `kernel/cpu`: the engine, and with it what was the host's glue (`KernelCpu`: the
 CPU's structure, the page tables' walk, the events; `KernelCpuHooks`: the kernel's functions rewritten to come
-here). The host has no reference to its assembly (`Nunkernel.Kernel.Cpu.dll`). It finds the type by name
-(`KernelSideCpu` in Nunkernel.Host: already in the process, or in that file beside the application), hands it the
+here). The host has no reference to its assembly (`Rulidot.Kernel.Cpu.dll`). It finds the type by name
+(`KernelSideCpu` in Rulidot.Host: already in the process, or in that file beside the application), hands it the
 kernel's module before that is compiled, each instance's memory and the one import the rewritten functions call,
 and shows what it reports: counters by name (`LinuxMachine.GuestCpuCounters`) and the lines of `-v`
 (`GuestCpuReport`), which are the kernel side's own words. Nothing of the engine's types is in the host's.
@@ -1709,7 +1709,7 @@ kernel's memory, and in the block 144 bytes), so that the guest has 9 MiB more f
 where it had 244,888K. Binaryen, which lowers the kernel, puts most of the eleven into their callers, so that the kernel's
 functions call the imports themselves.
 
-| | With kwemu (and Nunkernel's patches to it) | Without |
+| | With kwemu (and Rulidot's patches to it) | Without |
 |---|---|---|
 | `kernel/unkernel.wasm` | 12,924,251 bytes | 12,049,120 bytes |
 | The kernel's functions, and their code | 15,505; 7.22 MB | 14,119; 6.43 MB |
@@ -1744,17 +1744,17 @@ too) names what the engine makes of the guest's code: `interpreter`, nothing (it
 alone above); `il`, blocks of hot code as CIL for the runtime's JIT, with the interpreter as the first tier
 (Blocks made as CIL); `jit`, blocks as machine code of its own, x64 or arm64, with the interpreter for what has no
 translation. Without it the engine is the best the process can have, `jit` on x64 and arm64 under Linux and
-Windows, or what `NUNKERNEL_CPU_BACKEND` says (`il`, `none`: the option goes before it). A kind that the process
+Windows, or what `RULIDOT_CPU_BACKEND` says (`il`, `none`: the option goes before it). A kind that the process
 cannot have gives way to the next, `jit` to `il` and `il` to `interpreter`, and the log says so; `-v` says what runs
 (`guest code: the guest CPU engine, x64 code`, `blocks as CIL for the runtime's JIT`, `its interpreter alone`). The
 short script of the checks runs the same 773 M instructions each way: all but 42,000 in blocks as x64 code, 4.5 M
 in the interpreter before their blocks were made as CIL, and all of them in the interpreter.
 
 **kwemu's code is gone from the repository** with it: the host's `JitHost` (which compiled kwemu's Wasm modules
-to CIL) and `Nunkernel.Runtime.Native` (the spike that compiled them to x64), their options and tests; on the
+to CIL) and `Rulidot.Runtime.Native` (the spike that compiled them to x64), their options and tests; on the
 kernel's side `KernelCpuHooks` and every path of `KernelCpu` that called kwemu's run loop; and the six patches to
 kwemu in `kernel/patches`. A kernel that has kwemu in it (upstream's own) is refused by the host, which says why.
-Of the compiler (`Nunkernel.Runtime`), what was for kwemu's modules alone is gone too: modules linked to another
+Of the compiler (`Rulidot.Runtime`), what was for kwemu's modules alone is gone too: modules linked to another
 module's memory and table, locals that mirror memory and address bases. Tail calls, SIMD and dispatch loops, which
 are WebAssembly's own or serve any module, stay with their tests.
 
@@ -1784,7 +1784,7 @@ that one (`-v`: `the guest CPU engine, x64 code, in the kernel's own assembly`; 
 GuestCpuIsOfTheKernelsAssembly`).
 
 - **Which sources.** The engine carries a hash of its sources (`KernelCpu.SourceHash`, made when it is built),
-  which stays with the type where it goes. `Nunkernel.Kernel.Cpu.dll` is still built and laid beside the
+  which stays with the type where it goes. `Rulidot.Kernel.Cpu.dll` is still built and laid beside the
   application: where it is of other sources than the engine in the kernel's assembly, somebody is at work on
   `kernel/cpu`. The kernel's assembly calls the engine it holds and no other, so it is left aside then: the
   kernel is compiled when the machine starts and the assembly beside the application runs, with a line in the
@@ -1798,13 +1798,13 @@ GuestCpuIsOfTheKernelsAssembly`).
 - **Where the two are not one.** A kernel that is compiled when the machine starts (another kernel file, a
   saved assembly that is stale) has no engine in it: the assembly beside the application runs, by imports that
   the host binds, as before. Without either the machine does not start, and says which is missing.
-- **An application without the engine's assembly.** `Nunkernel.Kernel.Cpu.dll` beside the application is for
-  that case alone. Built with `-p:NunkernelKernelCpuBeside=false`, an application has nothing of the kernel's
+- **An application without the engine's assembly.** `Rulidot.Kernel.Cpu.dll` beside the application is for
+  that case alone. Built with `-p:RulidotKernelCpuBeside=false`, an application has nothing of the kernel's
   side in it but the kernel's own files (`unkernel.wasm` and its saved assemblies), and runs them as they are:
   one CPU and two, each engine, precompiled or not. What it cannot do is compile a kernel that has no saved
   assembly.
 - **The kernel's code calls the engine's.** The saved assemblies are compiled with the imports of `kw_emu` bound
-  to a type of the engine's, `Nunkernel.GuestCpu.KwEmu`, whose static methods are the contract's functions by
+  to a type of the engine's, `Rulidot.GuestCpu.KwEmu`, whose static methods are the contract's functions by
   name: where an import is a delegate that the host fills in, these are calls of those methods, and once the two
   assemblies are one the calls stay inside it (`kw_emu_run` is `call KwEmu.kw_run`, and the file has no reference
   to another assembly of the engine's). That is a thing of the compiler's, for any module
@@ -1838,8 +1838,8 @@ GuestCpuIsOfTheKernelsAssembly`).
 - **What the host knows of it.** No name of the engine's is in the host. It has a notion of a part of a kernel
   that the kernel's side brings and that answers one of the kernel's import modules (`KernelPart`), and finds
   one by what the kernel's files say: a saved assembly names the type its imports of a module are calls of, and
-  that type is the part; else an assembly beside the application (`Nunkernel.Kernel.*.dll`) names the module and
-  the type in its metadata (`Nunkernel.ImportProvider`). It speaks with a part by the kernel's exports named
+  that type is the part; else an assembly beside the application (`Rulidot.Kernel.*.dll`) names the module and
+  the type in its metadata (`Rulidot.ImportProvider`). It speaks with a part by the kernel's exports named
   after the import module (`M_words`, `M_option`, `M_text`, `M_close`), and a kernel that has a part and not
   those exports does not start. What is left that it asks a part's type itself, by name, is what it must know
   before it loads a kernel: whether the process can have the part, and a hash of its sources. For a part beside
@@ -1901,11 +1901,11 @@ not an ORR of the zero register); what a form does not cover stays undecoded.
   host predicts which, and then what follows a branch of that form that went that way, where the arithmetic
   above left it one jump to predict both by. On the Xeon: 3.8 to 3.9 s of `kw_run` in the shell's short
   workload against 4.6 to 4.7 s of the one loop, run in turns. The second loop is not
-  written by hand: `tests/Nunkernel.GuestCpu.Test/LoopSourceTests.cs` makes
+  written by hand: `tests/Rulidot.GuestCpu.Test/LoopSourceTests.cs` makes
   `CpuEngine.Interpreter.Alone.g.cs` from `Loop` and fails when the file is not what `Loop` makes. With all
   195 forms that go on to a next instruction the method was more than the JIT optimizes (it fell back to
   unoptimized code, three times slower), and with its many ways back the tiers compiled it ten times, so it
-  is compiled once, with full optimization. `NUNKERNEL_CPU_OWN_JUMPS=0` runs the one loop, to compare.
+  is compiled once, with full optimization. `RULIDOT_CPU_OWN_JUMPS=0` runs the one loop, to compare.
 - **The loop is where its op is.** The loop went by where the instruction is in the host's memory and worked
   out the op's place from that at every instruction, with what it added to get there, which the host had no
   register for, read from the stack each time. Now the op is where the loop is and the next instruction's is the
@@ -1925,7 +1925,7 @@ not an ORR of the zero register); what a form does not cover stays undecoded.
   Node.js's script had once in 36 runs (its crypto step ended with 139) and that is not known to be this: in a
   run that counted, no page was met so with other code in it.
 - **How many pages.** A page's ops are 16 KiB from when its code is first interpreted, of
-  `CpuEngineOptions.DecodedPages` pages at most (`NUNKERNEL_CPU_DECODED_PAGES`): 2,048 where the interpreter is
+  `CpuEngineOptions.DecodedPages` pages at most (`RULIDOT_CPU_DECODED_PAGES`): 2,048 where the interpreter is
   the whole engine (32 MiB) and 512 behind blocks. One page more takes the ops of the next page in turn that the
   interpreter has not started in since its turn came last. With the word compared at every instruction the
   number hardly mattered (Node.js's script, code of more than 4,000 pages: 91.8 s of `kw_run` with 512 pages and
@@ -2156,7 +2156,7 @@ translating and the ways out in it). Generated code is eight times the guest's (
 code and 194 MiB of stubs for 11.3 M instructions), and what that costs in the host's caches is not measured:
 this host has no counters.
 
-**How often code is reached** (Node.js's script, blocks made as CIL with `NUNKERNEL_CPU_IL_HOT` at 0, 2, 4, 16
+**How often code is reached** (Node.js's script, blocks made as CIL with `RULIDOT_CPU_IL_HOT` at 0, 2, 4, 16
 and 64, which makes a block at so many arrivals): 2.50 M instructions have a block made at the first arrival,
 2.12 M at the second, 1.85 M at the fourth, 1.35 M at the sixteenth, 0.98 M at the sixty-fourth. So 46% of what
 the machine code translates is reached fewer than 16 times and 61% fewer than 64, and translating is 11 to 12%
@@ -2267,7 +2267,7 @@ address's page and the bits below the size, an entry's word has none of those bi
 takes the branch as a page that is not in the TLB does. Behind the branch the look is made that assumes nothing,
 the page of the access's last byte against the entry's, and it goes back to the access when that is the
 entry's page after all. On the run of Node.js below that happens 0.4 million times in 1.8 G guest instructions,
-six instructions each, for an instruction less in every other such look (`NUNKERNEL_CPU_ALIGNED=0`: every look is
+six instructions each, for an instruction less in every other such look (`RULIDOT_CPU_ALIGNED=0`: every look is
 the one that assumes nothing). Sixteen bytes of a vector register, a pair and a vector structure are looked for
 with nothing assumed, in line: those are often at a multiple of eight only. A pair, an atomic and a vector
 structure take one instruction more, since they have no form with an index register. The engine's own checks
@@ -2333,7 +2333,7 @@ access of the group is still to come, which then loads it again.
 Where the range lies in two pages, or a load's look for the group's stores finds a page that may not be
 written, the block goes on in its plain form.
 
-**What it counts.** Host instructions a guest instruction in the blocks' own code (`NUNKERNEL_CPU_COUNT=1`), on
+**What it counts.** Host instructions a guest instruction in the blocks' own code (`RULIDOT_CPU_COUNT=1`), on
 the kernels of `eng/a64x/bench/kb.c`, with the x64 back end beside it:
 
 | Kernel | x64 | arm64 | x64, fixed offset | arm64, fixed offset |
@@ -2350,7 +2350,7 @@ The fixed offset (guest memory at one distance from its addresses, which only th
 without the look into the TLB: 1.5 to 2.6, where one would be the guest's code itself. With the TLB it is 15 to
 37% below x64. Under the kernel, Debian's start and one run of the Node.js benchmark script (1.8 G guest
 instructions, the same output) take 3.67 host instructions a guest instruction for x64's 5.24. By what the
-instructions are for (`NUNKERNEL_CPU_COUNT=kinds`, which the arm64 back end has: the assembler is told the kind
+instructions are for (`RULIDOT_CPU_COUNT=kinds`, which the arm64 back end has: the assembler is told the kind
 of what it writes):
 
 | Host instructions a guest instruction | Node.js |
@@ -2379,14 +2379,14 @@ not measured on an arm64 machine.
 
 **What was run**, and what each run can and cannot show:
 
-- **On an emulated CPU, on x64** (`CpuEngineOptions.HostArchitecture`, `NUNKERNEL_CPU_HOST=arm64`, `eng/a64x
+- **On an emulated CPU, on x64** (`CpuEngineOptions.HostArchitecture`, `RULIDOT_CPU_HOST=arm64`, `eng/a64x
   --host arm64`): generated code runs on Unicorn, which is given the process's memory at its own addresses
   (`Arm64Emulated.cs`), so the engine around it is the one that runs natively. So run: the random tests against
   Unicorn as the reference (more than a million tests, none of which differs; 600,000 of them are this back
   end's golden files of the unit tests), where what is compared is the renaming, the rewritten
   instructions and the state at every exit, since a copied instruction is run by the same emulator on both
   sides; lock-step and whole programs of the harness, which give x64's checksums; the unit tests; and under the
-  kernel (`tests/Nunkernel.Test/GuestCpuTests.cs`, as they are), the shell workload against kwemu's interpreter,
+  kernel (`tests/Rulidot.Test/GuestCpuTests.cs`, as they are), the shell workload against kwemu's interpreter,
   processes on two CPUs against one, and CoreCLR's runtime checks (threads, tasks, GC, exceptions, its JIT,
   SIMD, crypto, files, processes, sockets) on one CPU and on two. An emulated CPU has no caller that
   would miss a register, so every entry gives what the calling convention has a function keep (X19 to X29, D8
@@ -2469,7 +2469,7 @@ So it would be a tier above the translator where it is available, not one in its
 
 ## Reproducing
 
-- The engine in the kernel: `dotnet run --project src/Nunkernel.Cli -c Release -- -v ...` (`--cpu-engine
+- The engine in the kernel: `dotnet run --project src/Rulidot.Cli -c Release -- -v ...` (`--cpu-engine
   interpreter`, `il` or `jit` for one of its kinds; machine code on x64 or arm64, Linux or Windows). The SDK workload: `eng/a64x/bench/sdk-bench.sh /sdk /tmp/w` in the
   guest (`--distro debian --mem 2048 --mount <linux-arm64 SDK>:/sdk:ro`).
 - Node.js: `sh /b/node/node-bench.sh /node` in the guest (`--distro debian --mem 2048 --mount <unpacked
@@ -2480,19 +2480,19 @@ So it would be a tier above the translator where it is available, not one in its
 - Speedometer: `eng/browser-bench/install.sh` makes the data disk with Debian's Chromium (the guest needs its
   network for that), `SP_UPSTREAM=https://browserbench.org/Speedometer3.1/ SP_CHROMIUM=<a Chromium> python3
   eng/browser-bench/sp-run.py TREE iterationCount=1` on the host makes the tree (and is the row of the host's own
-  browser), and `SPEEDOMETER=TREE eng/browser-bench/run.sh kwemu=nunkernel engine=engine` runs the rounds and
+  browser), and `SPEEDOMETER=TREE eng/browser-bench/run.sh kwemu=rulidot engine=engine` runs the rounds and
   prints the table.
-- The tests: `dotnet run --project tests/Nunkernel.GuestCpu.Test`, and `GuestCpuTests` in `tests/Nunkernel.Test`.
+- The tests: `dotnet run --project tests/Rulidot.GuestCpu.Test`, and `GuestCpuTests` in `tests/Rulidot.Test`.
 - `eng/a64x` (README.md there): `--fuzz N` against Unicorn (`libunicorn.so.2` on `LD_LIBRARY_PATH`; `pip install
   unicorn` brings one), `--lockstep`, `--translate-all FILE` for the translator's speed, and the study's
   benchmarks (`bench/build.sh`, needs `gcc-aarch64-linux-gnu`).
-- The arm64 back end without an arm64 machine: `--host arm64` to `eng/a64x`, or `NUNKERNEL_CPU_HOST=arm64` to
+- The arm64 back end without an arm64 machine: `--host arm64` to `eng/a64x`, or `RULIDOT_CPU_HOST=arm64` to
   anything that makes an engine (the CLI, the tests), with `libunicorn.so.2` on the library
   path. As an arm64 process: the harness's or the tests' `.dll` on the linux-arm64 .NET runtime under
   `qemu-aarch64-static -L <an arm64 sysroot>`, with `DOTNET_TieredCompilation=0` (eng/a64x/README.md).
 - Blocks made as CIL: `--cpu-engine il` (the kernel), `--il` in `eng/a64x`; the interpreter alone:
   `--cpu-engine interpreter`. On arm64
-  under qemu-user: `dotnet publish -r linux-arm64 --self-contained` of `eng/a64x` or `src/Nunkernel.Cli`, run by
+  under qemu-user: `dotnet publish -r linux-arm64 --self-contained` of `eng/a64x` or `src/Rulidot.Cli`, run by
   `qemu-aarch64 -L /usr/aarch64-linux-gnu` (`libc6-arm64-cross`, `libstdc++6-arm64-cross`; the CLI also needs
   arm64's `libssl3t64` on `LD_LIBRARY_PATH`) with `DOTNET_TieredCompilation=0 DOTNET_EnableWriteXorExecute=0`.
 - The study's comparison: the SDK script in a chroot of the unpacked Debian image under `qemu-aarch64-static`

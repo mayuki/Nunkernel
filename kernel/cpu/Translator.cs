@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Mayuki Sawatari
 using System.Numerics;
-using static Nunkernel.GuestCpu.Asm;
+using static Rulidot.GuestCpu.Asm;
 
-namespace Nunkernel.GuestCpu;
+namespace Rulidot.GuestCpu;
 
 /// <summary>
 /// AArch64 to x64 in one pass over a block: no intermediate representation and no register allocation. Nine or ten
@@ -66,7 +66,7 @@ internal unsafe sealed partial class Translator : ITranslator
         _e = e; a = e.A; _opt = e.Opt; _soft = !e.Opt.FixedOffset; _shared = e.Opt.Peers is not null; _rb = e.BudgetReg;
         _fma = everything || System.Runtime.Intrinsics.X86.Fma.IsSupported;
         _avx2 = everything || System.Runtime.Intrinsics.X86.Avx2.IsSupported;
-        _bmi2 = everything || (System.Runtime.Intrinsics.X86.Bmi2.X64.IsSupported && Environment.GetEnvironmentVariable("NUNKERNEL_CPU_BMI2") != "0");
+        _bmi2 = everything || (System.Runtime.Intrinsics.X86.Bmi2.X64.IsSupported && Environment.GetEnvironmentVariable("RULIDOT_CPU_BMI2") != "0");
         _aes = everything || System.Runtime.Intrinsics.X86.Aes.IsSupported;
         _clmul = everything || System.Runtime.Intrinsics.X86.Pclmulqdq.IsSupported;
         _sha = everything || (System.Runtime.Intrinsics.X86.X86Base.IsSupported && (System.Runtime.Intrinsics.X86.X86Base.CpuId(7, 0).Ebx & 1 << 29) != 0);

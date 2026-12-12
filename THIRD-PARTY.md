@@ -1,17 +1,17 @@
 # Licenses and third-party software
 
-Nunkernel's own code is under the MIT license ([LICENSE](LICENSE)). Everything that comes from elsewhere keeps the
-license of where it comes from. This file lists what the repository holds that is not only Nunkernel's own, what it
+Rulidot's own code is under the MIT license ([LICENSE](LICENSE)). Everything that comes from elsewhere keeps the
+license of where it comes from. This file lists what the repository holds that is not only Rulidot's own, what it
 downloads, and under which license each is.
 
 | Where | What | License |
 |---|---|---|
-| `src/`, `tests/`, `eng/`, `docs/`, the build files | Nunkernel's own code, except as below: the host, the runtime the kernel's CIL runs on, the tools | MIT ([LICENSE](LICENSE)) |
-| `src/Nunkernel.Host`, `src/Nunkernel` (the parts listed [below](#ports-of-unkernels-javascript-sdk)) | Ports of upstream unkernel's JavaScript SDK to C# | MIT: Nunkernel's and unkernel's notices ([below](#ports-of-unkernels-javascript-sdk)) |
+| `src/`, `tests/`, `eng/`, `docs/`, the build files | Rulidot's own code, except as below: the host, the runtime the kernel's CIL runs on, the tools | MIT ([LICENSE](LICENSE)) |
+| `src/Rulidot.Host`, `src/Rulidot` (the parts listed [below](#ports-of-unkernels-javascript-sdk)) | Ports of upstream unkernel's JavaScript SDK to C# | MIT: Rulidot's and unkernel's notices ([below](#ports-of-unkernels-javascript-sdk)) |
 | `kernel/unkernel.wasm` | The upstream unkernel kernel, built from source without its emulator of the guest's CPU (kwemu), with `kernel/cpu/kw_emu.c` linked in its place | GPL-2.0-only as a whole ([kernel/COPYING](kernel/COPYING)) |
-| `kernel/unkernel.cil.dll`, `kernel/unkernel.smp.cil.dll` | `kernel/unkernel.wasm`, and the SMP kernel it carries as a patch, compiled to CIL by Nunkernel's compiler, each with the kernel's CPU of `kernel/cpu/` in the same assembly | GPL-2.0-only, as the kernels they are translated from (the CPU's part GPL-2.0-or-later) |
-| `kernel/patches/` | Nunkernel's change to unkernel's sources, as a patch: the size of a CPU's block in the contract's header (`include/kw_emu.h`) | GPL-2.0-or-later, as the file of unkernel it changes |
-| `kernel/cpu/` | The kernel's CPU for guest code: Nunkernel's engine in kwemu's place (docs/guest-cpu-engine.md), built as `Nunkernel.Kernel.Cpu.dll`, and the file by which the kernel calls it (`kw_emu.c`, linked into `kernel/unkernel.wasm`) | GPL-2.0-or-later ([kernel/COPYING](kernel/COPYING)): a part of the kernel, © Mayuki Sawatari |
+| `kernel/unkernel.cil.dll`, `kernel/unkernel.smp.cil.dll` | `kernel/unkernel.wasm`, and the SMP kernel it carries as a patch, compiled to CIL by Rulidot's compiler, each with the kernel's CPU of `kernel/cpu/` in the same assembly | GPL-2.0-only, as the kernels they are translated from (the CPU's part GPL-2.0-or-later) |
+| `kernel/patches/` | Rulidot's change to unkernel's sources, as a patch: the size of a CPU's block in the contract's header (`include/kw_emu.h`) | GPL-2.0-or-later, as the file of unkernel it changes |
+| `kernel/cpu/` | The kernel's CPU for guest code: Rulidot's engine in kwemu's place (docs/guest-cpu-engine.md), built as `Rulidot.Kernel.Cpu.dll`, and the file by which the kernel calls it (`kw_emu.c`, linked into `kernel/unkernel.wasm`) | GPL-2.0-or-later ([kernel/COPYING](kernel/COPYING)): a part of the kernel, © Mayuki Sawatari |
 | `upstream/manifest.json` | The upstream commit and release the kernel is built from, and hashes | Facts about upstream; MIT as the rest |
 | `eng/a64x/bench/kb.c` | Micro-benchmarks for the translator prototype; four of its kernels are from upstream unkernel's `test/guest/kbench.c` and one from `test/guest/a64/bench.c` | GPL-2.0-or-later, as the files they come from |
 
@@ -21,20 +21,20 @@ The host of the kernel is a C# rewrite of the host in upstream unkernel's JavaSc
 (<https://github.com/pithings/unkernel>, `js/`), which is MIT-licensed. The ports follow the upstream files named in
 their documentation comments:
 
-- `src/Nunkernel.Host/WasiHost.cs` (`js/core/wasi.ts`), `KernelHost.cs` and `KernelTypes.cs` (`js/core/kernel.ts`),
+- `src/Rulidot.Host/WasiHost.cs` (`js/core/wasi.ts`), `KernelHost.cs` and `KernelTypes.cs` (`js/core/kernel.ts`),
   `SecondaryCpu.cs` (`js/core/cpu.ts`), `KernelPatch.cs` (`js/core/kpatch.ts`,
   `js/core/kremap.ts`)
-- `src/Nunkernel.Host/Devices/`: `BlockHost.cs` (`js/core/block.ts`), `VsockHost.cs`, `VsockDevice.cs`
+- `src/Rulidot.Host/Devices/`: `BlockHost.cs` (`js/core/block.ts`), `VsockHost.cs`, `VsockDevice.cs`
   (`js/core/vsock.ts`), `P9Server.cs` (`js/core/9p.ts`), `P9FileSystem.cs` (the SDK's `node/nodefs.ts`),
   `KwsparseImage.cs` (upstream's kwsparse format), `ShmDevice.cs` (`js/core/shm.ts`), `VirtioHost.cs`
   (`js/core/virtio.ts`), `VirtioGpu.cs` (`js/core/virtio-gpu.ts`; its 3D commands map to virglrenderer's calls as
   QEMU's `hw/display/virtio-gpu-virgl.c` maps them, with none of QEMU's code)
-- `src/Nunkernel.Host/Networking/`: `NetStack.cs`, `INetworkBackend.cs`, `TcpConnection.cs`, `NetDevice.cs`
+- `src/Rulidot.Host/Networking/`: `NetStack.cs`, `INetworkBackend.cs`, `TcpConnection.cs`, `NetDevice.cs`
   (`js/core/net.ts`, `js/core/kernel.ts`), `SocketNetworkBackend.cs` (the SDK's `node/net.ts`)
-- `src/Nunkernel/GuestProcess.cs` (`js/core/tty.ts`), `DistroImages.cs` (upstream's distro release layout)
+- `src/Rulidot/GuestProcess.cs` (`js/core/tty.ts`), `DistroImages.cs` (upstream's distro release layout)
 - The CLI's options and exit codes follow upstream's CLI.
 
-These files are under Nunkernel's MIT license and, for what they take from upstream, under unkernel's:
+These files are under Rulidot's MIT license and, for what they take from upstream, under unkernel's:
 
 ```
 MIT License
@@ -62,7 +62,7 @@ SOFTWARE.
 
 The host speaks to the kernel's drivers (`arch/wasm`, `drivers/block/kwblk.c`, `drivers/net/kwnet.c`, ...), to kwemu
 (`src/emu/jitcore.zig`) and to the guest's tools (`guest/src/kwtty.c`) through the interfaces they define. Those are
-GPL upstream; Nunkernel implements the interfaces and copies none of their code. The comments name them as the other
+GPL upstream; Rulidot implements the interfaces and copies none of their code. The comments name them as the other
 end of each interface.
 
 `kernel/cpu`, the engine that runs the guest's code (docs/guest-cpu-engine.md), is a part of the kernel and not of
@@ -70,7 +70,7 @@ its host: it stands where kwemu stands in the kernel, answers kwemu's contract w
 `include/kw_emu.h`) and reads the kernel's structures, and it is under the kernel's license, GPL-2.0-or-later
 (each of its files says so). The host (MIT) has no reference to its assembly: it finds it by name beside the
 application and gives it what a host gives (the kernel's module, memory, an import). The engine's unit tests
-(`tests/Nunkernel.GuestCpu.Test`) and its harness (`eng/a64x`) are Nunkernel's own code under MIT, and programs
+(`tests/Rulidot.GuestCpu.Test`) and its harness (`eng/a64x`) are Rulidot's own code under MIT, and programs
 that are linked with the engine.
 
 The engine's translators, its interpreter of the whole instruction set and its floating-point arithmetic are
@@ -78,7 +78,7 @@ written from the architecture's description (the Arm ARM); none of kwemu's code 
 the guest's CPU says of itself (the values of the ID registers, the counter) is what kwemu's says, found by
 running a program in a guest that reads them.
 
-`src/Nunkernel.Wayland` is the other end of the guest's Wayland relay, wlandr from wland
+`src/Rulidot.Wayland` is the other end of the guest's Wayland relay, wlandr from wland
 (<https://github.com/pithings/wland>): it implements the link protocol wland documents (`protocol/STREAM.md`, MIT, ©
 Pooya Parsa) and the Wayland protocols, and copies no code of wland's compositor or relay (MPL-2.0).
 
@@ -95,7 +95,7 @@ its kernel:
 
 - **Linux** 7.3.8, GPL-2.0-only, with unkernel's patches (`kernel/patches/linux`, GPL-2.0-only; `arch/wasm` grew
   from [linux-wasm](https://github.com/joelseverin/linux-wasm) by Joel Severin)
-- **`kernel/cpu/kw_emu.c`**, Nunkernel's, GPL-2.0-or-later: the functions of unkernel's contract between the
+- **`kernel/cpu/kw_emu.c`**, Rulidot's, GPL-2.0-or-later: the functions of unkernel's contract between the
   kernel and its CPU (`include/kw_emu.h`, GPL-2.0-or-later, whose declarations and constants it is compiled with)
   as calls of imports. (kwemu, unkernel's aarch64 user-mode emulator and its JIT, GPL-2.0-or-later, is in
   upstream's kernel; it is not in this file.)
@@ -103,21 +103,21 @@ its kernel:
   GPL-2.0-or-later
 - the kernel command line and the data disk template
 
-`kernel/unkernel.cil.dll` is that kernel compiled to CIL (a .NET assembly) by Nunkernel's Wasm-to-CIL compiler
-(`src/Nunkernel.Runtime`), so that it does not need to be compiled at every start, and `kernel/unkernel.smp.cil.dll`
+`kernel/unkernel.cil.dll` is that kernel compiled to CIL (a .NET assembly) by Rulidot's Wasm-to-CIL compiler
+(`src/Rulidot.Runtime`), so that it does not need to be compiled at every start, and `kernel/unkernel.smp.cil.dll`
 the SMP kernel the same way. A mechanical translation is still the same work: they are under the kernel's license,
 GPL-2.0-only, like `unkernel.wasm`.
 
 Where the corresponding source of all three is, and how to get it, is in [kernel/SOURCE.md](kernel/SOURCE.md).
 The GPL-2.0 text is [kernel/COPYING](kernel/COPYING).
 
-Nunkernel's position is that it runs the kernel as a separate program, as an emulator runs a guest: the host talks to
+Rulidot's position is that it runs the kernel as a separate program, as an emulator runs a guest: the host talks to
 it only through the kernel's import and export interface and contains none of its code, so the host's code stays
 under the MIT license.
 
 ## Downloaded, not in the repository
 
-These are downloaded by Nunkernel or its scripts and are not distributed by this repository:
+These are downloaded by Rulidot or its scripts and are not distributed by this repository:
 
 - **Distro images** (`DistroImages`, `--distro`): upstream unkernel's Alpine Linux and Debian images, from the upstream
   release. They hold those distributions' packages under their own licenses (Debian's in
@@ -134,5 +134,5 @@ These are downloaded by Nunkernel or its scripts and are not distributed by this
   [libepoxy](https://github.com/anholt/libepoxy) (MIT) and mingw-w64's winpthreads (MIT, with parts under a 3-clause
   BSD license), at the versions and SHA-256 pinned in `eng/virglrenderer.txt`. The script keeps each package's license
   text beside its DLL (`artifacts/virglrenderer/<rid>/licenses`). A build copies the DLLs that were fetched into its
-  output: whoever passes such an output on passes these libraries on, under their licenses. Nunkernel calls
+  output: whoever passes such an output on passes these libraries on, under their licenses. Rulidot calls
   virglrenderer through its public C API (`virglrenderer.h`) and contains none of its code.

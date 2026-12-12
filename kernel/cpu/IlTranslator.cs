@@ -6,14 +6,14 @@ using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.InteropServices;
 using System.Runtime.CompilerServices;
-using Fc = Nunkernel.GuestCpu.Translator.Fc;
+using Fc = Rulidot.GuestCpu.Translator.Fc;
 
-namespace Nunkernel.GuestCpu;
+namespace Rulidot.GuestCpu;
 
 /// <summary>
 /// AArch64 to CIL, which the runtime's own JIT (RyuJIT) compiles: the engine as it is (its code by page, TLBs,
 /// slots, jump cache, the run loop and its ways out), with a block made as a method instead of as machine code
-/// (<see cref="CpuEngineOptions.Backend"/>, <c>NUNKERNEL_CPU_BACKEND=il</c>). A block is a <see cref="DynamicMethod"/>
+/// (<see cref="CpuEngineOptions.Backend"/>, <c>RULIDOT_CPU_BACKEND=il</c>). A block is a <see cref="DynamicMethod"/>
 /// <c>int Block(byte* regs, byte* state, long budget)</c>; blocks go on into each other by tail calls through a cell
 /// that the engine fills when it links them, which the JIT makes jumps; the method returns why it left generated
 /// code, as the machine code's ways out do.
@@ -35,7 +35,7 @@ internal sealed unsafe partial class IlTranslator
     /// <summary>Whether the runtime gives what blocks made as CIL need (a dynamic method's function pointer).</summary>
     public static bool Available => s_handle is not null;
 
-    // ---- guest registers as arguments (NUNKERNEL_CPU_IL_ARGS, none by default) ----
+    // ---- guest registers as arguments (RULIDOT_CPU_IL_ARGS, none by default) ----
     //
     // An experiment: guest registers that cross from block to block in the host's registers, as arguments of every
     // block's method after its three, handed on by every tail call and call. Within generated code such an argument
@@ -43,7 +43,7 @@ internal sealed unsafe partial class IlTranslator
     // the engine, which stores it; after a guest call the callee has stored it on its way back, and the caller reads
     // it anew. With SP, X0 and X1 (or X8) the shell's workloads took what they take without, and Node.js longer
     // (46 to 52 s for 37 to 44): every way out stores them, every tail call hands them on, and the registers a block
-    // reads first are as often others. (NUNKERNEL_CPU_IL_ARGS: which, as numbers, 31 for SP; at most five, as many as
+    // reads first are as often others. (RULIDOT_CPU_IL_ARGS: which, as numbers, 31 for SP; at most five, as many as
     // x64's convention passes in registers but Windows', which passes one, and arm64's.)
 
     /// <summary>The guest registers passed as the block methods' arguments from the fourth on (31: SP).</summary>
@@ -54,7 +54,7 @@ internal sealed unsafe partial class IlTranslator
 
     private static int[] ChoosePassed()
     {
-        string? env = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_IL_ARGS");
+        string? env = Environment.GetEnvironmentVariable("RULIDOT_CPU_IL_ARGS");
         if (env is null or "none") return [];
         int most = RuntimeInformation.ProcessArchitecture == Architecture.X64 && OperatingSystem.IsWindows() ? 1 : 5;
         return [.. env.Split(',', StringSplitOptions.RemoveEmptyEntries).Select(int.Parse).Where(r => r is >= 0 and <= 31).Distinct().Take(most)];
@@ -779,18 +779,18 @@ internal sealed unsafe partial class IlTranslator
 
     /// <summary>
     /// Whether blocks made in the background are made first without regions, which they get once entered
-    /// <see cref="PromoteAfter"/> times (not with IL_REGION=n, nor NUNKERNEL_CPU_IL_PROMOTE=0).
+    /// <see cref="PromoteAfter"/> times (not with IL_REGION=n, nor RULIDOT_CPU_IL_PROMOTE=0).
     /// </summary>
     public static bool Promotes => s_regionForced is null && PromoteAfter > 0;
-    public static readonly int PromoteAfter = int.TryParse(Environment.GetEnvironmentVariable("NUNKERNEL_CPU_IL_PROMOTE"), out int after) ? after : 8192;
+    public static readonly int PromoteAfter = int.TryParse(Environment.GetEnvironmentVariable("RULIDOT_CPU_IL_PROMOTE"), out int after) ? after : 8192;
 
     /// <summary>
     /// Whether a block that counts its entries (<see cref="Promotes"/>) is compiled without the JIT's optimizations
-    /// and compiled again with them when it is promoted, region or not (NUNKERNEL_CPU_IL_UNOPT=1). Off: such a
+    /// and compiled again with them when it is promoted, region or not (RULIDOT_CPU_IL_UNOPT=1). Off: such a
     /// compile takes two thirds of the time and its code runs at less than half the speed, which costs a session
     /// more than the JIT's threads save unless there is one of them only (docs/guest-cpu-engine.md).
     /// </summary>
-    public static readonly bool UnoptimizedFirst = Environment.GetEnvironmentVariable("NUNKERNEL_CPU_IL_UNOPT") == "1";
+    public static readonly bool UnoptimizedFirst = Environment.GetEnvironmentVariable("RULIDOT_CPU_IL_UNOPT") == "1";
 
     // A dynamic method is compiled with the flags of the module it is made in, and a dynamic assembly marked for
     // debugging with optimizations disabled (DebuggableAttribute, set before its module is defined) has its
@@ -800,8 +800,8 @@ internal sealed unsafe partial class IlTranslator
         var debuggable = new CustomAttributeBuilder(
             typeof(DebuggableAttribute).GetConstructor([typeof(DebuggableAttribute.DebuggingModes)])!,
             [DebuggableAttribute.DebuggingModes.Default | DebuggableAttribute.DebuggingModes.DisableOptimizations]);
-        return AssemblyBuilder.DefineDynamicAssembly(new AssemblyName("Nunkernel.GuestCpu.Unoptimized"), AssemblyBuilderAccess.Run, [debuggable])
-            .DefineDynamicModule("Nunkernel.GuestCpu.Unoptimized");
+        return AssemblyBuilder.DefineDynamicAssembly(new AssemblyName("Rulidot.GuestCpu.Unoptimized"), AssemblyBuilderAccess.Run, [debuggable])
+            .DefineDynamicModule("Rulidot.GuestCpu.Unoptimized");
     });
 
     // Registers stored on the ways out, not as written (IL_WRITEBACK=1): in a region, those that any of its blocks

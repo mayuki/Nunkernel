@@ -3,7 +3,7 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
-namespace Nunkernel.GuestCpu;
+namespace Rulidot.GuestCpu;
 
 // The decoded form of the instructions the interpreter's loop runs itself (CpuEngine.Interpreter.cs): which of
 // its forms an instruction is, its registers, and its immediate as the form wants it. Taking the fields out of a

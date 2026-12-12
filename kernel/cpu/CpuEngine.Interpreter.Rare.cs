@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Mayuki Sawatari
 using System.Runtime.CompilerServices;
 
-namespace Nunkernel.GuestCpu;
+namespace Rulidot.GuestCpu;
 
 // The interpreter's instructions beside its loop (CpuEngine.Interpreter.cs): what is rare in code that is run a few
 // times, an instruction a call. Here the system instructions, the exclusives, acquire and release, the atomics,

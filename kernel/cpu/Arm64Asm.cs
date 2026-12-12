@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Mayuki Sawatari
 using System.Numerics;
 
-namespace Nunkernel.GuestCpu;
+namespace Rulidot.GuestCpu;
 
 /// <summary>
 /// The AArch64 instructions that the arm64 back end writes itself (<see cref="Arm64Translator"/>, the engine's ways

@@ -6,7 +6,7 @@
 //   dotnet run --file eng/code-placement-bench.cs -c Release -- MODE COUNT [BLOCKS] [STEPS]
 //
 // MODE is how each method is loaded:
-//   collect   a collectible dynamic assembly each, the way Nunkernel loads kwemu's guest-JIT modules
+//   collect   a collectible dynamic assembly each, the way Rulidot loads kwemu's guest-JIT modules
 //   shared    a collectible dynamic assembly for every 64 methods (they share its code heap)
 //   run       a dynamic assembly each that is never unloaded
 //   dynamic   a DynamicMethod each

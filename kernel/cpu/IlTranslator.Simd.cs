@@ -4,7 +4,7 @@ using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 
-namespace Nunkernel.GuestCpu;
+namespace Rulidot.GuestCpu;
 
 // FP and SIMD registers: what moves data between them and to and from the general ones, FP compares and the
 // conversions between integers and FP values. They live in the register file (V0..V31 from RV); NZCV and FPSR as

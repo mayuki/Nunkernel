@@ -4,7 +4,7 @@ using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.Intrinsics;
 
-namespace Nunkernel.GuestCpu;
+namespace Rulidot.GuestCpu;
 
 // FP arithmetic beyond FADD, FSUB, FMUL, FDIV and the fused ones (IlTranslator.Simd.cs): the scalar one-source and
 // two-source instructions (FABS, FNEG, FSQRT, FCVT between singles and doubles, FRINT*, FMAX, FMIN, FMAXNM, FMINNM,

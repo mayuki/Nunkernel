@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Mayuki Sawatari
-using static Nunkernel.GuestCpu.Asm;
+using static Rulidot.GuestCpu.Asm;
 
-namespace Nunkernel.GuestCpu;
+namespace Rulidot.GuestCpu;
 
 // AdvSIMD floating point: four singles or two doubles, or two singles in a register's lower half, as the host's
 // vectors. The rules are those of scalar FP (Translator.Fp.cs): FPCR must be zero, and a result with a NaN in it, or

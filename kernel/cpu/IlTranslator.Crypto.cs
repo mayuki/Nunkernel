@@ -11,7 +11,7 @@ using ArmSha256 = System.Runtime.Intrinsics.Arm.Sha256;
 using X86Aes = System.Runtime.Intrinsics.X86.Aes;
 using X86Pclmulqdq = System.Runtime.Intrinsics.X86.Pclmulqdq;
 
-namespace Nunkernel.GuestCpu;
+namespace Rulidot.GuestCpu;
 
 // The cryptographic extensions (AES, SHA-1, SHA-256, SHA-512, SHA-3's EOR3, RAX1, XAR and BCAX, PMULL and PMUL) and
 // CRC32: a helper an instruction, by the host's own instructions where .NET has them (arm64's are A64's: Aes,
