@@ -11,4 +11,39 @@
     <Authors>Mayuki Sawatari</Authors>
     <Copyright>Mayuki Sawatari</Copyright>
   </PropertyGroup>
+
+  <!--
+    NuGet packages. Nothing is packed unless its project says so (IsPackable): the libraries (Rulidot.Runtime,
+    Rulidot.Host, Rulidot, Rulidot.Containers, Rulidot.Containers.DockerApi), the kernel (src/Rulidot.Kernel) and the
+    CLIs as .NET tools (eng/RulidotTool.targets). The version is VersionPrefix here, with -p:VersionSuffix=... for a
+    prerelease or -p:Version=... for a release built from a tag.
+  -->
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <VersionPrefix>0.1.0</VersionPrefix>
+    <PackageProjectUrl>https://github.com/mayuki/Rulidot</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/mayuki/Rulidot</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageTags>linux;kernel;virtual-machine;sandbox;webassembly;wasm;emulator;aarch64</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <!-- Deterministic paths in the PDBs of a CI build (Source Link maps them to the repository) -->
+    <ContinuousIntegrationBuild Condition="'$(GITHUB_ACTIONS)' == 'true' or '$(TF_BUILD)' == 'true'">true</ContinuousIntegrationBuild>
+  </PropertyGroup>
+
+  <!--
+    Rulidot.Runtime's package properties are here and not in its project: the compiler's source hash, by which the
+    repository's saved kernel assemblies are identified, covers that project file (src/Rulidot.Runtime).
+  -->
+  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'Rulidot.Runtime'">
+    <IsPackable>true</IsPackable>
+    <Description>The runtime of Rulidot: a WebAssembly-to-CIL compiler and the runtime that the Linux kernel compiled by it runs on (memory, tables, imports, saved and precompiled assemblies).</Description>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(IsPackable)' == 'true'">
+    <None Include="$(MSBuildThisFileDirectory)eng/package/README.md" Pack="true" PackagePath="/" Visible="false" />
+  </ItemGroup>
 </Project>

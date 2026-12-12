@@ -1,5 +1,11 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
+  <PropertyGroup>
+    <IsPackable>true</IsPackable>
+    <PackageTags>$(PackageTags);docker;containers;oci</PackageTags>
+    <Description>OCI (Docker) containers on Rulidot: pull linux/arm64 images, run each container in a Linux micro-VM of its own, with volumes, networks, port forwarding, health checks and restart policies.</Description>
+  </PropertyGroup>
+
   <ItemGroup>
     <ProjectReference Include="..\Rulidot\Rulidot.csproj" />
   </ItemGroup>

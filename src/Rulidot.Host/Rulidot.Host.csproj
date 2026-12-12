@@ -1,5 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
+  <PropertyGroup>
+    <IsPackable>true</IsPackable>
+    <Description>The host of Rulidot's Linux kernel: WASI, the kernel's CPUs and tasks, and its devices (block, vsock, 9P, network, virtio-gpu, managed character devices). Most applications use the Rulidot package instead.</Description>
+  </PropertyGroup>
+
   <ItemGroup>
     <ProjectReference Include="..\Rulidot.Runtime\Rulidot.Runtime.csproj" />
   </ItemGroup>
@@ -10,16 +15,17 @@
        has none in it: for that the CPU's assembly is built with the host and laid beside the application, where
        the host finds it by name (KernelSideCpu). An application that only runs kernels from their saved
        assemblies leaves it out with RulidotKernelCpuBeside=false, and then carries nothing of the kernel's side
-       but the kernel's own files. -->
+       but the kernel's own files. The CPU is not packed with the host (Pack=false): it is the kernel's, under the
+       kernel's license, and the Rulidot.Kernel package brings it (src/Rulidot.Kernel). -->
   <ItemGroup Condition="'$(RulidotKernelCpuBeside)' != 'false'">
-    <ProjectReference Include="..\..\kernel\cpu\Rulidot.Kernel.Cpu.csproj" ReferenceOutputAssembly="false" OutputItemType="Content" CopyToOutputDirectory="PreserveNewest" />
+    <ProjectReference Include="..\..\kernel\cpu\Rulidot.Kernel.Cpu.csproj" ReferenceOutputAssembly="false" OutputItemType="Content" CopyToOutputDirectory="PreserveNewest" Pack="false" />
   </ItemGroup>
 
   <!-- Guest GL's native libraries, once fetched (eng/fetch-virglrenderer.*): beside the application, where the
        virtio-gpu device looks for them, for each architecture of Windows the application may run on -->
   <ItemGroup>
-    <None Include="../../artifacts/virglrenderer/win-x64/*.dll" Link="runtimes/win-x64/native/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" Visible="false" />
-    <None Include="../../artifacts/virglrenderer/win-arm64/*.dll" Link="runtimes/win-arm64/native/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" Visible="false" />
+    <None Include="../../artifacts/virglrenderer/win-x64/*.dll" Pack="false" Link="runtimes/win-x64/native/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" Visible="false" />
+    <None Include="../../artifacts/virglrenderer/win-arm64/*.dll" Pack="false" Link="runtimes/win-arm64/native/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" Visible="false" />
   </ItemGroup>
 
   <ItemGroup>

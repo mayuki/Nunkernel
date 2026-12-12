@@ -317,14 +317,14 @@ public sealed class LinuxMachine : IAsyncDisposable
     {
         options ??= new LinuxMachineOptions();
         string path = options.KernelPath ?? FindKernel()
-            ?? throw new FileNotFoundException("unkernel.wasm was not found: set LinuxMachineOptions.KernelPath or RULIDOT_KERNEL, or run from the repository (kernel/unkernel.wasm)");
+            ?? throw new FileNotFoundException("unkernel.wasm was not found: set LinuxMachineOptions.KernelPath or RULIDOT_KERNEL, reference the Rulidot.Kernel package (kernel/unkernel.wasm beside the application), or run from the repository (kernel/unkernel.wasm)");
         return new LinuxMachine(path, options);
     }
 
     /// <summary>
     /// Finds the default kernel: the RULIDOT_KERNEL environment variable, then kernel/unkernel.wasm (the
-    /// repository's) or artifacts/unkernel.wasm in the current directory or the application directory or any of their
-    /// parents.
+    /// repository's, or the one the Rulidot.Kernel package lays beside the application) or artifacts/unkernel.wasm in
+    /// the current directory or the application directory or any of their parents.
     /// </summary>
     public static string? FindKernel()
     {

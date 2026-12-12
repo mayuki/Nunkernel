@@ -3,6 +3,7 @@
     <Project Path="src/Rulidot/Rulidot.csproj" />
     <Project Path="src/Rulidot.Runtime/Rulidot.Runtime.csproj" />
     <Project Path="kernel/cpu/Rulidot.Kernel.Cpu.csproj" />
+    <Project Path="src/Rulidot.Kernel/Rulidot.Kernel.csproj" />
     <Project Path="src/Rulidot.Host/Rulidot.Host.csproj" />
     <Project Path="src/Rulidot.Cli/Rulidot.Cli.csproj" />
     <Project Path="src/Rulidot.Containers/Rulidot.Containers.csproj" />

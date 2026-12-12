@@ -7,10 +7,16 @@
          time into slower code (docs/architecture.md, Huge functions: split for the JIT, whole for crossgen2).
          DOTNET_TieredPGO=1 in the environment turns it on again. -->
     <TieredPGO>false</TieredPGO>
+    <ToolCommandName>rulidot</ToolCommandName>
+    <!-- The package Rulidot is the library's -->
+    <PackageId>Rulidot.Cli</PackageId>
+    <Description>The rulidot command: boot Rulidot's Linux (aarch64 user space: Alpine, Debian or a BusyBox shell) on .NET with a console, run guest programs, share host directories and forward ports. A .NET tool, with the kernel (GPL-2.0) in it.</Description>
   </PropertyGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\Rulidot\Rulidot.csproj" />
   </ItemGroup>
+
+  <Import Project="..\..\eng\RulidotTool.targets" />
 
 </Project>

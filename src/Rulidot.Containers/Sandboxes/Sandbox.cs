@@ -98,7 +98,7 @@ internal sealed class Sandbox : IAsyncDisposable
         try
         {
             string kernel = options.KernelPath ?? LinuxMachine.FindKernel()
-                ?? throw new FileNotFoundException("unkernel.wasm was not found: set RULIDOT_KERNEL, or run from the repository (kernel/unkernel.wasm)");
+                ?? throw new FileNotFoundException("unkernel.wasm was not found: set RULIDOT_KERNEL, reference the Rulidot.Kernel package (kernel/unkernel.wasm beside the application), or run from the repository (kernel/unkernel.wasm)");
             if (!File.Exists(options.DiskPath)) DataDisk.Create(kernel, options.DiskPath, options.DiskSize);
             int maxVolumes = options.Layers.Count > 0 ? 14 : 15;
             if (options.Volumes.Count > maxVolumes)

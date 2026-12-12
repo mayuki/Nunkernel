@@ -1,0 +1,40 @@
+<Project>
+
+  <!--
+    Rulidot.Kernel: lays the kernel under the application's directory, where LinuxMachine.FindKernel looks for it
+    (kernel/unkernel.wasm, with its saved assemblies kernel/unkernel.cil.dll and kernel/unkernel.smp.cil.dll and the
+    GPL's text), and the kernel's CPU beside the application, where the host finds it by name (Rulidot.Kernel.Cpu.dll,
+    for a kernel that is compiled when the machine starts). On build and on publish; never into a single file's
+    bundle, since the host reads them as files.
+
+      RulidotKernelFiles=false        lay none of them (the application brings its kernel some other way)
+      RulidotKernelCpuBeside=false    leave out the CPU's assembly (only kernels from their saved assemblies run)
+
+    The repository's tools import this file too, with RulidotKernelFilesDirectory at the repository's kernel/.
+  -->
+  <PropertyGroup>
+    <RulidotKernelFilesDirectory Condition="'$(RulidotKernelFilesDirectory)' == ''">$(MSBuildThisFileDirectory)../kernel/</RulidotKernelFilesDirectory>
+    <RulidotKernelCopyToOutputDirectory Condition="'$(RulidotKernelCopyToOutputDirectory)' == ''">PreserveNewest</RulidotKernelCopyToOutputDirectory>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(RulidotKernelFiles)' != 'false'">
+    <None Include="$(RulidotKernelFilesDirectory)unkernel.wasm;$(RulidotKernelFilesDirectory)unkernel.cil.dll;$(RulidotKernelFilesDirectory)unkernel.smp.cil.dll;$(RulidotKernelFilesDirectory)COPYING;$(RulidotKernelFilesDirectory)SOURCE.md"
+          Link="kernel/%(Filename)%(Extension)"
+          CopyToOutputDirectory="$(RulidotKernelCopyToOutputDirectory)"
+          CopyToPublishDirectory="PreserveNewest"
+          ExcludeFromSingleFile="true"
+          Pack="false"
+          Visible="false" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(RulidotKernelFiles)' != 'false' and '$(RulidotKernelCpuBeside)' != 'false' and Exists('$(RulidotKernelFilesDirectory)Rulidot.Kernel.Cpu.dll')">
+    <None Include="$(RulidotKernelFilesDirectory)Rulidot.Kernel.Cpu.dll"
+          Link="Rulidot.Kernel.Cpu.dll"
+          CopyToOutputDirectory="$(RulidotKernelCopyToOutputDirectory)"
+          CopyToPublishDirectory="PreserveNewest"
+          ExcludeFromSingleFile="true"
+          Pack="false"
+          Visible="false" />
+  </ItemGroup>
+
+</Project>
