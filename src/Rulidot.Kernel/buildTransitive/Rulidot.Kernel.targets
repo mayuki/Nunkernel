@@ -4,8 +4,9 @@
     Rulidot.Kernel: lays the kernel under the application's directory, where LinuxMachine.FindKernel looks for it
     (kernel/unkernel.wasm, with its saved assemblies kernel/unkernel.cil.dll and kernel/unkernel.smp.cil.dll and the
     GPL's text), and the kernel's CPU beside the application, where the host finds it by name (Rulidot.Kernel.Cpu.dll,
-    for a kernel that is compiled when the machine starts). On build and on publish; never into a single file's
-    bundle, since the host reads them as files.
+    for a kernel that is compiled when the machine starts). On build and on publish; beside a single file, not in
+    its bundle, since the host reads them as files (RulidotKernelExcludeFromSingleFile=false bundles them, for a
+    single file that extracts its content: IncludeAllContentForSelfExtract).
 
       RulidotKernelFiles=false        lay none of them (the application brings its kernel some other way)
       RulidotKernelCpuBeside=false    leave out the CPU's assembly (only kernels from their saved assemblies run)
@@ -15,6 +16,7 @@
   <PropertyGroup>
     <RulidotKernelFilesDirectory Condition="'$(RulidotKernelFilesDirectory)' == ''">$(MSBuildThisFileDirectory)../kernel/</RulidotKernelFilesDirectory>
     <RulidotKernelCopyToOutputDirectory Condition="'$(RulidotKernelCopyToOutputDirectory)' == ''">PreserveNewest</RulidotKernelCopyToOutputDirectory>
+    <RulidotKernelExcludeFromSingleFile Condition="'$(RulidotKernelExcludeFromSingleFile)' == ''">true</RulidotKernelExcludeFromSingleFile>
   </PropertyGroup>
 
   <ItemGroup Condition="'$(RulidotKernelFiles)' != 'false'">
@@ -22,7 +24,7 @@
           Link="kernel/%(Filename)%(Extension)"
           CopyToOutputDirectory="$(RulidotKernelCopyToOutputDirectory)"
           CopyToPublishDirectory="PreserveNewest"
-          ExcludeFromSingleFile="true"
+          ExcludeFromSingleFile="$(RulidotKernelExcludeFromSingleFile)"
           Pack="false"
           Visible="false" />
   </ItemGroup>
@@ -32,7 +34,7 @@
           Link="Rulidot.Kernel.Cpu.dll"
           CopyToOutputDirectory="$(RulidotKernelCopyToOutputDirectory)"
           CopyToPublishDirectory="PreserveNewest"
-          ExcludeFromSingleFile="true"
+          ExcludeFromSingleFile="$(RulidotKernelExcludeFromSingleFile)"
           Pack="false"
           Visible="false" />
   </ItemGroup>

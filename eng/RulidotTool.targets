@@ -14,6 +14,20 @@
     <PackageLicenseExpression>MIT AND GPL-2.0-only AND GPL-2.0-or-later</PackageLicenseExpression>
   </PropertyGroup>
 
+  <!--
+    A single file for a release (eng/publish-binary.sh): dotnet publish -r RID -p:RulidotSingleFile=true. Self-contained,
+    with the kernel in it. The host reads the kernel, the kernel's CPU and, for the precompiled kernel, the runtime's
+    assemblies as files, so the file extracts all of its content when it first starts (IncludeAllContentForSelfExtract:
+    under ~/.net, %TEMP%\.net on Windows, or DOTNET_BUNDLE_EXTRACT_BASE_DIR) and runs from there.
+  -->
+  <PropertyGroup Condition="'$(RulidotSingleFile)' == 'true'">
+    <PublishSingleFile>true</PublishSingleFile>
+    <SelfContained>true</SelfContained>
+    <IncludeAllContentForSelfExtract>true</IncludeAllContentForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <RulidotKernelExcludeFromSingleFile>false</RulidotKernelExcludeFromSingleFile>
+  </PropertyGroup>
+
   <PropertyGroup>
     <RulidotKernelFilesDirectory>$(MSBuildThisFileDirectory)../kernel/</RulidotKernelFilesDirectory>
     <RulidotKernelCopyToOutputDirectory>Never</RulidotKernelCopyToOutputDirectory>

@@ -429,7 +429,7 @@ var ping = await redis.ExecAsync(["redis-cli", "ping"]);
 | `tests/guest` | .NET programs for the guest (runtime checks, an ASP.NET Core app), built into `artifacts/guest` |
 | `kernel/` | The kernel (`unkernel.wasm`: upstream's, built with the patches in `patches/`) and its CIL (`unkernel.cil.dll`, and `unkernel.smp.cil.dll` for several CPUs), GPL-2.0, with where their source is (`SOURCE.md`) |
 | `upstream/manifest.json` | The upstream commit and release the kernel is built from, and hashes |
-| `eng/` | The CLIs' .NET tool settings (`RulidotTool.targets`) and the packages' README (`package/`); scripts that build and update the kernel, build the Native AOT guest program, fetch the guest SDK and fetch virglrenderer; spikes (`host-commands-spike.cs`, the checks behind docs/host-commands.md) |
+| `eng/` | The CLIs' .NET tool and single-file settings (`RulidotTool.targets`), the packages' README (`package/`), `pack.sh` and `publish-binary.sh` for releases; scripts that build and update the kernel, build the Native AOT guest program, fetch the guest SDK and fetch virglrenderer; spikes (`host-commands-spike.cs`, the checks behind docs/host-commands.md) |
 
 ## Packages
 
@@ -438,7 +438,23 @@ eng/pack.sh artifacts/packages -p:Version=0.1.0
 ```
 
 Releases are made by the Release workflow (`.github/workflows/release.yml`, run by hand with the version): it runs
-the tests, packs, pushes the packages to nuget.org and creates the GitHub release `v<version>` with them.
+the tests, packs, builds the binaries below, pushes the packages to nuget.org and creates the GitHub release
+`v<version>` with the packages, the binaries and their `SHA256SUMS.txt`.
+
+### Releases: single-file binaries
+
+Each release also has `rulidot` and `rulic` as single self-contained executables for `linux-x64`, `linux-arm64`,
+`win-x64` and `win-arm64` (`rulidot-<version>-<rid>.tar.gz`, `.zip` for Windows; no .NET needed), each built and
+started on a machine of its platform by the workflow:
+
+```bash
+eng/publish-binary.sh rulidot linux-x64 0.1.0 artifacts/binaries
+```
+
+The kernel is in the file. The host reads the kernel, its CPU and (for the precompiled kernel) the runtime's
+assemblies as files, so the executable extracts its content the first time it starts (about 100 MB, under `~/.net`,
+`%TEMP%\.net` on Windows, or `DOTNET_BUNDLE_EXTRACT_BASE_DIR`) and runs from there
+(`IncludeAllContentForSelfExtract`, `eng/RulidotTool.targets`).
 
 | Package | Project | License |
 |---|---|---|
