@@ -44,13 +44,17 @@ env:
 jobs:
   version:
     name: Check the version
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     timeout-minutes: 5
     outputs:
       version: ${{ steps.version.outputs.version }}
       prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Check the version
         id: version
@@ -74,19 +78,23 @@ jobs:
   pack:
     name: Test and pack
     needs: version
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-dotnet@v5
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: 10.0.x
 
       # Each project on its own: the solution has a Windows-only project (src/Rulidot.Desktop.Windows). Among them,
       # Rulidot.Test fails when the repository's saved kernel (kernel/unkernel.cil.dll) is stale.
       - name: Test
-        if: inputs.run-tests
+        if: ${{ inputs.run-tests }}
         run: |
           for project in tests/*/*.Test.csproj; do
             echo "::group::$project"
@@ -115,7 +123,7 @@ jobs:
           fi
           unzip -p "Rulidot.$VERSION.nupkg" Rulidot.nuspec | grep -q "id=\"Rulidot.Kernel\" version=\"$VERSION\""
 
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: packages
           path: artifacts/packages/
@@ -130,22 +138,26 @@ jobs:
       matrix:
         include:
           - rid: linux-x64
-            os: ubuntu-latest
+            os: ubuntu-24.04
           - rid: linux-arm64
             os: ubuntu-24.04-arm
           - rid: win-x64
-            os: windows-latest
+            os: windows-2025
           - rid: win-arm64
             os: windows-11-arm
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     timeout-minutes: 45
     defaults:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-dotnet@v5
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: 10.0.x
 
@@ -159,7 +171,7 @@ jobs:
 
       # From the archives, outside the repository: rulidot boots the kernel in it and runs a command in the guest
       - name: Start the binaries
-        if: runner.os != 'Windows'
+        if: ${{ runner.os != 'Windows' }}
         timeout-minutes: 10
         env:
           VERSION: ${{ needs.version.outputs.version }}
@@ -176,7 +188,7 @@ jobs:
           [[ "$out" == *rulidot-42* ]]
 
       - name: Start the binaries
-        if: runner.os == 'Windows'
+        if: ${{ runner.os == 'Windows' }}
         timeout-minutes: 10
         shell: pwsh
         env:
@@ -195,7 +207,7 @@ jobs:
           $out
           if (-not ($out -match 'rulidot-42')) { exit 1 }
 
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binaries-${{ matrix.rid }}
           path: artifacts/binaries/
@@ -204,33 +216,33 @@ jobs:
   publish:
     name: Publish
     needs: [version, pack, binaries]
-    if: inputs.publish
-    runs-on: ubuntu-latest
+    if: ${{ inputs.publish }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: release
     permissions:
       contents: write # the tag and the GitHub release
       id-token: write # nuget.org Trusted Publishing
     steps:
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: packages
           path: packages
 
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: binaries-*
           path: binaries
           merge-multiple: true
 
-      - uses: actions/setup-dotnet@v5
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: 10.0.x
 
       # A short-lived API key (an hour), requested just before the push
       - name: NuGet login
         id: login
-        uses: NuGet/login@v1
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
         with:
           user: ${{ secrets.NUGET_USER }}
 
