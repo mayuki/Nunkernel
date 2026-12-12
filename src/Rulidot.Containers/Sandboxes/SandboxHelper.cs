@@ -241,8 +241,12 @@ internal sealed class HelperServer(string store, string id, ContainerEngine engi
                 say($"error: no such container: {id}");
                 return (false, 1);
             }
-            // One helper per container
-            try { helperLock = new FileStream(Path.Combine(directory, "helper.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+            // Keep other helpers out, but let AutoRemove delete the directory before this helper exits.
+            try
+            {
+                helperLock = new FileStream(Path.Combine(directory, "helper.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite,
+                    OperatingSystem.IsWindows() ? FileShare.Delete : FileShare.None);
+            }
             catch (IOException)
             {
                 say($"error: container {id[..12]} already has a helper process");
@@ -559,18 +563,24 @@ internal sealed class HelperServer(string store, string id, ContainerEngine engi
             if (!request.Stdin) await process.StandardInput.DisposeAsync();
             var output = Task.WhenAll(PumpAsync(process.StandardOutput, HelperFrames.Stdout), PumpAsync(process.StandardError, HelperFrames.Stderr));
             // The client's frames: its input until it closes it, and a terminal's sizes
+            Task input = Task.CompletedTask;
             if (request.Stdin || process.IsTerminal)
-                _ = Task.Run(async () =>
+                input = Task.Run(async () =>
                 {
                     bool open = request.Stdin;
                     try
                     {
                         while (await HelperFrames.ReadAsync(stream) is var (type, data))
                         {
+                            if (process.Exited.IsCompleted) continue;
                             switch (type)
                             {
                                 case HelperFrames.Stdin when open:
-                                    await process.StandardInput.WriteAsync(data);
+                                    try { await process.StandardInput.WriteAsync(data); }
+                                    catch (Exception e) when (e is IOException or GuestProcessException or ObjectDisposedException)
+                                    {
+                                        open = false; // The command closed stdin early. Keep draining the client's frames.
+                                    }
                                     break;
                                 case HelperFrames.StdinClose when open && !process.IsTerminal:
                                     open = false;
@@ -598,6 +608,10 @@ internal sealed class HelperServer(string store, string id, ContainerEngine engi
             }
             try { await output.WaitAsync(TimeSpan.FromSeconds(5)); } catch (Exception) { }
             await HelperFrames.WriteAsync(stream, gate, HelperFrames.Exit, JsonSerializer.SerializeToUtf8Bytes(exit, HelperJson.Default.HelperExit));
+            // Closing with unread input can reset the socket and discard the exit frame. The client
+            // shuts down its send side on receipt. Bound the wait for clients that keep it open.
+            try { await input.WaitAsync(TimeSpan.FromSeconds(5)); }
+            catch (TimeoutException) { }
         }
 
         async Task PumpAsync(Stream source, byte type)
@@ -813,6 +827,8 @@ internal static class HelperClient
                         case HelperFrames.Stderr: await stderr.Writer.WriteAsync(data); break;
                         case HelperFrames.Exit:
                             var exit = JsonSerializer.Deserialize(data, HelperJson.Default.HelperExit)!;
+                            try { stream.Socket.Shutdown(SocketShutdown.Send); }
+                            catch (Exception e) when (e is SocketException or ObjectDisposedException) { }
                             return new ContainerExitStatus(exit.ExitCode, exit.Signal);
                     }
                 }

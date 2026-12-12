@@ -28,8 +28,8 @@ public sealed class DockerApiFixture : IAsyncLifetime
     /// <summary>Why the tests cannot run here (no kernel, rulic not built), or null.</summary>
     public string? SkipReason { get; private set; }
 
-    /// <summary>The <c>DOCKER_HOST</c> of the server.</summary>
-    public string Endpoint => Server.Endpoints[0];
+    /// <summary>Docker.DotNet expects a host and /pipe/name, where the CLI accepts npipe:////./pipe/name.</summary>
+    public string Endpoint => _pipeName is null ? Server.Endpoints[0] : $"npipe://localhost/pipe/{_pipeName}";
 
     public async ValueTask InitializeAsync()
     {
@@ -188,14 +188,15 @@ public sealed class DockerApiTests(DockerApiFixture fixture) : IClassFixture<Doc
             ["HostConfig"] = new JsonObject { ["AutoRemove"] = true },
         });
         await using var attach = await HijackAsync($"containers/{id}/attach?stream=1&stdout=1&stderr=1", null);
-        var wait = _client.PostAsync($"containers/{id}/wait?condition=removed", null, Token);
+        using var wait = new HttpRequestMessage(HttpMethod.Post, $"containers/{id}/wait?condition=removed");
+        using var waited = await _client.SendAsync(wait, HttpCompletionOption.ResponseHeadersRead, Token);
+        waited.EnsureSuccessStatusCode();
         var (status, _) = await SendAsync(HttpMethod.Post, $"containers/{id}/start");
         Assert.Equal(204, status);
 
         var frames = await ReadFramesAsync(attach);
         Assert.Equal("out\n", frames.Stdout);
         Assert.Equal("err\n", frames.Stderr);
-        using var waited = await wait;
         var result = JsonNode.Parse(await waited.Content.ReadAsStringAsync(Token))!;
         Assert.Equal(3, result["StatusCode"]!.GetValue<int>());
         Assert.Null(fixture.Engine.Containers.Find(id));
@@ -211,7 +212,10 @@ public sealed class DockerApiTests(DockerApiFixture fixture) : IClassFixture<Doc
             Assert.Equal(204, (await SendAsync(HttpMethod.Post, $"containers/{id}/start")).Status);
             var (status, exec) = await SendAsync(HttpMethod.Post, $"containers/{id}/exec", new JsonObject
             {
-                ["Cmd"] = new JsonArray("sh", "-c", "cat; echo err >&2; exit 5"),
+                // Named pipes cannot half-close. Read one line there, and exercise EOF on sockets.
+                ["Cmd"] = new JsonArray("sh", "-c", OperatingSystem.IsWindows()
+                    ? "head -n 1; echo err >&2; exit 5"
+                    : "cat; echo err >&2; exit 5"),
                 ["AttachStdin"] = true,
                 ["AttachStdout"] = true,
                 ["AttachStderr"] = true,
@@ -223,7 +227,7 @@ public sealed class DockerApiTests(DockerApiFixture fixture) : IClassFixture<Doc
             await using (var stream = await HijackAsync($"exec/{execId}/start", new JsonObject { ["Detach"] = false, ["Tty"] = false }))
             {
                 await stream.WriteAsync("piped\n"u8.ToArray(), Token);
-                ((NetworkStream)stream.Inner).Socket.Shutdown(SocketShutdown.Send);
+                if (stream.Inner is NetworkStream network) network.Socket.Shutdown(SocketShutdown.Send);
                 var frames = await ReadFramesAsync(stream);
                 Assert.Equal("piped\n", frames.Stdout);
                 Assert.Equal("err\n", frames.Stderr);

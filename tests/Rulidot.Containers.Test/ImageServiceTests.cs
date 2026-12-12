@@ -30,6 +30,25 @@ public sealed class ImageServiceTests : IAsyncLifetime
     private ImageService Images => _engine.Images;
 
     [Fact]
+    public async Task ConcurrentPullsKeepTheBlobThatIsAlreadyInUse()
+    {
+        var store = new BlobStore(Path.Combine(_store, "blobs"));
+        byte[] content = "shared layer"u8.ToArray();
+        string digest = FakeRegistry.Digest(content);
+        string path = store.GetPath(digest);
+        store.Write(digest, content);
+        File.SetLastWriteTimeUtc(path, DateTime.UnixEpoch);
+        using var reader = store.OpenRead(digest);
+
+        // A second pull finishes its download after the first has started reading the layer.
+        using var source = new MemoryStream(content);
+        await store.WriteAsync(digest, content.Length, source, null, TestContext.Current.CancellationToken);
+        Assert.Equal(DateTime.UnixEpoch, File.GetLastWriteTimeUtc(path));
+        Assert.Equal(content, store.ReadAllBytes(digest));
+        Assert.Empty(Directory.GetFiles(store.Directory, "*.partial", SearchOption.AllDirectories));
+    }
+
+    [Fact]
     public async Task PullsTheArm64ManifestOfAnIndex()
     {
         var amd64 = FakeImage.Create(architecture: "amd64");

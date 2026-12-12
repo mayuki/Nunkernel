@@ -265,8 +265,8 @@ public class HostCommandSessionTests
         var (guest, _, _) = Serve(new HostCommand("big", async context =>
         {
             await context.StandardOutput.WriteAsync(data);
-            context.Error.Write("err");
-            await context.Out.WriteAsync("ü");
+            context.Error.WriteLine("err");
+            await context.Out.WriteLineAsync("ü");
             return 0;
         }));
         var kwcmd = guest.Connect();
@@ -279,8 +279,8 @@ public class HostCommandSessionTests
             received.AddRange(f.Payload);
         }
         Assert.Equal(data, received);
-        Assert.Equal("err", Text(kwcmd.Expect(Kwtty.Stderr)));
-        Assert.Equal("ü"u8.ToArray(), kwcmd.Expect(Kwtty.Data).Payload); // UTF-8, no BOM
+        Assert.Equal("err\n", Text(kwcmd.Expect(Kwtty.Stderr)));
+        Assert.Equal("ü\n"u8.ToArray(), kwcmd.Expect(Kwtty.Data).Payload); // UTF-8, no BOM, guest line ending
         kwcmd.Expect(Kwtty.Exit);
     }
 
