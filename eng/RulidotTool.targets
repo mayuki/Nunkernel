@@ -1,0 +1,27 @@
+<Project>
+
+  <!--
+    The CLIs (rulidot: src/Rulidot.Cli, rulic: src/Rulidot.Containers.Cli) as .NET tools. Imported by their projects.
+
+    A tool is one framework-dependent package for every machine (RollForward=LatestMajor, as the repository's
+    builds). It carries the kernel (the repository's kernel/, laid as kernel/ beside it by
+    src/Rulidot.Kernel/buildTransitive, on publish only: a build in the repository finds the repository's kernel) and
+    the kernel's CPU (through Rulidot.Host), so it is under the host's license and the kernel's.
+  -->
+  <PropertyGroup>
+    <IsPackable>true</IsPackable>
+    <PackAsTool>true</PackAsTool>
+    <PackageLicenseExpression>MIT AND GPL-2.0-only AND GPL-2.0-or-later</PackageLicenseExpression>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <RulidotKernelFilesDirectory>$(MSBuildThisFileDirectory)../kernel/</RulidotKernelFilesDirectory>
+    <RulidotKernelCopyToOutputDirectory>Never</RulidotKernelCopyToOutputDirectory>
+  </PropertyGroup>
+  <Import Project="../src/Rulidot.Kernel/buildTransitive/Rulidot.Kernel.targets" />
+
+  <ItemGroup>
+    <None Include="$(MSBuildThisFileDirectory)../THIRD-PARTY.md" Pack="true" PackagePath="/" Visible="false" />
+  </ItemGroup>
+
+</Project>

@@ -1,7 +1,15 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
+  <PropertyGroup>
+    <IsPackable>true</IsPackable>
+    <Description>Linux on .NET: boot a Linux guest (aarch64 user space: Alpine, Debian or a BusyBox shell) in-process with LinuxMachine, run its processes, share host directories, forward ports and add host commands and devices. The kernel comes with the Rulidot.Kernel package (GPL-2.0).</Description>
+  </PropertyGroup>
+
   <ItemGroup>
     <ProjectReference Include="..\Rulidot.Host\Rulidot.Host.csproj" />
+    <!-- The kernel's package: a dependency of this one when packed, so that an application that references Rulidot
+         gets the kernel beside it. Nothing of it is a reference; in the repository the kernel is found in kernel/. -->
+    <ProjectReference Include="..\Rulidot.Kernel\Rulidot.Kernel.csproj" Private="false" PrivateAssets="none" />
   </ItemGroup>
 
   <ItemGroup>

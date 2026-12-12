@@ -13,7 +13,7 @@ if (opts is null) return usageExit;
 string? kernelPath = opts.KernelPath ?? LinuxMachine.FindKernel();
 if (kernelPath is null || !File.Exists(kernelPath))
 {
-    Console.Error.WriteLine("[host] kernel not found: pass --kernel PATH (unkernel.wasm or vmlinux32.wasm) or run from the repository (kernel/unkernel.wasm)");
+    Console.Error.WriteLine("[host] kernel not found: pass --kernel PATH (unkernel.wasm or vmlinux32.wasm), set RULIDOT_KERNEL, or run from the repository (kernel/unkernel.wasm)");
     return 2;
 }
 
@@ -453,9 +453,9 @@ internal sealed record CliOptions
     public bool CpusGiven { get; init; }
 
     public const string Usage = """
-        usage: Rulidot.Cli [options]
-          --kernel PATH      unkernel.wasm (bundle) or vmlinux32.wasm (default: the repository's
-                             kernel/unkernel.wasm)
+        usage: rulidot [options]
+          --kernel PATH      unkernel.wasm (bundle) or vmlinux32.wasm (default: RULIDOT_KERNEL, else
+                             kernel/unkernel.wasm beside the tool or in the repository)
           --mem MiB          guest memory (default 256)
           --append "ARGS"    kernel command line (default: the bundled one)
           --initrd FILE|none initramfs (default: the bundled one)

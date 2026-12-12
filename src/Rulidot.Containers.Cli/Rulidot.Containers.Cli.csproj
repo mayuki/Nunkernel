@@ -7,6 +7,10 @@
     <ServerGarbageCollection>false</ServerGarbageCollection>
     <!-- As the main CLI: no dynamic PGO for the kernel's interpreter (docs/architecture.md, Huge functions) -->
     <TieredPGO>false</TieredPGO>
+    <ToolCommandName>rulic</ToolCommandName>
+    <PackageId>rulic</PackageId>
+    <Description>The rulic command: OCI (Docker) containers on Rulidot, each in a Linux micro-VM on .NET; a Docker-like CLI (pull, run, exec, ps, volumes, networks) and a daemon serving the Docker Engine API for the docker CLI, Testcontainers and Aspire. A .NET tool, with the kernel (GPL-2.0) in it.</Description>
+    <PackageTags>$(PackageTags);docker;containers;oci</PackageTags>
   </PropertyGroup>
 
   <ItemGroup>
@@ -21,5 +25,7 @@
     <ProjectReference Include="..\Rulidot.Containers\Rulidot.Containers.csproj" />
     <ProjectReference Include="..\Rulidot.Containers.DockerApi\Rulidot.Containers.DockerApi.csproj" />
   </ItemGroup>
+
+  <Import Project="..\..\eng\RulidotTool.targets" />
 
 </Project>

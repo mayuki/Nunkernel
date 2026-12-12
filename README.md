@@ -412,7 +412,8 @@ var ping = await redis.ExecAsync(["redis-cli", "ping"]);
 | `src/Rulidot.Runtime` | Wasm parser, Wasm-to-CIL compiler (Reflection.Emit, dynamic or saved assemblies), linear memory, instantiation |
 | `src/Rulidot.Host` | The kernel host: WASI, unkernel imports, task switching, IRQs, console, devices (block, vsock, 9p, network, shared memory, virtio-gpu) |
 | `src/Rulidot` | The public API: `LinuxMachine`, guest programs, port forwarding, mounts, distro images, the kernel precompiler |
-| `src/Rulidot.Cli` | The console CLI |
+| `src/Rulidot.Cli` | The console CLI (`rulidot`) |
+| `src/Rulidot.Kernel` | The `Rulidot.Kernel` package: `kernel/` and the kernel's CPU, laid beside the application that references it (no code of its own) |
 | `src/Rulidot.Containers` | Containers (docs/containers.md): image references, the registry client, the image store, sandboxes (a machine per container) and its guest agent, volumes, networks |
 | `src/Rulidot.Containers.Cli` | `rulic`, the Docker-like CLI for containers (images, containers, volumes, networks, `cp`, `daemon`) |
 | `src/Rulidot.Containers.DockerApi` | The Docker Engine API daemon (an HTTP/1.1 server of its own on a Unix socket, a named pipe or TCP), with Testcontainers' Ryuk emulated |
@@ -428,7 +429,28 @@ var ping = await redis.ExecAsync(["redis-cli", "ping"]);
 | `tests/guest` | .NET programs for the guest (runtime checks, an ASP.NET Core app), built into `artifacts/guest` |
 | `kernel/` | The kernel (`unkernel.wasm`: upstream's, built with the patches in `patches/`) and its CIL (`unkernel.cil.dll`, and `unkernel.smp.cil.dll` for several CPUs), GPL-2.0, with where their source is (`SOURCE.md`) |
 | `upstream/manifest.json` | The upstream commit and release the kernel is built from, and hashes |
-| `eng/` | Scripts that build and update the kernel, build the Native AOT guest program, fetch the guest SDK and fetch virglrenderer; spikes (`host-commands-spike.cs`, the checks behind docs/host-commands.md) |
+| `eng/` | The CLIs' .NET tool settings (`RulidotTool.targets`) and the packages' README (`package/`); scripts that build and update the kernel, build the Native AOT guest program, fetch the guest SDK and fetch virglrenderer; spikes (`host-commands-spike.cs`, the checks behind docs/host-commands.md) |
+
+## Packages
+
+```bash
+eng/pack.sh artifacts/packages -p:Version=0.1.0
+```
+
+Releases are made by the Release workflow (`.github/workflows/release.yml`, run by hand with the version): it runs
+the tests, packs, pushes the packages to nuget.org and creates the GitHub release `v<version>` with them.
+
+| Package | Project | License |
+|---|---|---|
+| `Rulidot.Runtime`, `Rulidot.Host`, `Rulidot`, `Rulidot.Containers`, `Rulidot.Containers.DockerApi` | `src/` (libraries) | MIT |
+| `Rulidot.Kernel` | `src/Rulidot.Kernel`: `kernel/` (`unkernel.wasm`, its saved assemblies) and `Rulidot.Kernel.Cpu.dll`, laid as `kernel/` beside the application on build and publish (`buildTransitive`; `RulidotKernelFiles=false` and `RulidotKernelCpuBeside=false` leave them out) | GPL-2.0-only (the CPU GPL-2.0-or-later) |
+| `Rulidot.Cli` (`rulidot`), `rulic` | `src/Rulidot.Cli`, `src/Rulidot.Containers.Cli`, as .NET tools with the kernel in them (`eng/RulidotTool.targets`) | MIT and GPL-2.0 |
+
+`Rulidot` depends on `Rulidot.Kernel`, so an application that references it finds the kernel beside itself
+(`LinuxMachine.FindKernel`). `Rulidot.Wayland`, `Rulidot.Desktop.Windows` and `Rulidot.Tools.Inspect` are not packed.
+The version is `VersionPrefix` in `Directory.Build.props` (`-p:VersionSuffix=preview.1`, or `-p:Version=...`).
+
+The tools are framework-dependent, one package for every machine.
 
 ## Tests
 

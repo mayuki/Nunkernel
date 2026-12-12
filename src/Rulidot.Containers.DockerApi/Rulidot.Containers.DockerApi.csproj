@@ -1,5 +1,11 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
+  <PropertyGroup>
+    <IsPackable>true</IsPackable>
+    <Description>A Docker Engine API server over Rulidot.Containers, so that the docker CLI, Testcontainers and Aspire can run containers on Rulidot.</Description>
+    <PackageTags>$(PackageTags);docker;containers;oci</PackageTags>
+  </PropertyGroup>
+
   <ItemGroup>
     <ProjectReference Include="..\Rulidot.Containers\Rulidot.Containers.csproj" />
   </ItemGroup>
