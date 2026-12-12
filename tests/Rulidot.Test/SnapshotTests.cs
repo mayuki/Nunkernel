@@ -36,6 +36,9 @@ public class SnapshotTests
         var m = BootedMachine.CreateOrSkip(configure);
         await m.StartAsync(Token);
         await BootedMachine.WaitForShellAsync(m);
+        // The first prompt can reach the host while init is still doing I/O and cannot park.
+        // Let the guest service a request before asking for a snapshot.
+        await RunAsync(m, "true");
         return m;
     }
 

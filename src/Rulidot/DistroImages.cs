@@ -109,11 +109,12 @@ public static class DistroImages
         string cache = ReleaseCache(release, options);
         Directory.CreateDirectory(cache);
         string path = Path.Combine(cache, entry.File);
-        if (File.Exists(path) && await IsVerifiedAsync(path, entry, cancellationToken).ConfigureAwait(false))
+        string Done()
         {
             options?.Progress?.Invoke(new DistroFetchProgress("done", name, entry.Size, entry.Size));
             return path;
         }
+        if (File.Exists(path) && await IsVerifiedAsync(path, entry, cancellationToken).ConfigureAwait(false)) return Done();
 
         string temp = $"{path}.{Guid.NewGuid():N}.part";
         try
@@ -139,15 +140,24 @@ public static class DistroImages
             string hash = Convert.ToHexStringLower(sha.GetHashAndReset());
             if (loaded != entry.Size || hash != entry.Sha256)
                 throw new InvalidDataException($"{entry.File}: got {loaded} bytes with SHA-256 {hash}, expected {entry.Size} bytes with {entry.Sha256}");
-            File.Move(temp, path, overwrite: true);
+            try
+            {
+                File.Move(temp, path);
+            }
+            catch (IOException) when (File.Exists(path))
+            {
+                // Another fetch may have published the image and a machine may already have it open.
+                // Only replace a stale or corrupt copy.
+                if (await IsVerifiedAsync(path, entry, cancellationToken).ConfigureAwait(false)) return Done();
+                File.Move(temp, path, overwrite: true);
+            }
             await WriteAtomicallyAsync(path + ".verified", Encoding.UTF8.GetBytes(Stamp(path, entry)), cancellationToken).ConfigureAwait(false);
         }
         finally
         {
             File.Delete(temp);
         }
-        options?.Progress?.Invoke(new DistroFetchProgress("done", name, entry.Size, entry.Size));
-        return path;
+        return Done();
     }
 
     // A cached image is hashed in full once; the sidecar records the size, mtime and hash it was checked with

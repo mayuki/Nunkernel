@@ -100,11 +100,14 @@ public sealed class HostCommandContext
     /// <summary>UTF-8 text over <see cref="StandardInput"/> (no BOM). It reads ahead what one read of the guest gives: use one of the two.</summary>
     public TextReader In => field ??= new StreamReader(StandardInput, s_utf8, detectEncodingFromByteOrderMarks: false, bufferSize: Kwtty.MaxCommandWrite, leaveOpen: true);
 
-    /// <summary>UTF-8 text over <see cref="StandardOutput"/> (no BOM), flushed on each write as <see cref="Console.Out"/> is.</summary>
-    public TextWriter Out => field ??= new StreamWriter(StandardOutput, s_utf8, bufferSize: 4096, leaveOpen: true) { AutoFlush = true };
+    /// <summary>UTF-8 text over <see cref="StandardOutput"/> (no BOM, LF line endings), flushed on each write.</summary>
+    public TextWriter Out => field ??= GuestWriter(StandardOutput);
 
     /// <summary>UTF-8 text over <see cref="StandardError"/>, as <see cref="Out"/>.</summary>
-    public TextWriter Error => field ??= new StreamWriter(StandardError, s_utf8, bufferSize: 4096, leaveOpen: true) { AutoFlush = true };
+    public TextWriter Error => field ??= GuestWriter(StandardError);
+
+    private static StreamWriter GuestWriter(Stream stream)
+        => new(stream, s_utf8, bufferSize: 4096, leaveOpen: true) { AutoFlush = true, NewLine = "\n" };
 
     /// <summary>
     /// Cancelled when the guest process is gone before the handler returned: it was killed (Ctrl-C, <c>kill</c>), the

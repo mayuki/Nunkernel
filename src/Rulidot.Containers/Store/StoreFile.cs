@@ -48,15 +48,40 @@ internal sealed class StoreFile<T>(string path, JsonTypeInfo<T> type) where T : 
             using var held = await AcquireAsync(cancellationToken);
             T value = Read();
             TResult result = change(value);
-            string temp = $"{Path}.{Guid.NewGuid():N}.tmp";
-            await using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                await JsonSerializer.SerializeAsync(stream, value, type, cancellationToken);
-            File.Move(temp, Path, overwrite: true);
+            await WriteAsync(value, cancellationToken);
             return result;
         }
         finally
         {
             _local.Release();
+        }
+    }
+
+    private async Task WriteAsync(T value, CancellationToken cancellationToken)
+    {
+        string temp = $"{Path}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            await using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                await JsonSerializer.SerializeAsync(stream, value, type, cancellationToken);
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    File.Move(temp, Path, overwrite: true);
+                    return;
+                }
+                catch (UnauthorizedAccessException) when (OperatingSystem.IsWindows() && attempt < 20 && File.Exists(Path))
+                {
+                    // A reader can briefly prevent replacement. Retry the rename under the same lock.
+                    await Task.Delay(25, cancellationToken);
+                }
+            }
+        }
+        catch
+        {
+            File.Delete(temp);
+            throw;
         }
     }
 

@@ -124,8 +124,9 @@ public class LoopSourceTests
     public void TheLoopWithItsOwnJumpsIsMadeFromTheLoop()
     {
         string cpu = Cpu(), path = Path.Combine(cpu, "CpuEngine.Interpreter.Alone.g.cs");
+        // The raw strings in Make also carry the line endings of this checkout.
         string made = Make(File.ReadAllText(Path.Combine(cpu, "CpuEngine.Interpreter.cs")).ReplaceLineEndings("\n"),
-            File.ReadAllText(Path.Combine(cpu, "CpuEngine.Interpreter.Decode.cs")).ReplaceLineEndings("\n"));
+            File.ReadAllText(Path.Combine(cpu, "CpuEngine.Interpreter.Decode.cs")).ReplaceLineEndings("\n")).ReplaceLineEndings("\n");
         if (Environment.GetEnvironmentVariable("RULIDOT_WRITE_LOOP") == "1") File.WriteAllText(path, made);
         Assert.True(File.Exists(path) && File.ReadAllText(path).ReplaceLineEndings("\n") == made,
             "kernel/cpu/CpuEngine.Interpreter.Alone.g.cs is not what CpuEngine.Interpreter.cs's loop makes: run this test with RULIDOT_WRITE_LOOP=1 and build again");

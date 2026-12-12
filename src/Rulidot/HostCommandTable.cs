@@ -23,7 +23,7 @@ public sealed class HostCommandTable : IReadOnlyCollection<HostCommand>
     // (kwbox bind-mounted over it); both accept what already runs the command and print what PATH is: linked (a link
     // into /run/kw/bin), boot (a link to kwbox, from the initramfs), bound, exists (something else: refused) or failed.
     // "unlink" and "unbind" undo them, and only them.
-    internal const string Script = """
+    internal static readonly string Script = """
         set -f
         /usr/bin/kwbox cmd sync $1 || exit
         shift
@@ -52,7 +52,7 @@ public sealed class HostCommandTable : IReadOnlyCollection<HostCommand>
           esac
         done
         exit 0
-        """;
+        """.ReplaceLineEndings("\n");
 
     private readonly LinuxMachine? _machine;
     private readonly VsockHost? _vsock;

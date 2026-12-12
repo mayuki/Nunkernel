@@ -240,7 +240,7 @@ public abstract class NetworkTests(bool helper) : IAsyncLifetime
                     if [ -n "$r" ]; then echo "$to $r"; break; fi
                   done
                 done
-                """],
+                """.ReplaceLineEndings("\n")],
             NetworkMode = "net1",
         });
         Assert.Equal((0, "userver pong\n172.18.0.2 pong\n"), (exit, output));

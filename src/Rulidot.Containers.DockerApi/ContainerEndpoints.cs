@@ -178,7 +178,7 @@ internal static class ContainerEndpoints
         _ = Task.Run(async () =>
         {
             using var stop = new CancellationTokenSource();
-            var healthSeen = new HealthSeen(container.Info.Health);
+            var healthSeen = new HealthSeen(info.Health);
             var health = info.HealthCheck is { IsEnabled: true } ? WatchHealthAsync(state, container, info, healthSeen, stop.Token) : Task.CompletedTask;
             // A run is known by when it started: one that the restart policy starts and that ends between two looks
             // is still seen
@@ -461,6 +461,9 @@ internal static class ContainerEndpoints
                 break;
             }
         }
+        // AutoRemove can delete the record between polls, before the helper reports its exit.
+        if (state.Watches.TryGetValue(container.Id, out var finalRun))
+            return (await finalRun.WaitAsync(cancellationToken)).ExitCode;
         return state.ExitCodes.TryGetValue(container.Id, out int last) ? last : code;
     }
 

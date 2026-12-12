@@ -36,7 +36,7 @@ internal sealed class BlobStore(string directory)
         if (File.Exists(path)) return;
         string temp = NewTempPath(path);
         File.WriteAllBytes(temp, content);
-        File.Move(temp, path, overwrite: true);
+        Publish(temp, path);
     }
 
     /// <summary>Writes a blob from a stream, checking its digest and (when known) its size as it comes.</summary>
@@ -67,7 +67,7 @@ internal sealed class BlobStore(string directory)
                 throw new DigestMismatchException($"{Digests.Short(digest)}: {total} bytes, not the {want} its descriptor says");
             string actual = Digests.FromHash(hash.GetHashAndReset());
             if (actual != digest) throw new DigestMismatchException($"blob {digest} has the digest {actual}");
-            File.Move(temp, path, overwrite: true);
+            Publish(temp, path);
         }
         catch
         {
@@ -81,6 +81,16 @@ internal sealed class BlobStore(string directory)
     }
 
     public void Delete(string digest) => TryDelete(GetPath(digest));
+
+    private static void Publish(string temp, string path)
+    {
+        try { File.Move(temp, path); }
+        catch (IOException) when (File.Exists(path))
+        {
+            // A concurrent pull published the same digest. It may already be reading the blob.
+            TryDelete(temp);
+        }
+    }
 
     /// <summary>The digests of the blobs kept.</summary>
     public IEnumerable<string> List()
